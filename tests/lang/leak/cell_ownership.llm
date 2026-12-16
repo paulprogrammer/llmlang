@@ -1,0 +1,43 @@
+// An instance owns the strings S stores in it (run under valgrind by
+// llm-test: no invalid reads, an empty heap at exit). Remittance lines
+// built 200 times:
+//   - computed strings (sc, str) stored into typed and untyped cells
+//   - a borrowed string stored into an instance the function returns,
+//     after the string's own binding is gone (the cell must not dangle)
+//   - a cell overwritten with a new computed value
+//   - a moved string handed to the instance
+# Remit ref:str memo:str cents:money note
+
+: remit_for vendor:str n:int
+    L ref sc "RMT-" str $ n
+    L tag sc "RMT-" str $ n
+    L r N Remit 1
+    // Borrowed: ref itself is released when this function returns.
+    . S $ r ref 0 $ ref
+    . S $ r memo 0 sc "pay " $ vendor
+    . S $ r memo 0 sc "paid " $ vendor
+    . S $ r cents 0 * $ n 100
+    // Moved: the instance takes tag over.
+    . S $ r note 0 > tag
+    > r
+
+: same s:str want:str
+    ? = sl $ s sl $ want
+        ? = sf $ s $ want 0
+            1
+            0
+        0
+
+: round i:int hits:int
+    ? lt $ i 200
+        L r @2 remit_for "Acme Industrial" + 5000 $ i
+        L a @2 same G $ r memo 0 "paid Acme Industrial"
+        L b @2 same G $ r ref 0 sc "RMT-" str + 5000 $ i
+        L c @2 same G $ r note 0 sc "RMT-" str + 5000 $ i
+        @2 round + $ i 1 + $ hits + + $ a $ b $ c
+        $ hits
+
+: main
+    ? = @2 round 0 0 600
+        0
+        1

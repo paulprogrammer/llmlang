@@ -281,6 +281,7 @@ long llm_dup(long s);
 // instance is freed, even if the program overwrote the cell with S. vals is
 // copied; n may be 0.
 void llm_soa_adopt_cells(long* instance, const long* vals, long n);
+void llm_soa_adopt(long instance, long val);
 void llm_drop_soa(long* instance, long field_count);
 
 extern __thread long current_trace_id;

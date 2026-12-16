@@ -59,6 +59,7 @@
 3. **Borrow (`$`):** Read-only access.
 4. **MutBorrow (`~`):** Mutable access.
 5. **Calling user functions:** a function owns its string (pointer) parameters and drops them on return, whether or not its body uses them. `$ x` keeps `x` with the caller (the callee gets its own reference); `> x` hands it over; a `G` cell stays owned by its instance. Shape instances are always borrowed: the caller keeps and frees them. A typed parameter (3e) settles this from its type: `str`/`bytes` are owned by the callee, `int`/`money`/`f64`/`bool` are plain values, a shape is borrowed. An untyped parameter is inferred from the body and the call sites.
+6. **Storing in a shape (`S`):** the instance owns the strings and buffers stored in it and releases them when it is dropped. A fresh or moved value (`sc ...`, `> x`) is handed over; a borrowed one (`$ x`, a `G` cell) gets a reference of its own, so the cell stays valid after `x` is gone. A value replaced by a later `S` lives until the instance is dropped (a binding read from the cell may still use it). Numbers, numeric-typed fields and nested instances are stored as plain values.
 
 ## 3. Data Layout (SoA)
 * **Principle:** Struct of Arrays for SIMD-readiness.

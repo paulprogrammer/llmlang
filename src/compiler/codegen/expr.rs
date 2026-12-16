@@ -187,7 +187,34 @@ impl<'ctx> CodeGen<'ctx> {
                     (self.get_llvm_type(&field_type_name), value)
                 };
                 let (col_ptr, _) = self.gen_soa_col_ptr(struct_ptr, field_idx);
-                self.gen_soa_elem_store(llvm_field_type, col_ptr, index, value);
+                // The instance owns what S stores when it is a runtime
+                // string or buffer: a fresh or moved value is handed over, a
+                // borrowed one ($ x, a G cell) gets a reference of its own.
+                // Without this a computed value stored in a cell leaked, and
+                // a borrowed one dangled once its binding was dropped.
+                // Numeric-typed fields and nested instances are never adopted.
+                let field_kind = self.field_type_at(inferred.as_deref(), field_idx as usize);
+                let numeric_field = matches!(field_kind, Some(FieldType::Int | FieldType::Money | FieldType::F64 | FieldType::Bool));
+                let stack_ptrs: Vec<bool> = stack.iter().map(|item| item.is_ptr).collect();
+                let value_is_ptr = value.is_int_value()
+                    && value_expr.returns_ptr_with_stack(&stack_ptrs, &self.fn_returns_ptr.borrow())
+                    && self.infer_shape(value_expr, stack).is_none();
+                let mut stored = value;
+                if value_is_ptr && !numeric_field {
+                    let i64_type = self.context.i64_type();
+                    let borrowed = matches!(&**value_expr, Expr::Borrow(_) | Expr::MutBorrow(_) | Expr::Get(..) | Expr::DeBruijn(_));
+                    if borrowed {
+                        let dup_fn = self.get_or_add_external_fn("llm_dup", i64_type.fn_type(&[i64_type.into()], false));
+                        let call = self.builder.build_call(dup_fn, &[value.into()], "cell_ref").unwrap();
+                        stored = self.get_call_res(call);
+                    }
+                    let adopt_fn = self.get_or_add_external_fn(
+                        "llm_soa_adopt",
+                        self.context.void_type().fn_type(&[i64_type.into(), i64_type.into()], false),
+                    );
+                    self.builder.build_call(adopt_fn, &[struct_ptr_int.into(), stored.into()], "").unwrap();
+                }
+                self.gen_soa_elem_store(llvm_field_type, col_ptr, index, stored);
                 self.maybe_drop_val(instance_expr, struct_ptr_val, stack);
                 value
             }

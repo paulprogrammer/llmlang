@@ -238,17 +238,45 @@ static size_t adopt_bucket(long* instance) {
 
 void llm_soa_adopt_cells(long* instance, const long* vals, long n) {
     if (!instance || n <= 0) return;
-    Adopted* a = malloc(sizeof *a);
-    a->instance = instance;
-    a->n = n;
-    a->vals = malloc((size_t)n * sizeof(long));
-    memcpy(a->vals, vals, (size_t)n * sizeof(long));
     size_t b = adopt_bucket(instance);
     pthread_mutex_lock(&g_adopted_lock);
+    // One entry per instance: later adoptions (S storing an owned value)
+    // append to it, so release and lookup see every value.
+    for (Adopted* a = g_adopted[b]; a; a = a->next) {
+        if (a->instance == instance) {
+            long* grown = realloc(a->vals, (size_t)(a->n + n) * sizeof(long));
+            if (grown) {
+                memcpy(grown + a->n, vals, (size_t)n * sizeof(long));
+                a->vals = grown;
+                a->n += n;
+            }
+            pthread_mutex_unlock(&g_adopted_lock);
+            return;
+        }
+    }
+    Adopted* a = malloc(sizeof *a);
+    long* copy = malloc((size_t)n * sizeof(long));
+    if (!a || !copy) {
+        free(a);
+        free(copy);
+        pthread_mutex_unlock(&g_adopted_lock);
+        return;
+    }
+    memcpy(copy, vals, (size_t)n * sizeof(long));
+    a->instance = instance;
+    a->n = n;
+    a->vals = copy;
     a->next = g_adopted[b];
     g_adopted[b] = a;
     atomic_fetch_add(&g_adopted_live, 1);
     pthread_mutex_unlock(&g_adopted_lock);
+}
+
+// S of a runtime pointer into a cell: the instance owns one reference to it
+// and drops it with the instance. A value replaced by a later S stays alive
+// until then (a binding read from the cell with G may still use it).
+void llm_soa_adopt(long instance, long val) {
+    llm_soa_adopt_cells((long*)instance, &val, 1);
 }
 
 static int cmp_long(const void* a, const void* b) {
