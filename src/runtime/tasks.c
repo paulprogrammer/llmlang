@@ -520,9 +520,11 @@ static void* carrier_main(void* arg) {
         pf[0].fd = c->wake_pipe[0];
         pf[0].events = POLLIN;
         pf[0].revents = 0;
-        memcpy(pf + 1, c->pfds, sizeof(struct pollfd) * c->npoll);
         PollSrc** srcs = malloc(sizeof(PollSrc*) * (c->npoll + 1));
-        memcpy(srcs, c->psrcs, sizeof(PollSrc*) * c->npoll);
+        if (c->npoll > 0) {
+            memcpy(pf + 1, c->pfds, sizeof(struct pollfd) * c->npoll);
+            memcpy(srcs, c->psrcs, sizeof(PollSrc*) * c->npoll);
+        }
         int count = c->npoll;
         int n = poll(pf, total, timeout_ms);
         if (n > 0) {

@@ -8,6 +8,9 @@
 #include <sys/resource.h>
 #ifdef __linux__
 #include <sys/uio.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #endif
 
 // Conservative until the constructor runs: no fd can be >= 2^31.
@@ -98,6 +101,14 @@ int llm_rt_probe(long v) {
     struct iovec local = {&h, sizeof h};
     struct iovec remote = {(void*)(v - (long)sizeof h), sizeof h};
     if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != (ssize_t)sizeof h) return -1;
+#elif defined(__APPLE__)
+    mach_vm_size_t out_size = 0;
+    if (mach_vm_read_overwrite(mach_task_self(),
+                               (mach_vm_address_t)(uintptr_t)(v - (long)sizeof h),
+                               (mach_vm_size_t)sizeof h,
+                               (mach_vm_address_t)(uintptr_t)&h,
+                               &out_size) != KERN_SUCCESS || out_size != sizeof h)
+        return -1;
 #else
     memcpy(&h, (const void*)(v - (long)sizeof h), sizeof h);
 #endif

@@ -69,7 +69,7 @@ run_suite() {
     [ -n "${LLM_TEST_OPENSSL_CONF:-}" ] && conf=("OPENSSL_CONF=$LLM_TEST_OPENSSL_CONF")
     lim=$(suite_ceiling "$name")
     t0=$(llm_now)
-    run_limited "$lim" env "${conf[@]}" "${san_env[@]}" "$bin_var=$bin" python3 -W ignore "$driver" > "target/integration/$name.log" 2>&1 || rc=$?
+    run_limited "$lim" env ${conf[@]+"${conf[@]}"} ${san_env[@]+"${san_env[@]}"} "$bin_var=$bin" python3 -W ignore "$driver" > "target/integration/$name.log" 2>&1 || rc=$?
     local took
     took=$(llm_since "$t0")
     llm_record "$stage" "$name" "$took"

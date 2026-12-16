@@ -1,5 +1,8 @@
 // Fresh-stack layout for the assembly context switch, and the portable
 // ucontext fallback. See ctx.h.
+#if defined(__APPLE__) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 600 // ucontext is behind this on macOS
+#endif
 #include "ctx.h"
 #include <stdint.h>
 #include <string.h>
@@ -34,7 +37,6 @@ void* llm_ctx_init(void* base, size_t size, void (*entry)(void)) {
 #endif
 
 #if defined(__APPLE__)
-#define _XOPEN_SOURCE 600 // ucontext is behind this on macOS
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #endif
 #include <ucontext.h>

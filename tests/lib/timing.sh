@@ -43,8 +43,25 @@ run_limited() {
     elif command -v gtimeout >/dev/null 2>&1; then
         gtimeout "$secs" "$@" || rc=$?
     else
-        perl -e 'alarm shift; exec @ARGV or die "exec: $!"' "$secs" "$@" || rc=$?
-        [ $rc -eq 142 ] && rc=124 # SIGALRM
+        perl -e '
+            my $secs = shift;
+            my $pid = fork();
+            die "fork: $!" unless defined $pid;
+            if ($pid == 0) {
+                setpgrp(0, 0);
+                exec @ARGV or die "exec: $!";
+            }
+            local $SIG{ALRM} = sub {
+                kill TERM => -$pid;
+                select(undef, undef, undef, 0.2);
+                kill KILL => -$pid;
+                exit 124;
+            };
+            alarm $secs;
+            waitpid($pid, 0);
+            alarm 0;
+            exit($? & 127 ? 128 + ($? & 127) : $? >> 8);
+        ' "$secs" "$@" || rc=$?
     fi
     return $rc
 }

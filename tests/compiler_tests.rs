@@ -1060,10 +1060,16 @@ fn test_uncalled_function_is_verified() {
 
 #[test]
 fn test_cpu_selection() {
+    use inkwell::targets::TargetMachine;
     use llmlang::compiler::targets::select;
     // Host builds default to the build machine's CPU and features.
+    // Virtualized arm64 runners can report "generic", so compare against LLVM directly.
     let native = select(None, None).unwrap();
-    assert_ne!(native.cpu, "generic");
+    assert_eq!(native.cpu, TargetMachine::get_host_cpu_name().to_str().unwrap_or("generic"));
+    assert_eq!(native.features, TargetMachine::get_host_cpu_features().to_str().unwrap_or(""));
+    let explicit_native = select(None, Some("native")).unwrap();
+    assert_eq!(explicit_native.cpu, native.cpu);
+    assert_eq!(explicit_native.features, native.features);
     // A named baseline drops the host feature string, so the binary runs on
     // any CPU of that level (a deploy host without AVX-512, valgrind).
     let v2 = select(None, Some("x86-64-v2")).unwrap();

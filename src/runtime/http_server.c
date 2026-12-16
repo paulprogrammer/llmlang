@@ -20,6 +20,10 @@
 #include <poll.h>
 #include "picohttpparser.h"
 
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
 static void ctx_free_all(HttpRequest* req);
 
 const LlmTlsOps* llm_tls_ops = NULL;
@@ -656,7 +660,12 @@ static long listen_server(const char* port_str) {
     int port = port_str ? atoi(port_str) : 0;
     if (port <= 0) port = 8080;
 
+#ifdef SOCK_CLOEXEC
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#else
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
     if (fd < 0) {
         perror("socket");
         return 0;
@@ -711,7 +720,20 @@ long llm_https_server(long port_ptr, long cert_ptr, long key_ptr, long legacy) {
 
 static int accept_conn(HttpServer* server, long deadline) {
     for (;;) {
+#ifdef __linux__
         int fd = accept4(server->fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+#else
+        int fd = accept(server->fd, NULL, NULL);
+        if (fd >= 0) {
+            fcntl(fd, F_SETFD, FD_CLOEXEC);
+            int fl = fcntl(fd, F_GETFL, 0);
+            if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+#ifdef SO_NOSIGPIPE
+            int one = 1;
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+        }
+#endif
         if (fd >= 0) return fd;
         if (errno == EINTR || errno == ECONNABORTED) continue;
         if (errno != EAGAIN && errno != EWOULDBLOCK) return -1;

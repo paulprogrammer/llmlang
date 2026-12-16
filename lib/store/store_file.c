@@ -95,7 +95,11 @@ static void meta_path(const FileStore* fs, const char* key, char* out, size_t n)
 
 static int tmp_path(const FileStore* fs, char* out, size_t n) {
     unsigned char r[12];
+#ifdef __APPLE__
+    if (getentropy(r, sizeof(r)) != 0) return -1;
+#else
     if (getrandom(r, sizeof(r), 0) != sizeof(r)) return -1;
+#endif
     int off = snprintf(out, n, "%s/.llm-tmp/", fs->base);
     for (int i = 0; i < 12; i++) off += snprintf(out + off, n - off, "%02x", r[i]);
     return 0;

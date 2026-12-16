@@ -242,6 +242,8 @@ done
 
 # Leak regressions: tests/lang/leak programs must exit 0 with an empty heap
 # under valgrind (skipped when valgrind is not installed).
+VALGRIND_CPU=""
+case "$(uname -m)" in x86_64|amd64) VALGRIND_CPU="x86-64-v2" ;; esac
 llm_stage "leak (valgrind)"
 for f in tests/lang/leak/*.llm; do
     [ -f "$f" ] || continue
@@ -255,7 +257,7 @@ for f in tests/lang/leak/*.llm; do
     t0=$(llm_now)
     rc=0
     out="compilation failed"
-    LLM_CPU=x86-64-v2 run_limited "$T_VALGRIND" ./llm-clang "$f" "${OTHER_ARGS[@]}" -o "$bin" >/dev/null 2>&1 || rc=$?
+    LLM_CPU="$VALGRIND_CPU" run_limited "$T_VALGRIND" ./llm-clang "$f" "${OTHER_ARGS[@]}" -o "$bin" >/dev/null 2>&1 || rc=$?
     if [ $rc -eq 0 ]; then
         out=$(run_limited "$T_VALGRIND" valgrind --leak-check=full --error-exitcode=9 "./$bin" 2>&1) || rc=$?
     fi
@@ -279,13 +281,13 @@ for s in tests/run_http_server_test.sh tests/run_http_router_test.sh tests/run_h
          tests/run_http_headers_test.sh tests/run_http_db_test.sh tests/run_https_test.sh; do
     name=$(basename "$s" .sh)
     rc=0
-    out=$(LLM_CPU=x86-64-v2 timed server_script "$s" "$T_SERVER_SCRIPT" bash "$s" 2>&1) || rc=$?
+    out=$(LLM_CPU="$VALGRIND_CPU" timed server_script "$s" "$T_SERVER_SCRIPT" bash "$s" 2>&1) || rc=$?
     if [ $rc -eq 0 ]; then
         echo -e "${GREEN}[PASS]${NC} ${name#run_}"
         PASSED=$((PASSED + 1))
     else
         echo -e "${RED}[FAIL]${NC} ${name#run_}$([ $rc -eq 124 ] && echo " ($(why_failed 124 "$T_SERVER_SCRIPT" ""))")"
-        echo "$out" | grep -E "FAIL|Error|E[0-9]{3}" | head -5
+        echo "$out" | grep -E "FAIL|Error|E[0-9]{3}" | head -5 || true
         FAILED=$((FAILED + 1))
     fi
 done
@@ -297,20 +299,29 @@ if out=$(timed link tests/link/run_link_tests.sh "$T_LINK" tests/link/run_link_t
     PASSED=$((PASSED + 1))
 else
     echo -e "${RED}[FAIL]${NC} link closure"
-    echo "$out" | grep FAIL
+    echo "$out" | grep FAIL || true
     FAILED=$((FAILED + 1))
 fi
 
 # llm-mcp without the code generator: build it with --no-default-features
 # (no inkwell, no LLVM) and run tests through it via the compiler.
 llm_stage "llm-mcp"
+LLMLANG_BIN="target/debug/llmlang"
+if [ -x "target/release/llmlang" ] && [ -x "target/debug/llmlang" ]; then
+    if [ "target/release/llmlang" -nt "target/debug/llmlang" ]; then
+        LLMLANG_BIN="target/release/llmlang"
+    fi
+elif [ -x "target/release/llmlang" ]; then
+    LLMLANG_BIN="target/release/llmlang"
+fi
+out=""
 if timed mcp build "$T_MCP" cargo build --release --quiet --bin llm-mcp --no-default-features --target-dir target/mcp-only > target/mcp-only.log 2>&1 \
-    && out=$(timed mcp symbol_tests "$T_MCP" python3 tests/run_mcp_symbol_tests.py target/mcp-only/release/llm-mcp target/release/llmlang 2>&1); then
+    && out=$(timed mcp symbol_tests "$T_MCP" python3 tests/run_mcp_symbol_tests.py target/mcp-only/release/llm-mcp "$LLMLANG_BIN" 2>&1); then
     echo -e "${GREEN}[PASS]${NC} llm-mcp without codegen ($(echo "$out" | grep -c '^ok') checks, $(stat -c %s target/mcp-only/release/llm-mcp 2>/dev/null || stat -f %z target/mcp-only/release/llm-mcp) bytes)"
     PASSED=$((PASSED + 1))
 else
     echo -e "${RED}[FAIL]${NC} llm-mcp without codegen (see target/mcp-only.log)"
-    echo "${out:-}" | grep FAIL
+    echo "${out:-}" | grep -E "FAIL|Error|Traceback" || tail -10 target/mcp-only.log || true
     FAILED=$((FAILED + 1))
 fi
 
@@ -336,7 +347,9 @@ llm_stage "runtime C tests"
 RT_RACE_TEST="tests/runtime/refcount_race_test.c"
 if [ -f "$RT_RACE_TEST" ]; then
     bin_name="tests/runtime/refcount_race_test_bin"
-    if clang -O2 -fPIE -pie "$RT_RACE_TEST" src/runtime/memory.c -Isrc/runtime -lpthread -o "$bin_name" \
+    pie_flags=""
+    if [ "$(uname -s)" != "Darwin" ]; then pie_flags="-fPIE -pie"; fi
+    if clang -O2 $pie_flags "$RT_RACE_TEST" src/runtime/memory.c -Isrc/runtime -lpthread -o "$bin_name" \
         && timed run "$RT_RACE_TEST" "$T_RACE" ./"$bin_name" >/dev/null; then
         echo -e "${GREEN}[PASS]${NC} refcount_race_test.c"
         PASSED=$((PASSED + 1))
@@ -450,7 +463,7 @@ else
             rm -f "$bin_name" "$bin_name".*
         else
             echo -e "${RED}[FAIL]${NC} san:$label ($(why_failed $san_rc "$T_SAN_RUN" "exit $san_rc"); see $bin_name.err)"
-            grep -m2 -E "ERROR: |runtime error:|SUMMARY:" "$bin_name.err" | sed 's/^/    /'
+            grep -m2 -E "ERROR: |runtime error:|SUMMARY:" "$bin_name.err" | sed 's/^/    /' || true
             FAILED=$((FAILED + 1))
         fi
     done

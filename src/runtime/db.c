@@ -1,8 +1,16 @@
+#ifdef __linux__
 #define _GNU_SOURCE
+#endif
 #include "db.h"
 #include <string.h>
-#include <sys/uio.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/uio.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <stdint.h>
+#endif
 
 typedef struct {
     int type; // 4 = RT_TYPE_DB
@@ -31,9 +39,21 @@ int db_param_kind(long v) {
     if (llm_db_is_null(v)) return DB_PARAM_NULL;
     if (!LLM_MAYBE_PTR(v)) return DB_PARAM_INT;
     LlmRtHeader h;
+#ifdef __linux__
     struct iovec local = {&h, sizeof h};
     struct iovec remote = {(void*)(v - (long)sizeof h), sizeof h};
     if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != (ssize_t)sizeof h) return DB_PARAM_INT;
+#elif defined(__APPLE__)
+    mach_vm_size_t out_size = 0;
+    if (mach_vm_read_overwrite(mach_task_self(),
+                               (mach_vm_address_t)(uintptr_t)(v - (long)sizeof h),
+                               (mach_vm_size_t)sizeof h,
+                               (mach_vm_address_t)(uintptr_t)&h,
+                               &out_size) != KERN_SUCCESS || out_size != sizeof h)
+        return DB_PARAM_INT;
+#else
+    memcpy(&h, (const void*)(v - (long)sizeof h), sizeof h);
+#endif
     if (h.magic == LLM_RT_MAGIC && h.type == RT_TYPE_BYTES) return DB_PARAM_BYTES;
     if (h.type == RT_TYPE_STRING && (h.magic == LLM_RT_MAGIC || h.magic == 0)) return DB_PARAM_TEXT;
     return DB_PARAM_INT;

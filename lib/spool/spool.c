@@ -113,7 +113,11 @@ long llm_spool_create(void) {
     char path[4200];
     int fd = -1;
     for (int attempt = 0; attempt < 4 && fd < 0; attempt++) {
+#ifdef __APPLE__
+        if (getentropy(rnd, sizeof(rnd)) != 0) {
+#else
         if (getrandom(rnd, sizeof(rnd), 0) != sizeof(rnd)) {
+#endif
             llm_set_error(500, "spool: no randomness");
             return 0;
         }

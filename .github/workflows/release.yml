@@ -56,6 +56,9 @@ jobs:
     - name: Install LLVM (Linux)
       if: matrix.os == 'linux'
       run: |
+        if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+          sudo sed -i 's|http://azure.archive.ubuntu.com|http://archive.ubuntu.com|g' /etc/apt/sources.list.d/ubuntu.sources
+        fi
         wget https://apt.llvm.org/llvm.sh
         chmod +x llvm.sh
         sudo ./llvm.sh 22
@@ -71,7 +74,19 @@ jobs:
 
     - name: Install Linux Dependencies
       if: matrix.os == 'linux'
-      run: sudo apt-get update && sudo apt-get install -y libclang-common-22-dev libpolly-22-dev libcurl4-openssl-dev libmbedtls-dev
+      run: |
+        PKGS="libclang-common-22-dev libpolly-22-dev libcurl4-openssl-dev libmbedtls-dev"
+        for attempt in 1 2 3; do
+          if timeout 60 sudo apt-get -o Acquire::ForceIPv4=true update && \
+             timeout 90 sudo apt-get -o Acquire::ForceIPv4=true install -y --download-only --no-install-recommends $PKGS; then
+            break
+          fi
+          echo "Mirror too slow (attempt $attempt), dropping top mirror and retrying..."
+          if [ -f /etc/apt/apt-mirrors.txt ]; then
+            sudo sed -i '1d' /etc/apt/apt-mirrors.txt
+          fi
+        done
+        sudo apt-get install -y --no-download --no-install-recommends $PKGS
 
     - name: Build release binaries (Host)
       if: matrix.os != 'alpine'
