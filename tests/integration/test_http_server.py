@@ -331,19 +331,15 @@ class HttpServerTests(unittest.TestCase):
 
 
 class PanicTests(unittest.TestCase):
-    """A panicking handler, on a server of its own.
+    """Panicking handlers, on a server of their own.
 
-    A panic does not unwind: temporaries owned by the frames it skips (the
-    route dispatcher's method, path and path segments, the handler's locals)
-    are never released. The request itself is (connection_panic_hook). Under
-    llm-test's sanitizer stage this server alone runs without LeakSanitizer,
-    so the known per-panic leak does not hide leaks in the other servers."""
+    A panic unwinds (SPEC-panic-unwinding.md): the route dispatcher's
+    method, path and path segments, the handler's locals and the request
+    are all released. Under llm-test's sanitizer stage this server runs with
+    LeakSanitizer like the others, so any per-panic leak fails the suite."""
 
     def test_panicking_handler_returns_500_and_server_survives(self):
-        env = {}
-        if "detect_leaks=1" in os.environ.get("ASAN_OPTIONS", ""):
-            env["ASAN_OPTIONS"] = os.environ["ASAN_OPTIONS"].replace("detect_leaks=1", "detect_leaks=0")
-        srv = Server(env)
+        srv = Server()
         try:
             status, _, _ = srv.get("/panic")
             self.assertEqual(status, 500)
@@ -354,6 +350,47 @@ class PanicTests(unittest.TestCase):
                 self.assertEqual(srv.get("/panic")[0], 500)
             self.assertEqual(srv.get("/health")[0], 200)
             self.assertIn("inventory service returned malformed data", srv.output())
+        finally:
+            srv.stop()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "reads /proc")
+    @unittest.skipIf("ASAN_OPTIONS" in os.environ, "AddressSanitizer's quarantine grows by design")
+    def test_memory_flat_across_twenty_thousand_panics(self):
+        """Resident memory after warm-up stays within 3 % over 20,000
+        panicking requests (the runtime before unwinding grew about 9 %)."""
+        srv = Server()
+
+        def rss_kb():
+            with open(f"/proc/{srv.proc.pid}/status") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        return int(line.split()[1])
+            raise AssertionError("no VmRSS")
+
+        def burst(n, threads=8):
+            errors = []
+
+            def worker(k):
+                for _ in range(k):
+                    status = srv.get("/panic")[0]
+                    if status != 500:
+                        errors.append(status)
+
+            ts = [threading.Thread(target=worker, args=(n // threads,)) for _ in range(threads)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+            self.assertEqual(errors, [])
+
+        try:
+            burst(10000)  # allocator arenas and cached task stacks settle
+            warm = rss_kb()
+            burst(20000)
+            after = rss_kb()
+            self.assertLessEqual(after, warm * 1.03,
+                                 f"resident memory grew from {warm} kB to {after} kB")
+            self.assertEqual(srv.get("/health")[0], 200)
         finally:
             srv.stop()
 

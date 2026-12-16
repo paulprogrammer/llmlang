@@ -1,0 +1,100 @@
+// A panic releases what the frames it unwinds through own
+// (SPEC-panic-unwinding.md). Run under valgrind by llm-test, and under
+// LeakSanitizer in the sanitizer stage: an empty heap at exit.
+//
+// Invoice posting rejects negative amounts with a panic, deep in the
+// call chain, while every frame above holds strings. Each round traps
+// one panic per ownership path:
+//   a  owned locals in three nested frames
+//   b  the same chain without a panic (releases exactly once)
+//   c  an owned left operand of sc while the right side panics
+//   d  an owned earlier argument while a later argument panics
+//   e  a string moved into a parameter the callee never uses
+//   f  a map whose function panics: the result instance under
+//      construction and the frame's own instance
+//   g  nested traps: the inner fallback panics into the outer trap
+//   h  a filter whose predicate panics after the result is allocated
+//   i  an owned string operand of sp while its index panics
+//   j  an instance returned by a function, held by G while its index
+//      panics
+//   k  a trap inside an argument while an earlier owned argument is
+//      held (the trap body is a function of its own)
+# Bill cents
+
+: check_amount cents
+    ? lt $ cents 0
+        ! "invoice amount is negative"
+        $ cents
+
+: post_line ref cents
+    L memo sc "AP memo " $ ref
+    L label sc $ memo " / 6100"
+    + @1 check_amount $ cents sl $ label
+
+: post_invoice i cents
+    L ref sc "INV-" str $ i
+    @2 post_line $ ref $ cents
+
+: describe i cents
+    sl sc sc "INV-" str $ i str @1 check_amount $ cents
+
+: two_args a b
+    + sl $ a $ b
+
+: held_arg i cents
+    @2 two_args sc "VENDOR-" str $ i @1 check_amount $ cents
+
+: ignore_then_check note cents
+    @1 check_amount $ cents
+
+: moved_arg i cents
+    L note sc "hold for review " str $ i
+    @2 ignore_then_check > note $ cents
+
+: map_panics cents
+    L p N Bill 2
+    . S $ p cents 0 100
+    . S $ p cents 1 $ cents
+    L q map $ p "cents" check_amount
+    G $ q cents 0
+
+: filter_panics cents
+    L p N Bill 2
+    . S $ p cents 0 100
+    . S $ p cents 1 $ cents
+    L q flt $ p check_amount
+    G $ q cents 0
+
+: segment i cents
+    sp sc "AP/INV-" str $ i "/" @1 check_amount $ cents
+
+: make_bill cents
+    L p N Bill 1
+    . S $ p cents 0 $ cents
+    > p
+
+: read_bill cents
+    G @1 make_bill 250 cents @1 check_amount $ cents
+
+: round i hits
+    ? lt $ i 300
+        L a ^ @2 post_invoice $ i - 0 500 999
+        L b ^ @2 post_invoice $ i 500 999
+        L c ^ @2 describe $ i - 0 7 999
+        L d ^ @2 held_arg $ i - 0 7 999
+        L e ^ @2 moved_arg $ i - 0 7 999
+        L f ^ @1 map_panics - 0 7 999
+        L g ^ ^ @2 post_invoice $ i - 0 1 @2 post_invoice $ i - 0 2 999
+        L h ^ @1 filter_panics - 0 7 999
+        L i2 ^ sl @2 segment $ i - 0 7 999
+        L j ^ @1 read_bill - 0 7 999
+        L k @2 two_args sc "VENDOR-" str $ i ^ @1 check_amount - 0 5 3
+        L ok + + + = $ a 999 = $ c 999 + = $ d 999 = $ e 999 + + = $ f 999 = $ g 999 + + = $ h 999 + = $ i2 999 + = $ j 999 lt 0 $ k ? = $ b 999 0 1
+        @2 round + $ i 1 + $ hits $ ok
+        $ hits
+
+: main
+    L hits @2 round 0 0
+    ? = $ hits 3300
+        0
+        1

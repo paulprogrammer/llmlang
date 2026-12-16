@@ -27,12 +27,16 @@ impl<'ctx> CodeGen<'ctx> {
         for (i, (_orig_idx, _val, shape, is_ptr)) in captures.iter().enumerate() {
             let member_ptr = unsafe { self.builder.build_gep(self.context.i64_type(), env_ptr, &[self.context.i64_type().const_int(i as u64, false)], "cap").unwrap() };
             let loaded = self.builder.build_load(self.context.i64_type(), member_ptr, "val").unwrap();
-            task_stack.push(StackItem { value: loaded, state: VariableState::Borrowed, shape: shape.clone(), is_ptr: *is_ptr });
+            task_stack.push(StackItem { value: loaded, state: VariableState::Borrowed, shape: shape.clone(), is_ptr: *is_ptr, owned: false });
         }
 
         let old_depth = self.parallel_depth.get();
         self.parallel_depth.set(old_depth + 1);
+        // A separate function: the enclosing expression's held temporaries
+        // live in the caller's frame, not this one.
+        let outer_holds = self.pending_owned.replace(Vec::new());
         let res = self.gen_expr(expr, &mut task_stack, expand_map);
+        *self.pending_owned.borrow_mut() = outer_holds;
         self.parallel_depth.set(old_depth);
         self.builder.build_return(Some(&res)).unwrap();
         self.builder.position_at_end(current_bb);
@@ -65,10 +69,14 @@ impl<'ctx> CodeGen<'ctx> {
         for (i, (_orig_idx, _val, shape, is_ptr)) in captures.iter().enumerate() {
             let member_ptr = unsafe { self.builder.build_gep(self.context.i64_type(), env_ptr, &[self.context.i64_type().const_int(i as u64, false)], "cap").unwrap() };
             let loaded = self.builder.build_load(self.context.i64_type(), member_ptr, "val").unwrap();
-            task_stack.push(StackItem { value: loaded, state: VariableState::Borrowed, shape: shape.clone(), is_ptr: *is_ptr });
+            task_stack.push(StackItem { value: loaded, state: VariableState::Borrowed, shape: shape.clone(), is_ptr: *is_ptr, owned: false });
         }
 
+        // A separate function: the enclosing expression's held temporaries
+        // live in the caller's frame, not this one.
+        let outer_holds = self.pending_owned.replace(Vec::new());
         let res = self.gen_expr(expr, &mut task_stack, expand_map);
+        *self.pending_owned.borrow_mut() = outer_holds;
         for item in task_stack {
             if item.state == VariableState::Available {
                 self.emit_auto_drop(item.value, item.shape.as_deref(), item.is_ptr);

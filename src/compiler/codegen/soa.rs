@@ -169,13 +169,12 @@ impl<'ctx> CodeGen<'ctx> {
         &self,
         func_expr: &Expr,
         row_vals: &[BasicValueEnum<'ctx>],
+        stack: &[super::StackItem<'ctx>],
     ) -> IntValue<'ctx> {
         if let Expr::Identifier(ref name) = *func_expr {
             let resolved = self.resolve_func_name(name);
             let function = self.module.get_function(&resolved).expect("E010");
-            let meta_vals: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
-                row_vals.iter().map(|v| (*v).into()).collect();
-            let res_val = self.get_call_res(self.builder.build_call(function, &meta_vals, "pred").unwrap());
+            let res_val = self.get_call_res(self.build_unwinding_call(function, row_vals, "pred", stack, &[]));
             let res = self.as_int(res_val);
             self.builder
                 .build_int_compare(

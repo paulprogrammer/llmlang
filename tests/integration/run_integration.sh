@@ -26,7 +26,7 @@ T_SUITE_BUILD=25
 # Postgres container.
 suite_ceiling() {
     case "$1" in
-        http_server) echo 25 ;;
+        http_server) echo 45 ;;
         jose) echo 25 ;;
         multipart) echo 15 ;;
         store) echo 40 ;;

@@ -616,7 +616,49 @@ fn test_integration_json_filter() {
     let ir = codegen.module.print_to_string().to_string();
     assert!(ir.contains("call i64 @llm_unpack"));
     assert!(ir.contains("filter_copy_loop"));
-    assert!(ir.contains("call i64 @is_active"));
+    // The predicate runs while the frame owns the moved-in instance and the
+    // result under construction, so a panic in it must release both: the
+    // call is an invoke with a cleanup block (SPEC-panic-unwinding.md).
+    assert!(ir.contains("invoke i64 @is_active"));
+    assert!(ir.contains("landingpad"));
+    assert!(ir.contains("personality ptr @__gcc_personality_v0"));
+}
+
+#[test]
+fn test_unwinding_calls_only_where_the_frame_owns_something() {
+    let context = Context::create();
+    let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
+    // check: owns nothing when it calls verify, so a plain call.
+    // post: owns memo (a fresh string) across the call to verify, so an
+    // invoke whose cleanup releases memo and resumes the unwind.
+    let input = ": verify cents ? lt $ cents 0 ! \"negative amount\" $ cents\n\
+                 : check cents @1 verify $ cents\n\
+                 : post cents L memo sc \"AP memo \" str $ cents + @1 verify $ cents sl $ memo\n\
+                 : main @1 post 5";
+    let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
+    let exprs = parser.parse_module().unwrap();
+    for expr in exprs {
+        if let Expr::Define(n, p, b, exported) = expr {
+            codegen.gen_function(&n, p, &b, exported, None).unwrap();
+        }
+    }
+    let ir = codegen.module.print_to_string().to_string();
+    let body = |name: &str| -> String {
+        let start = ir.find(&format!("_{}(", name)).expect(name);
+        let start = ir[..start].rfind("define").unwrap();
+        let end = start + ir[start..].find("\n}\n").unwrap();
+        ir[start..end].to_string()
+    };
+    let check = body("check");
+    assert!(check.contains("call i64 @") && !check.contains("invoke"), "check: {}", check);
+    let post = body("post");
+    assert!(post.contains("invoke i64 @"), "post: {}", post);
+    let cleanup = &post[post.find("landingpad").unwrap()..];
+    assert!(cleanup.contains("call void @llm_drop"), "cleanup releases memo: {}", cleanup);
+    assert!(cleanup.contains("resume"), "cleanup resumes: {}", cleanup);
+    // verify panics while it owns nothing: llm_panic stays a plain call.
+    let verify = body("verify");
+    assert!(verify.contains("call void @llm_panic") && !verify.contains("invoke"), "verify: {}", verify);
 }
 
 #[test]

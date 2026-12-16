@@ -40,7 +40,7 @@ impl<'ctx> CodeGen<'ctx> {
                 let lhs_val = if let Some(handle) = left_handle {
                     let join_fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into()], false);
                     let join_fn = self.get_or_add_external_fn("llm_join", join_fn_type);
-                    let call = self.builder.build_call(join_fn, &[handle.into()], "join_res").unwrap();
+                    let call = self.build_unwinding_call(join_fn, &[handle.into()], "join_res", stack, &[]);
                     self.get_call_res(call)
                 } else {
                     self.gen_expr(left, stack, expand_map)
@@ -147,7 +147,10 @@ impl<'ctx> CodeGen<'ctx> {
                 let struct_ptr_val = self.gen_expr(instance_expr, stack, expand_map);
                 let struct_ptr_int = self.as_int(struct_ptr_val);
                 let struct_ptr = self.builder.build_int_to_ptr(struct_ptr_int, self.context.ptr_type(inkwell::AddressSpace::default()), "struct_ptr").unwrap();
+                let operand_hold = self.hold_depth();
+                self.hold_operand(instance_expr, struct_ptr_val, stack);
                 let index_val = self.gen_expr(index_expr, stack, expand_map);
+                self.release_hold(operand_hold);
                 let index = self.as_int(index_val);
                 let (field_idx, field_type_name) = self.resolve_soa_field(instance_expr, field_name, stack);
                 // A typed f64 field holds IEEE bits: load it as a double.
@@ -166,9 +169,12 @@ impl<'ctx> CodeGen<'ctx> {
                 let struct_ptr_val = self.gen_expr(instance_expr, stack, expand_map);
                 let struct_ptr_int = self.as_int(struct_ptr_val);
                 let struct_ptr = self.builder.build_int_to_ptr(struct_ptr_int, self.context.ptr_type(inkwell::AddressSpace::default()), "struct_ptr").unwrap();
+                let operand_hold = self.hold_depth();
+                self.hold_operand(instance_expr, struct_ptr_val, stack);
                 let index_val = self.gen_expr(index_expr, stack, expand_map);
                 let index = self.as_int(index_val);
                 let value = self.gen_expr(value_expr, stack, expand_map);
+                self.release_hold(operand_hold);
                 let (field_idx, field_type_name) = self.resolve_soa_field(instance_expr, field_name, stack);
                 // A typed f64 field holds IEEE bits; an integer value (a
                 // parameter, say) is converted rather than stored raw.
@@ -272,6 +278,7 @@ impl<'ctx> CodeGen<'ctx> {
                     let final_func_name = self.resolve_func_name(name);
 
                     let template_opt = self.templates.borrow().get(&final_func_name).cloned();
+                    let args_hold = self.hold_depth();
                     let mut args_vals = Vec::new();
                     let mut handles = Vec::new();
                     let parallel_threshold = self.config.parallel_threshold;
@@ -333,18 +340,28 @@ impl<'ctx> CodeGen<'ctx> {
                             handles.push((i, self.gen_parallel_expr(&final_arg, stack, expand_map)));
                             args_vals.push(self.context.i64_type().const_int(0, false).into());
                         } else {
-                            args_vals.push(self.gen_expr(&final_arg, stack, expand_map));
+                            let v = self.gen_expr(&final_arg, stack, expand_map);
+                            // Held until the call consumes it: a panic in a
+                            // later argument releases it.
+                            if self.is_owned_ptr(&final_arg, stack) {
+                                self.hold(v, self.infer_shape(&final_arg, stack));
+                            }
+                            args_vals.push(v);
                         }
                     }
                     if !handles.is_empty() {
                         let join_fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into()], false);
                         let join_fn = self.get_or_add_external_fn("llm_join", join_fn_type);
                         for (idx, handle) in handles {
-                            let call = self.builder.build_call(join_fn, &[handle.into()], "arg_join").unwrap();
+                            let call = self.build_unwinding_call(join_fn, &[handle.into()], "arg_join", stack, &[]);
                             let res = self.get_call_res(call);
                             args_vals[idx] = res;
                         }
                     }
+                    // The arguments are consumed from here on: by the
+                    // template's scope, the callee, or the release after
+                    // the call (held again there for its duration).
+                    self.release_hold(args_hold);
                     if let Some((params, body)) = template_opt {
                         let initial_stack_len = stack.len();
                         let mut new_expand_map = HashMap::new();
@@ -352,8 +369,10 @@ impl<'ctx> CodeGen<'ctx> {
                         for (param, (val, arg_expr)) in params.iter().zip(args_vals.into_iter().zip(args.iter())) {
                             let stack_ptrs: Vec<bool> = stack.iter().map(|item| item.is_ptr).collect();
                             let is_ptr = arg_expr.returns_ptr_with_stack(&stack_ptrs, &self.fn_returns_ptr.borrow());
-                            stack.push(StackItem { value: val, state: VariableState::Available, shape: self.infer_shape(arg_expr, stack), is_ptr });
-                            is_owned.push(self.is_owned_ptr(arg_expr, stack));
+                            stack.push(StackItem { value: val, state: VariableState::Available, shape: self.infer_shape(arg_expr, stack), is_ptr, owned: false });
+                            let owned = self.is_owned_ptr(arg_expr, stack);
+                            stack.last_mut().unwrap().owned = owned;
+                            is_owned.push(owned);
                             if param.expand {
                                 new_expand_map.insert(param.name.clone(), stack.len() - 1);
                             }
@@ -460,8 +479,20 @@ impl<'ctx> CodeGen<'ctx> {
                             }
                             call_args.push(final_val.into());
                         }
-                        let call = self.builder.build_call(function, &call_args, "calltmp").unwrap();
-                        call.set_tail_call(true);
+                        let call = if is_user_defined {
+                            // Owned arguments to parameters the callee only
+                            // borrows stay the caller's during the call.
+                            let kept: Vec<super::PendingOwned<'ctx>> = release_after.iter()
+                                .filter(|&&i| self.is_owned_ptr(&args[i], stack))
+                                .map(|&i| super::PendingOwned { value: args_vals[i], shape: self.infer_shape(&args[i], stack) })
+                                .collect();
+                            let plain: Vec<BasicValueEnum<'ctx>> = call_args.iter().map(|a: &inkwell::values::BasicMetadataValueEnum<'ctx>| BasicValueEnum::try_from(*a).unwrap()).collect();
+                            self.build_unwinding_call(function, &plain, "calltmp", stack, &kept)
+                        } else {
+                            let c = self.builder.build_call(function, &call_args, "calltmp").unwrap();
+                            c.set_tail_call(true);
+                            c
+                        };
                         let res = self.get_call_res(call);
                         if is_ffi {
                             for (arg, val) in args.iter().zip(args_vals.into_iter()) {
@@ -491,7 +522,7 @@ impl<'ctx> CodeGen<'ctx> {
                 let shape = self.infer_shape(val_expr, stack);
                 let stack_ptrs: Vec<bool> = stack.iter().map(|item| item.is_ptr).collect();
                 let is_ptr = val_expr.returns_ptr_with_stack(&stack_ptrs, &self.fn_returns_ptr.borrow());
-                stack.push(StackItem { value: val, state: VariableState::Available, shape, is_ptr });
+                stack.push(StackItem { value: val, state: VariableState::Available, shape, is_ptr, owned: true });
                 let res = self.gen_expr(body_expr, stack, expand_map);
                 let item = stack.pop().unwrap();
                 if item.state == VariableState::Available {
@@ -517,7 +548,12 @@ impl<'ctx> CodeGen<'ctx> {
             }
             Expr::Cat(l, r) => {
                 let l_val = self.gen_expr(l, stack, expand_map);
+                let depth = self.hold_depth();
+                if self.is_owned_ptr(l, stack) {
+                    self.hold(l_val, None);
+                }
                 let r_val = self.gen_expr(r, stack, expand_map);
+                self.release_hold(depth);
                 let fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into(), self.context.i64_type().into()], false);
                 let func = self.get_or_add_external_fn("llm_cat", fn_type);
                 let call = self.builder.build_call(func, &[l_val.into(), r_val.into()], "cat").unwrap();
@@ -527,9 +563,15 @@ impl<'ctx> CodeGen<'ctx> {
                 res
             }
             Expr::Sub(s, b, l) => {
+                // Owned operands are held while later ones run (a panic there
+                // releases them); the runtime call below consumes them.
+                let operand_hold = self.hold_depth();
                 let s_val = self.gen_expr(s, stack, expand_map);
+                self.hold_operand(s, s_val, stack);
                 let b_val = self.gen_expr(b, stack, expand_map);
+                self.hold_operand(b, b_val, stack);
                 let l_val = self.gen_expr(l, stack, expand_map);
+                self.release_hold(operand_hold);
                 let fn_type = self.context.i64_type().fn_type(&[
                     self.context.i64_type().into(),
                     self.context.i64_type().into(),
@@ -542,8 +584,13 @@ impl<'ctx> CodeGen<'ctx> {
                 res
             }
             Expr::Loc(s, p) => {
+                // Owned operands are held while later ones run (a panic there
+                // releases them); the runtime call below consumes them.
+                let operand_hold = self.hold_depth();
                 let s_val = self.gen_expr(s, stack, expand_map);
+                self.hold_operand(s, s_val, stack);
                 let p_val = self.gen_expr(p, stack, expand_map);
+                self.release_hold(operand_hold);
                 let fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into(), self.context.i64_type().into()], false);
                 let func = self.get_or_add_external_fn("llm_loc", fn_type);
                 let call = self.builder.build_call(func, &[s_val.into(), p_val.into()], "loc").unwrap();
@@ -553,8 +600,13 @@ impl<'ctx> CodeGen<'ctx> {
                 res
             }
             Expr::Reg(s, r) => {
+                // Owned operands are held while later ones run (a panic there
+                // releases them); the runtime call below consumes them.
+                let operand_hold = self.hold_depth();
                 let s_val = self.gen_expr(s, stack, expand_map);
+                self.hold_operand(s, s_val, stack);
                 let r_val = self.gen_expr(r, stack, expand_map);
+                self.release_hold(operand_hold);
                 let fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into(), self.context.i64_type().into()], false);
                 let func = self.get_or_add_external_fn("llm_reg", fn_type);
                 let call = self.builder.build_call(func, &[s_val.into(), r_val.into()], "reg").unwrap();
@@ -573,8 +625,13 @@ impl<'ctx> CodeGen<'ctx> {
                 res
             }
             Expr::Write(h, s) => {
+                // Owned operands are held while later ones run (a panic there
+                // releases them); the runtime call below consumes them.
+                let operand_hold = self.hold_depth();
                 let h_val = self.gen_expr(h, stack, expand_map);
+                self.hold_operand(h, h_val, stack);
                 let s_val = self.gen_expr(s, stack, expand_map);
+                self.release_hold(operand_hold);
                 let fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into(), self.context.i64_type().into()], false);
                 let func = self.get_or_add_external_fn("llm_write", fn_type);
                 let call = self.builder.build_call(func, &[h_val.into(), s_val.into()], "write").unwrap();
@@ -593,9 +650,15 @@ impl<'ctx> CodeGen<'ctx> {
                 res
             }
             Expr::Split(s, d, i) => {
+                // Owned operands are held while later ones run (a panic there
+                // releases them); the runtime call below consumes them.
+                let operand_hold = self.hold_depth();
                 let s_val = self.gen_expr(s, stack, expand_map);
+                self.hold_operand(s, s_val, stack);
                 let d_val = self.gen_expr(d, stack, expand_map);
+                self.hold_operand(d, d_val, stack);
                 let i_val = self.gen_expr(i, stack, expand_map);
+                self.release_hold(operand_hold);
                 let fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into(), self.context.i64_type().into(), self.context.i64_type().into()], false);
                 let func = self.get_or_add_external_fn("llm_split", fn_type);
                 let call = self.builder.build_call(func, &[s_val.into(), d_val.into(), i_val.into()], "split").unwrap();
@@ -617,8 +680,13 @@ impl<'ctx> CodeGen<'ctx> {
                 self.get_call_res(call)
             }
             Expr::TimeGet(t, i) => {
+                // Owned operands are held while later ones run (a panic there
+                // releases them); the runtime call below consumes them.
+                let operand_hold = self.hold_depth();
                 let t_val = self.gen_expr(t, stack, expand_map);
+                self.hold_operand(t, t_val, stack);
                 let i_val = self.gen_expr(i, stack, expand_map);
+                self.release_hold(operand_hold);
                 let fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into(), self.context.i64_type().into()], false);
                 let func = self.get_or_add_external_fn("llm_tai_get", fn_type);
                 let call = self.builder.build_call(func, &[t_val.into(), i_val.into()], "get").unwrap();
@@ -627,12 +695,21 @@ impl<'ctx> CodeGen<'ctx> {
                 res
             }
             Expr::TimeSet(y, m, d, h, mn, s) => {
+                // Owned operands are held while later ones run (a panic there
+                // releases them); the runtime call below consumes them.
+                let operand_hold = self.hold_depth();
                 let y_val = self.gen_expr(y, stack, expand_map);
+                self.hold_operand(y, y_val, stack);
                 let m_val = self.gen_expr(m, stack, expand_map);
+                self.hold_operand(m, m_val, stack);
                 let d_val = self.gen_expr(d, stack, expand_map);
+                self.hold_operand(d, d_val, stack);
                 let h_val = self.gen_expr(h, stack, expand_map);
+                self.hold_operand(h, h_val, stack);
                 let mn_val = self.gen_expr(mn, stack, expand_map);
+                self.hold_operand(mn, mn_val, stack);
                 let s_val = self.gen_expr(s, stack, expand_map);
+                self.release_hold(operand_hold);
                 let i64_type = self.context.i64_type();
                 let fn_type = i64_type.fn_type(&[i64_type.into(); 6], false);
                 let func = self.get_or_add_external_fn("llm_tai_set", fn_type);
@@ -656,9 +733,15 @@ impl<'ctx> CodeGen<'ctx> {
                 res
             }
             Expr::HttpClient(method, url, body) => {
+                // Owned operands are held while later ones run (a panic there
+                // releases them); the runtime call below consumes them.
+                let operand_hold = self.hold_depth();
                 let method_val = self.gen_expr(method, stack, expand_map);
+                self.hold_operand(method, method_val, stack);
                 let url_val = self.gen_expr(url, stack, expand_map);
+                self.hold_operand(url, url_val, stack);
                 let body_val = self.gen_expr(body, stack, expand_map);
+                self.release_hold(operand_hold);
                 let fn_type = self.context.i64_type().fn_type(&[
                     self.context.i64_type().into(),
                     self.context.i64_type().into(),
@@ -673,8 +756,13 @@ impl<'ctx> CodeGen<'ctx> {
                 res
             }
             Expr::HttpServer(op, arg) => {
+                // Owned operands are held while later ones run (a panic there
+                // releases them); the runtime call below consumes them.
+                let operand_hold = self.hold_depth();
                 let op_val = self.gen_expr(op, stack, expand_map);
+                self.hold_operand(op, op_val, stack);
                 let arg_val = self.gen_expr(arg, stack, expand_map);
+                self.release_hold(operand_hold);
                 let fn_type = self.context.i64_type().fn_type(&[
                     self.context.i64_type().into(),
                     self.context.i64_type().into(),
@@ -687,8 +775,13 @@ impl<'ctx> CodeGen<'ctx> {
                 res
             }
             Expr::HttpHeader(req, name) => {
+                // Owned operands are held while later ones run (a panic there
+                // releases them); the runtime call below consumes them.
+                let operand_hold = self.hold_depth();
                 let req_val = self.gen_expr(req, stack, expand_map);
+                self.hold_operand(req, req_val, stack);
                 let name_val = self.gen_expr(name, stack, expand_map);
+                self.release_hold(operand_hold);
                 let fn_type = self.context.i64_type().fn_type(&[
                     self.context.i64_type().into(),
                     self.context.i64_type().into(),
@@ -701,8 +794,13 @@ impl<'ctx> CodeGen<'ctx> {
                 res
             }
             Expr::FileOpen(path, mode) => {
+                // Owned operands are held while later ones run (a panic there
+                // releases them); the runtime call below consumes them.
+                let operand_hold = self.hold_depth();
                 let path_val = self.gen_expr(path, stack, expand_map);
+                self.hold_operand(path, path_val, stack);
                 let mode_val = self.gen_expr(mode, stack, expand_map);
+                self.release_hold(operand_hold);
                 let fn_type = self.context.i64_type().fn_type(&[
                     self.context.i64_type().into(),
                     self.context.i64_type().into(),
@@ -716,9 +814,15 @@ impl<'ctx> CodeGen<'ctx> {
             }
             Expr::Seq(e1, e2) => {
                 if let Expr::HttpClient(method, url, body) = &**e1 {
+                    // Owned operands are held while later ones run (a panic there
+                    // releases them); the runtime call below consumes them.
+                    let operand_hold = self.hold_depth();
                     let method_val = self.gen_expr(method, stack, expand_map);
+                    self.hold_operand(method, method_val, stack);
                     let url_val = self.gen_expr(url, stack, expand_map);
+                    self.hold_operand(url, url_val, stack);
                     let body_val = self.gen_expr(body, stack, expand_map);
+                    self.release_hold(operand_hold);
                     
                     let fn_type = self.context.i64_type().fn_type(&[
                         self.context.i64_type().into(), 
@@ -760,10 +864,17 @@ impl<'ctx> CodeGen<'ctx> {
                 res
             }
             Expr::OtelEmit(t, a1, a2, a3) => {
+                // Owned operands are held while later ones run (a panic there
+                // releases them); the runtime call below consumes them.
+                let operand_hold = self.hold_depth();
                 let t_val = self.gen_expr(t, stack, expand_map);
+                self.hold_operand(t, t_val, stack);
                 let a1_val = self.gen_expr(a1, stack, expand_map);
+                self.hold_operand(a1, a1_val, stack);
                 let a2_val = self.gen_expr(a2, stack, expand_map);
+                self.hold_operand(a2, a2_val, stack);
                 let a3_val = self.gen_expr(a3, stack, expand_map);
+                self.release_hold(operand_hold);
                 
                 let fn_type = self.context.i64_type().fn_type(&[
                     self.context.i64_type().into(), 
@@ -792,8 +903,13 @@ impl<'ctx> CodeGen<'ctx> {
                 let plan = crate::compiler::analysis::db_helpers::join_plan(
                     &fields_of(left), &fields_of(right), key, shapes.get(out).expect("E027"),
                 ).expect("E027");
+                // Owned operands are held while later ones run (a panic there
+                // releases them); the runtime call below consumes them.
+                let operand_hold = self.hold_depth();
                 let l_val = self.gen_expr(left, stack, expand_map);
+                self.hold_operand(left, l_val, stack);
                 let r_val = self.gen_expr(right, stack, expand_map);
+                self.release_hold(operand_hold);
                 let plan_val = self.gen_string_constant(&plan.encode());
                 let plan_int = self.as_int(plan_val);
                 let i64t = self.context.i64_type();
@@ -826,6 +942,10 @@ impl<'ctx> CodeGen<'ctx> {
             }
             Expr::Map(inst_expr, field_name, func_expr) => {
                 let inst_ptr_val = self.gen_expr(inst_expr, stack, expand_map);
+                let map_hold = self.hold_depth();
+                if self.is_owned_ptr(inst_expr, stack) {
+                    self.hold(inst_ptr_val, self.infer_shape(inst_expr, stack));
+                }
                 let inst_ptr_int = self.as_int(inst_ptr_val);
                 let inst_ptr = self.builder.build_int_to_ptr(inst_ptr_int, self.context.ptr_type(inkwell::AddressSpace::default()), "inst_ptr").unwrap();
                 let count_val = self.builder.build_load(self.context.i64_type(), inst_ptr, "count").unwrap();
@@ -834,6 +954,8 @@ impl<'ctx> CodeGen<'ctx> {
                 let shapes = self.shapes.borrow();
                 let fields = shapes.get(&shape_name).expect("E006");
                 let (struct_ptr_raw, new_inst_ptr_int) = self.gen_soa_alloc(count, fields.len());
+                // The result under construction: released if the function panics.
+                self.hold(new_inst_ptr_int.into(), Some(shape_name.clone()));
 
                 let mut field_idx = 0;
                 for (idx, f) in fields.iter().enumerate() { if f == field_name { field_idx = idx + 1; break; } }
@@ -898,7 +1020,7 @@ impl<'ctx> CodeGen<'ctx> {
                 let res_val = if let Expr::Identifier(ref name) = **func_expr {
                     let resolved = self.resolve_func_name(name);
                     let function = self.module.get_function(&resolved).expect("E010");
-                    self.get_call_res(self.builder.build_call(function, &[old_val.into()], "mapped").unwrap())
+                    self.get_call_res(self.build_unwinding_call(function, &[old_val], "mapped", stack, &[]))
                 } else {
                     old_val
                 };
@@ -941,11 +1063,16 @@ impl<'ctx> CodeGen<'ctx> {
                     self.builder.position_at_end(copy_after_bb);
                 }
 
+                self.release_hold(map_hold);
                 self.maybe_drop_val(inst_expr, inst_ptr_val, stack);
                 new_inst_ptr_int.into()
             }
             Expr::Filter(inst_expr, func_expr) => {
                 let inst_ptr_val = self.gen_expr(inst_expr, stack, expand_map);
+                let filter_hold = self.hold_depth();
+                if self.is_owned_ptr(inst_expr, stack) {
+                    self.hold(inst_ptr_val, self.infer_shape(inst_expr, stack));
+                }
                 let inst_ptr_int = self.as_int(inst_ptr_val);
                 let inst_ptr = self.builder.build_int_to_ptr(inst_ptr_int, self.context.ptr_type(inkwell::AddressSpace::default()), "inst_ptr").unwrap();
                 let count_val = self.builder.build_load(self.context.i64_type(), inst_ptr, "count").unwrap();
@@ -969,7 +1096,7 @@ impl<'ctx> CodeGen<'ctx> {
                 self.builder.build_conditional_branch(cond, count_body_bb, count_after_bb).unwrap();
                 self.builder.position_at_end(count_body_bb);
                 let row_vals = self.gen_soa_row_load(inst_ptr, fields, i);
-                let matched = self.gen_soa_predicate(func_expr, &row_vals);
+                let matched = self.gen_soa_predicate(func_expr, &row_vals, stack);
                 let cur_matching_val = self.builder.build_load(self.context.i64_type(), matching_count_ptr, "c").unwrap();
                 let cur_matching = self.as_int(cur_matching_val);
                 let inc = self.builder.build_int_z_extend(matched, self.context.i64_type(), "inc").unwrap();
@@ -980,6 +1107,8 @@ impl<'ctx> CodeGen<'ctx> {
                 let final_matching_count_val = self.builder.build_load(self.context.i64_type(), matching_count_ptr, "final_c").unwrap();
                 let final_matching_count = self.as_int(final_matching_count_val);
                 let (struct_ptr_raw, new_inst_ptr_int) = self.gen_soa_alloc(final_matching_count, fields.len());
+                // The result under construction: released if a predicate panics.
+                self.hold(new_inst_ptr_int.into(), Some(shape_name.clone()));
                 let copy_loop_bb = self.context.append_basic_block(parent_func, "filter_copy_loop");
                 let copy_after_bb = self.context.append_basic_block(parent_func, "after_filter_copy");
                 let next_dst_idx_ptr = self.builder.build_alloca(self.context.i64_type(), "dst_idx").unwrap();
@@ -994,7 +1123,7 @@ impl<'ctx> CodeGen<'ctx> {
                 self.builder.build_conditional_branch(cond2, copy_body_bb, copy_after_bb).unwrap();
                 self.builder.position_at_end(copy_body_bb);
                 let row_vals2 = self.gen_soa_row_load(inst_ptr, fields, i2);
-                let matched2 = self.gen_soa_predicate(func_expr, &row_vals2);
+                let matched2 = self.gen_soa_predicate(func_expr, &row_vals2, stack);
                 let then_copy_bb = self.context.append_basic_block(parent_func, "then_copy");
                 let end_copy_bb = self.context.append_basic_block(parent_func, "end_copy");
                 self.builder.build_conditional_branch(matched2, then_copy_bb, end_copy_bb).unwrap();
@@ -1012,12 +1141,18 @@ impl<'ctx> CodeGen<'ctx> {
                 self.builder.build_store(i_ptr, self.builder.build_int_add(i2, self.context.i64_type().const_int(1, false), "next_i").unwrap()).unwrap();
                 self.builder.build_unconditional_branch(copy_loop_bb).unwrap();
                 self.builder.position_at_end(copy_after_bb);
+                self.release_hold(filter_hold);
                 self.maybe_drop_val(inst_expr, inst_ptr_val, stack);
                 new_inst_ptr_int.into()
             }
             Expr::MoneyOp(op, left, right) => {
+                // Owned operands are held while later ones run (a panic there
+                // releases them); the runtime call below consumes them.
+                let operand_hold = self.hold_depth();
                 let lhs_val = self.gen_expr(left, stack, expand_map);
+                self.hold_operand(left, lhs_val, stack);
                 let rhs_val = self.gen_expr(right, stack, expand_map);
+                self.release_hold(operand_hold);
                 let lhs = self.as_int(lhs_val);
                 let rhs = self.as_int(rhs_val);
                 let scale = self.context.i64_type().const_int(crate::compiler::codegen::MONEY_SCALE, false);
@@ -1043,8 +1178,13 @@ impl<'ctx> CodeGen<'ctx> {
                 self.get_call_res(call)
             }
             Expr::TimeOp(op, left, right) => {
+                // Owned operands are held while later ones run (a panic there
+                // releases them); the runtime call below consumes them.
+                let operand_hold = self.hold_depth();
                 let lhs_val = self.gen_expr(left, stack, expand_map);
+                self.hold_operand(left, lhs_val, stack);
                 let rhs_val = self.gen_expr(right, stack, expand_map);
+                self.release_hold(operand_hold);
                 let lhs = self.as_int(lhs_val);
                 let rhs = self.as_int(rhs_val);
                 match op {
@@ -1063,7 +1203,9 @@ impl<'ctx> CodeGen<'ctx> {
                 let msg = self.gen_expr(e, stack, expand_map);
                 let fn_type = self.context.void_type().fn_type(&[self.context.i64_type().into()], false);
                 let func = self.get_or_add_external_fn("llm_panic", fn_type);
-                self.builder.build_call(func, &[msg.into()], "").unwrap();
+                // The message is the panic's; this frame's own values are
+                // released by the unwind.
+                self.build_unwinding_call(func, &[msg], "", stack, &[]);
                 self.context.i64_type().const_int(0, false).into()
             }
             Expr::Trap(try_expr, fallback_expr) => {
@@ -1095,7 +1237,7 @@ impl<'ctx> CodeGen<'ctx> {
                 let fallback_fn_int = self.builder.build_ptr_to_int(fallback_fn.as_global_value().as_pointer_value(), i64_type, "fallback_ptr").unwrap();
                 let env_int = self.builder.build_ptr_to_int(env_alloc, i64_type, "env_ptr").unwrap();
                 
-                let call = self.builder.build_call(try_func, &[try_fn_int.into(), env_int.into(), fallback_fn_int.into(), env_int.into()], "try_res").unwrap();
+                let call = self.build_unwinding_call(try_func, &[try_fn_int.into(), env_int.into(), fallback_fn_int.into(), env_int.into()], "try_res", stack, &[]);
                 self.get_call_res(call)
             }
             Expr::Shape(..) | Expr::Import(..) | Expr::Define(_, _, _, _) => {
@@ -1104,6 +1246,14 @@ impl<'ctx> CodeGen<'ctx> {
             Expr::Metadata(_, _, t) => {
                 self.gen_expr(t, stack, expand_map)
             }
+        }
+    }
+
+    /// Holds an evaluated operand while later operands of the same
+    /// expression run, if this frame owns it (see `build_unwinding_call`).
+    fn hold_operand(&self, expr: &Expr, val: BasicValueEnum<'ctx>, stack: &[StackItem<'ctx>]) {
+        if self.is_owned_ptr(expr, stack) {
+            self.hold(val, self.infer_shape(expr, stack));
         }
     }
 

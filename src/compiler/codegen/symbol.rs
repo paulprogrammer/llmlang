@@ -162,6 +162,7 @@ impl<'ctx> CodeGen<'ctx> {
                 // A shape-typed parameter carries its shape (G, S, jn, insert).
                 shape: params[i].shape().map(str::to_string),
                 is_ptr,
+                owned: true,
             });
         }
         let mut start_time = None;
@@ -239,6 +240,21 @@ impl<'ctx> CodeGen<'ctx> {
         // lowering match it (cross builds included).
         self.module.set_triple(&sel.triple);
         self.module.set_data_layout(&target_machine.get_target_data().get_data_layout());
+
+        // Unwind tables on every function: a panic unwinds through
+        // generated frames to the nearest trap, running their cleanup
+        // blocks (SPEC-panic-unwinding.md). 2 = asynchronous tables, as
+        // clang emits for C.
+        {
+            let uwtable = inkwell::attributes::Attribute::get_named_enum_kind_id("uwtable");
+            let mut f = self.module.get_first_function();
+            while let Some(func) = f {
+                if func.count_basic_blocks() > 0 {
+                    func.add_attribute(inkwell::attributes::AttributeLoc::Function, self.context.create_enum_attribute(uwtable, 2));
+                }
+                f = func.get_next_function();
+            }
+        }
 
         // AddressSanitizer: functions opt in with sanitize_address, and the
         // asan pass runs after the optimizer, as clang places it. Frame

@@ -1,6 +1,7 @@
 # Spec: panic unwinding
 
-Status: proposed, not built. Review sections 3 and 9 before any work starts.
+Status: built (phases 1 to 4), December 16, 2026. Assumptions in section 9
+confirmed. Results and remaining limits in section 10.
 
 ## 1. Problem
 
@@ -209,3 +210,64 @@ also under valgrind (x86-64-v2):
    process". Making it end only the work item is a separate decision.
 5. OpenCL dispatch is out of scope: the kernel runs on the device and
    cannot reach `llm_panic`.
+
+## 10. Results
+
+**Spike (phase 1).** `tests/runtime/panic_unwind_test.c` passes on x86-64
+glibc (Fedora 44), on aarch64 musl (Alpine 3.21 under qemu-user), and
+under ASan, LeakSanitizer and UBSan. Each task already has a trap frame at
+its root, so every unwind stops at a trap; the unwinder never needs to walk
+past a task's base. macOS is exercised only by CI.
+
+**Runtime (phase 2).** `llm_panic` calls `_Unwind_ForcedUnwind`; a trap
+frame records its owner's frame address (`anchor`), and the stop function
+jumps into the trap once the next frame to unwind is the owner's own. The
+runtime and C components build with `-fexceptions -funwind-tables`. The
+HTTP panic hook keeps only the connection's own reference to the request.
+The joiner hazard is fixed: `llm_do_work` completes a panicking item's
+handle (result 0) in a cleanup.
+
+**Compiler (phase 3).** Every generated function has unwind tables
+(`uwtable`). A call that can reach a panic (user functions, `map` and
+`flt` callbacks, `llm_try`, `llm_join`, `llm_panic` itself) becomes an
+`invoke` when the frame owns something at that point; its cleanup block
+releases owned locals and parameters, held temporaries, and owned
+arguments the callee only borrows, then resumes. Temporaries are held by
+the call arguments, `sc`, `map`, `flt`, `G`, `S` and every other operator
+with several operands (16 arms, transformed mechanically). Trap bodies and
+parallel tasks start with no held temporaries: they are separate
+functions.
+
+**Tests (phase 4).**
+- `tests/runtime/panic_unwind_test.c`, 29 checks: cleanups in every
+  skipped frame, no double release without a panic, nested traps, 10,000
+  panics, a frame without unwind information (trap still reached, cleanups
+  below the gap still run), 200 tasks panicking after parking, a panic in
+  a work item run by a joiner, a panic with no trap exiting 1. Negative
+  controls: built without `-fexceptions` it fails 6 of 6 cleanup tests;
+  with the joiner cleanup removed, joining the panicked item hangs.
+- `tests/lang/leak/panic_unwind.llm`, 11 ownership paths, 300 rounds,
+  under valgrind and LeakSanitizer: 0 bytes in use at exit. Built by the
+  previous compiler and runtime: 119,864 bytes definitely lost in 4,199
+  blocks, 14 valgrind errors.
+- HTTP: the panic test runs with LeakSanitizer (its `detect_leaks=0`
+  exception is gone), and a soak keeps resident memory within 3 % across
+  20,000 panicking requests after warm-up (measured: 14,324 kB before and
+  after; the previous runtime leaked about 66 bytes per panic, +9 %).
+
+**Cost.** Linked test binaries grow 0 to 4.4 % (median 0.5 %); the
+runtime's objects grow 0.5 %. Generated objects alone grow a median 17 %
+(`.text` 8 %), almost all unwind tables, which matters only relative to
+the few kilobytes of generated code in each test program. Nothing changes
+at run time when no panic happens beyond `invoke` in place of `call`; the
+http_server suite's timing is unchanged (7.6 s sanitized before and after).
+
+**Remaining limits.**
+- Values held only in registers by hand-written C between two runtime calls
+  are not tracked; no such path exists today (the runtime never calls
+  generated code while owning anything but the HTTP request).
+- A frame without unwind information ends the walk at that frame: the trap
+  is still reached, but frames between the gap and the trap are not
+  cleaned. All generated code, the runtime and C components have tables;
+  third-party C libraries never call back into llmlang code.
+- Rust components must keep never calling generated code (section 6).

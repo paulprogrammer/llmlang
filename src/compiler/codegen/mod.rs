@@ -24,6 +24,20 @@ pub struct StackItem<'ctx> {
     pub state: VariableState,
     pub shape: Option<String>,
     pub is_ptr: bool,
+    /// This frame releases the value when it leaves scope (and so must
+    /// release it when a panic unwinds through the frame). False for
+    /// captures and for template parameters bound to borrowed arguments.
+    pub owned: bool,
+}
+
+/// An owned value produced by an expression that has not consumed it yet
+/// (an earlier argument while a later one is evaluated, a result instance
+/// while a map calls its function). A panic unwinding through the frame
+/// at that moment releases it.
+#[derive(Clone)]
+pub struct PendingOwned<'ctx> {
+    pub value: BasicValueEnum<'ctx>,
+    pub shape: Option<String>,
 }
 
 fn get_stack_info() -> (usize, usize) {
@@ -101,6 +115,8 @@ pub struct CodeGen<'ctx> {
     pub stack_bottom: usize,
     /// Monotonic counter for naming synthesized trap/parallel functions.
     pub synth_id: std::cell::Cell<usize>,
+    /// Owned temporaries of the expression being generated, innermost last.
+    pub pending_owned: std::cell::RefCell<Vec<PendingOwned<'ctx>>>,
 }
 
 impl<'ctx> CodeGen<'ctx> {
@@ -232,7 +248,79 @@ impl<'ctx> CodeGen<'ctx> {
             max_parallel_depth,
             stack_bottom,
             synth_id: std::cell::Cell::new(0),
+            pending_owned: std::cell::RefCell::new(Vec::new()),
         }
+    }
+
+    /// Holds an owned temporary while sibling expressions are generated;
+    /// returns the depth to pass to `release_hold`.
+    pub(crate) fn hold(&self, value: BasicValueEnum<'ctx>, shape: Option<String>) -> usize {
+        let mut p = self.pending_owned.borrow_mut();
+        p.push(PendingOwned { value, shape });
+        p.len() - 1
+    }
+
+    /// Stops holding everything from `depth` on (the values were consumed).
+    pub(crate) fn release_hold(&self, depth: usize) {
+        self.pending_owned.borrow_mut().truncate(depth);
+    }
+
+    pub(crate) fn hold_depth(&self) -> usize {
+        self.pending_owned.borrow().len()
+    }
+
+    /// The cleanup-only personality from libgcc / compiler-rt / libunwind.
+    fn personality_fn(&self) -> FunctionValue<'ctx> {
+        let ty = self.context.i32_type().fn_type(&[], true);
+        self.get_or_add_external_fn("__gcc_personality_v0", ty)
+    }
+
+    /// Calls `function`, which may panic. If this frame owns anything at
+    /// this point (live owned locals, pending temporaries, `extra`), the
+    /// call becomes an invoke whose cleanup releases them all and resumes
+    /// the unwind (SPEC-panic-unwinding.md); otherwise a plain call.
+    pub(crate) fn build_unwinding_call(
+        &self,
+        function: FunctionValue<'ctx>,
+        args: &[BasicValueEnum<'ctx>],
+        name: &str,
+        stack: &[StackItem<'ctx>],
+        extra: &[PendingOwned<'ctx>],
+    ) -> inkwell::values::CallSiteValue<'ctx> {
+        let mut owned: Vec<PendingOwned<'ctx>> = stack
+            .iter()
+            .filter(|i| i.state == VariableState::Available && i.is_ptr && i.owned)
+            .map(|i| PendingOwned { value: i.value, shape: i.shape.clone() })
+            .collect();
+        owned.extend(self.pending_owned.borrow().iter().cloned());
+        owned.extend(extra.iter().cloned());
+        if owned.is_empty() {
+            let meta: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> = args.iter().map(|a| (*a).into()).collect();
+            return self.builder.build_call(function, &meta, name).unwrap();
+        }
+        let parent = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let cont = self.context.append_basic_block(parent, "invoke_cont");
+        let cleanup = self.context.append_basic_block(parent, "unwind_cleanup");
+        let call = self.builder.build_invoke(function, args, cont, cleanup, name).unwrap();
+        let personality = self.personality_fn();
+        parent.set_personality_function(personality);
+        self.builder.position_at_end(cleanup);
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let lp_ty = self.context.struct_type(&[ptr_ty.into(), self.context.i32_type().into()], false);
+        let lp = self.builder.build_landing_pad(lp_ty, personality, &[], true, "unwind").unwrap();
+        for o in &owned {
+            let v = if o.value.is_pointer_value() {
+                self.builder.build_ptr_to_int(o.value.into_pointer_value(), self.context.i64_type(), "unwind_ptr").unwrap().into()
+            } else {
+                o.value
+            };
+            if v.is_int_value() {
+                self.emit_auto_drop(v, o.shape.as_deref(), true);
+            }
+        }
+        self.builder.build_resume(lp).unwrap();
+        self.builder.position_at_end(cont);
+        call
     }
 
     fn get_llvm_type(&self, name: &str) -> inkwell::types::BasicTypeEnum<'ctx> {
