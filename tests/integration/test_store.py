@@ -30,8 +30,24 @@ def invoice_pdf(n, seed=3):
     return b"%PDF-1.7\n" + bytes((i * seed + (i >> 9)) % 256 for i in range(n - 9))
 
 
+def remittance_export(rows):
+    """A bank remittance export: one CSV line per payment."""
+    return b"".join(b"INV-%06d,ACME-%04d,%d.%02d,2026-12-%02d\n" % (i, i % 7919, 100 + i % 50000, i % 100, 1 + i % 28)
+                    for i in range(rows))
+
+
+def pdf_with_xref(body_bytes, seed=5):
+    """A minimal PDF layout: header, object bytes, xref table, trailer."""
+    head = b"%PDF-1.7\n" + bytes((i * seed) % 251 for i in range(body_bytes))
+    xref_at = len(head)
+    xref = b"xref\n0 1\n0000000000 65535 f \n"
+    trailer = b"trailer\n<< /Size 1 >>\nstartxref\n%d\n%%%%EOF\n" % xref_at
+    return head + xref + trailer, xref_at
+
+
 class StoreContract:
-    """Behavior every backend must provide. Subclasses set up self.srv."""
+    """Behavior every backend must provide. Subclasses set up self.srv,
+    self.env and plant(key, data) (place an object without the server)."""
 
     def put(self, inv, data):
         return self.srv.get(f"/invoices/{inv}", "PUT", data, {"Content-Type": "application/pdf"})
@@ -66,6 +82,101 @@ class StoreContract:
         status, _, body = self.srv.get("/invoices/INV-7000/range/4096/100")
         self.assertEqual(status, 206)
         self.assertEqual(body, pdf[4096:4196])
+
+    def meta(self, inv):
+        status, _, body = self.srv.get(f"/invoices/{inv}/meta")
+        self.assertEqual(status, 200, body)
+        return json.loads(body)
+
+    def test_generation_changes_on_every_write(self):
+        self.put("GEN-1", b"%PDF draft 1")
+        g1 = self.meta("GEN-1")["generation"]
+        self.assertTrue(g1)
+        self.assertEqual(self.meta("GEN-1")["generation"], g1, "stable while unchanged")
+        self.put("GEN-1", b"%PDF draft 2")
+        g2 = self.meta("GEN-1")["generation"]
+        self.assertNotEqual(g1, g2)
+        self.put("GEN-1", b"%PDF draft 2")  # same bytes, still a new version
+        self.assertNotEqual(self.meta("GEN-1")["generation"], g2)
+
+    def test_pinned_range_read(self):
+        pdf = invoice_pdf(20_000)
+        self.put("PIN-1", pdf)
+        gen = self.meta("PIN-1")["generation"]
+        status, _, body = self.srv.get("/invoices/PIN-1/pinned/1000/256", headers={"X-Generation": gen})
+        self.assertEqual(status, 206, body)
+        self.assertEqual(body, pdf[1000:1256])
+
+    def test_pinned_read_after_replacement_fails_412(self):
+        """A parser that read the trailer of one upload must not read the
+        body of the next one."""
+        self.put("PIN-2", invoice_pdf(20_000, seed=3))
+        gen = self.meta("PIN-2")["generation"]
+        replacement = invoice_pdf(20_000, seed=7)
+        self.put("PIN-2", replacement)
+        status, _, body = self.srv.get("/invoices/PIN-2/pinned/0/64", headers={"X-Generation": gen})
+        self.assertEqual(status, 412, body)
+        self.assertIn(b"changed", body)
+        status, _, body = self.srv.get("/invoices/PIN-2/pinned/0/64")  # unpinned still works
+        self.assertEqual((status, body), (206, replacement[:64]))
+
+    def test_suffix_reads(self):
+        pdf = invoice_pdf(9_000)
+        self.put("TAIL-1", pdf)
+        status, _, body = self.srv.get("/invoices/TAIL-1/tail/100")
+        self.assertEqual((status, body), (206, pdf[-100:]))
+        status, _, body = self.srv.get("/invoices/TAIL-1/tail/1000000")
+        self.assertEqual((status, body), (206, pdf), "a suffix longer than the object returns all of it")
+        gen = self.meta("TAIL-1")["generation"]
+        status, _, body = self.srv.get("/invoices/TAIL-1/pinned/-1/32", headers={"X-Generation": gen})
+        self.assertEqual((status, body), (206, pdf[-32:]))
+
+    def test_read_argument_validation(self):
+        self.put("ARG-1", b"%PDF tiny")
+        for path in ("/invoices/ARG-1/pinned/-2/10", "/invoices/ARG-1/pinned/0/0", "/invoices/ARG-1/tail/0",
+                     "/invoices/ARG-1/tail/-5"):
+            status, _, body = self.srv.get(path)
+            self.assertEqual(status, 400, (path, body))
+        self.assertEqual(self.srv.get("/invoices/NOPE-1/tail/10")[0], 404)
+
+    def test_pdf_xref_lookup_from_one_version(self):
+        pdf, xref_at = pdf_with_xref(150_000)
+        self.put("XREF-1", pdf)
+        gen = self.meta("XREF-1")["generation"]
+        status, _, body = self.srv.get("/invoices/XREF-1/xref")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body.decode(), f"xref at {xref_at} gen {gen}: xref")
+
+    def test_pdf_without_trailer_and_missing_pdf(self):
+        self.put("XREF-2", invoice_pdf(5_000))
+        status, _, body = self.srv.get("/invoices/XREF-2/xref")
+        self.assertEqual(status, 422, body)
+        status, _, body = self.srv.get("/invoices/NOPE-2/xref")
+        self.assertEqual(status, 404, body)
+
+    def capped_server(self):
+        """1 MB download cap, 64 KiB reader chunks."""
+        return Server(dict(self.env, LLM_STORE_MAX_DOWNLOAD=str(1024 * 1024), LLM_STORE_READ_CHUNK=str(65536)),
+                      bin_path=BIN, port_var="APP_PORT")
+
+    def test_streaming_reader_handles_objects_beyond_the_download_cap(self):
+        export = remittance_export(80_000)  # about 3.2 MB
+        self.assertGreater(len(export), 3 * 1024 * 1024)
+        self.plant("exports/remit-2026-12.csv", export)
+        self.plant("invoices/BIG-1.pdf", export)
+        srv = self.capped_server()
+        try:
+            self.assertEqual(srv.get("/invoices/BIG-1")[0], 413, "whole-object read is capped")
+            status, _, body = srv.get("/exports/remit-2026-12/total")
+            self.assertEqual((status, body), (200, str(len(export)).encode()))
+            # Late in the file, and one that straddles a 64 KiB boundary.
+            for needle in (b"INV-079123,", export[65536 * 13 - 6:65536 * 13 + 9]):
+                status, _, body = srv.get("/exports/remit-2026-12/find/" + urllib.parse.quote(needle.decode()))
+                self.assertEqual((status, body), (200, b"offset %d" % export.index(needle)), needle)
+            self.assertEqual(srv.get("/exports/remit-2026-12/find/INV-999999,")[0], 404)
+            self.assertEqual(srv.get("/exports/remit-2026-11/total")[0], 404)
+        finally:
+            srv.stop()
 
     def test_multipart_upload_to_store(self):
         pdf = invoice_pdf(120_000)
@@ -137,12 +248,32 @@ class FileStoreTests(StoreContract, unittest.TestCase):
         cls.root = tempfile.mkdtemp(prefix="invoice-archive-")
         spool = tempfile.mkdtemp(prefix="llm-spool-store-")
         os.chmod(spool, 0o700)
-        cls.srv = Server({"APP_PORT": "0", "STORE_URL": "file://" + cls.root, "LLM_SPOOL_DIR": spool,
-                          "LLM_STORE_LIST_PAGE": "3"}, bin_path=BIN, port_var="APP_PORT")
+        cls.env = {"APP_PORT": "0", "STORE_URL": "file://" + cls.root, "LLM_SPOOL_DIR": spool,
+                   "LLM_STORE_LIST_PAGE": "3"}
+        cls.srv = Server(cls.env, bin_path=BIN, port_var="APP_PORT")
 
     @classmethod
     def tearDownClass(cls):
         cls.srv.stop()
+
+    def plant(self, key, data):
+        path = os.path.join(self.root, key)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+
+    def test_in_place_edit_changes_generation(self):
+        """Files edited outside the store (same size, same inode) still
+        get a new generation through mtime."""
+        self.plant("invoices/EDIT-1.pdf", b"%PDF original!")
+        gen = self.meta("EDIT-1")["generation"]
+        time.sleep(0.01)
+        with open(os.path.join(self.root, "invoices/EDIT-1.pdf"), "r+b") as f:
+            f.write(b"%PDF tampered!")
+        status, _, body = self.srv.get("/invoices/EDIT-1/pinned/0/4", headers={"X-Generation": gen})
+        self.assertEqual(status, 412, body)
+        status, _, body = self.srv.get("/invoices/EDIT-1/pinned/0/4", headers={"X-Generation": "1.2.3"})
+        self.assertEqual(status, 412, body)
 
     def test_atomic_writes_leave_no_temp_files(self):
         self.put("ATM-1", invoice_pdf(500_000))
@@ -211,6 +342,41 @@ class GcsStoreTests(StoreContract, unittest.TestCase):
     def tearDownClass(cls):
         cls.srv.stop()
         cls.gcs.stop()
+
+    def plant(self, key, data):
+        self.gcs.objects[("acme-invoices", "archive/2026/" + key)] = (data, "text/csv")
+
+    def test_object_replaced_mid_stream_fails_412(self):
+        """The reader pins the generation: when the export is replaced
+        between chunks, the next chunk fails instead of mixing versions."""
+        export = remittance_export(40_000)
+        self.plant("exports/remit-race.csv", export)
+        srv = self.capped_server()
+        self.gcs.ranged_reads = 0
+        self.gcs.range_held.clear()
+        self.gcs._range_gate.clear()
+        self.gcs.hold_range_after = 1
+        result = {}
+        try:
+            t = threading.Thread(target=lambda: result.update(r=srv.get("/exports/remit-race/total")))
+            t.start()
+            self.assertTrue(self.gcs.range_held.wait(10), "second chunk never requested")
+            self.plant("exports/remit-race.csv", remittance_export(40_001))
+            self.gcs.release_ranges()
+            t.join(20)
+            status, _, body = result["r"]
+            self.assertEqual(status, 412, body)
+            gets = [q for (m, p, q) in self.gcs.requests if p.endswith("remit-race.csv") and q.get("alt") == "media"]
+            self.assertTrue(gets and all("ifGenerationMatch" in q for q in gets))
+        finally:
+            self.gcs.hold_range_after = None
+            self.gcs.release_ranges()
+            srv.stop()
+
+    def test_generation_must_be_numeric(self):
+        self.put("GEN-9", b"%PDF x")
+        status, _, body = self.srv.get("/invoices/GEN-9/pinned/0/4", headers={"X-Generation": "1.2.3"})
+        self.assertEqual(status, 400, body)
 
     def test_objects_live_under_prefix(self):
         self.put("PFX-1", b"%PDF")

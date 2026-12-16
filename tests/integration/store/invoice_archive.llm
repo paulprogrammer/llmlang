@@ -11,6 +11,21 @@ I store stat
 I store list
 I store delete
 I store signed_url
+I store get_range_at
+I store get_tail
+I store reader
+I store next_chunk
+I store read_at
+I store read_tail
+I store reader_generation
+I bytes to_str
+I bytes from_str
+I bytes len
+I bytes slice
+I bytes concat
+I bytes find
+I bytes rfind
+I http decode
 I store_gcs enabled
 I spool from_body
 I multipart parse
@@ -64,6 +79,100 @@ I num int
         @1 deny > req
         @4 reply > req 206 "Content-Type: application/octet-stream" $ data
 
+: h_pinned req id off n
+    L st @1 open env "STORE_URL"
+    L data @5 get_range_at $ st @1 inv_key $ id @1 int $ off @1 int $ n hdr $ req "X-Generation"
+    ? = $ data 0
+        @1 deny > req
+        @4 reply > req 206 "Content-Type: application/octet-stream" $ data
+
+: h_tail req id n
+    L st @1 open env "STORE_URL"
+    L data @3 get_tail $ st @1 inv_key $ id @1 int $ n
+    ? = $ data 0
+        @1 deny > req
+        @4 reply > req 206 "Content-Type: application/octet-stream" $ data
+
+// PDF cross-reference lookup: the trailer's startxref (in the last 1 KiB)
+// gives the offset of the xref table. Both reads come from one pinned
+// version, so a concurrent re-upload cannot pair one file's trailer with
+// another file's body.
+: h_xref req id
+    L st @1 open env "STORE_URL"
+    L r @2 reader $ st @1 inv_key $ id
+    ? = $ r 0
+        @1 deny > req
+        L tail @2 read_tail $ r 1024
+        ? = $ tail 0
+            @1 deny > req
+            L pos @2 rfind $ tail "startxref"
+            ? lt $ pos 0
+                @4 reply > req 422 "Content-Type: text/plain" "no startxref in the last 1024 bytes"
+                L start + $ pos 9
+                L avail - @1 len $ tail $ start
+                L take ? gt $ avail 24 24 $ avail
+                L numb @3 slice $ tail $ start $ take
+                L numtxt @1 to_str $ numb
+                L off @1 int sp $ numtxt "\r\n" 0
+                ? @0 code
+                    @1 deny > req
+                    L head @3 read_at $ r $ off 4
+                    ? = $ head 0
+                        @1 deny > req
+                        @4 reply > req 200 "Content-Type: text/plain" sc "xref at " sc str $ off sc " gen " sc @1 reader_generation $ r sc ": " @1 to_str $ head
+
+// Streams an export looking for needle, one chunk in memory at a time.
+// carry holds the end of the previous window so a match spanning a chunk
+// boundary is found. Returns the offset, -1 when absent, -2 on a read error.
+: find_in r needle carry base
+    L chunk @1 next_chunk $ r
+    ? = $ chunk 0
+        - 0 2
+        ? = @1 len $ chunk 0
+            - 0 1
+            L window @2 concat $ carry $ chunk
+            L pos @2 find $ window $ needle
+            ? lt $ pos 0
+                L wl @1 len $ window
+                L k0 - sl $ needle 1
+                L k ? gt $ k0 $ wl $ wl $ k0
+                L rest @3 slice $ window - $ wl $ k $ k
+                @4 find_in $ r $ needle > rest + $ base - $ wl $ k
+                + $ base $ pos
+
+: h_find req id needle
+    L st @1 open env "STORE_URL"
+    L r @2 reader $ st sc "exports/" sc $ id ".csv"
+    ? = $ r 0
+        @1 deny > req
+        L want @1 decode $ needle
+        L pos @4 find_in $ r $ want @1 from_str "" 0
+        ? lt $ pos - 0 1
+            @1 deny > req
+            ? lt $ pos 0
+                @4 reply > req 404 "Content-Type: text/plain" "not found"
+                @4 reply > req 200 "Content-Type: text/plain" sc "offset " str $ pos
+
+: total_of r acc
+    L chunk @1 next_chunk $ r
+    ? = $ chunk 0
+        - 0 1
+        L cl @1 len $ chunk
+        ? = $ cl 0
+            $ acc
+            @2 total_of $ r + $ acc $ cl
+
+// Reads a whole export chunk by chunk; returns the byte count.
+: h_total req id
+    L st @1 open env "STORE_URL"
+    L r @2 reader $ st sc "exports/" sc $ id ".csv"
+    ? = $ r 0
+        @1 deny > req
+        L total @2 total_of $ r 0
+        ? lt $ total 0
+            @1 deny > req
+            @4 reply > req 200 "Content-Type: text/plain" str $ total
+
 : h_meta req id
     L st @1 open env "STORE_URL"
     L meta @2 stat $ st @1 inv_key $ id
@@ -105,8 +214,13 @@ I num int
 
 : main
     .
-        rt env "APP_PORT" 9
+        rt env "APP_PORT" 14
             "PUT" "/invoices/:id" h_put
+            "GET" "/invoices/:id/pinned/:off/:n" h_pinned
+            "GET" "/invoices/:id/tail/:n" h_tail
+            "GET" "/invoices/:id/xref" h_xref
+            "GET" "/exports/:id/find/:needle" h_find
+            "GET" "/exports/:id/total" h_total
             "POST" "/invoices/:id/upload" h_upload
             "GET" "/invoices/:id" h_get
             "GET" "/invoices/:id/range/:off/:n" h_range

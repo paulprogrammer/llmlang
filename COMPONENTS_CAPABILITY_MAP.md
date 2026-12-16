@@ -167,7 +167,7 @@ The cost is owning JWK parsing, which is security-relevant. The parser rejects E
 | `rust-runtime` | Done; `lib/llm-rt-sys`, `lib/llm-components`, cargo build in `llm-clang` |
 | `jose` | Done; 28 integration tests (`test_jose.py`), Rust unit tests |
 | `spool`, `multipart` | Done; 20 integration tests (`test_multipart.py`) |
-| `store`, `store-gcs` | Done; 37 integration tests (`test_store.py`) against `file://` and a mock GCS |
+| `store`, `store-gcs` | Done; 56 integration tests (`test_store.py`) against `file://` and a mock GCS, including the read side: generation-pinned ranges (412 on change), suffix ranges and a streaming reader |
 | `core-db-driver-v2`, `pg` | Done; SQLite v2 test, 29 integration tests (`test_pg.py`) against PostgreSQL 17 with verify-full TLS |
 | End to end | Done; 12 tests (`test_e2e_payables.py`): IAP, multipart upload, GCS and a Postgres transaction in one service, also run under valgrind |
 
@@ -182,4 +182,6 @@ Building realistic services on the components surfaced defects in the core that 
 | `G` on untyped values searched all shapes for the field | Wrong column, or reads past the row set (segfault), when shapes share a field name | Shapes inferred through `db query` and function returns; remaining ambiguity is E020 |
 | Timer heap kept entries for finished tasks | Use-after-free in the carrier loop under load | Tasks count their heap entries |
 | Type registry kept callers' name pointers | Reads of freed memory at startup | Names are copied |
+| Callee pointer parameters inferred only from the callee's body | A Bytes or handle borrowed into a user function whose parameter only reached FFI calls was duplicated by the caller and never dropped: about 70 bytes per HTTP request, and a whole store context (4 KB) per streaming read | Parameters are also inferred from call sites; the caller duplicates exactly when the callee drops. `tests/lang/leak` runs under valgrind in `llm-test` |
+| GCS range reads capped the response at the range size | A missing object read with a small range reported 413 instead of 404 | Error bodies get their own allowance |
 | Identifiers starting with `M` stopped parsing (commit `832240b`) | `tests/lang/http_db_test.llm` no longer compiles; it is not in `llm-test` | Not fixed: documented as a pitfall (`N G S M X L I` are reserved initials) |

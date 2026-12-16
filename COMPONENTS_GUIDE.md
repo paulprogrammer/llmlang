@@ -121,11 +121,23 @@ I store put_bytes      // store key data content_type -> 1
 I store get_bytes      // store key max -> Bytes
 I store get_range      // store key offset length -> Bytes
 I store get_file       // store key -> spool handle
-I store stat           // store key -> JSON {key, size, content_type, crc32c}
+I store stat           // store key -> JSON {key, size, content_type, crc32c, generation}
 I store list           // store prefix page_token -> JSON {items: [{key, size}], next_page_token}
 I store delete         // store key -> 1
 I store signed_url     // store key method expiry_s -> URL (GET, PUT or HEAD; 1..604800 s)
+I store get_range_at   // store key offset len generation -> Bytes (offset -1: last len bytes)
+I store get_tail       // store key n -> the last n bytes (all of it when shorter)
+I store reader         // store key -> reader pinned to the current generation
+I store next_chunk     // reader -> next chunk as Bytes; empty Bytes at the end
+I store read_at        // reader offset len -> Bytes from the pinned version
+I store read_tail      // reader n -> last n bytes of the pinned version
+I store reader_size    // reader -> object size
+I store reader_generation // reader -> the pinned generation
 ```
+
+**Consistent reads.** A parser that reads a file in several ranges (a PDF trailer, then the objects it points to; a ZIP central directory, then entries) must not mix two versions when someone re-uploads in between. `stat` returns a `generation` that changes on every write; `get_range_at` with that generation fails with 412 once the object has changed (`""` reads any version). A `reader` captures the generation when it opens and applies it to every read, so all of its reads come from one version or fail with 412. On GCS this is `ifGenerationMatch`; on `file://` the generation is inode, mtime (ns) and size, and each read checks it on the same open descriptor it reads from.
+
+**Streaming.** `next_chunk` reads `LLM_STORE_READ_CHUNK` bytes at a time (default 1 MiB, at least 4 KiB, at most `LLM_STORE_MAX_DOWNLOAD`), so objects larger than the download cap can be processed with one chunk in memory. The task parks while each chunk arrives (GCS) or reads it directly (file). Chunks are fetched one at a time on demand; there is no read-ahead.
 
 Keys are relative paths of at most 1024 bytes: no leading or trailing `/`, no empty, `.` or `..` segments, no control characters or backslashes, and no segment starting with `.llm-` (reserved for backend metadata). Violations return 400. Every write carries a CRC32C.
 
@@ -137,6 +149,7 @@ Keys are relative paths of at most 1024 bytes: no leading or trailing `/`, no em
 |---|---|---|
 | `LLM_STORE_MAX_DOWNLOAD` | 64 MiB | Cap for `get_bytes` and `get_file`. |
 | `LLM_STORE_LIST_PAGE` | 1000 | Page size for `list`. |
+| `LLM_STORE_READ_CHUNK` | 1 MiB | Chunk size for `next_chunk`. |
 | `STORE_GCS_RESUMABLE_THRESHOLD` | 8 MiB | Above this, uploads are resumable. |
 | `STORE_GCS_CHUNK_BYTES` | 8 MiB | Resumable chunk size, rounded to 256 KiB. |
 | `STORE_GCS_RETRIES` | 4 | Attempts for transport errors, 408, 429 and 5xx. |

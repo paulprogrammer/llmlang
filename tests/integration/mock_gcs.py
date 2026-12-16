@@ -8,6 +8,12 @@ key) and the GCE metadata token endpoint. Faults are injected through
 attributes: fail_next (503 for N storage requests), fail_chunks (503 for N
 resumable chunk PUTs), drop_chunks (close the socket mid-chunk), corrupt_next
 (report a wrong crc32c), revoke (reject the current token once).
+
+Objects carry GCS-style generations that change on every write; media GETs
+honor ifGenerationMatch (412) and suffix ranges (bytes=-N). hold_range_after
+= N makes ranged read number N+1 wait until release_ranges() is called
+(range_held is set while it waits), so a test can replace an object in the
+middle of a streaming read deterministically.
 """
 import base64
 import json
@@ -39,10 +45,32 @@ def crc_b64(data):
     return base64.b64encode(crc32c(data).to_bytes(4, "big")).decode()
 
 
+class _Objects(dict):
+    """(bucket, name) -> (bytes, content_type), with a generation per write."""
+
+    def __init__(self):
+        super().__init__()
+        self.gens = {}
+        self._next = 1765800000000000  # microsecond-style, like GCS
+
+    def __setitem__(self, k, v):
+        self._next += 1
+        self.gens[k] = self._next
+        super().__setitem__(k, v)
+
+    def __delitem__(self, k):
+        self.gens.pop(k, None)
+        super().__delitem__(k)
+
+
 class MockGCS:
     def __init__(self, sa_key=None):
         self.sa_key = sa_key  # jose_keys.Key used to verify assertions
-        self.objects = {}  # (bucket, name) -> (bytes, content_type)
+        self.objects = _Objects()  # (bucket, name) -> (bytes, content_type)
+        self.hold_range_after = None
+        self.ranged_reads = 0
+        self.range_held = threading.Event()
+        self._range_gate = threading.Event()
         self.sessions = {}
         self.tokens = set()
         self.token_grants = 0
@@ -108,7 +136,8 @@ class MockGCS:
                         gcs.corrupt_next -= 1
                         crc = "AAAAAA=="
                 return {"kind": "storage#object", "bucket": bucket, "name": name, "size": str(len(data)),
-                        "contentType": ctype, "crc32c": crc}
+                        "contentType": ctype, "crc32c": crc,
+                        "generation": str(gcs.objects.gens[(bucket, name)])}
 
             def route(self, method):
                 u = urllib.parse.urlsplit(self.path)
@@ -156,10 +185,27 @@ class MockGCS:
                         del gcs.objects[key]
                         return self.send(204, b"")
                     if q.get("alt") == "media":
-                        data, ctype = gcs.objects[key]
                         rng = self.headers.get("Range")
                         if rng:
+                            with gcs.lock:
+                                gcs.ranged_reads += 1
+                                hold = gcs.hold_range_after is not None and gcs.ranged_reads == gcs.hold_range_after + 1
+                            if hold:
+                                gcs.range_held.set()
+                                gcs._range_gate.wait(10)
+                        if key not in gcs.objects:
+                            return self.send(404, {"error": {"code": 404, "message": "No such object: " + name}})
+                        data, ctype = gcs.objects[key]
+                        want = q.get("ifGenerationMatch")
+                        if want is not None and want != str(gcs.objects.gens[key]):
+                            return self.send(412, {"error": {"code": 412, "message": "Precondition Failed"}})
+                        if rng:
                             a, b = rng[6:].split("-")
+                            if a == "":  # suffix: the last b bytes
+                                n = int(b)
+                                if n == 0 or not data:
+                                    return self.send(416, b"")
+                                return self.send(206, data[-n:], ctype)
                             a = int(a)
                             b = int(b) if b else len(data) - 1
                             if a >= len(data):
@@ -282,6 +328,10 @@ class MockGCS:
             json.dump({"type": "service_account", "project_id": "acme-prod", "private_key_id": key.kid,
                        "private_key": key.pem().decode(), "client_email": "invoices@acme-prod.iam.gserviceaccount.com",
                        "token_uri": self.base + "/token"}, f)
+
+    def release_ranges(self):
+        """Lets a read held by hold_range_after continue."""
+        self._range_gate.set()
 
     def stop(self):
         self.httpd.shutdown()

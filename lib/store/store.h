@@ -17,11 +17,16 @@ typedef struct LlmStoreBackend {
     // A backend may move the spool file (llm_spool_rename_to). 0 or -1.
     int (*put)(void* ctx, const char* key, long spool, const unsigned char* data, size_t len,
                const char* content_type, uint32_t crc32c);
-    // len < 0: to the end. Fails with 413 when the result would exceed max.
+    // len < 0: to the end. offset == -1: the last len bytes (the whole
+    // object when it is shorter). Fails with 413 when the result would
+    // exceed max. generation NULL or "": any version; otherwise the read
+    // fails with 412 unless the object is still at that generation.
     // Returns a Bytes value or 0.
-    long (*get)(void* ctx, const char* key, long offset, long len, long max);
-    // Returns a managed JSON string {"key","size","content_type","crc32c"}
-    // (crc32c base64 big-endian, the GCS convention) or 0.
+    long (*get)(void* ctx, const char* key, long offset, long len, long max, const char* generation);
+    // Returns a managed JSON string
+    // {"key","size","content_type","crc32c","generation"} (crc32c base64
+    // big-endian, the GCS convention; generation an opaque string that
+    // changes on every write) or 0.
     long (*stat)(void* ctx, const char* key);
     // Returns a managed JSON string {"items":[{"key","size"}],"next_page_token"}
     // (token "" on the last page) or 0. Keys are relative to the store root.

@@ -265,7 +265,15 @@ static int fstore_put(void* ctx, const char* key, long spool, const unsigned cha
     return 0;
 }
 
-static long fstore_get(void* ctx, const char* key, long offset, long len, long max) {
+// Generation of a stored file. Writes are temp file + rename, so every write
+// yields a new inode and mtime; size guards against inode reuse within one
+// mtime tick.
+static void generation_of(const struct stat* st, char out[96]) {
+    snprintf(out, 96, "%llu.%lld%09ld.%lld", (unsigned long long)st->st_ino, (long long)st->st_mtim.tv_sec,
+             (long)st->st_mtim.tv_nsec, (long long)st->st_size);
+}
+
+static long fstore_get(void* ctx, const char* key, long offset, long len, long max, const char* generation) {
     FileStore* fs = ctx;
     char path[PATH_MAX + 1100];
     obj_path(fs, key, path, sizeof(path));
@@ -279,6 +287,23 @@ static long fstore_get(void* ctx, const char* key, long offset, long len, long m
         if (fd >= 0) close(fd);
         llm_set_error(404, "store: no object '%s'", key);
         return 0;
+    }
+    // The generation is taken from the open descriptor, and the reads below
+    // use the same descriptor: a concurrent replace (rename) cannot mix two
+    // versions into one result.
+    if (generation && *generation) {
+        char gen[96];
+        generation_of(&st, gen);
+        if (strcmp(gen, generation) != 0) {
+            close(fd);
+            llm_set_error(412, "store: object '%s' changed (generation %s, expected %s)", key, gen, generation);
+            return 0;
+        }
+    }
+    if (offset == -1) {
+        // Suffix: the last len bytes.
+        offset = len >= st.st_size ? 0 : st.st_size - len;
+        len = st.st_size - offset;
     }
     if (offset > st.st_size) offset = st.st_size;
     long want = len < 0 ? st.st_size - offset : len;
@@ -311,6 +336,8 @@ static long fstore_stat(void* ctx, const char* key) {
         llm_set_error(404, "store: no object '%s'", key);
         return 0;
     }
+    char gen[96];
+    generation_of(&st, gen);
     meta_path(fs, key, mpath, sizeof(mpath));
     FILE* f = fopen(mpath, "r");
     if (f) {
@@ -318,13 +345,20 @@ static long fstore_stat(void* ctx, const char* key) {
         size_t n = fread(buf, 1, sizeof(buf) - 1, f);
         fclose(f);
         buf[n] = 0;
-        return (long)llm_rt_strdup(buf);
+        if (n > 1 && buf[0] == '{') {
+            char* json = NULL;
+            asprintf(&json, "{\"generation\":\"%s\",%s", gen, buf + 1);
+            long out = (long)llm_rt_strdup(json);
+            free(json);
+            return out;
+        }
     }
     // An object placed by hand, without metadata.
     char* ek = llm_store_json_escape(key);
     char* json = NULL;
-    asprintf(&json, "{\"key\":\"%s\",\"size\":%ld,\"content_type\":\"application/octet-stream\",\"crc32c\":\"\"}", ek,
-             (long)st.st_size);
+    asprintf(&json,
+             "{\"generation\":\"%s\",\"key\":\"%s\",\"size\":%ld,\"content_type\":\"application/octet-stream\",\"crc32c\":\"\"}",
+             gen, ek, (long)st.st_size);
     free(ek);
     long out = (long)llm_rt_strdup(json);
     free(json);

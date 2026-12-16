@@ -433,9 +433,20 @@ fn committed(r: &rt::FetchResponse) -> i64 {
         .unwrap_or(0)
 }
 
-fn get(g: &Gcs, key: &str, offset: i64, len: i64, max: i64) -> Result<Vec<u8>, Fail> {
-    let url = format!("{}/storage/v1/b/{}/o/{}?alt=media", endpoint(), g.bucket, pct(&g.object(key), false));
-    let range = if offset > 0 || len >= 0 {
+/// Range read. `offset == -1` is a suffix read (`Range: bytes=-len`). A
+/// non-empty `generation` adds `ifGenerationMatch`, so GCS answers 412 when
+/// the object has been replaced since the caller's `stat`.
+fn get(g: &Gcs, key: &str, offset: i64, len: i64, max: i64, generation: &str) -> Result<Vec<u8>, Fail> {
+    let mut url = format!("{}/storage/v1/b/{}/o/{}?alt=media", endpoint(), g.bucket, pct(&g.object(key), false));
+    if !generation.is_empty() {
+        if !generation.bytes().all(|b| b.is_ascii_digit()) {
+            return fail(400, format!("'{}' is not a GCS generation", generation));
+        }
+        url.push_str(&format!("&ifGenerationMatch={}", generation));
+    }
+    let range = if offset == -1 {
+        Some(format!("bytes=-{}", len))
+    } else if offset > 0 || len >= 0 {
         Some(if len >= 0 { format!("bytes={}-{}", offset, offset + len - 1) } else { format!("bytes={}-", offset) })
     } else {
         None
@@ -447,7 +458,9 @@ fn get(g: &Gcs, key: &str, offset: i64, len: i64, max: i64) -> Result<Vec<u8>, F
         if let Some(r) = &range {
             rq = rq.header("Range", r);
         }
-        rq.max_response = max as usize;
+        // Room for error bodies (a 404's JSON is larger than a 10-byte
+        // range); the caller's limit applies to object data below.
+        rq.max_response = (max as usize).max(64 * 1024);
         rq.timeout_ms = 120_000;
         let resp = match with_retry(|| rt::fetch(&rq)) {
             Err(e) if e.msg.contains("exceeds") => return fail(413, format!("object '{}' exceeds {} bytes", key, max)),
@@ -461,8 +474,14 @@ fn get(g: &Gcs, key: &str, offset: i64, len: i64, max: i64) -> Result<Vec<u8>, F
         if resp.status == 416 {
             return Ok(Vec::new());
         }
+        if resp.status == 412 {
+            return fail(412, format!("object '{}' changed (expected generation {})", key, generation));
+        }
         if resp.status != 200 && resp.status != 206 {
             return status_fail(&resp, &format!("get '{}'", key));
+        }
+        if resp.body.len() as i64 > max {
+            return fail(413, format!("object '{}' exceeds {} bytes", key, max));
         }
         return Ok(resp.body);
     }
@@ -481,6 +500,7 @@ fn stat(g: &Gcs, key: &str) -> Result<String, Fail> {
         "size": size,
         "content_type": v.get("contentType").and_then(Value::as_str).unwrap_or("application/octet-stream"),
         "crc32c": v.get("crc32c").and_then(Value::as_str).unwrap_or(""),
+        "generation": v.get("generation").and_then(|g| g.as_str().map(str::to_string).or(g.as_i64().map(|n| n.to_string()))).unwrap_or_default(),
     })
     .to_string())
 }
@@ -579,7 +599,7 @@ pub struct Backend {
     open: extern "C" fn(*const c_char) -> *mut c_void,
     close: extern "C" fn(*mut c_void),
     put: extern "C" fn(*mut c_void, *const c_char, c_long, *const u8, usize, *const c_char, u32) -> c_int,
-    get: extern "C" fn(*mut c_void, *const c_char, c_long, c_long, c_long) -> c_long,
+    get: extern "C" fn(*mut c_void, *const c_char, c_long, c_long, c_long, *const c_char) -> c_long,
     stat: extern "C" fn(*mut c_void, *const c_char) -> c_long,
     list: extern "C" fn(*mut c_void, *const c_char, *const c_char, c_long) -> c_long,
     del: extern "C" fn(*mut c_void, *const c_char) -> c_int,
@@ -644,8 +664,11 @@ extern "C" fn c_put(ctx: *mut c_void, key: *const c_char, spool: c_long, data: *
     }) as c_int
 }
 
-extern "C" fn c_get(ctx: *mut c_void, key: *const c_char, offset: c_long, len: c_long, max: c_long) -> c_long {
-    rt::guard("store_gcs get", 0, || report(get(store(ctx), cstr(key), offset as i64, len as i64, max as i64).map(|b| rt::new_bytes(&b)), 0)) as c_long
+extern "C" fn c_get(ctx: *mut c_void, key: *const c_char, offset: c_long, len: c_long, max: c_long, generation: *const c_char) -> c_long {
+    rt::guard("store_gcs get", 0, || {
+        let gen = if generation.is_null() { "" } else { cstr(generation) };
+        report(get(store(ctx), cstr(key), offset as i64, len as i64, max as i64, gen).map(|b| rt::new_bytes(&b)), 0)
+    }) as c_long
 }
 
 extern "C" fn c_stat(ctx: *mut c_void, key: *const c_char) -> c_long {

@@ -8,6 +8,7 @@
 // registered for the URL scheme. Backends register at startup through the
 // component init mechanism (the file backend is built in).
 #define _GNU_SOURCE
+#include "cJSON.h"
 #include "common.h"
 #include "spool/spool.h"
 #include "store.h"
@@ -21,6 +22,7 @@ static const LlmStoreBackend* g_backends[MAX_BACKENDS];
 static int g_nbackends;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned int g_type;
+static unsigned int g_reader_type;
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
 
 extern const LlmStoreBackend llm_store_file_backend;
@@ -36,8 +38,29 @@ static void store_drop(long obj) {
     s->ctx = NULL;
 }
 
+// A reader pins one version of one object: every read checks the
+// generation captured when the reader was opened.
+typedef struct {
+    long store; // a reference to the store handle (llm_dup'd)
+    char* key;
+    char* generation;
+    long size;
+    long pos;
+    long chunk;
+} StoreReader;
+
+static void reader_drop(long obj) {
+    StoreReader* r = (StoreReader*)obj;
+    if (r->store) llm_drop(r->store);
+    free(r->key);
+    free(r->generation);
+    r->store = 0;
+    r->key = r->generation = NULL;
+}
+
 static void init_once(void) {
     g_type = llm_rt_register_type("store.handle", store_drop);
+    g_reader_type = llm_rt_register_type("store.reader", reader_drop);
 }
 
 void llm_store_register_backend(const LlmStoreBackend* b) {
@@ -309,7 +332,7 @@ long store_get_bytes(long st, long key_ptr, long max) {
     LlmStore* s = get_store(st);
     const char* key = str_arg(key_ptr);
     if (!s || !key_ok(key, "key")) return 0;
-    return s->backend->get(s->ctx, key, 0, -1, max_download(max));
+    return s->backend->get(s->ctx, key, 0, -1, max_download(max), NULL);
 }
 
 long store_get_range(long st, long key_ptr, long offset, long len) {
@@ -320,7 +343,144 @@ long store_get_range(long st, long key_ptr, long offset, long len) {
         llm_set_error(400, "store get_range: offset must be >= 0 and len > 0");
         return 0;
     }
-    return s->backend->get(s->ctx, key, offset, len, max_download(len));
+    return s->backend->get(s->ctx, key, offset, len, max_download(len), NULL);
+}
+
+static const char* gen_arg(long v) {
+    const char* g = str_arg(v);
+    return g && *g ? g : NULL;
+}
+
+// store get_range_at st key offset len generation: a range read pinned to
+// a generation from stat ("" for any). offset -1 reads the last len bytes.
+// 412 when the object has changed since.
+long store_get_range_at(long st, long key_ptr, long offset, long len, long gen_ptr) {
+    LlmStore* s = get_store(st);
+    const char* key = str_arg(key_ptr);
+    if (!s || !key_ok(key, "key")) return 0;
+    if (offset < -1 || len <= 0) {
+        llm_set_error(400, "store get_range_at: offset must be >= 0 (or -1 for the last len bytes) and len > 0");
+        return 0;
+    }
+    return s->backend->get(s->ctx, key, offset, len, max_download(len), gen_arg(gen_ptr));
+}
+
+// store get_tail st key n: the last n bytes (the whole object if shorter).
+long store_get_tail(long st, long key_ptr, long n) {
+    return store_get_range_at(st, key_ptr, -1, n, 0);
+}
+
+// ------------------------------------------------------------------ readers
+
+static StoreReader* get_reader(long h) {
+    pthread_once(&g_once, init_once);
+    if (h == 0 && llm_error_code()) return NULL;
+    if (!llm_rt_is_type(h, g_reader_type) || !((StoreReader*)h)->key) {
+        llm_set_error(400, "store: not an open reader");
+        return NULL;
+    }
+    return (StoreReader*)h;
+}
+
+static long read_chunk_size(void) {
+    long chunk = 1L << 20;
+    const char* v = getenv("LLM_STORE_READ_CHUNK");
+    if (v && atol(v) > 0) chunk = atol(v);
+    if (chunk < 4096) chunk = 4096;
+    long cap = max_download(0);
+    return chunk > cap ? cap : chunk;
+}
+
+// store reader st key: opens a sequential reader pinned to the object's
+// current generation. Large objects are read in LLM_STORE_READ_CHUNK pieces
+// (default 1 MiB); only one piece is in memory at a time, and the task parks
+// while each one arrives.
+long store_reader(long st, long key_ptr) {
+    LlmStore* s = get_store(st);
+    const char* key = str_arg(key_ptr);
+    if (!s || !key_ok(key, "key")) return 0;
+    long meta = s->backend->stat(s->ctx, key);
+    if (!meta) return 0;
+    cJSON* doc = cJSON_Parse((const char*)meta);
+    llm_drop(meta);
+    const cJSON* size = doc ? cJSON_GetObjectItemCaseSensitive(doc, "size") : NULL;
+    const cJSON* gen = doc ? cJSON_GetObjectItemCaseSensitive(doc, "generation") : NULL;
+    if (!cJSON_IsNumber(size) || !cJSON_IsString(gen) || !*gen->valuestring) {
+        cJSON_Delete(doc);
+        llm_set_error(502, "store reader: backend returned no size or generation for '%s'", key);
+        return 0;
+    }
+    StoreReader* r = llm_rt_alloc(sizeof(StoreReader), g_reader_type);
+    r->store = llm_dup(st);
+    r->key = strdup(key);
+    r->generation = strdup(gen->valuestring);
+    r->size = (long)size->valuedouble;
+    r->pos = 0;
+    r->chunk = read_chunk_size();
+    cJSON_Delete(doc);
+    return (long)r;
+}
+
+static long reader_get(StoreReader* r, long offset, long len) {
+    LlmStore* s = (LlmStore*)r->store;
+    if (!s->ctx) {
+        llm_set_error(400, "store reader: the store is closed");
+        return 0;
+    }
+    return s->backend->get(s->ctx, r->key, offset, len, max_download(len), r->generation);
+}
+
+// store next_chunk r: the next piece as Bytes; empty Bytes at the end; 0 on
+// error (412 when the object was replaced after the reader opened).
+long store_next_chunk(long h) {
+    StoreReader* r = get_reader(h);
+    if (!r) return 0;
+    if (r->pos >= r->size) return (long)llm_bytes_new(0);
+    long want = r->size - r->pos < r->chunk ? r->size - r->pos : r->chunk;
+    long b = reader_get(r, r->pos, want);
+    if (!b) return 0;
+    const unsigned char* p;
+    size_t n;
+    llm_bytes_view(b, &p, &n);
+    if ((long)n != want) {
+        llm_drop(b);
+        llm_set_error(502, "store reader: short read of '%s' at %ld (%zu of %ld bytes)", r->key, r->pos, n, want);
+        return 0;
+    }
+    r->pos += want;
+    return b;
+}
+
+// store read_at r offset len / read_tail r n: random access within the
+// pinned version.
+long store_read_at(long h, long offset, long len) {
+    StoreReader* r = get_reader(h);
+    if (!r) return 0;
+    if (offset < 0 || len <= 0) {
+        llm_set_error(400, "store read_at: offset must be >= 0 and len > 0");
+        return 0;
+    }
+    return reader_get(r, offset, len);
+}
+
+long store_read_tail(long h, long n) {
+    StoreReader* r = get_reader(h);
+    if (!r) return 0;
+    if (n <= 0) {
+        llm_set_error(400, "store read_tail: n must be > 0");
+        return 0;
+    }
+    return reader_get(r, -1, n);
+}
+
+long store_reader_size(long h) {
+    StoreReader* r = get_reader(h);
+    return r ? r->size : -1;
+}
+
+long store_reader_generation(long h) {
+    StoreReader* r = get_reader(h);
+    return r ? (long)llm_rt_strdup(r->generation) : 0;
 }
 
 // Downloads into a new spool file (bounded by LLM_STORE_MAX_DOWNLOAD).
