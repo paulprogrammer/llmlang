@@ -10,10 +10,34 @@
 # LLM_SANITIZE=1         build the servers with ASan + UBSan (llm-clang) and
 #                        fail a suite whose servers wrote any sanitizer
 #                        report, including at shutdown (LeakSanitizer).
+# Each suite's build and driver run under a ceiling of about 3x the slowest
+# run observed from a cold build, with a 15 s floor (tests/lib/timing.sh:
+# LLM_TEST_TIME_SCALE, LLM_TEST_TIMES). Slowest observed, December 2026,
+# plain or sanitized: build 6.7 s (store, cold Rust staticlib), pg 19.2 s,
+# rust_component_units 16.6 s cold, store 13.3 s, the rest under 11 s.
 set -u
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 mkdir -p target/integration
+. "$ROOT/tests/lib/timing.sh"
+
+T_SUITE_BUILD=25
+# Driver ceilings per suite; pg and e2e_payables include starting the
+# Postgres container.
+suite_ceiling() {
+    case "$1" in
+        http_server) echo 25 ;;
+        jose) echo 25 ;;
+        multipart) echo 15 ;;
+        store) echo 40 ;;
+        guards) echo 15 ;;
+        pg) echo 60 ;;
+        e2e_payables) echo 35 ;;
+        duckdb) echo 35 ;;
+        rust_component_units) echo 60 ;;
+        *) echo 600 ;;
+    esac
+}
 
 wanted() {
     [ -z "${LLM_SUITES:-}" ] || [[ ",$LLM_SUITES," == *",$1,"* ]]
@@ -35,13 +59,21 @@ run_suite() {
                  "UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1:log_path=$ROOT/$san_dir/ubsan")
     fi
     wanted "$name" || return
-    if ! ./llm-clang "$src" -I lib -o "$bin" > "target/integration/$name.build.log" 2>&1; then
-        echo "[FAIL] $name (build failed, see target/integration/$name.build.log)"
+    local stage=suite rc=0 t0 lim
+    [ -n "$san_dir" ] && stage=san_suite
+    if ! timed "${stage}_build" "$name" "$T_SUITE_BUILD" ./llm-clang "$src" -I lib -o "$bin" > "target/integration/$name.build.log" 2>&1; then
+        echo "[FAIL] $name (build failed or timed out after ${T_SUITE_BUILD}s x ${LLM_TEST_TIME_SCALE:-1}, see target/integration/$name.build.log)"
         return
     fi
     local conf=()
     [ -n "${LLM_TEST_OPENSSL_CONF:-}" ] && conf=("OPENSSL_CONF=$LLM_TEST_OPENSSL_CONF")
-    if env "${conf[@]}" "${san_env[@]}" "$bin_var=$bin" timeout 600 python3 -W ignore "$driver" > "target/integration/$name.log" 2>&1; then
+    lim=$(suite_ceiling "$name")
+    t0=$(llm_now)
+    run_limited "$lim" env "${conf[@]}" "${san_env[@]}" "$bin_var=$bin" python3 -W ignore "$driver" > "target/integration/$name.log" 2>&1 || rc=$?
+    local took
+    took=$(llm_since "$t0")
+    llm_record "$stage" "$name" "$took"
+    if [ $rc -eq 0 ]; then
         local n
         if [ -n "$san_dir" ] && [ -n "$(ls -A "$san_dir")" ]; then
             echo "[FAIL] $name (sanitizer reports in $san_dir)"
@@ -53,7 +85,9 @@ run_suite() {
             echo "[SKIP] $name ($(grep -Eo "SkipTest: .*|skipped '[^']*'" "target/integration/$name.log" | head -1))"
             return
         fi
-        echo "[PASS] $name ($n tests)"
+        echo "[PASS] $name ($n tests, ${took}s)"
+    elif [ $rc -eq 124 ]; then
+        echo "[FAIL] $name (timed out after ${lim}s x ${LLM_TEST_TIME_SCALE:-1}; see target/integration/$name.log)"
     else
         echo "[FAIL] $name (see target/integration/$name.log)"
         grep -E "^(FAIL|ERROR):" "target/integration/$name.log" | head -10
@@ -92,9 +126,17 @@ fi
 # Rust component unit tests (pure logic, linked against runtime stubs).
 # Never under LLM_TEST_OPENSSL_CONF: they generate deliberately weak keys.
 if wanted rust_component_units; then
-    if cargo test --release --quiet --manifest-path lib/Cargo.toml --workspace > target/integration/rust_units.log 2>&1; then
+    lim=$(suite_ceiling rust_component_units)
+    t0=$(llm_now)
+    rc=0
+    run_limited "$lim" cargo test --release --quiet --manifest-path lib/Cargo.toml --workspace > target/integration/rust_units.log 2>&1 || rc=$?
+    took=$(llm_since "$t0")
+    llm_record suite rust_component_units "$took"
+    if [ $rc -eq 0 ]; then
         n=$(grep -Eo "[0-9]+ passed" target/integration/rust_units.log | awk '{s+=$1} END {print s}')
-        echo "[PASS] rust_component_units ($n tests)"
+        echo "[PASS] rust_component_units ($n tests, ${took}s)"
+    elif [ $rc -eq 124 ]; then
+        echo "[FAIL] rust_component_units (timed out after ${lim}s x ${LLM_TEST_TIME_SCALE:-1})"
     else
         echo "[FAIL] rust_component_units (see target/integration/rust_units.log)"
     fi

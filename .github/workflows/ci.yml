@@ -56,6 +56,11 @@ jobs:
 
     - name: Run self-hosted lang tests
       run: ./llm-test
+      env:
+        # llm-test's per-item ceilings are about 3x the slowest run on a
+        # 16-core workstation; hosted runners have 3 to 4 cores, and cold
+        # cargo and runtime builds scale with that.
+        LLM_TEST_TIME_SCALE: "3"
 
     - name: Run MCP semantic patch test
       run: python3 tests/run_semantic_patch.py
@@ -94,6 +99,11 @@ jobs:
 
     - name: Run self-hosted lang tests
       run: ./llm-test
+      env:
+        # llm-test's per-item ceilings are about 3x the slowest run on a
+        # 16-core workstation; hosted runners have 3 to 4 cores, and cold
+        # cargo and runtime builds scale with that.
+        LLM_TEST_TIME_SCALE: "3"
 
     - name: Run MCP semantic patch test
       run: python3 tests/run_semantic_patch.py

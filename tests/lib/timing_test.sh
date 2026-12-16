@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Checks tests/lib/timing.sh: ceilings stop wedged commands (and the
+# processes they started) promptly, and never touch commands that finish.
+# Prints [PASS]/[FAIL] lines for llm-test.
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+# The ceilings under test, unaffected by the calling run's settings.
+unset LLM_TEST_TIME_SCALE LLM_TEST_TIMES
+. "$ROOT/tests/lib/timing.sh"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+check() {
+    if [ "$2" = "$3" ]; then
+        echo "[PASS] timing: $1"
+    else
+        echo "[FAIL] timing: $1 (expected $3, got $2)"
+    fi
+}
+
+# A command that finishes keeps its exit status.
+rc=0; run_limited 5 true || rc=$?
+check "finishing command passes" "$rc" 0
+rc=0; run_limited 5 sh -c 'exit 3' || rc=$?
+check "failing command keeps its status" "$rc" 3
+
+# A wedged command is stopped at the ceiling, with status 124.
+t0=$(llm_now); rc=0
+run_limited 1 sleep 30 || rc=$?
+took=$(llm_since "$t0")
+check "wedged command times out with 124" "$rc" 124
+check "timeout arrives near the ceiling" "$(awk -v t="$took" 'BEGIN { print (t < 5) }')" 1
+
+# A server script that leaves a process behind: the ceiling also stops the
+# background process (timeout signals its whole process group), so a
+# wedged test cannot keep a port or the terminal.
+rc=0
+run_limited 1 bash -c "sleep 30 & echo \$! > '$WORK/child'; wait" || rc=$?
+check "wedged script times out" "$rc" 124
+sleep 0.3
+if kill -0 "$(cat "$WORK/child")" 2>/dev/null; then
+    kill "$(cat "$WORK/child")" 2>/dev/null
+    check "background child of a wedged script is stopped" alive stopped
+else
+    check "background child of a wedged script is stopped" stopped stopped
+fi
+
+# LLM_TEST_TIME_SCALE stretches ceilings; 0 disables them.
+rc=0; LLM_TEST_TIME_SCALE=3 run_limited 1 sleep 1.5 || rc=$?
+check "scale 3 lets a 1.5s command through a 1s ceiling" "$rc" 0
+rc=0; LLM_TEST_TIME_SCALE=0 run_limited 1 sleep 1.5 || rc=$?
+check "scale 0 disables the ceiling" "$rc" 0
+rc=0; LLM_TEST_TIME_SCALE=0.5 run_limited 2 sleep 5 || rc=$?
+check "scale 0.5 halves the ceiling" "$rc" 124
+
+# timed records each item for recalibration.
+LLM_TEST_TIMES="$WORK/times.tsv" timed unit sample 5 sleep 0.2
+check "timed records stage, item and duration" \
+    "$(awk -F'\t' '$1 == "unit" && $2 == "sample" && $3 >= 0.1 && $3 < 2 { print "ok" }' "$WORK/times.tsv")" ok
+
+# macOS has no timeout(1): the perl fallback must also stop a wedged command.
+mkdir -p "$WORK/bin"
+for tool in perl awk sleep bash sh; do
+    p=$(command -v "$tool") && ln -sf "$p" "$WORK/bin/$tool"
+done
+rc=0
+PATH="$WORK/bin" run_limited 1 sleep 30 || rc=$?
+check "perl fallback times out with 124" "$rc" 124
+rc=0
+PATH="$WORK/bin" run_limited 5 sh -c 'exit 4' || rc=$?
+check "perl fallback keeps a failing status" "$rc" 4

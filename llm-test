@@ -12,6 +12,41 @@ NC='\033[0m'
 
 PASSED=0
 FAILED=0
+
+. "$(dirname "$0")/tests/lib/timing.sh"
+
+# Per-item ceilings in seconds: about 3x the slowest run observed, from a
+# cold build (no target/runtime, components or lib/target) on a 16-core
+# workstation, with a 10 s floor so a load spike cannot fail a program that
+# normally takes 0.1 s. Slowest observed, December 2026: compile 0.5 s
+# (12.6 s for the first, which builds the runtime), program run 0.1 s,
+# valgrind 1.9 s, server script 2.8 s, llm-mcp 28 s, C tests 6.1 s.
+# A wedged item fails with "timed out" instead of stalling the run.
+# LLM_TEST_TIME_SCALE multiplies them all (CI sets 3); LLM_TEST_TIMES=FILE
+# records every item's duration, to recalibrate after real changes.
+T_COMPILE_COLD=40 # first compile: also builds the runtime archive
+T_COMPILE=10
+T_RUN=10
+T_NEGATIVE=10
+T_VALGRIND=10         # compile + run under valgrind
+T_SERVER_SCRIPT=15 # run_https_test.sh runs its server under valgrind
+T_LINK=10
+T_MCP=90                   # cargo build without codegen + symbol tests
+T_STDIN=10
+T_RACE=10
+T_CTESTS=20             # builds the test runtime, then every C test
+T_SAN_COMPILE_COLD=15 # also builds the sanitized runtime
+T_SAN_COMPILE=10
+T_SAN_RUN=10
+
+# Reports a ceiling hit in a failure message.
+why_failed() {
+    if [ "$1" -eq 124 ]; then
+        echo "timed out after ${2}s x ${LLM_TEST_TIME_SCALE:-1}"
+    else
+        echo "$3"
+    fi
+}
 TEST_FILES=()
 OTHER_ARGS=()
 
@@ -126,6 +161,11 @@ echo "Running llmlang self-hosted tests..."
 echo "------------------------------------"
 
 # 1. Compile Libraries (files without : main)
+llm_stage "libraries"
+first_compile=1
+compile_limit() {
+    if [ "$first_compile" = 1 ]; then first_compile=0; echo "$T_COMPILE_COLD"; else echo "$T_COMPILE"; fi
+}
 LIBS=()
 APPS=()
 
@@ -140,36 +180,43 @@ done
 LIB_OBJS=()
 for lib in "${LIBS[@]}"; do
     obj="${lib%.llm}.o"
-    if ./llm-clang -c "$lib" "${OTHER_ARGS[@]}" -o "$obj"; then
+    lim=$(compile_limit)
+    rc=0
+    timed compile "$lib" "$lim" ./llm-clang -c "$lib" "${OTHER_ARGS[@]}" -o "$obj" || rc=$?
+    if [ $rc -eq 0 ]; then
         LIB_OBJS+=("$obj")
     else
-        echo -e "${RED}[FAIL]${NC} $(basename "$lib") (Library compilation failed)"
+        echo -e "${RED}[FAIL]${NC} $(basename "$lib") ($(why_failed $rc "$lim" "Library compilation failed"))"
         FAILED=$((FAILED + 1))
     fi
 done
 
 # 2. Run Applications
+llm_stage "programs"
 for test_file in "${APPS[@]}"; do
     test_name=$(basename "$test_file")
     bin_name="${test_file%.llm}_bin"
-    
-    if ! ./llm-clang "$test_file" "${LIB_OBJS[@]}" "${OTHER_ARGS[@]}" -o "$bin_name"; then
-        echo -e "${RED}[FAIL]${NC} $test_name (Compilation failed)"
+
+    lim=$(compile_limit)
+    rc=0
+    timed compile "$test_file" "$lim" ./llm-clang "$test_file" "${LIB_OBJS[@]}" "${OTHER_ARGS[@]}" -o "$bin_name" || rc=$?
+    if [ $rc -ne 0 ]; then
+        echo -e "${RED}[FAIL]${NC} $test_name ($(why_failed $rc "$lim" "Compilation failed"))"
         FAILED=$((FAILED + 1))
         continue
     fi
 
-    if ./"$bin_name"; then
-        exit_code=0
-    else
-        exit_code=$?
-    fi
+    # Tests named by absolute path build an absolute binary path.
+    bin_path="$bin_name"
+    [[ "$bin_path" == /* ]] || bin_path="./$bin_path"
+    exit_code=0
+    timed run "$test_file" "$T_RUN" "$bin_path" || exit_code=$?
 
     if [ $exit_code -eq 0 ]; then
         echo -e "${GREEN}[PASS]${NC} $test_name"
         PASSED=$((PASSED + 1))
     else
-        echo -e "${RED}[FAIL]${NC} $test_name (Exit code: $exit_code)"
+        echo -e "${RED}[FAIL]${NC} $test_name ($(why_failed $exit_code "$T_RUN" "Exit code: $exit_code"))"
         FAILED=$((FAILED + 1))
     fi
     
@@ -178,10 +225,11 @@ done
 
 # Negative tests: files in tests/lang/negative whose first line is
 # "// expect: CODE" must fail to compile with that diagnostic code.
+llm_stage "negative"
 for f in tests/lang/negative/*.llm; do
     expect=$(head -1 "$f" | sed -n 's|^// expect: \([A-Z][0-9]*\)$|\1|p')
     [ -z "$expect" ] && continue
-    if ! out=$(./llm-clang "$f" -I lib -c -o target/negative_probe.o 2>&1) \
+    if ! out=$(timed negative "$f" "$T_NEGATIVE" ./llm-clang "$f" -I lib -c -o target/negative_probe.o 2>&1) \
         && echo "$out" | grep -q "^$expect "; then
         echo -e "${GREEN}[PASS]${NC} negative/$(basename "$f") ($expect)"
         PASSED=$((PASSED + 1))
@@ -193,6 +241,7 @@ done
 
 # Leak regressions: tests/lang/leak programs must exit 0 with an empty heap
 # under valgrind (skipped when valgrind is not installed).
+llm_stage "leak (valgrind)"
 for f in tests/lang/leak/*.llm; do
     [ -f "$f" ] || continue
     if ! command -v valgrind >/dev/null 2>&1; then
@@ -202,13 +251,19 @@ for f in tests/lang/leak/*.llm; do
     bin="target/leak_$(basename "${f%.llm}")"
     # x86-64-v2: valgrind cannot decode AVX-512, which a native build on an
     # AVX-512 machine emits for any loop the vectorizer touches (SIGILL).
-    if LLM_CPU=x86-64-v2 ./llm-clang "$f" "${OTHER_ARGS[@]}" -o "$bin" >/dev/null 2>&1 \
-        && out=$(valgrind --leak-check=full --error-exitcode=9 "./$bin" 2>&1) \
-        && echo "$out" | grep -q "in use at exit: 0 bytes in 0 blocks"; then
+    t0=$(llm_now)
+    rc=0
+    out="compilation failed"
+    LLM_CPU=x86-64-v2 run_limited "$T_VALGRIND" ./llm-clang "$f" "${OTHER_ARGS[@]}" -o "$bin" >/dev/null 2>&1 || rc=$?
+    if [ $rc -eq 0 ]; then
+        out=$(run_limited "$T_VALGRIND" valgrind --leak-check=full --error-exitcode=9 "./$bin" 2>&1) || rc=$?
+    fi
+    llm_record valgrind "$f" "$(llm_since "$t0")"
+    if [ $rc -eq 0 ] && echo "$out" | grep -q "in use at exit: 0 bytes in 0 blocks"; then
         echo -e "${GREEN}[PASS]${NC} leak/$(basename "$f")"
         PASSED=$((PASSED + 1))
     else
-        echo -e "${RED}[FAIL]${NC} leak/$(basename "$f") ($(echo "$out" | grep -E "in use at exit|ERROR SUMMARY" | tr -s ' ' | tr '\n' ' '))"
+        echo -e "${RED}[FAIL]${NC} leak/$(basename "$f") ($(why_failed $rc "$T_VALGRIND" "$(echo "$out" | grep -E "in use at exit|ERROR SUMMARY|compilation failed" | tr -s ' ' | tr '\n' ' ')"))"
         FAILED=$((FAILED + 1))
     fi
 done
@@ -218,21 +273,25 @@ done
 # 8081-8085 and 8443). These used to be run by nobody, and http_db_test sat
 # broken (E002) unnoticed. x86-64-v2 because run_https_test.sh runs its
 # server under valgrind.
+llm_stage "http server scripts"
 for s in tests/run_http_server_test.sh tests/run_http_router_test.sh tests/run_http_dynamic_router_test.sh \
          tests/run_http_headers_test.sh tests/run_http_db_test.sh tests/run_https_test.sh; do
     name=$(basename "$s" .sh)
-    if out=$(LLM_CPU=x86-64-v2 timeout 300 bash "$s" 2>&1); then
+    rc=0
+    out=$(LLM_CPU=x86-64-v2 timed server_script "$s" "$T_SERVER_SCRIPT" bash "$s" 2>&1) || rc=$?
+    if [ $rc -eq 0 ]; then
         echo -e "${GREEN}[PASS]${NC} ${name#run_}"
         PASSED=$((PASSED + 1))
     else
-        echo -e "${RED}[FAIL]${NC} ${name#run_}"
+        echo -e "${RED}[FAIL]${NC} ${name#run_}$([ $rc -eq 124 ] && echo " ($(why_failed 124 "$T_SERVER_SCRIPT" ""))")"
         echo "$out" | grep -E "FAIL|Error|E[0-9]{3}" | head -5
         FAILED=$((FAILED + 1))
     fi
 done
 
 # Opt-in components: each program links only the libraries it uses.
-if out=$(tests/link/run_link_tests.sh 2>&1); then
+llm_stage "link closure"
+if out=$(timed link tests/link/run_link_tests.sh "$T_LINK" tests/link/run_link_tests.sh 2>&1); then
     echo -e "${GREEN}[PASS]${NC} link closure ($(echo "$out" | grep -c '^ok') checks; $(echo "$out" | sed -n 's/^info pg_only shared-library closure: //p'))"
     PASSED=$((PASSED + 1))
 else
@@ -243,8 +302,9 @@ fi
 
 # llm-mcp without the code generator: build it with --no-default-features
 # (no inkwell, no LLVM) and run tests through it via the compiler.
-if cargo build --release --quiet --bin llm-mcp --no-default-features --target-dir target/mcp-only > target/mcp-only.log 2>&1 \
-    && out=$(python3 tests/run_mcp_symbol_tests.py target/mcp-only/release/llm-mcp target/release/llmlang 2>&1); then
+llm_stage "llm-mcp"
+if timed mcp build "$T_MCP" cargo build --release --quiet --bin llm-mcp --no-default-features --target-dir target/mcp-only > target/mcp-only.log 2>&1 \
+    && out=$(timed mcp symbol_tests "$T_MCP" python3 tests/run_mcp_symbol_tests.py target/mcp-only/release/llm-mcp target/release/llmlang 2>&1); then
     echo -e "${GREEN}[PASS]${NC} llm-mcp without codegen ($(echo "$out" | grep -c '^ok') checks, $(stat -c %s target/mcp-only/release/llm-mcp 2>/dev/null || stat -f %z target/mcp-only/release/llm-mcp) bytes)"
     PASSED=$((PASSED + 1))
 else
@@ -255,11 +315,12 @@ fi
 
 # 3. Raw-fd stdin regression test: needs piped input, so it is excluded
 # from the plain loop above and run here with three lines on stdin.
+llm_stage "stdin"
 STDIN_TEST="tests/lang/stdin_multiline_test.llm"
 if [ -f "$STDIN_TEST" ]; then
     bin_name="${STDIN_TEST%.llm}_bin"
-    if ./llm-clang "$STDIN_TEST" "${OTHER_ARGS[@]}" -o "$bin_name" \
-        && printf 'alpha\nbeta\ngamma\n' | ./"$bin_name"; then
+    if timed compile "$STDIN_TEST" "$T_COMPILE" ./llm-clang "$STDIN_TEST" "${OTHER_ARGS[@]}" -o "$bin_name" \
+        && printf 'alpha\nbeta\ngamma\n' | timed run "$STDIN_TEST" "$T_STDIN" ./"$bin_name"; then
         echo -e "${GREEN}[PASS]${NC} $(basename "$STDIN_TEST") (piped stdin)"
         PASSED=$((PASSED + 1))
     else
@@ -270,11 +331,12 @@ if [ -f "$STDIN_TEST" ]; then
 fi
 
 # 4. Runtime C unit tests (thread-safety of the managed-object refcount)
+llm_stage "runtime C tests"
 RT_RACE_TEST="tests/runtime/refcount_race_test.c"
 if [ -f "$RT_RACE_TEST" ]; then
     bin_name="tests/runtime/refcount_race_test_bin"
     if clang -O2 -fPIE -pie "$RT_RACE_TEST" src/runtime/memory.c -Isrc/runtime -lpthread -o "$bin_name" \
-        && ./"$bin_name" >/dev/null; then
+        && timed run "$RT_RACE_TEST" "$T_RACE" ./"$bin_name" >/dev/null; then
         echo -e "${GREEN}[PASS]${NC} refcount_race_test.c"
         PASSED=$((PASSED + 1))
     else
@@ -292,8 +354,19 @@ while IFS= read -r line; do
         "[FAIL]"*) echo -e "${RED}[FAIL]${NC}${line#\[FAIL\]}"; FAILED=$((FAILED + 1)) ;;
         *) echo "$line" ;;
     esac
-done < <(tests/runtime/run_c_tests.sh 2>&1)
+done < <(timed c_tests run_c_tests.sh "$T_CTESTS" tests/runtime/run_c_tests.sh 2>&1 || echo "[FAIL] runtime C tests (exit $?; 124 means timed out after ${T_CTESTS}s x ${LLM_TEST_TIME_SCALE:-1})")
 
+# The ceilings themselves: wedged commands (and their background
+# processes) are stopped, finished ones are untouched.
+llm_stage "timing helpers"
+while IFS= read -r line; do
+    case "$line" in
+        "[PASS]"*) echo -e "${GREEN}[PASS]${NC}${line#\[PASS\]}"; PASSED=$((PASSED + 1)) ;;
+        "[FAIL]"*) echo -e "${RED}[FAIL]${NC}${line#\[FAIL\]}"; FAILED=$((FAILED + 1)) ;;
+    esac
+done < <(bash tests/lib/timing_test.sh 2>/dev/null)
+
+llm_stage "integration"
 echo "6. Running integration suites..."
 while IFS= read -r line; do
     case "$line" in
@@ -315,6 +388,7 @@ if [ "${LLM_TEST_SANITIZE:-1}" = "0" ]; then
 elif ! echo 'int main(void){return 0;}' | clang -x c -fsanitize=address,undefined - -o "$san_probe" >/dev/null 2>&1; then
     echo -e "${YELLOW:-}[SKIP]${NC} sanitizers (clang cannot link -fsanitize=address,undefined here)"
 else
+    llm_stage "sanitizers: programs"
     echo "7. Running sanitizer builds (ASan, LSan, UBSan; native CPU)..."
     # LeakSanitizer is Linux-only; detect_leaks=1 is a fatal error on macOS.
     san_leaks=0
@@ -322,12 +396,19 @@ else
     export ASAN_OPTIONS="detect_leaks=$san_leaks:exitcode=86"
     export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1"
     SAN_LIB_OBJS=()
+    san_first=1
+    san_limit() {
+        if [ "$san_first" = 1 ]; then san_first=0; echo "$T_SAN_COMPILE_COLD"; else echo "$T_SAN_COMPILE"; fi
+    }
     for lib in "${LIBS[@]}"; do
         obj="${lib%.llm}.o"
-        if LLM_SANITIZE=1 ./llm-clang -c "$lib" "${OTHER_ARGS[@]}" -o "$obj" >/dev/null 2>&1; then
+        lim=$(san_limit)
+        rc=0
+        LLM_SANITIZE=1 timed san_compile "$lib" "$lim" ./llm-clang -c "$lib" "${OTHER_ARGS[@]}" -o "$obj" >/dev/null 2>&1 || rc=$?
+        if [ $rc -eq 0 ]; then
             SAN_LIB_OBJS+=("$obj")
         else
-            echo -e "${RED}[FAIL]${NC} san:$(basename "$lib") (library compilation failed)"
+            echo -e "${RED}[FAIL]${NC} san:$(basename "$lib") ($(why_failed $rc "$lim" "library compilation failed"))"
             FAILED=$((FAILED + 1))
         fi
     done
@@ -335,24 +416,28 @@ else
         [ -f "$test_file" ] || continue
         case "$test_file" in tests/lang/leak/*) label="leak/$(basename "$test_file")" ;; *) label="$(basename "$test_file")" ;; esac
         bin_name="target/san_$(basename "${test_file%.llm}")"
-        if ! LLM_SANITIZE=1 ./llm-clang "$test_file" "${SAN_LIB_OBJS[@]}" "${OTHER_ARGS[@]}" -o "$bin_name" > "$bin_name.build.log" 2>&1; then
-            echo -e "${RED}[FAIL]${NC} san:$label (compilation failed, see $bin_name.build.log)"
+        lim=$(san_limit)
+        rc=0
+        LLM_SANITIZE=1 timed san_compile "$test_file" "$lim" ./llm-clang "$test_file" "${SAN_LIB_OBJS[@]}" "${OTHER_ARGS[@]}" -o "$bin_name" > "$bin_name.build.log" 2>&1 || rc=$?
+        if [ $rc -ne 0 ]; then
+            echo -e "${RED}[FAIL]${NC} san:$label ($(why_failed $rc "$lim" "compilation failed, see $bin_name.build.log"))"
             FAILED=$((FAILED + 1))
             continue
         fi
         san_rc=0
-        ./"$bin_name" > "$bin_name.out" 2> "$bin_name.err" < /dev/null || san_rc=$?
+        timed san_run "$test_file" "$T_SAN_RUN" ./"$bin_name" > "$bin_name.out" 2> "$bin_name.err" < /dev/null || san_rc=$?
         if [ $san_rc -eq 0 ] && ! grep -qE "ERROR: (Address|Leak)Sanitizer|runtime error:" "$bin_name.err"; then
             echo -e "${GREEN}[PASS]${NC} san:$label"
             PASSED=$((PASSED + 1))
             rm -f "$bin_name" "$bin_name".*
         else
-            echo -e "${RED}[FAIL]${NC} san:$label (exit $san_rc; see $bin_name.err)"
+            echo -e "${RED}[FAIL]${NC} san:$label ($(why_failed $san_rc "$T_SAN_RUN" "exit $san_rc"); see $bin_name.err)"
             grep -m2 -E "ERROR: |runtime error:|SUMMARY:" "$bin_name.err" | sed 's/^/    /'
             FAILED=$((FAILED + 1))
         fi
     done
     unset ASAN_OPTIONS UBSAN_OPTIONS
+    llm_stage "sanitizers: integration"
     while IFS= read -r line; do
         case "$line" in
             "[PASS]"*) echo -e "${GREEN}[PASS]${NC} san:${line#\[PASS\] }"; PASSED=$((PASSED + 1)) ;;
@@ -368,6 +453,7 @@ rm -f "$san_probe"
 rm -f tests/lang/*.o tests/lang/*.llmi
 
 echo "------------------------------------"
+llm_stage_report
 echo -e "Summary: ${GREEN}$PASSED passed${NC}, ${RED}$FAILED failed${NC}"
 
 if [ $FAILED -gt 0 ]; then
