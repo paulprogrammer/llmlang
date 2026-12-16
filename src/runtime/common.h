@@ -260,6 +260,15 @@ int llm_error_code(void);
 const char* llm_error_msg(void); // "" when none
 void llm_drop(long s);
 long llm_dup(long s);
+// Shape (SoA) instances do not own their cells in general: an integer cell
+// above llm_ptr_floor is indistinguishable from a pointer, so dropping
+// cells blindly could dereference money amounts. A producer that knows
+// which cells it allocated (a database driver building a result set) hands
+// them to the instance with llm_soa_adopt_cells; llm_drop_soa drops exactly
+// those values when the instance is freed, even if the program overwrote
+// the cell with S. vals is copied; n may be 0.
+void llm_soa_adopt_cells(long* instance, const long* vals, long n);
+void llm_drop_soa(long* instance, long field_count);
 
 extern __thread long current_trace_id;
 extern __thread long current_span_id;

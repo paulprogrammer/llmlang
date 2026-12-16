@@ -100,10 +100,12 @@ static long sqlite_query_impl(long conn_val, const char* sql, const char* fields
     DbRows rows;
     db_rows_init(&rows, field_count);
     long row[32];
+    unsigned char owned[32];
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
         int ncols = sqlite3_column_count(stmt);
         for (int c = 0; c < field_count; c++) {
             int col_type = c < ncols ? sqlite3_column_type(stmt, c) : SQLITE_NULL;
+            owned[c] = col_type != SQLITE_INTEGER;
             if (col_type == SQLITE_INTEGER) {
                 row[c] = (long)sqlite3_column_int64(stmt, c);
             } else if (col_type == SQLITE_NULL) {
@@ -117,7 +119,7 @@ static long sqlite_query_impl(long conn_val, const char* sql, const char* fields
                 row[c] = (long)llm_rt_strdup(text ? (char*)text : "");
             }
         }
-        db_rows_add(&rows, row);
+        db_rows_add(&rows, row, owned);
     }
     
     sqlite3_finalize(stmt);

@@ -195,8 +195,63 @@ long llm_dup(long s) {
 }
 
 
+// Adopted-cell registry: instance -> values to drop with it. Buckets keyed
+// by instance address; g_adopted_live lets llm_drop_soa skip the lock when
+// no instance has adopted anything (programs without database results).
+typedef struct Adopted {
+    long* instance;
+    long* vals;
+    long n;
+    struct Adopted* next;
+} Adopted;
+#define ADOPT_BUCKETS 1024
+static Adopted* g_adopted[ADOPT_BUCKETS];
+static pthread_mutex_t g_adopted_lock = PTHREAD_MUTEX_INITIALIZER;
+static atomic_long g_adopted_live;
+
+static size_t adopt_bucket(long* instance) {
+    uintptr_t p = (uintptr_t)instance;
+    return (size_t)((p >> 4) ^ (p >> 14)) % ADOPT_BUCKETS;
+}
+
+void llm_soa_adopt_cells(long* instance, const long* vals, long n) {
+    if (!instance || n <= 0) return;
+    Adopted* a = malloc(sizeof *a);
+    a->instance = instance;
+    a->n = n;
+    a->vals = malloc((size_t)n * sizeof(long));
+    memcpy(a->vals, vals, (size_t)n * sizeof(long));
+    size_t b = adopt_bucket(instance);
+    pthread_mutex_lock(&g_adopted_lock);
+    a->next = g_adopted[b];
+    g_adopted[b] = a;
+    atomic_fetch_add(&g_adopted_live, 1);
+    pthread_mutex_unlock(&g_adopted_lock);
+}
+
+static void release_adopted(long* instance) {
+    if (atomic_load_explicit(&g_adopted_live, memory_order_relaxed) == 0) return;
+    size_t b = adopt_bucket(instance);
+    Adopted* found = NULL;
+    pthread_mutex_lock(&g_adopted_lock);
+    for (Adopted** pp = &g_adopted[b]; *pp; pp = &(*pp)->next) {
+        if ((*pp)->instance == instance) {
+            found = *pp;
+            *pp = found->next;
+            atomic_fetch_sub(&g_adopted_live, 1);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_adopted_lock);
+    if (!found) return;
+    for (long i = 0; i < found->n; i++) llm_drop(found->vals[i]);
+    free(found->vals);
+    free(found);
+}
+
 void llm_drop_soa(long* instance, long field_count) {
     if (!LLM_MAYBE_PTR(instance)) return;
+    release_adopted(instance);
     
     // Free each column (index 1 to field_count)
     for (int i = 0; i < field_count; i++) {

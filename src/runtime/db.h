@@ -51,13 +51,19 @@ long llm_db_wrap(DatabaseDriver* driver, long raw);
 long db_param(long params_soa, int i);
 // Result builder: rows of nfields cells, turned into the SoA instance the
 // llmlang shape expects. abort drops every buffered cell.
+// owned[c] != 0 marks row[c] as a value the driver allocated (text, Bytes,
+// llm_db_null()); the finished instance adopts those and drops them when it
+// is dropped (llm_soa_adopt_cells). Integer cells must be marked 0. owned
+// may be NULL when no cell in the row was allocated.
 typedef struct {
     int nfields;
     long count, cap;
     long* cells; // row-major
+    long* owned_vals;
+    long n_owned, cap_owned;
 } DbRows;
 void db_rows_init(DbRows* r, int nfields);
-void db_rows_add(DbRows* r, const long* row);
+void db_rows_add(DbRows* r, const long* row, const unsigned char* owned);
 long db_rows_finish(DbRows* r);
 void db_rows_abort(DbRows* r);
 DatabaseDriver* db_find_driver(const char* name);

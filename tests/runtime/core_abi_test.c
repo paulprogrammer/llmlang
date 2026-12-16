@@ -1,6 +1,7 @@
 // core-fd-handles, core-component-abi (type registry) and core-bytes tests.
 #include "common.h"
 #include "test_util.h"
+#include "db.h"
 #include <fcntl.h>
 #include <sys/resource.h>
 
@@ -158,6 +159,58 @@ static void test_bytes_find(void) {
     llm_drop(b); llm_drop(nul); llm_drop(tiny);
 }
 
+static long refs(long v) {
+    LlmRtHeader* h = llm_rt_header(v);
+    return h ? (long)atomic_load(&h->ref_cnt) : -1;
+}
+
+// A result set owns the cells its driver allocated, and only those: they
+// are dropped once with the instance, even after the program overwrote the
+// cell with S; integer cells (here an invoice total of 612345 cents, above
+// a typical pointer floor) are never dereferenced.
+static void test_result_set_cell_ownership(void) {
+    long vendor = (long)llm_rt_strdup("Acme Paper");
+    long memo = (long)llm_rt_strdup("PO-7731");
+    llm_dup(vendor);
+    llm_dup(memo); // the test's own references
+    DbRows r;
+    db_rows_init(&r, 3);
+    long row1[3] = {vendor, 612345, memo};
+    unsigned char own1[3] = {1, 0, 1};
+    db_rows_add(&r, row1, own1);
+    long row2[3] = {llm_db_null(), 99000000000L, llm_db_null()};
+    unsigned char own2[3] = {1, 0, 1};
+    db_rows_add(&r, row2, own2);
+    long* inst = (long*)db_rows_finish(&r);
+    CHECK(inst[0] == 2 && ((long*)inst[2])[0] == 612345, "rows are columnar");
+    CHECK(refs(vendor) == 2 && refs(memo) == 2, "finish takes no extra references");
+    ((long*)inst[3])[0] = (long)"overwritten by S"; // program replaced the memo cell
+    llm_drop_soa(inst, 3);
+    CHECK(refs(vendor) == 1 && refs(memo) == 1, "drop_soa released each adopted cell once (%ld, %ld)", refs(vendor),
+          refs(memo));
+    CHECK(llm_db_is_null(llm_db_null()), "the NULL sentinel survives being dropped");
+
+    // abort drops the marked cells and skips the integer ones.
+    DbRows a;
+    db_rows_init(&a, 2);
+    long row3[2] = {vendor, 612345};
+    unsigned char own3[2] = {1, 0};
+    llm_dup(vendor);
+    db_rows_add(&a, row3, own3);
+    db_rows_abort(&a);
+    CHECK(refs(vendor) == 1, "abort released the text cell only");
+
+    // Shapes built by the program (N) adopt nothing: drop_soa frees columns only.
+    long* plain = calloc(2, sizeof(long));
+    plain[0] = 1;
+    plain[1] = (long)calloc(1, sizeof(long));
+    ((long*)plain[1])[0] = vendor;
+    llm_drop_soa(plain, 1);
+    CHECK(refs(vendor) == 1, "unadopted cells are untouched");
+    llm_drop(vendor);
+    llm_drop(memo);
+}
+
 static void test_bytes_strict_decoding(void) {
     // RFC 4648 test vectors.
     const char* plain[] = {"", "f", "fo", "foo", "foob", "fooba", "foobar"};
@@ -217,6 +270,7 @@ int main(void) {
     RUN(test_type_registry);
     RUN(test_bytes_binary_roundtrip);
     RUN(test_bytes_find);
+    RUN(test_result_set_cell_ownership);
     RUN(test_bytes_strict_decoding);
     RUN(test_bytes_slicing_and_concat);
     RUN(test_bytes_files);

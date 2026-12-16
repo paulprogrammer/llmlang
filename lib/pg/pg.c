@@ -583,6 +583,20 @@ static PGresult* run_leased(PgHandle* h, const char* sql, long params_soa, PgCon
     return r;
 }
 
+// Columns cell_value returns as plain integers (never allocated).
+static int cell_is_int(PGresult* r, int col) {
+    switch (PQftype(r, col)) {
+        case INT2OID:
+        case INT4OID:
+        case INT8OID:
+        case OIDOID:
+        case BOOLOID:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
 static long cell_value(PGresult* r, int row, int col) {
     if (PQgetisnull(r, row, col)) return llm_db_null();
     const char* v = PQgetvalue(r, row, col);
@@ -638,10 +652,15 @@ static long pg_query_impl(long hv, const char* sql, const char* fields_csv, long
     DbRows out;
     db_rows_init(&out, nfields);
     long* row = calloc((size_t)nfields + 1, sizeof(long));
+    unsigned char* owned = calloc((size_t)nfields + 1, 1);
     for (int i = 0; i < rows; i++) {
-        for (int c = 0; c < nfields; c++) row[c] = c < ncols ? cell_value(r, i, c) : llm_db_null();
-        db_rows_add(&out, row);
+        for (int c = 0; c < nfields; c++) {
+            row[c] = c < ncols ? cell_value(r, i, c) : llm_db_null();
+            owned[c] = !(c < ncols && !PQgetisnull(r, i, c) && cell_is_int(r, c));
+        }
+        db_rows_add(&out, row, owned);
     }
+    free(owned);
     free(row);
     PQclear(r);
     return db_rows_finish(&out);

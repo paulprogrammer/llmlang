@@ -254,6 +254,11 @@ impl<'ctx> CodeGen<'ctx> {
                 value
             }
             Expr::If(cond_expr, true_expr, false_expr) => {
+                // When the result is owned (one branch yields a fresh
+                // value), every branch must hand over a reference of its
+                // own: `? @1 is_null $ note "<null>" $ note` is dropped by its
+                // binding, which used to free the borrowed note cell.
+                let whole_owned = self.is_owned_ptr(expr, stack);
                 let cond_val = self.gen_expr(cond_expr, stack, expand_map);
                 let cond = self.as_int(cond_val);
                 let parent_func = self.builder.get_insert_block().unwrap().get_parent().unwrap();
@@ -267,7 +272,11 @@ impl<'ctx> CodeGen<'ctx> {
                 let initial_shapes: Vec<Option<String>> = stack.iter().map(|item| item.shape.clone()).collect();
                 let initial_is_ptr: Vec<bool> = stack.iter().map(|item| item.is_ptr).collect();
                 self.builder.position_at_end(true_bb);
-                let true_val = self.gen_expr(true_expr, stack, expand_map);
+                let true_owned = self.is_owned_ptr(true_expr, stack);
+                let mut true_val = self.gen_expr(true_expr, stack, expand_map);
+                if whole_owned {
+                    true_val = self.own_branch_value(true_val, true_owned);
+                }
                 let true_stack_state: Vec<VariableState> = stack.iter().map(|item| item.state).collect();
                 self.builder.build_unconditional_branch(merge_bb).unwrap();
                 let true_bb_final = self.builder.get_insert_block().unwrap();
@@ -277,7 +286,11 @@ impl<'ctx> CodeGen<'ctx> {
                     stack[i].is_ptr = initial_is_ptr[i];
                 }
                 self.builder.position_at_end(false_bb);
-                let false_val = self.gen_expr(false_expr, stack, expand_map);
+                let false_owned = self.is_owned_ptr(false_expr, stack);
+                let mut false_val = self.gen_expr(false_expr, stack, expand_map);
+                if whole_owned {
+                    false_val = self.own_branch_value(false_val, false_owned);
+                }
                 let false_stack_state: Vec<VariableState> = stack.iter().map(|item| item.state).collect();
                 self.builder.build_unconditional_branch(merge_bb).unwrap();
                 let false_bb_final = self.builder.get_insert_block().unwrap();
@@ -387,10 +400,18 @@ impl<'ctx> CodeGen<'ctx> {
                         };
                         for (i, (arg, val)) in args.iter().zip(args_vals.clone().into_iter()).enumerate() {
                             let mut final_val = val;
-                            if is_user_defined && matches!(arg, Expr::Borrow(_) | Expr::MutBorrow(_)) {
+                            // A shape cell read with G is borrowed from its
+                            // instance (query results own and drop their
+                            // cells), so it is treated like `$`: duplicated
+                            // when the callee will drop it. Only a known
+                            // dropping parameter triggers this: G cells can
+                            // be integers above the pointer floor.
+                            let is_cell = matches!(arg, Expr::Get(..));
+                            if is_user_defined && (matches!(arg, Expr::Borrow(_) | Expr::MutBorrow(_)) || is_cell) {
                                 let stack_ptrs: Vec<bool> = stack.iter().map(|item| item.is_ptr).collect();
                                 let callee_drops = match &callee_params {
                                     Some(p) => p.get(i).copied().unwrap_or(false),
+                                    None if is_cell => false,
                                     None => arg.returns_ptr_with_stack(&stack_ptrs, &self.fn_returns_ptr.borrow()),
                                 };
                                 if callee_drops {
@@ -1156,6 +1177,27 @@ impl<'ctx> CodeGen<'ctx> {
             Expr::Move(_) => true,
             _ => true,
         }
+    }
+
+    // An if-branch value in an owned if: as an i64, with a reference of its
+    // own unless the branch already produced one (llm_dup leaves integers
+    // below the pointer floor untouched).
+    fn own_branch_value(&self, val: BasicValueEnum<'ctx>, owned: bool) -> BasicValueEnum<'ctx> {
+        if val.is_float_value() {
+            return val;
+        }
+        let as_int = if val.is_pointer_value() {
+            self.builder.build_ptr_to_int(val.into_pointer_value(), self.context.i64_type(), "branch_int").unwrap().into()
+        } else {
+            val
+        };
+        if owned {
+            return as_int;
+        }
+        let dup_fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into()], false);
+        let dup_fn = self.get_or_add_external_fn("llm_dup", dup_fn_type);
+        let call = self.builder.build_call(dup_fn, &[as_int.into()], "branch_ref").unwrap();
+        self.get_call_res(call)
     }
 
     fn maybe_drop_val(&self, expr: &Expr, val: BasicValueEnum<'ctx>, stack: &[StackItem<'ctx>]) {

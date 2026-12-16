@@ -65,9 +65,19 @@ void db_rows_init(DbRows* r, int nfields) {
     r->count = 0;
     r->cap = 16;
     r->cells = malloc((size_t)(r->cap * (nfields ? nfields : 1)) * sizeof(long));
+    r->owned_vals = NULL;
+    r->n_owned = r->cap_owned = 0;
 }
 
-void db_rows_add(DbRows* r, const long* row) {
+void db_rows_add(DbRows* r, const long* row, const unsigned char* owned) {
+    for (int c = 0; owned && c < r->nfields; c++) {
+        if (!owned[c]) continue;
+        if (r->n_owned == r->cap_owned) {
+            r->cap_owned = r->cap_owned ? r->cap_owned * 2 : 64;
+            r->owned_vals = realloc(r->owned_vals, (size_t)r->cap_owned * sizeof(long));
+        }
+        r->owned_vals[r->n_owned++] = row[c];
+    }
     if (r->count == r->cap) {
         r->cap *= 2;
         r->cells = realloc(r->cells, (size_t)(r->cap * (r->nfields ? r->nfields : 1)) * sizeof(long));
@@ -86,11 +96,20 @@ long db_rows_finish(DbRows* r) {
     }
     free(r->cells);
     r->cells = NULL;
+    llm_soa_adopt_cells(instance, r->owned_vals, r->n_owned);
+    free(r->owned_vals);
+    r->owned_vals = NULL;
+    r->n_owned = r->cap_owned = 0;
     return (long)instance;
 }
 
+// Drops only the cells the driver marked as allocated: integer cells may be
+// above llm_ptr_floor and must never be dereferenced.
 void db_rows_abort(DbRows* r) {
-    for (long i = 0; i < r->count * r->nfields; i++) llm_drop(r->cells[i]);
+    for (long i = 0; i < r->n_owned; i++) llm_drop(r->owned_vals[i]);
+    free(r->owned_vals);
+    r->owned_vals = NULL;
+    r->n_owned = r->cap_owned = 0;
     free(r->cells);
     r->cells = NULL;
     r->count = 0;
