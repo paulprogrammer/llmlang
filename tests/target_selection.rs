@@ -1,3 +1,4 @@
+#![cfg(feature = "codegen")]
 //! `--target` selection and the backends compiled into llmlang (Cargo
 //! features target-x86, target-aarch64, target-riscv). Runs the built
 //! compiler binary and inspects the ELF objects it writes.

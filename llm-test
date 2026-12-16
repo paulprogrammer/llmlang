@@ -197,6 +197,18 @@ for f in tests/lang/leak/*.llm; do
     fi
 done
 
+# llm-mcp without the code generator: build it with --no-default-features
+# (no inkwell, no LLVM) and run tests through it via the compiler.
+if cargo build --release --quiet --bin llm-mcp --no-default-features --target-dir target/mcp-only > target/mcp-only.log 2>&1 \
+    && out=$(python3 tests/run_mcp_symbol_tests.py target/mcp-only/release/llm-mcp target/release/llmlang 2>&1); then
+    echo -e "${GREEN}[PASS]${NC} llm-mcp without codegen ($(echo "$out" | grep -c '^ok') checks, $(stat -c %s target/mcp-only/release/llm-mcp 2>/dev/null || stat -f %z target/mcp-only/release/llm-mcp) bytes)"
+    PASSED=$((PASSED + 1))
+else
+    echo -e "${RED}[FAIL]${NC} llm-mcp without codegen (see target/mcp-only.log)"
+    echo "${out:-}" | grep FAIL
+    FAILED=$((FAILED + 1))
+fi
+
 # 3. Raw-fd stdin regression test: needs piped input, so it is excluded
 # from the plain loop above and run here with three lines on stdin.
 STDIN_TEST="tests/lang/stdin_multiline_test.llm"

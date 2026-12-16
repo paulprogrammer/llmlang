@@ -12,13 +12,7 @@ pub mod symbol;
 pub mod shape;
 pub mod parallel;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum VariableState {
-    Available,
-    Moved,
-    Borrowed,
-    MutBorrowed,
-}
+pub use crate::compiler::analysis::VariableState;
 
 pub struct StackItem<'ctx> {
     pub value: BasicValueEnum<'ctx>,

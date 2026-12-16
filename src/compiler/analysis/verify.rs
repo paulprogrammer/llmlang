@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use crate::compiler::ast::{Expr};
-use crate::compiler::codegen::VariableState;
+use crate::compiler::analysis::VariableState;
 use crate::compiler::lexer::Token;
 
 pub struct VerificationContext {

@@ -4,7 +4,7 @@ version = "0.5.0"
 edition = "2024"
 
 [dependencies]
-inkwell = { git = "https://github.com/TheDan64/inkwell", branch = "master", features = ["llvm22-1"] }
+inkwell = { git = "https://github.com/TheDan64/inkwell", branch = "master", features = ["llvm22-1"], optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 mcp-sdk-rs = "0.3.4"
@@ -18,15 +18,20 @@ libc = "0.2"
 # Code generation backends compiled into the compiler (LLVM is linked
 # statically; each backend adds its code generator). Default: x86_64 and
 # aarch64. Example: cargo build --release --features target-riscv
+#
+# llm-mcp needs none of it: cargo build --release --bin llm-mcp
+# --no-default-features builds it without inkwell or LLVM.
 [features]
 default = ["target-x86", "target-aarch64"]
-target-x86 = ["inkwell/target-x86"]
-target-aarch64 = ["inkwell/target-aarch64"]
-target-riscv = ["inkwell/target-riscv"]
+codegen = ["dep:inkwell"]
+target-x86 = ["codegen", "inkwell/target-x86"]
+target-aarch64 = ["codegen", "inkwell/target-aarch64"]
+target-riscv = ["codegen", "inkwell/target-riscv"]
 
 [[bin]]
 name = "llmlang"
 path = "src/main.rs"
+required-features = ["codegen"]
 
 [[bin]]
 name = "llm-mcp"

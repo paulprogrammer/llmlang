@@ -33,19 +33,22 @@ Instead of generic text embeddings, `llm-mcp` generates **Structural Fingerprint
 | `get_diagnostics` | Runs the compiler's frontend on a file and returns **E00x/W00x** diagnostic codes. |
 | `find_callers` | Returns a list of functions that call a specific symbol. |
 | `structural_search` | Finds all functions in the project that share the same AST structure as the target function. |
-| `run_symbol_tests` | Discovers `M "test"` functions in a `.llm` file, executes each in an isolated sandboxed process, and returns structured JSON mapping failures to the target symbol's **AST fingerprint**. Accepts an optional `test_data_dir` injected as `TEST_DATA_DIR` (default `./tests/data`). |
+| `run_symbol_tests` | Discovers `M "test"` functions in a `.llm` file, executes each in an isolated sandboxed process (through the `llmlang` compiler), and returns structured JSON mapping failures to the target symbol's **AST fingerprint**. Accepts an optional `test_data_dir` injected as `TEST_DATA_DIR` (default `./tests/data`). |
 
 ## Running the Server
 
 The server communicates over **stdio** and is designed to be used by an MCP client (like Claude Desktop or a custom IDE integration).
 
 ```bash
-# Build the server
-cargo build --bin llm-mcp --release
+# Build the server alone, without the code generator (no inkwell or LLVM;
+# about 1 MB, builds in a fraction of the compiler's time)
+cargo build --bin llm-mcp --release --no-default-features
 
 # Run the server (stdio)
 ./target/release/llm-mcp
 ```
+
+The server links only the lexer, parser, AST, verifier and patching code. `run_symbol_tests` needs to compile and run code, so it calls the compiler: `llmlang test <file> --format json`. The compiler is found through the `LLMLANG` environment variable, then next to the `llm-mcp` binary, then in `target/release` or `target/debug` above it or the working directory, then `PATH`. Without a compiler, `run_symbol_tests` returns an error saying to set `LLMLANG`; every other tool works.
 
 ## Integration with the LLM
 When an LLM uses this server, it can quickly orient itself in a large codebase by:

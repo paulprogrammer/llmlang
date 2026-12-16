@@ -16,6 +16,57 @@ use llmlang::compiler::ast::Expr;
 use sha2::{Sha256, Digest};
 use tokio::io::{stdin, stdout, AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+/// Locates the llmlang compiler: `LLMLANG` env var, next to this server's
+/// binary, then `target/release` or `target/debug` above it or the current
+/// directory, then PATH.
+fn find_llmlang() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("LLMLANG") {
+        return p.into();
+    }
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        roots.extend(exe.ancestors().skip(1).map(|p| p.to_path_buf()));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.extend(cwd.ancestors().map(|p| p.to_path_buf()));
+    }
+    for root in &roots {
+        for rel in ["llmlang", "target/release/llmlang", "target/debug/llmlang"] {
+            let cand = root.join(rel);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    "llmlang".into()
+}
+
+/// Runs one file's tests through the compiler and returns its report
+/// (file, total, passed, failed, results[] with name, passed, duration_ns,
+/// panic_message, fingerprint).
+fn run_tests_with_compiler(path: &str, test_data_dir: Option<&str>) -> Result<Value, String> {
+    let compiler = find_llmlang();
+    let mut cmd = std::process::Command::new(&compiler);
+    cmd.arg("test").arg(path).arg("--format").arg("json");
+    if let Some(dir) = test_data_dir {
+        cmd.arg("--test-data-dir").arg(dir);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("could not run {} (set LLMLANG to the compiler path): {}", compiler.display(), e))?;
+    // Exit status 1 only means some test failed; the JSON is still complete.
+    let parsed: Value = serde_json::from_slice(&out.stdout).map_err(|_| {
+        format!("{} test failed: {}", compiler.display(), String::from_utf8_lossy(&out.stderr).trim())
+    })?;
+    let file = parsed
+        .get("files")
+        .and_then(Value::as_array)
+        .and_then(|f| f.first())
+        .cloned()
+        .unwrap_or_else(|| json!({"file": path, "total": 0, "passed": 0, "failed": 0, "results": []}));
+    Ok(file)
+}
+
 const LLM_SPEC: &str = include_str!("../../LLM_SPEC.md");
 const MCP_GUIDE: &str = include_str!("../../MCP_GUIDE.md");
 
@@ -424,29 +475,35 @@ impl ServerHandler for LLMLangMCPHandler {
                         let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| Error::protocol(ErrorCode::InvalidParams, "Missing path"))?.to_string();
                         let test_data_dir = args.get("test_data_dir").and_then(|v| v.as_str()).map(|s| s.to_string());
 
-                        // The core engine compiles and executes test processes;
-                        // run it off the async executor.
+                        // Compiling and running tests needs the code generator,
+                        // which this server does not link: the llmlang
+                        // compiler runs them (`llmlang test --format json`).
                         let report = tokio::task::spawn_blocking(move || {
-                            llmlang::testing::run_tests(&path, test_data_dir.as_deref(), &[])
+                            run_tests_with_compiler(&path, test_data_dir.as_deref())
                         })
                         .await
                         .map_err(|e| Error::protocol(ErrorCode::InternalError, e.to_string()))?
                         .map_err(|e| Error::protocol(ErrorCode::InternalError, e))?;
 
                         // Map each failure to the target symbol's AST fingerprint.
+                        let results = report.get("results").cloned().unwrap_or_else(|| json!([]));
                         let mut failures = serde_json::Map::new();
-                        for r in report.results.iter().filter(|r| !r.passed) {
-                            failures.insert(r.fingerprint.clone(), json!({
-                                "symbol": r.name,
-                                "panic_message": r.panic_message,
+                        for r in results.as_array().into_iter().flatten() {
+                            if r.get("passed").and_then(Value::as_bool) == Some(true) {
+                                continue;
+                            }
+                            let fp = r.get("fingerprint").and_then(Value::as_str).unwrap_or_default().to_string();
+                            failures.insert(fp, json!({
+                                "symbol": r.get("name").cloned().unwrap_or(Value::Null),
+                                "panic_message": r.get("panic_message").cloned().unwrap_or(Value::Null),
                             }));
                         }
                         let payload = json!({
-                            "file": report.file,
-                            "total": report.total,
-                            "passed": report.passed,
-                            "failed": report.failed,
-                            "results": report.results,
+                            "file": report.get("file").cloned().unwrap_or(Value::Null),
+                            "total": report.get("total").cloned().unwrap_or(json!(0)),
+                            "passed": report.get("passed").cloned().unwrap_or(json!(0)),
+                            "failed": report.get("failed").cloned().unwrap_or(json!(0)),
+                            "results": results,
                             "failures": failures,
                         });
                         Ok(json!({

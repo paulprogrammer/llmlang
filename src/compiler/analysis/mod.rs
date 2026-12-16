@@ -1,5 +1,14 @@
 pub mod verify;
 
+/// Linear-ownership state of a binding, shared by the verifier and codegen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VariableState {
+    Available,
+    Moved,
+    Borrowed,
+    MutBorrowed,
+}
+
 use std::collections::HashMap;
 use crate::compiler::ast::{Expr};
 

@@ -1,3 +1,4 @@
+#![cfg(feature = "codegen")]
 use llmlang::compiler::lexer::{Lexer};
 use llmlang::compiler::parser::{Parser};
 use llmlang::compiler::ast::{Expr};
