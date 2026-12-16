@@ -330,6 +330,94 @@ impl Expr {
 
 use std::collections::HashSet;
 
+/// The shape each user function returns, where the body determines one:
+/// `N Shape`, `ju`, `db query ... "Shape"`, or a call to another function
+/// with a known result, through `L`, `.` and `?` (a branch that returns a
+/// non-shape value such as `0` is an error path and does not count).
+/// Without this, `G` on a value returned from a helper function fell back
+/// to searching every shape for the field name and could read the wrong
+/// column. Iterated to a fixpoint so helpers calling helpers resolve.
+pub fn function_result_shapes(exprs: &[Expr]) -> HashMap<String, String> {
+    let mut defs = Vec::new();
+    for e in exprs {
+        let actual = match e {
+            Expr::Metadata(_, _, t) => &**t,
+            _ => e,
+        };
+        if let Expr::Define(name, params, body, _) = actual {
+            defs.push((name.clone(), params.len(), &**body));
+        }
+    }
+    let mut out: HashMap<String, String> = HashMap::new();
+    for _ in 0..8 {
+        let mut changed = false;
+        for (name, arity, body) in &defs {
+            let mut stack = vec![None; *arity];
+            if let Some(shape) = result_shape(body, &mut stack, &out) {
+                if out.get(name) != Some(&shape) {
+                    out.insert(name.clone(), shape);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    out
+}
+
+/// Shape of the value `expr` evaluates to; `stack` holds the shapes of the
+/// bindings in scope (innermost last).
+pub fn result_shape(expr: &Expr, stack: &mut Vec<Option<String>>, fns: &HashMap<String, String>) -> Option<String> {
+    match expr {
+        Expr::New(name, _) | Expr::Unpack(_, name) => Some(name.clone()),
+        Expr::Map(e, _, _) | Expr::Filter(e, _) | Expr::Move(e) | Expr::Borrow(e) | Expr::MutBorrow(e) => {
+            result_shape(e, stack, fns)
+        }
+        Expr::Metadata(_, _, t) => result_shape(t, stack, fns),
+        Expr::DeBruijn(i) => {
+            if *i < stack.len() {
+                stack[stack.len() - 1 - i].clone()
+            } else {
+                None
+            }
+        }
+        Expr::Apply(f, args) => match &**f {
+            Expr::Identifier(n) if n == "query" => match args.get(2) {
+                Some(Expr::String(s)) => Some(s.clone()),
+                _ => None,
+            },
+            Expr::Identifier(n) => fns.get(n).cloned(),
+            _ => None,
+        },
+        Expr::Let(_, v, body) => {
+            let s = result_shape(v, stack, fns);
+            stack.push(s);
+            let r = result_shape(body, stack, fns);
+            stack.pop();
+            r
+        }
+        Expr::Seq(_, b) => result_shape(b, stack, fns),
+        Expr::If(_, t, f) => {
+            let a = result_shape(t, stack, fns);
+            let b = result_shape(f, stack, fns);
+            match (a, b) {
+                (Some(x), Some(y)) => {
+                    if x == y {
+                        Some(x)
+                    } else {
+                        None
+                    }
+                }
+                (Some(x), None) | (None, Some(x)) => Some(x),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 pub fn prune_dead_code(expressions: Vec<Expr>) -> Vec<Expr> {
     let mut reachable = HashSet::new();
     let mut to_visit = Vec::new();

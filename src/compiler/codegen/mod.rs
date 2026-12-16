@@ -59,6 +59,8 @@ pub struct CodeGen<'ctx> {
     pub shapes: std::cell::RefCell<HashMap<String, Vec<String>>>,
     pub warnings: std::cell::RefCell<Vec<String>>,
     pub templates: std::cell::RefCell<HashMap<String, (Vec<Param>, Expr)>>,
+    /// Result shape of each user function (analysis::function_result_shapes).
+    pub fn_result_shapes: std::cell::RefCell<HashMap<String, String>>,
     pub config: Config,
     pub input_path: String,
     pub has_exports: std::cell::Cell<bool>,
@@ -140,6 +142,7 @@ impl<'ctx> CodeGen<'ctx> {
             shapes: std::cell::RefCell::new(HashMap::new()),
             warnings: std::cell::RefCell::new(Vec::new()),
             templates: std::cell::RefCell::new(HashMap::new()),
+            fn_result_shapes: std::cell::RefCell::new(HashMap::new()),
             config,
             input_path: module_name.to_string(),
             has_exports: std::cell::Cell::new(false),

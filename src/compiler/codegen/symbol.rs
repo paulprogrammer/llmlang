@@ -106,6 +106,7 @@ impl<'ctx> CodeGen<'ctx> {
                 stack: verify_stack,
                 stack_shapes: verify_shapes,
                 expand_map: verify_expand,
+                fn_shapes: self.fn_result_shapes.borrow().clone(),
             };
             if let Err(err_code) = crate::compiler::analysis::verify::verify_expr(body, &mut verify_ctx) {
                 return Err(CompileError::new(&err_code, &self.input_path, 1));
@@ -298,6 +299,7 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     pub fn analyze_module_types(&self, exprs: &[Expr]) {
+        *self.fn_result_shapes.borrow_mut() = crate::compiler::analysis::function_result_shapes(exprs);
         let mut fn_returns_ptr = self.fn_returns_ptr.borrow_mut();
         let mut fn_param_ptrs = self.fn_param_ptrs.borrow_mut();
         

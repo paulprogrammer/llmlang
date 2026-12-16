@@ -27,6 +27,7 @@ impl<'ctx> CodeGen<'ctx> {
             // `db query conn sql "Shape" params` returns rows of that shape.
             Expr::Apply(f, args) => match (&**f, args.get(2)) {
                 (Expr::Identifier(name), Some(Expr::String(shape))) if name == "query" => Some(shape.clone()),
+                (Expr::Identifier(name), _) => self.fn_result_shapes.borrow().get(name).cloned(),
                 _ => None,
             },
             _ => None,

@@ -1,0 +1,23 @@
+// Regression: rows returned from a helper function keep their shape, so G
+// reads the right column even when another shape has the same field name at
+// a different position (pdf_key is column 0 of KeyRow, column 3 of FilingIn).
+I db connect
+I db query
+
+# FilingIn number vendor cents pdf_key
+# KeyRow pdf_key
+# OneParam val
+
+: lookup db
+    L p N OneParam 1
+    . S $ p val 0 0
+    @4 query $ db "SELECT 'invoices/INV-7.pdf'" "KeyRow" $ p
+
+: main
+    L db @2 connect "sqlite" ":memory:"
+    L f N FilingIn 1
+    . S $ f pdf_key 0 "unused"
+    L rows @1 lookup $ db
+    ? = sl G $ rows pdf_key 0 18
+        0
+        1

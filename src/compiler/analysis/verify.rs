@@ -9,14 +9,15 @@ pub struct VerificationContext {
     pub stack: Vec<VariableState>,
     pub stack_shapes: Vec<Option<String>>,
     pub expand_map: HashMap<String, usize>,
+    pub fn_shapes: HashMap<String, String>,
 }
 
-fn infer_shape(expr: &Expr, stack_shapes: &[Option<String>]) -> Option<String> {
+fn infer_shape(expr: &Expr, stack_shapes: &[Option<String>], fns: &HashMap<String, String>) -> Option<String> {
     match expr {
         Expr::New(name, _) => Some(name.clone()),
         Expr::Unpack(_, name) => Some(name.clone()),
-        Expr::Map(e, _, _) => infer_shape(e, stack_shapes),
-        Expr::Filter(e, _) => infer_shape(e, stack_shapes),
+        Expr::Map(e, _, _) => infer_shape(e, stack_shapes, fns),
+        Expr::Filter(e, _) => infer_shape(e, stack_shapes, fns),
         Expr::DeBruijn(idx) => {
             if *idx < stack_shapes.len() {
                 stack_shapes[stack_shapes.len() - 1 - idx].clone()
@@ -24,10 +25,11 @@ fn infer_shape(expr: &Expr, stack_shapes: &[Option<String>]) -> Option<String> {
                 None
             }
         }
-        Expr::Move(inner) | Expr::Borrow(inner) | Expr::MutBorrow(inner) => infer_shape(inner, stack_shapes),
+        Expr::Move(inner) | Expr::Borrow(inner) | Expr::MutBorrow(inner) => infer_shape(inner, stack_shapes, fns),
         // `db query conn sql "Shape" params` returns rows of that shape.
         Expr::Apply(f, args) => match (&**f, args.get(2)) {
             (Expr::Identifier(name), Some(Expr::String(shape))) if name == "query" => Some(shape.clone()),
+            (Expr::Identifier(name), _) => fns.get(name).cloned(),
             _ => None,
         },
         _ => None,
@@ -37,6 +39,7 @@ fn infer_shape(expr: &Expr, stack_shapes: &[Option<String>]) -> Option<String> {
 use crate::compiler::error::CompileError;
 
 pub fn verify_module(exprs: &[Expr], filename: &str) -> Result<(), CompileError> {
+    let fn_shapes = crate::compiler::analysis::function_result_shapes(exprs);
     let mut shapes = HashMap::new();
     let mut functions = HashMap::new();
 
@@ -86,6 +89,7 @@ pub fn verify_module(exprs: &[Expr], filename: &str) -> Result<(), CompileError>
                 stack,
                 stack_shapes,
                 expand_map,
+                fn_shapes: fn_shapes.clone(),
             };
 
             verify_expr(body, &mut context).map_err(|err_code| {
@@ -169,7 +173,7 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
         }
         Expr::Let(_, val_expr, body_expr) => {
             verify_expr(val_expr, context)?;
-            let val_shape = infer_shape(val_expr, &context.stack_shapes);
+            let val_shape = infer_shape(val_expr, &context.stack_shapes, &context.fn_shapes);
             context.stack.push(VariableState::Available);
             context.stack_shapes.push(val_shape);
             let res = verify_expr(body_expr, context);
@@ -209,7 +213,7 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
         Expr::Get(instance, field, index) => {
             verify_expr(instance, context)?;
             verify_expr(index, context)?;
-            let inferred = infer_shape(instance, &context.stack_shapes);
+            let inferred = infer_shape(instance, &context.stack_shapes, &context.fn_shapes);
             let mut found = false;
             if let Some(ref shape_name) = inferred {
                 if let Some(fields) = context.shapes.get(shape_name) {
@@ -218,11 +222,23 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
                     }
                 }
             } else {
-                for fields in context.shapes.values() {
-                    if fields.iter().any(|f| f == field) {
-                        found = true;
-                        break;
-                    }
+                // Untyped instance: the field must sit at the same position
+                // in every shape that has it, or G/S would pick one at random.
+                let mut holders: Vec<(&String, usize)> = context
+                    .shapes
+                    .iter()
+                    .filter_map(|(name, fields)| fields.iter().position(|f| f == field).map(|i| (name, i)))
+                    .collect();
+                found = !holders.is_empty();
+                holders.sort();
+                if holders.iter().any(|(_, i)| *i != holders[0].1) {
+                    let list: Vec<String> = holders.iter().map(|(n, i)| format!("{}[{}]", n, i)).collect();
+                    eprintln!(
+                        "note: field '{}' is at different positions in {}; the value's shape is unknown here. Bind it from N, ju, db query or a function returning one of these.",
+                        field,
+                        list.join(", ")
+                    );
+                    return Err("E020".to_string());
                 }
             }
             if !found {
@@ -238,7 +254,7 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
             verify_expr(instance, context)?;
             verify_expr(index, context)?;
             verify_expr(value, context)?;
-            let inferred = infer_shape(instance, &context.stack_shapes);
+            let inferred = infer_shape(instance, &context.stack_shapes, &context.fn_shapes);
             let mut found = false;
             if let Some(ref shape_name) = inferred {
                 if let Some(fields) = context.shapes.get(shape_name) {
@@ -247,11 +263,23 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
                     }
                 }
             } else {
-                for fields in context.shapes.values() {
-                    if fields.iter().any(|f| f == field) {
-                        found = true;
-                        break;
-                    }
+                // Untyped instance: the field must sit at the same position
+                // in every shape that has it, or G/S would pick one at random.
+                let mut holders: Vec<(&String, usize)> = context
+                    .shapes
+                    .iter()
+                    .filter_map(|(name, fields)| fields.iter().position(|f| f == field).map(|i| (name, i)))
+                    .collect();
+                found = !holders.is_empty();
+                holders.sort();
+                if holders.iter().any(|(_, i)| *i != holders[0].1) {
+                    let list: Vec<String> = holders.iter().map(|(n, i)| format!("{}[{}]", n, i)).collect();
+                    eprintln!(
+                        "note: field '{}' is at different positions in {}; the value's shape is unknown here. Bind it from N, ju, db query or a function returning one of these.",
+                        field,
+                        list.join(", ")
+                    );
+                    return Err("E020".to_string());
                 }
             }
             if !found {
@@ -265,7 +293,7 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
         }
         Expr::Pack(e) => {
             verify_expr(e, context)?;
-            let inferred = infer_shape(e, &context.stack_shapes);
+            let inferred = infer_shape(e, &context.stack_shapes, &context.fn_shapes);
             if let Some(ref shape_name) = inferred {
                 if context.shapes.contains_key(shape_name) {
                     Ok(())
@@ -285,7 +313,7 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
         }
         Expr::Map(e, field, func_expr) => {
             verify_expr(e, context)?;
-            let inferred = infer_shape(e, &context.stack_shapes);
+            let inferred = infer_shape(e, &context.stack_shapes, &context.fn_shapes);
             let fields = if let Some(ref shape_name) = inferred {
                 if let Some(fields) = context.shapes.get(shape_name) {
                     fields
@@ -308,7 +336,7 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
         }
         Expr::Filter(e, func_expr) => {
             verify_expr(e, context)?;
-            let inferred = infer_shape(e, &context.stack_shapes);
+            let inferred = infer_shape(e, &context.stack_shapes, &context.fn_shapes);
             if let Some(ref shape_name) = inferred {
                 if !context.shapes.contains_key(shape_name) {
                     return Err("E006".to_string());
@@ -353,6 +381,7 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
                 stack: captures_states.clone(),
                 stack_shapes: captures_shapes.clone(),
                 expand_map: context.expand_map.clone(),
+                fn_shapes: context.fn_shapes.clone(),
             };
             verify_expr(try_expr, &mut try_context)?;
 
@@ -362,6 +391,7 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
                 stack: captures_states,
                 stack_shapes: captures_shapes,
                 expand_map: context.expand_map.clone(),
+                fn_shapes: context.fn_shapes.clone(),
             };
             verify_expr(fallback_expr, &mut fallback_context)?;
             Ok(())

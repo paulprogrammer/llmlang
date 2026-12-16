@@ -162,6 +162,21 @@ for test_file in "${APPS[@]}"; do
     rm -f "$bin_name"
 done
 
+# Negative tests: files in tests/lang/negative whose first line is
+# "// expect: CODE" must fail to compile with that diagnostic code.
+for f in tests/lang/negative/*.llm; do
+    expect=$(head -1 "$f" | sed -n 's|^// expect: \([A-Z][0-9]*\)$|\1|p')
+    [ -z "$expect" ] && continue
+    out=$(./target/release/llmlang -I lib "$f" -o /dev/null 2>&1)
+    if [ $? -ne 0 ] && echo "$out" | grep -q "^$expect "; then
+        echo -e "${GREEN}[PASS]${NC} negative/$(basename "$f") ($expect)"
+        PASSED=$((PASSED + 1))
+    else
+        echo -e "${RED}[FAIL]${NC} negative/$(basename "$f") (expected $expect, got: $(echo "$out" | tail -1))"
+        FAILED=$((FAILED + 1))
+    fi
+done
+
 # 3. Raw-fd stdin regression test: needs piped input, so it is excluded
 # from the plain loop above and run here with three lines on stdin.
 STDIN_TEST="tests/lang/stdin_multiline_test.llm"

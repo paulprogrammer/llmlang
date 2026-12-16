@@ -23,6 +23,7 @@ This document maps the token-efficient diagnostic codes emitted by the compiler 
 - **E017**: Could not read or locate module signature.
 - **E018**: Imported symbol not found in module signature.
 - **E019**: `M "test"` metadata must target a function definition (`:`).
+- **E020**: Ambiguous field: the instance's shape is unknown and the field sits at different positions in different shapes. Bind the value from `N`, `ju`, `db query`, or a function that returns one of them.
 
 ## Warnings (W)
 - **W001**: Variable leaked; defined but never consumed (linear typing violation).
