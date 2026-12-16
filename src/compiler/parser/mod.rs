@@ -11,7 +11,8 @@ pub struct FsSignatureResolver;
 impl SignatureResolver for FsSignatureResolver {
     fn resolve(&self, module: &str, import_paths: &[String], filename: &str) -> Result<String, String> {
         if module == "http" {
-            return Ok(": get 1\n: post 2\n: serve 1\n: https_serve 4\n: accept 1\n: respond 2\n: decode 1\n: get_header 2\n".to_string());
+            return Ok(": get 1\n: post 2\n: serve 1\n: https_serve 4\n: accept 1\n: respond 2\n: decode 1\n: get_header 2\n\
+: serve_rt 2\n: set_limit 3\n: reply 4\n: body 1 owned\n: read_body 2 owned\n: body_error 1\n: fetch 4 owned\n".to_string());
         }
         if module == "db" {
             return Ok(": connect 2\n: connect_binding 2\n: query 4\n: exec 3\n: error 1\n".to_string());
@@ -624,28 +625,22 @@ impl Parser {
         
         let fallback = self.parse_expr()?;
         
-        // Generate a unique name for the routing loop
+        // Generate a unique name for the per-request dispatcher. core-http-server
+        // calls it once per request, each on its own task: the dispatcher
+        // matches method and path and calls the handler, which consumes req.
         let loop_idx = self.generated_funcs.len() + 1;
-        let loop_name = format!("_rt_loop_{}", loop_idx);
-        
-        // Build the dispatch tree using nested conditions
-        let loop_identifier = Expr::Identifier(loop_name.clone());
-        let recurse_call = Expr::Apply(
-            Box::new(loop_identifier),
-            vec![Expr::Move(Box::new(Expr::DeBruijn(4)))]
-        );
-        
-        let mut dispatch_tree = Expr::Seq(
-            Box::new(Expr::Apply(Box::new(fallback), vec![Expr::Move(Box::new(Expr::DeBruijn(3)))])),
-            Box::new(recurse_call.clone())
-        );
-        
+        let loop_name = format!("_rt_dispatch_{}", loop_idx);
+
+        // Stack inside the dispatcher (De Bruijn): method 0, path 1,
+        // raw_path 2, req 3.
+        let mut dispatch_tree = Expr::Apply(Box::new(fallback), vec![Expr::Move(Box::new(Expr::DeBruijn(3)))]);
+
         for (method_expr, path_expr, handler_expr) in routes.into_iter().rev() {
             let method_pattern = match method_expr {
                 Expr::String(s) => format!("^{}$", s),
                 _ => return Err(self.error("E001")),
             };
-            
+
             // Analyze path template and extract dynamic parameter segment indices
             let (path_pattern, param_segment_indices) = match path_expr {
                 Expr::String(s) => {
@@ -671,7 +666,7 @@ impl Parser {
                 }
                 _ => return Err(self.error("E001")),
             };
-            
+
             let method_eq = Expr::Reg(
                 Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(0)))), // method is DeBruijn(0)
                 Box::new(Expr::String(method_pattern)),
@@ -685,7 +680,7 @@ impl Parser {
                 Box::new(method_eq),
                 Box::new(path_eq),
             );
-            
+
             // Build arguments list for handler: [> req, sp $ path "/" idx1, ...]
             let mut handler_args = vec![Expr::Move(Box::new(Expr::DeBruijn(3)))]; // req is DeBruijn(3)
             for idx in param_segment_indices {
@@ -696,19 +691,14 @@ impl Parser {
                 );
                 handler_args.push(extract_expr);
             }
-            
-            let true_branch = Expr::Seq(
-                Box::new(Expr::Apply(Box::new(handler_expr), handler_args)),
-                Box::new(recurse_call.clone())
-            );
-            
+
             dispatch_tree = Expr::If(
                 Box::new(cond),
-                Box::new(true_branch),
+                Box::new(Expr::Apply(Box::new(handler_expr), handler_args)),
                 Box::new(dispatch_tree),
             );
         }
-        
+
         let log_raw = Expr::Seq(
             Box::new(Expr::Write(Box::new(Expr::Integer(1)), Box::new(Expr::Cat(Box::new(Expr::String("raw_path: ".to_string())), Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(2)))))))),
             Box::new(Expr::Write(Box::new(Expr::Integer(1)), Box::new(Expr::String("\n".to_string()))))
@@ -722,62 +712,54 @@ impl Parser {
             Box::new(Expr::Write(Box::new(Expr::Integer(1)), Box::new(Expr::String("\n".to_string()))))
         );
         let debug_prints = Expr::Seq(Box::new(log_raw), Box::new(Expr::Seq(Box::new(log_path), Box::new(log_method))));
-        
         let dispatch_tree = Expr::Seq(Box::new(debug_prints), Box::new(dispatch_tree));
 
-        // Stack layout builders:
-        // L method srv 1 $ req (body has method at DeBruijn(0))
+        // L method srv 1 $ req (req is DeBruijn(2) before method is bound)
         let method_val = Expr::HttpServer(
             Box::new(Expr::Integer(1)),
-            Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(2)))), // req is DeBruijn(2) before method is bound
+            Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(2)))),
         );
         let method_let = Expr::Let("method".to_string(), Box::new(method_val), Box::new(dispatch_tree));
-        
-        // L path sp $ raw_path "?" 0 (body has path at DeBruijn(0))
+
+        // L path sp $ raw_path "?" 0
         let path_val = Expr::Split(
-            Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(0)))), // raw_path is DeBruijn(0) before path is bound
+            Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(0)))),
             Box::new(Expr::String("?".to_string())),
             Box::new(Expr::Integer(0)),
         );
         let path_let = Expr::Let("path".to_string(), Box::new(path_val), Box::new(method_let));
-        
-        // L raw_path srv 2 $ req (body has raw_path at DeBruijn(0))
+
+        // L raw_path srv 2 $ req (req is the parameter, DeBruijn(0))
         let raw_path_val = Expr::HttpServer(
             Box::new(Expr::Integer(2)),
-            Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(0)))), // req is DeBruijn(0) before raw_path is bound
+            Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(0)))),
         );
         let raw_path_let = Expr::Let("raw_path".to_string(), Box::new(raw_path_val), Box::new(path_let));
-        
-        // L req ( $ server (body has req at DeBruijn(0))
-        let req_val = Expr::Read(Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(0))))); // server is DeBruijn(0) before req is bound
-        let req_let = Expr::Let("req".to_string(), Box::new(req_val), Box::new(raw_path_let));
-        
-        let loop_param = Param { name: "server".to_string(), expand: false };
-        let loop_def = Expr::Define(
+
+        let dispatch_def = Expr::Define(
             loop_name.clone(),
-            vec![loop_param],
-            Box::new(req_let),
+            vec![Param { name: "req".to_string(), expand: false }],
+            Box::new(raw_path_let),
             false
         );
-        
-        self.generated_funcs.push(loop_def);
-        
+        self.generated_funcs.push(Expr::Import("http".to_string(), "serve_rt".to_string(), 2));
+        self.generated_funcs.push(dispatch_def);
+
+        // L s srv 0 port  @2 serve_rt > s _rt_dispatch_N
         let server_val = Expr::HttpServer(
             Box::new(Expr::Integer(0)),
             Box::new(port_expr)
         );
-        
         let start_app = Expr::Apply(
-            Box::new(Expr::Identifier(loop_name)),
-            vec![Expr::Move(Box::new(Expr::DeBruijn(0)))]
+            Box::new(Expr::Identifier("serve_rt".to_string())),
+            vec![Expr::Move(Box::new(Expr::DeBruijn(0))), Expr::Identifier(loop_name)]
         );
-        
         let entry_expr = Expr::Let(
             "s".to_string(),
             Box::new(server_val),
             Box::new(start_app)
         );
-        
+
         Ok(entry_expr)
     }
 

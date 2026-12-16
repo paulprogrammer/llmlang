@@ -203,6 +203,15 @@ while IFS= read -r line; do
     esac
 done < <(tests/runtime/run_c_tests.sh 2>&1)
 
+echo "6. Running integration suites..."
+while IFS= read -r line; do
+    case "$line" in
+        "[PASS]"*) echo -e "${GREEN}[PASS]${NC}${line#\[PASS\]}"; PASSED=$((PASSED + 1)) ;;
+        "[FAIL]"*) echo -e "${RED}[FAIL]${NC}${line#\[FAIL\]}"; FAILED=$((FAILED + 1)) ;;
+        *) echo "$line" ;;
+    esac
+done < <(tests/integration/run_integration.sh 2>&1)
+
 # Cleanup library objects and signatures
 rm -f tests/lang/*.o tests/lang/*.llmi
 

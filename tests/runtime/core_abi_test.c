@@ -51,9 +51,12 @@ static void test_high_fd_is_not_a_pointer(void) {
     unlink(path);
 
     // llm_drop / llm_dup on integers must be no-ops, never dereferences.
+    // The floor derives from the RLIMIT_NOFILE hard limit, so probe relative
+    // to it: anything below must be an integer, never dereferenced.
+    CHECK(llm_ptr_floor >= 65536, "floor %lu covers every possible fd", llm_ptr_floor);
     llm_drop(1500);
     llm_drop(65536);
-    llm_drop((1L << 31) + 7);
+    llm_drop((long)llm_ptr_floor - 1);
     CHECK(llm_dup(1500) == 1500, "dup on integer is identity");
     CHECK(llm_rt_header(4096) == NULL, "integer below floor has no header");
 }

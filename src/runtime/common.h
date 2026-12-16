@@ -39,15 +39,15 @@ typedef enum {
 // Managed-pointer discrimination (core-fd-handles).
 //
 // llmlang values are untyped i64s: the same slot may hold an integer, a raw
-// file descriptor (`) 1 "text"`) or a pointer to a managed object. File
-// descriptors are C ints and therefore always below 2^31. Every binary is
-// linked as PIE (llm-clang enforces -pie), which places the heap, the stack
-// and all mapped data above 2^32 on the 64-bit Linux and macOS targets, and
-// llm_rt_selfcheck() aborts at startup if that ever stops being true. So a
-// value can only be a managed pointer if it is >= 2^32, and nothing below
-// that line is ever dereferenced.
-#define LLM_PTR_FLOOR (1UL << 32)
-#define LLM_MAYBE_PTR(v) ((unsigned long)(v) >= LLM_PTR_FLOOR)
+// file descriptor (`) 1 "text"`) or a pointer to a managed object. A file
+// descriptor is always below the process's hard RLIMIT_NOFILE (and below
+// 2^31, since fds are C ints). Every binary is linked as PIE, so the heap,
+// stacks and mapped data sit far above that line (even under valgrind, which
+// loads programs at 64 MiB). llm_ptr_floor is computed at startup from the
+// hard fd limit; llm_rt_selfcheck() aborts if any address falls below it.
+// Nothing below the floor is ever dereferenced as an object header.
+extern unsigned long llm_ptr_floor;
+#define LLM_MAYBE_PTR(v) ((unsigned long)(v) >= llm_ptr_floor)
 
 // Layout note: this header is also materialized by the compiler for string
 // constants (gen_string_constant in codegen/mod.rs emits {i32, i32, i32}),
@@ -61,10 +61,36 @@ typedef struct {
     _Atomic unsigned int ref_cnt;
 } LlmRtHeader;
 
+// Bytes (core-bytes): length-prefixed, binary-safe buffer. A Bytes value is a
+// pointer to this struct, allocated with RT_TYPE_BYTES. data is always
+// followed by one NUL byte so text payloads can be used as C strings.
+typedef struct {
+    size_t len;
+    unsigned char data[];
+} LlmBytes;
+LlmBytes* llm_bytes_new(size_t len);
+LlmBytes* llm_bytes_from(const void* data, size_t len);
+int llm_is_bytes(long v);
+
+typedef struct HttpConn HttpConn;
+
 typedef struct {
     int type; // 1 = HttpServer
     int fd;
     void* tls_config;
+    // core-http-server limits (defaults from LLM_HTTP_* env, then set_limit)
+    long max_body;          // bytes, default 10 MiB
+    long max_header;        // bytes of request head, default 64 KiB
+    long header_timeout_ms; // time to receive a complete request head
+    long body_timeout_ms;   // time to receive the whole body
+    long idle_timeout_ms;   // keep-alive wait for the next request
+    long write_timeout_ms;
+    long max_connections;
+    long drain_ms;          // graceful shutdown budget
+    _Atomic long active;    // open connections
+    _Atomic long served;    // completed requests
+    _Atomic int shutting_down;
+    long (*dispatch)(long req);
 } HttpServer;
 
 typedef struct {
@@ -74,14 +100,70 @@ typedef struct {
 
 typedef struct {
     int type; // 2 = HttpRequest
-    int client_fd;
+    int client_fd;          // mirrors conn->fd (legacy readers)
     char* method;
     char* path;
-    char* body;
-    void* tls_ctx;
+    char* body;             // cached by `srv 3` (string view of the body)
+    void* tls_ctx;          // unused, kept for layout compatibility
     HttpHeader* headers;
     int header_count;
+    // core-http-server
+    HttpConn* conn;
+    int owns_conn;          // legacy accept: dropping the request closes it
+    int minor_version;
+    int chunked;
+    long content_length;    // -1 when absent
+    long body_remaining;    // content-length mode
+    long body_total;        // bytes delivered so far
+    int body_done;
+    int body_error;         // HTTP status describing a body failure
+    int expect_continue;
+    int continue_sent;
+    long chunk_remaining;
+    int chunk_state;
+    long body_deadline;
 } HttpRequest;
+
+// C API for components that need the request (multipart, spool, jose).
+// Reads up to cap body bytes: >0 bytes read, 0 end of body, -1 error (the
+// request's body_error then holds 400, 408 or 413).
+long llm_http_req_body_read(HttpRequest* req, unsigned char* buf, size_t cap);
+// Borrowed header value (case-insensitive), or NULL.
+const char* llm_http_req_header(HttpRequest* req, const char* name);
+// Sends a complete response. headers: "Name: value" lines separated by \n
+// (CR and NUL are rejected). Returns 1 on success, 0 if already responded
+// or the write failed.
+int llm_http_req_reply(HttpRequest* req, int status, const char* headers, const unsigned char* body, size_t len);
+long llm_http_req_max_body(HttpRequest* req);
+int llm_is_http_request(long v);
+
+// Outbound HTTP for runtime and components (curl, task-aware).
+typedef struct {
+    const char* method;
+    const char* url;
+    const char* const* headers;   // "Name: value"
+    int nheaders;
+    const unsigned char* body;
+    size_t body_len;
+    int upload_fd;                // >= 0: stream the body from this file
+    long upload_offset;
+    long upload_len;
+    long timeout_ms;              // whole request, default 30 s
+    size_t max_response;          // default 64 MiB
+} LlmFetch;
+
+typedef struct {
+    long status;                  // HTTP status, 0 on transport failure
+    LlmBytes* body;               // managed; caller drops
+    char* headers;                // raw response headers (malloc)
+    char error[256];
+} LlmFetchResult;
+
+int llm_fetch(const LlmFetch* req, LlmFetchResult* res);
+// Response header lookup (case-insensitive, last occurrence). Returns a
+// malloc'd copy or NULL.
+char* llm_fetch_header(const LlmFetchResult* res, const char* name);
+void llm_fetch_free(LlmFetchResult* res);
 
 void* llm_rt_alloc(size_t size, LlmRtType type);
 // Returns the header of a managed object, or NULL when v is not one.
@@ -96,16 +178,6 @@ typedef void (*llm_rt_drop_fn)(long obj);
 unsigned int llm_rt_register_type(const char* name, llm_rt_drop_fn drop_fn);
 const char* llm_rt_type_name(unsigned int type);
 
-// Bytes (core-bytes): length-prefixed, binary-safe buffer. A Bytes value is a
-// pointer to this struct, allocated with RT_TYPE_BYTES. data is always
-// followed by one NUL byte so text payloads can be used as C strings.
-typedef struct {
-    size_t len;
-    unsigned char data[];
-} LlmBytes;
-LlmBytes* llm_bytes_new(size_t len);
-LlmBytes* llm_bytes_from(const void* data, size_t len);
-int llm_is_bytes(long v);
 
 // Tasks (core-tasks). Outside a task these degrade to plain blocking calls,
 // so components can use them unconditionally.

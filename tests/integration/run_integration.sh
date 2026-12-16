@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Builds each integration server and runs its Python driver. Prints one
+# [PASS]/[FAIL] line per suite for llm-test. Suites needing external services
+# (Postgres) skip with [SKIP] when the service is unavailable.
+set -u
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+cd "$ROOT"
+mkdir -p target/integration
+
+run_suite() {
+    local name="$1" src="$2" bin_var="$3" driver="$4"
+    local bin="target/integration/$name"
+    if ! ./llm-clang "$src" -I lib -o "$bin" > "target/integration/$name.build.log" 2>&1; then
+        echo "[FAIL] $name (build failed, see target/integration/$name.build.log)"
+        return
+    fi
+    if env "$bin_var=$bin" timeout 600 python3 -W ignore "$driver" > "target/integration/$name.log" 2>&1; then
+        local n
+        n=$(grep -Eo "^Ran [0-9]+ tests" "target/integration/$name.log" | grep -Eo "[0-9]+")
+        echo "[PASS] $name ($n tests)"
+    else
+        echo "[FAIL] $name (see target/integration/$name.log)"
+        grep -E "^(FAIL|ERROR):" "target/integration/$name.log" | head -10
+    fi
+}
+
+run_suite http_server tests/integration/http/orders_api.llm ORDERS_API_BIN tests/integration/test_http_server.py

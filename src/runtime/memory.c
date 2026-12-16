@@ -1,21 +1,33 @@
 #include "common.h"
 
-// --- core-fd-handles: startup self-check ---------------------------------
-// LLM_MAYBE_PTR assumes every heap, stack and data address is >= 2^32. That
-// holds for PIE binaries on 64-bit Linux and macOS. If a binary is ever built
-// non-PIE (or for a platform that maps low), fail loudly at startup instead
-// of misreading file descriptors as pointers later.
-__attribute__((constructor)) static void llm_rt_selfcheck(void) {
+// --- core-fd-handles: pointer floor and startup self-check -----------------
+#include <sys/resource.h>
+
+// Conservative until the constructor runs: no fd can be >= 2^31.
+unsigned long llm_ptr_floor = 1UL << 31;
+
+// Runs before other constructors (drivers register from constructors).
+__attribute__((constructor(101))) static void llm_rt_selfcheck(void) {
+    unsigned long floor = 1UL << 31;
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_max != RLIM_INFINITY && rl.rlim_max < floor) {
+        floor = (unsigned long)rl.rlim_max;
+    }
+    if (floor < 65536) floor = 65536; // below vm.mmap_min_addr nothing is mapped anyway
     static int data_probe;
     int stack_probe;
     void* heap_probe = malloc(16);
-    if (!LLM_MAYBE_PTR(heap_probe) || !LLM_MAYBE_PTR(&stack_probe) || !LLM_MAYBE_PTR(&data_probe)) {
-        fprintf(stderr, "llmlang runtime: address space below 2^32 detected (heap %p, stack %p, data %p); "
-                        "binaries must be linked as PIE on a 64-bit target\n",
-                heap_probe, (void*)&stack_probe, (void*)&data_probe);
+    unsigned long lowest = (unsigned long)heap_probe;
+    if ((unsigned long)&stack_probe < lowest) lowest = (unsigned long)&stack_probe;
+    if ((unsigned long)&data_probe < lowest) lowest = (unsigned long)&data_probe;
+    free(heap_probe);
+    if (lowest < floor) {
+        fprintf(stderr, "llmlang runtime: address %#lx is below the fd limit %#lx; binaries must be "
+                        "linked as PIE (llm-clang does this) and RLIMIT_NOFILE must stay below the address space\n",
+                lowest, floor);
         abort();
     }
-    free(heap_probe);
+    llm_ptr_floor = floor;
 }
 
 // --- core-component-abi: open type registry -------------------------------

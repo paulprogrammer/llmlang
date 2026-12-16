@@ -1,0 +1,75 @@
+// Orders API: the server under test for tests/integration/test_http_server.py.
+// Each route exercises one behavior of core-http-server.
+I http reply
+I http body
+I http body_error
+I bytes len
+
+X # OrderView id status
+
+: h_health req
+    ) > req "{\"status\":\"ok\"}"
+
+// Calls a slow upstream inventory service. With task-per-connection serving
+// and nonblocking outbound HTTP, concurrent calls overlap instead of queuing.
+: h_slow req
+    L url env "UPSTREAM_URL"
+    L stock http "GET" $ url ""
+    @4 reply > req 200 "Content-Type: application/json" $ stock
+
+// Accepts an order body (fixed length or chunked) and reports its size.
+: h_create_order req
+    L raw @1 body $ req
+    L code @1 body_error $ req
+    ? = $ raw 0
+        @4 reply > req $ code "" "request body rejected"
+        L size @1 len $ raw
+        L msg sc "{\"received\":" sc str $ size "}"
+        @4 reply > req 201 "Location: /orders/1001\nContent-Type: application/json" $ msg
+
+: h_get_order req id
+    L msg sc "{\"id\":\"" sc $ id "\",\"status\":\"shipped\"}"
+    ) > req $ msg
+
+// Document upload: body read as Bytes, size echoed back.
+: h_upload req
+    L raw @1 body $ req
+    L code @1 body_error $ req
+    ? = $ raw 0
+        @4 reply > req $ code "" "upload rejected"
+        @4 reply > req 200 "" str @1 len $ raw
+
+: h_panic req
+    ! "inventory service returned malformed data"
+
+// Forgets to respond: the server must answer 500 on its behalf.
+: h_silent req
+    0
+
+// Tries to smuggle a second header through a value; reply must refuse it.
+: h_inject req
+    L ok @4 reply $ req 200 "X-Note: a\r\nSet-Cookie: session=evil" "x"
+    // Both branches consume req (linear typing); a second reply after a
+    // successful one is a no-op that returns 0.
+    ? $ ok
+        @4 reply > req 200 "" "already sent"
+        @4 reply > req 400 "" "rejected unsafe header"
+
+: h_fallback req
+    @4 reply > req 404 "" "no such route"
+
+: main
+    .
+        rt env "ORDERS_PORT" 8
+            "GET" "/health" h_health
+            "GET" "/slow" h_slow
+            "POST" "/orders" h_create_order
+            "GET" "/orders/:id" h_get_order
+            "PUT" "/upload" h_upload
+            "GET" "/panic" h_panic
+            "GET" "/silent" h_silent
+            "GET" "/inject" h_inject
+            h_fallback
+        .
+            ) 1 "orders-api stopped\n"
+            0
