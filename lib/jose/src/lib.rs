@@ -19,13 +19,12 @@
 //! Error codes: 401 token rejected, 503 key source unavailable, 400 bad
 //! arguments.
 
+mod keys;
 mod legacy;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use josekit::jwk::{Jwk, JwkSet};
-use josekit::jws::{JwsHeader, ES256, RS256};
-use josekit::jwt::{self, JwtPayload};
+use keys::JwkSet;
 use llm_rt_sys as rt;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -124,7 +123,7 @@ fn fetch_keyset(url: &str) -> Result<(JwkSet, u64), Rejection> {
     if resp.status != 200 {
         return Err(unavailable(format!("JWKS fetch returned HTTP {}", resp.status)));
     }
-    let set = JwkSet::from_bytes(&resp.body).map_err(|e| unavailable(format!("JWKS is not a valid key set: {}", e)))?;
+    let set = JwkSet::parse(&resp.body).map_err(|e| unavailable(format!("JWKS is not a valid key set: {}", e)))?;
     Ok((set, max_age_s(resp.header("Cache-Control"))))
 }
 
@@ -140,7 +139,7 @@ fn keys_for(src: &KeySource, kid: &str) -> Result<Arc<JwkSet>, Rejection> {
             let st = src.state.lock().unwrap();
             match &st.keys {
                 Some(keys) => {
-                    let has_kid = !keys.get(kid).is_empty();
+                    let has_kid = keys.has(kid);
                     let fresh = now < st.expires_ms;
                     let may_refetch = now.saturating_sub(st.last_fetch_ms) >= min_refresh_ms;
                     if has_kid && fresh {
@@ -171,7 +170,7 @@ fn keys_for(src: &KeySource, kid: &str) -> Result<Arc<JwkSet>, Rejection> {
                     // endpoint later goes down.
                     st.stale_until_ms = st.expires_ms + 3_600_000;
                     drop(st);
-                    if set.get(kid).is_empty() {
+                    if !set.has(kid) {
                         return Err(reject(format!("unknown signing key id '{}'", kid)));
                     }
                     return Ok(set);
@@ -246,32 +245,6 @@ fn b64_json(seg: &str, what: &str) -> Result<Map<String, Value>, Rejection> {
     }
 }
 
-fn key_matches_alg(jwk: &Jwk, alg: &str) -> bool {
-    if let Some(a) = jwk.algorithm() {
-        if a != alg {
-            return false;
-        }
-    }
-    if let Some(u) = jwk.key_use() {
-        if u != "sig" {
-            return false;
-        }
-    }
-    match alg {
-        "ES256" => jwk.key_type() == "EC" && jwk.curve() == Some("P-256"),
-        "RS256" => {
-            jwk.key_type() == "RSA"
-                && jwk
-                    .parameter("n")
-                    .and_then(Value::as_str)
-                    .and_then(|n| URL_SAFE_NO_PAD.decode(n).ok())
-                    .map(|n| n.iter().skip_while(|b| **b == 0).count() * 8 >= 2048)
-                    .unwrap_or(false)
-        }
-        _ => false,
-    }
-}
-
 /// Verifies a compact JWS against the keys at `jwks_url` and validates the
 /// standard claims. Returns the claims object.
 pub fn verify_with(token: &str, jwks_url: &str, issuer: &str, audience: &str, algs: &[&str]) -> Result<Map<String, Value>, Rejection> {
@@ -296,24 +269,16 @@ pub fn verify_with(token: &str, jwks_url: &str, issuer: &str, audience: &str, al
     let kid = header.get("kid").and_then(Value::as_str).ok_or_else(|| reject("token has no kid"))?;
     check_url(jwks_url, "JWKS URL")?;
     let keys = keys_for(&source_for(jwks_url), kid)?;
-    let candidates: Vec<&Jwk> = keys.get(kid).into_iter().filter(|k| key_matches_alg(k, alg)).collect();
+    let candidates: Vec<&keys::Jwk> = keys.get(kid).into_iter().filter(|k| k.usable_for(alg)).collect();
     if candidates.is_empty() {
         return Err(reject(format!("key '{}' is not usable for {}", kid, alg)));
     }
-    let mut verified: Option<JwtPayload> = None;
-    for jwk in candidates {
-        let result = match alg {
-            "ES256" => ES256.verifier_from_jwk(jwk).and_then(|v| jwt::decode_with_verifier(token, &v)),
-            "RS256" => RS256.verifier_from_jwk(jwk).and_then(|v| jwt::decode_with_verifier(token, &v)),
-            _ => unreachable!(),
-        };
-        if let Ok((payload, _)) = result {
-            verified = Some(payload);
-            break;
-        }
+    let sig = URL_SAFE_NO_PAD.decode(parts[2]).map_err(|_| reject("signature is not base64url"))?;
+    let input = &token.as_bytes()[..parts[0].len() + 1 + parts[1].len()];
+    if !candidates.iter().any(|k| keys::verify(k, alg, input, &sig)) {
+        return Err(reject("signature verification failed"));
     }
-    let payload = verified.ok_or_else(|| reject("signature verification failed"))?;
-    let claims = payload.claims_set().clone();
+    let claims = b64_json(parts[1], "token payload")?;
     validate_claims(&claims, issuer, audience)?;
     Ok(claims)
 }
@@ -363,14 +328,7 @@ pub fn validate_claims(claims: &Map<String, Value>, issuer: &str, audience: &str
 
 /// Signs `claims` with an RSA private key (PEM, PKCS#8 or PKCS#1).
 pub fn sign_rs256(claims: &Map<String, Value>, pem: &[u8], kid: &str) -> Result<String, String> {
-    let signer = RS256.signer_from_pem(pem).map_err(|e| format!("bad RSA private key: {}", e))?;
-    let mut header = JwsHeader::new();
-    header.set_token_type("JWT");
-    if !kid.is_empty() {
-        header.set_key_id(kid);
-    }
-    let payload = JwtPayload::from_map(claims.clone()).map_err(|e| format!("bad claims: {}", e))?;
-    jwt::encode_with_signer(&payload, &header, &signer).map_err(|e| format!("signing failed: {}", e))
+    keys::sign_rs256(claims, pem, kid)
 }
 
 // ------------------------------------------------------------------ exports
