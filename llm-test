@@ -35,6 +35,7 @@ T_MCP=90                   # cargo build without codegen + symbol tests
 T_STDIN=10
 T_RACE=10
 T_CTESTS=20             # builds the test runtime, then every C test
+T_CTESTS_PORTABLE=15    # rebuilds it with the ucontext context switch
 T_SAN_COMPILE_COLD=15 # also builds the sanitized runtime
 T_SAN_COMPILE=10
 T_SAN_RUN=10
@@ -355,6 +356,23 @@ while IFS= read -r line; do
         *) echo "$line" ;;
     esac
 done < <(timed c_tests run_c_tests.sh "$T_CTESTS" tests/runtime/run_c_tests.sh 2>&1 || echo "[FAIL] runtime C tests (exit $?; 124 means timed out after ${T_CTESTS}s x ${LLM_TEST_TIME_SCALE:-1})")
+
+# The portable context switch (ucontext), used on architectures without
+# assembly, never runs on this machine otherwise: build the runtime with it
+# and rerun the tests that switch contexts. glibc and macOS only (ctx.c
+# refuses musl at build time).
+if [ "$(uname -s)" = "Darwin" ] || ldd --version 2>&1 | grep -qi "glibc\|gnu libc"; then
+    while IFS= read -r line; do
+        case "$line" in
+            "[PASS]"*) echo -e "${GREEN}[PASS]${NC} portable context switch:${line#\[PASS\]}"; PASSED=$((PASSED + 1)) ;;
+            "[FAIL]"*) echo -e "${RED}[FAIL]${NC} portable context switch:${line#\[FAIL\]}"; FAILED=$((FAILED + 1)) ;;
+            *) echo "$line" ;;
+        esac
+    done < <(LLM_EXTRA_CFLAGS=-DLLM_CTX_PORTABLE LLM_RT_TEST_OUT="$PWD/target/rt-test-portable" \
+             LLM_C_TESTS="ctx_test tasks_test panic_unwind_test" \
+             timed c_tests_portable run_c_tests.sh "$T_CTESTS_PORTABLE" tests/runtime/run_c_tests.sh 2>&1 \
+             || echo "[FAIL] portable context-switch tests (exit $?; 124 means timed out after ${T_CTESTS_PORTABLE}s x ${LLM_TEST_TIME_SCALE:-1})")
+fi
 
 # The ceilings themselves: wedged commands (and their background
 # processes) are stopped, finished ones are untouched.

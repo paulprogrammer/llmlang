@@ -19,92 +19,10 @@
 #include <sys/eventfd.h>
 #endif
 
-// ---------------------------------------------------------------------------
-// Context switch. llm_ctx_swap saves the callee-saved register set on the
-// current stack, stores the stack pointer to *save and resumes the stack in
-// next. A fresh stack is laid out so that the first swap "returns" into
+// Context switch: ctx.h, with the assembly in ctx_<arch>.S. A fresh task
+// starts in llm_task_entry, which gives it a clean stack bottom and calls
 // task_trampoline.
-// ---------------------------------------------------------------------------
-#if defined(__APPLE__)
-#define LLM_SYM(name) "_" #name
-#else
-#define LLM_SYM(name) #name
-#endif
-
-void llm_ctx_swap(void** save, void* next);
-
-#if defined(__x86_64__)
-__asm__(
-    ".text\n"
-    ".globl " LLM_SYM(llm_ctx_swap) "\n"
-#if !defined(__APPLE__)
-    ".type llm_ctx_swap,@function\n"
-#endif
-    LLM_SYM(llm_ctx_swap) ":\n"
-    "    pushq %rbp\n"
-    "    pushq %rbx\n"
-    "    pushq %r12\n"
-    "    pushq %r13\n"
-    "    pushq %r14\n"
-    "    pushq %r15\n"
-    "    subq $8, %rsp\n"
-    "    stmxcsr (%rsp)\n"
-    "    fnstcw 4(%rsp)\n"
-    "    movq %rsp, (%rdi)\n"
-    "    movq %rsi, %rsp\n"
-    "    ldmxcsr (%rsp)\n"
-    "    fldcw 4(%rsp)\n"
-    "    addq $8, %rsp\n"
-    "    popq %r15\n"
-    "    popq %r14\n"
-    "    popq %r13\n"
-    "    popq %r12\n"
-    "    popq %rbx\n"
-    "    popq %rbp\n"
-    "    ret\n"
-#if !defined(__APPLE__)
-    ".size llm_ctx_swap, .-llm_ctx_swap\n"
-    ".section .note.GNU-stack,\"\",@progbits\n"
-    ".text\n"
-#endif
-);
-#define CTX_FRAME_WORDS 9 // fpu word, r15..rbp (6), trampoline, fake return
-#elif defined(__aarch64__)
-__asm__(
-    ".text\n"
-    ".globl " LLM_SYM(llm_ctx_swap) "\n"
-    ".p2align 2\n"
-    LLM_SYM(llm_ctx_swap) ":\n"
-    "    sub sp, sp, #176\n"
-    "    stp x19, x20, [sp, #0]\n"
-    "    stp x21, x22, [sp, #16]\n"
-    "    stp x23, x24, [sp, #32]\n"
-    "    stp x25, x26, [sp, #48]\n"
-    "    stp x27, x28, [sp, #64]\n"
-    "    stp x29, x30, [sp, #80]\n"
-    "    stp d8, d9, [sp, #96]\n"
-    "    stp d10, d11, [sp, #112]\n"
-    "    stp d12, d13, [sp, #128]\n"
-    "    stp d14, d15, [sp, #144]\n"
-    "    mov x9, sp\n"
-    "    str x9, [x0]\n"
-    "    mov sp, x1\n"
-    "    ldp x19, x20, [sp, #0]\n"
-    "    ldp x21, x22, [sp, #16]\n"
-    "    ldp x23, x24, [sp, #32]\n"
-    "    ldp x25, x26, [sp, #48]\n"
-    "    ldp x27, x28, [sp, #64]\n"
-    "    ldp x29, x30, [sp, #80]\n"
-    "    ldp d8, d9, [sp, #96]\n"
-    "    ldp d10, d11, [sp, #112]\n"
-    "    ldp d12, d13, [sp, #128]\n"
-    "    ldp d14, d15, [sp, #144]\n"
-    "    add sp, sp, #176\n"
-    "    ret\n"
-);
-#else
-#error "core-tasks: unsupported architecture (x86_64 and aarch64 only)"
-#endif
+#include "ctx.h"
 
 // ---------------------------------------------------------------------------
 // AddressSanitizer: every switch between the scheduler stack and a task stack
@@ -461,21 +379,7 @@ static LlmTask* task_new(LlmCarrier* c, llm_task_fn fn, void* arg) {
     t->fn = fn;
     t->arg = arg;
     t->carrier = c;
-    uintptr_t top = ((uintptr_t)t->stack_map + t->stack_map_size) & ~(uintptr_t)15;
-#if defined(__x86_64__)
-    uint64_t* sp = (uint64_t*)top;
-    *--sp = 0;                              // fake return address for the trampoline frame
-    *--sp = (uint64_t)task_trampoline;      // ret target
-    for (int i = 0; i < 6; i++) *--sp = 0;  // rbp rbx r12 r13 r14 r15
-    *--sp = 0x037F00001F80ull;              // MXCSR (low) and x87 control word (high)
-    t->sp = sp;
-#elif defined(__aarch64__)
-    uint64_t* sp = (uint64_t*)(top - 176);
-    memset(sp, 0, 176);
-    sp[10] = 0;                             // x29
-    sp[11] = (uint64_t)task_trampoline;     // x30
-    t->sp = sp;
-#endif
+    t->sp = llm_ctx_init(t->stack_map, t->stack_map_size, task_trampoline);
     atomic_fetch_add(&g_live_tasks, 1);
     return t;
 }

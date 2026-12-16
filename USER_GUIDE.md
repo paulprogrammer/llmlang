@@ -51,6 +51,8 @@ echo $?
 
 **Code generation backends.** LLVM is linked into `llmlang` statically, and each backend adds its whole code generator to the binary, so backends are Cargo features: `target-x86` and `target-aarch64` by default, `target-riscv` on request (`cargo build --release --features target-riscv`). `llmlang --version` lists the backends a build contains; asking for a target whose backend is missing fails with E021 and names the feature to enable. Only 64-bit targets are accepted (the runtime assumes 64-bit integers and pointers); WebAssembly is not offered because the runtime needs threads and sockets.
 
+**Runtime architectures.** The runtime switches between tasks with a few dozen lines of assembly per architecture (`src/runtime/ctx_x86_64.S`, `ctx_aarch64.S`, `ctx_riscv64.S`), so all three backends produce programs that run. Each fresh task starts in `llm_task_entry`, which marks the bottom of the task's stack for debuggers and unwinders. On any other architecture the runtime falls back to `ucontext` (glibc or macOS only; musl is refused at build time because its usual stand-in, libucontext, loses floating-point registers on some architectures). The fallback makes a system call on every switch, about 7 times slower; `LLM_RT_CFLAGS=-DLLM_CTX_PORTABLE ./llm-clang ...` forces it for testing. `tests/runtime/run_cross_arch.sh` runs the runtime's task and panic tests on aarch64 and riscv64 under qemu.
+
 | Backends | `llmlang` size (stripped, LLVM 22) |
 |---|---|
 | all 20 LLVM backends (previous build) | 121.3 MB |

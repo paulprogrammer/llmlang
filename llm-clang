@@ -140,11 +140,15 @@ RT_OBJ_DIR="$(dirname "$0")/target/runtime"
 [ -n "$SAN_FLAGS" ] && RT_OBJ_DIR="$(dirname "$0")/target/runtime-san"
 mkdir -p "$RT_OBJ_DIR"
 
-# Check build mode to prevent linking stale object files
+# Check build mode to prevent linking stale object files: any change to
+# the flags the runtime is compiled with rebuilds it. LLM_RT_CFLAGS adds
+# flags of your own (for example -DLLM_CTX_PORTABLE to use the ucontext
+# context switch instead of the assembly one).
 build_mode="release"
 if [ -n "$debug_flags" ]; then
     build_mode="debug"
 fi
+build_mode="$build_mode|$UNWIND_FLAGS|$LLM_RT_CFLAGS"
 
 if [ -f "$RT_OBJ_DIR/.build_mode" ]; then
     last_mode=$(cat "$RT_OBJ_DIR/.build_mode")
@@ -175,10 +179,14 @@ fi
 
 # Compile all C runtime files. A failed compile must abort the link:
 # proceeding would silently link a stale object from a previous build.
-for c_file in "$RT_DIR"/*.c; do
-    obj_file="$RT_OBJ_DIR/$(basename "$c_file" .c).o"
-    if [ "$c_file" -nt "$obj_file" ] || [ "$RT_DIR/common.h" -nt "$obj_file" ]; then
-        if ! clang $debug_flags $UNWIND_FLAGS $SAN_FLAGS -fPIC -c "$c_file" -o "$obj_file" -I"$RT_DIR" $EXTRA_CFLAGS; then
+# Assembly (.S, run through the preprocessor) is compiled the same way.
+newest_h="$(ls -t "$RT_DIR"/*.h | head -1)"
+for c_file in "$RT_DIR"/*.c "$RT_DIR"/*.S; do
+    [ -f "$c_file" ] || continue
+    base="$(basename "$c_file")"
+    obj_file="$RT_OBJ_DIR/${base%.*}.o"
+    if [ "$c_file" -nt "$obj_file" ] || [ "$newest_h" -nt "$obj_file" ]; then
+        if ! clang $debug_flags $UNWIND_FLAGS $SAN_FLAGS $LLM_RT_CFLAGS -fPIC -c "$c_file" -o "$obj_file" -I"$RT_DIR" $EXTRA_CFLAGS; then
             echo "Error: failed to compile runtime file $(basename "$c_file")" >&2
             rm -f "$obj_file"
             exit 1
@@ -189,7 +197,8 @@ done
 # Package runtime objects into a static archive, rebuilt from scratch so a
 # source moved out of the runtime (into a component) leaves no stale member.
 for obj_file in "$RT_OBJ_DIR"/*.o; do
-    [ -f "$RT_DIR/$(basename "$obj_file" .o).c" ] || rm -f "$obj_file"
+    stem="$RT_DIR/$(basename "$obj_file" .o)"
+    [ -f "$stem.c" ] || [ -f "$stem.S" ] || rm -f "$obj_file"
 done
 rm -f "$RT_OBJ_DIR/libllm_rt.a"
 if ! ar rcs "$RT_OBJ_DIR/libllm_rt.a" "$RT_OBJ_DIR"/*.o; then

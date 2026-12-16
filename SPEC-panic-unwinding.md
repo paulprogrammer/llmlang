@@ -214,10 +214,18 @@ also under valgrind (x86-64-v2):
 ## 10. Results
 
 **Spike (phase 1).** `tests/runtime/panic_unwind_test.c` passes on x86-64
-glibc (Fedora 44), on aarch64 musl (Alpine 3.21 under qemu-user), and
-under ASan, LeakSanitizer and UBSan. Each task already has a trap frame at
-its root, so every unwind stops at a trap; the unwinder never needs to walk
-past a task's base. macOS is exercised only by CI.
+glibc (Fedora 44), on aarch64 and riscv64 musl (Alpine 3.21 under
+qemu-user, `tests/runtime/run_cross_arch.sh`), and under ASan,
+LeakSanitizer and UBSan. Each task already has a trap frame at its root, so
+every unwind stops at a trap; past that, each task stack now ends in
+`llm_task_entry`, whose CFI marks the outermost frame, so a walk that does
+reach the bottom ends cleanly. macOS is exercised only by CI.
+
+riscv64 found one bug: the trap anchor was the owner's frame address, and
+on RISC-V the frame pointer is the CFA itself, so the walk went one frame
+past the trap owner and crashed on nested traps. The anchor is now the
+trap frame's own address (a local of the owner), which lies strictly below
+the owner's CFA on every architecture.
 
 **Runtime (phase 2).** `llm_panic` calls `_Unwind_ForcedUnwind`; a trap
 frame records its owner's frame address (`anchor`), and the stop function

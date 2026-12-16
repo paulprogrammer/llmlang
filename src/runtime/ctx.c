@@ -1,0 +1,62 @@
+// Fresh-stack layout for the assembly context switch, and the portable
+// ucontext fallback. See ctx.h.
+#include "ctx.h"
+#include <stdint.h>
+#include <string.h>
+
+#if defined(LLM_CTX_ASM)
+
+void llm_task_entry(void);
+
+void* llm_ctx_init(void* base, size_t size, void (*entry)(void)) {
+    uintptr_t top = ((uintptr_t)base + size) & ~(uintptr_t)15;
+    uint64_t* frame = (uint64_t*)(top - LLM_CTX_FRAME);
+    memset(frame, 0, LLM_CTX_FRAME);
+#if defined(__x86_64__)
+    // Default MXCSR (all exceptions masked, round to nearest) in the low
+    // half, default x87 control word in the high half.
+    frame[0] = 0x037F00001F80ull;
+#endif
+    frame[LLM_CTX_ENTRY_SLOT] = (uint64_t)(uintptr_t)entry;
+    frame[LLM_CTX_RET_SLOT] = (uint64_t)(uintptr_t)llm_task_entry;
+    return frame;
+}
+
+#else // LLM_CTX_PORTABLE
+
+// Only a C library whose own swapcontext saves the full callee-saved set
+// and ends the stack cleanly. musl has no swapcontext; libucontext, its
+// usual stand-in, does neither on every architecture (tested: on riscv64 it
+// does not save the floating-point registers, so doubles are corrupted
+// across a switch; on aarch64 a backtrace from a task never ends).
+#if !defined(__GLIBC__) && !defined(__APPLE__)
+#error "llmlang tasks: no context switch for this platform. Assembly covers x86-64, aarch64 and riscv64; the portable fallback needs glibc or macOS (libucontext on musl is not safe: see ctx.c)."
+#endif
+
+#if defined(__APPLE__)
+#define _XOPEN_SOURCE 600 // ucontext is behind this on macOS
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+#include <ucontext.h>
+
+// The saving context's ucontext lives in this frame, on the stack being
+// suspended, exactly as the assembly version keeps its registers there.
+void llm_ctx_swap(void** save, void* next) {
+    ucontext_t here;
+    *save = &here;
+    swapcontext(&here, (ucontext_t*)next);
+}
+
+void* llm_ctx_init(void* base, size_t size, void (*entry)(void)) {
+    uintptr_t top = ((uintptr_t)base + size - sizeof(ucontext_t)) & ~(uintptr_t)63;
+    ucontext_t* uc = (ucontext_t*)top;
+    memset(uc, 0, sizeof(*uc));
+    getcontext(uc);
+    uc->uc_stack.ss_sp = base;
+    uc->uc_stack.ss_size = top - (uintptr_t)base;
+    uc->uc_link = NULL; // entry never returns
+    makecontext(uc, entry, 0);
+    return uc;
+}
+
+#endif
