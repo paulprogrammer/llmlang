@@ -1,6 +1,6 @@
 # Capability Map: Component Libraries
 
-**Status**: draft for review · **Date**: 2026-12-15 · **Baseline**: v0.5.0 (`main` @ `18faebe`)
+**Status**: in implementation (core through `core-http-server` done) · **Date**: 2026-12-15 · **Baseline**: v0.5.0 (`main` @ `18faebe`)
 
 ## Problem
 
@@ -22,6 +22,7 @@ Core enablers come first; everything else is a component. SMTP/IMAP and OpenAPI 
 | Upload size | 10 MB default request body limit, configurable. Uploads spool to a local directory before the application sees them. |
 | Location | In-repo, one directory per component under `lib/`. |
 | Concurrency | Each connection runs in its own lightweight task (stackful coroutine) on a nonblocking reactor. The initial target has low upload traffic, but serial request handling is not acceptable at any traffic level. |
+| Implementation language | `jose`, `multipart` and `store-gcs` are written in Rust behind the same `@ffi` / `.llmi` component interface. Core (tasks, bytes, HTTP server, type registry), `pg` glue, `spool` and `store` stay in C. See "Rust Components" below. |
 
 ## Concurrency Model
 
@@ -37,18 +38,18 @@ Core enablers come first; everything else is a component. SMTP/IMAP and OpenAPI 
 ### Chosen design
 
 - **Carriers.** N carrier threads (default: CPU count, configurable), each with its own reactor (epoll on Linux, kqueue on macOS) and run queue. Tasks are pinned to the carrier that created them; there is no work stealing in v1. Pinning keeps `__thread` addresses valid across yields, so compiler-cached TLS pointers cannot go stale.
-- **Accept.** Each carrier runs an acceptor task on its own `SO_REUSEPORT` listening socket, so the kernel spreads connections and no cross-thread handoff is needed. macOS falls back to one shared listener with handoff.
+- **Accept.** One listening socket and one acceptor task on carrier 0, which spawns each connection task round-robin across carriers. `SO_REUSEPORT` per carrier was dropped during implementation: it lets a second process (a stale deploy, a misconfigured sidecar) silently bind the same port and take a share of traffic, and the accept path is nowhere near being the bottleneck at the target load.
 - **Stacks.** `mmap`ed with a guard page, lazily committed. The default reservation matches the pool thread stack, because llmlang code recurses heavily (`_rt_loop_X` and user loops are recursive). Under `vm.overcommit_memory=2` large reservations fail, so the reservation is configurable and failure to spawn a task refuses the connection.
-- **Context switch.** Vendor a small C coroutine library with x86_64 and aarch64 assembly (minicoro is the candidate, MIT-0), the same way `cJSON` and `picohttpparser` are vendored. `ucontext` is rejected: deprecated on macOS and it makes a signal-mask syscall on every switch.
+- **Context switch.** A few dozen lines of in-tree assembly for x86_64 (saving MXCSR and the x87 control word) and aarch64. minicoro was the candidate, but its general API (resumable from any thread, built-in stack allocation) was more than the pinned-task model needs. `ucontext` is rejected: deprecated on macOS and it makes a signal-mask syscall on every switch.
 - **Per-task state.** The trap stack (`llm_trap_stack`), the OTel span context (`current_trace_id`, `current_span_id`, `context_stack`) and the JSON root table are thread-local today. Trap and OTel state are saved and restored on every switch. The JSON root side table is removed outright in favor of a header discriminator, which also fixes maturity #5.
 - **Nonblocking I/O, not offload, for the network.** Network clients integrate with the carrier reactor directly:
   - **Postgres:** libpq's async API (`PQconnectStartParams`/`PQconnectPoll`, `PQsendQueryParams`, `PQconsumeInput`/`PQisBusy`/`PQgetResult`). The task waits on `PQsocket` readiness. The `pg` pool size is the database concurrency limit; tasks beyond it park at checkout.
-  - **HTTP clients (libcurl):** the multi-socket interface (`curl_multi_socket_action` with socket and timer callbacks), one multi handle per carrier, so connection reuse and TLS session caching are shared by the tasks on that carrier. libcurl must report `AsynchDNS` (threaded resolver or c-ares); the build fails otherwise.
+  - **HTTP clients (libcurl):** the multi-socket interface (`curl_multi_socket_action` with socket and timer callbacks) in `llm_fetch`. Each request drives its own multi handle from the calling task; a carrier-local `CURLSH` share handle holds the connection, DNS and TLS-session caches, so tasks on one carrier reuse connections without locking. (One persistent multi handle per carrier was the original plan; it needs a dispatcher task to route completions back to waiting tasks, which buys nothing over the shared cache.) libcurl must report `AsynchDNS`; the runtime warns at first use otherwise.
   - **DNS:** curl resolves asynchronously on its own. libpq can block on hostname resolution, so `pg` resolves the host once per new connection through `llm_rt_blocking` and passes the result as `hostaddr` alongside `host` (TLS verification still uses `host`). No c-ares dependency in v1.
 - **Blocking offload.** `llm_rt_blocking(fn, arg)` remains for work that cannot be made nonblocking: disk I/O (`fsync`, large spool writes; epoll does not support regular files) and the `pg` hostname lookup. Inside a task, the task parks and the call runs on a small separate blocking pool; outside a task, it is a direct call.
 - **Isolation from `llm_fork`.** Connection tasks never go on the `llm_fork` pool. `llm_join` helps the pool while it waits (`threads.c:128`), so a joiner could run a long-lived connection inline and stall unrelated work. Inside a task, `llm_join` parks the task until the forked work completes, instead of blocking the carrier.
 - **Failure scope.** An unhandled panic in a handler ends that task: the connection gets a 500 if headers are not yet sent, then closes. The process keeps serving. Linear resources skipped by the `longjmp` are a known leak, logged with the panic.
-- **Compiler coupling.** `max_parallel_depth` is computed from the compiler host's stack size at compile time (`codegen/mod.rs:119`) and baked into the binary. It moves to a runtime value derived from the stack the code is actually running on.
+- **Compiler coupling (withdrawn).** An earlier draft said `max_parallel_depth` was baked into binaries from the compiler host's stack size. On inspection, `has_sufficient_stack` guards the compiler's own recursion only; generated code has no such dependency. No change needed.
 
 ## Modules
 
@@ -57,15 +58,16 @@ Core enablers come first; everything else is a component. SMTP/IMAP and OpenAPI 
 | `core-fd-handles` | core | Fix maturity #4: stop treating integers above 1000 as heap pointers. File descriptors become managed handles. | none |
 | `core-component-abi` | core | Component manifest (`lib/<id>/component.toml`) and selective linking in `llm-clang`; ownership annotations in `.llmi` replacing the hardcoded FFI lists; open runtime type registry (`llm_rt_register_type`) behind `llm_drop`; `llm_rt_blocking` entry point (direct call until `core-tasks` lands). | `core-fd-handles` |
 | `core-bytes` | core | Length-prefixed `Bytes` runtime type: len, slice, concat, string conversion, base64url, hex. No new syntax. | `core-component-abi` |
-| `core-tasks` | core | Coroutine runtime as described above: carriers, reactors, guarded stacks, per-task state, blocking pool, task-aware `llm_join`, panic containment, runtime `max_parallel_depth`. Fixes maturity #5. | `core-component-abi` |
-| `core-http-server` | core | Nonblocking server on `core-tasks`: per-carrier acceptors; one task per connection; HTTP/1.1 keep-alive; separate header, body and idle deadlines; streaming body read; `Content-Length` cap (default 10 MB, `LLM_HTTP_MAX_BODY` and per-server override); connection cap with backpressure; mbedtls handshake that yields on `WANT_READ`/`WANT_WRITE` instead of the current `usleep` loop; graceful drain on SIGTERM. `rt` expansion spawns the handler per request instead of calling it inline. Fixes maturity #8. The low-level `srv`/`(` API stays serial and is documented as such. | `core-bytes`, `core-tasks` |
+| `core-tasks` | core | Coroutine runtime as described above: carriers, reactors, guarded stacks, per-task state, blocking pool, task-aware `llm_join`, panic containment. Fixes maturity #5. | `core-component-abi` |
+| `core-http-server` | core | Nonblocking server on `core-tasks`: one acceptor, one task per connection; HTTP/1.1 keep-alive; separate header, body and idle deadlines; streaming body read; `Content-Length` cap (default 10 MB, `LLM_HTTP_MAX_BODY` and per-server override); connection cap with backpressure; mbedtls handshake that yields on `WANT_READ`/`WANT_WRITE` instead of the current `usleep` loop; graceful drain on SIGTERM. `rt` expansion spawns the handler per request instead of calling it inline. Fixes maturity #8. The low-level `srv`/`(` API stays serial and is documented as such. | `core-bytes`, `core-tasks` |
 | `core-db-driver-v2` | core | Driver interface with typed cells (int, float, text, bytes, money, timestamp) and real NULL. SQLite migrated; fixes maturity #9 for the DB path. | `core-bytes` |
-| `jose` | component | JWS/JWK/JWKS on OpenSSL: `verify`, `verify_iap`, `oidc_issuer`. Per-issuer algorithm pinning, `kid` required, exact `iss`/`aud`, bounded skew. JWKS cache is thread-safe; fetches use the curl multi-socket client. Also exposes RS256 signing for service-account assertions. Supersedes `lib/jwt.llm`. | `core-bytes` |
+| `jose` | component (Rust) | JWS/JWK/JWKS via `josekit` on the `openssl` crate: `verify`, `verify_iap`, `oidc_issuer`. Per-issuer algorithm pinning, `kid` required, exact `iss`/`aud`, bounded skew. JWKS cache shared across carriers; fetches go through `llm_fetch`. Also exposes RS256 signing for service-account assertions. Supersedes `lib/jwt.llm`. | `core-bytes`, `rust-runtime` |
 | `pg` | component | libpq-backed driver registered under `db_*`; `$n` parameters, typed decode, Service Binding `type=postgresql`. Uses libpq's async API on the carrier reactor; pool size is the database concurrency limit, and checkout parks the task when the pool is empty. Hostname resolution goes through `llm_rt_blocking` and is passed as `hostaddr`. | `core-db-driver-v2` |
+| `rust-runtime` | core | Rust side of the component ABI: `llm-rt-sys` crate (FFI bindings to the C runtime: Bytes, strings, `llm_drop`, `llm_fetch`, body reads, spool, task sleep), the `llm-components` umbrella crate that builds every selected Rust component into one staticlib, manifest keys `rust` and `init`, and `llm-clang` support. | `core-component-abi`, `core-http-server` |
 | `spool` | component | Managed spool files in `LLM_SPOOL_DIR`: random names, `0600` files in a `0700` dir, created with `O_EXCL`. Drop deletes the file unless a consumer took it. Startup sweep of stale files. Raw-body-to-spool helper. | `core-http-server` |
-| `multipart` | component | RFC 7578 streaming parser over the body stream; each file part lands in a `spool` file, small fields stay in memory. Limits on part count, header size, part size. | `core-http-server`, `spool` |
+| `multipart` | component (Rust) | RFC 7578 synchronous streaming parser that pulls from `llm_http_req_body_read`; each file part lands in a `spool` file, small fields stay in memory. Limits on part count, header size, part size. | `core-http-server`, `spool`, `rust-runtime` |
 | `store` | component | Abstract object storage: URL-addressed (`file:///srv/data`, `gs://bucket/prefix`), backend registry on the DB driver pattern, Service Binding resolution. Operations: `put_file` (consumes a spool handle or path), `put_bytes`, `get_file`, `get_bytes` (size-bounded), `stat`, `list` (prefix, paged), `delete`, `signed_url` (optional per backend). Ships the `file` backend: atomic temp+rename writes, key normalization that rejects `..` and absolute paths, metadata sidecar (content type, size, CRC32C). | `core-bytes`, `spool` |
-| `store-gcs` | component | GCS JSON API over the curl multi-socket client. Single-request upload under a configurable threshold (default 8 MiB), resumable above it with retry from the spool file. Range downloads, list, delete, V4 signed URLs. CRC32C integrity (MD5 is unavailable under the FIPS provider). Credentials: metadata server, then service-account key file. | `store`, `jose` |
+| `store-gcs` | component (Rust) | GCS JSON API: request building, auth, retry and integrity logic in Rust; every HTTP request goes through the C runtime's `llm_fetch`, so transfers stay on the task reactor. Single-request upload under a configurable threshold (default 8 MiB), resumable above it with retry from the spool file. Range downloads, list, delete, V4 signed URLs. CRC32C integrity (MD5 is unavailable under the FIPS provider). Credentials: metadata server, then service-account key file. | `store`, `jose`, `rust-runtime` |
 
 Dependency arrows point one way; there are no cycles. `jose` and `pg` do not depend on `core-tasks` at the interface level: `llm_rt_blocking` and the wait-for-socket primitive exist from `core-component-abi` onward as plain blocking calls, and become task-aware when `core-tasks` lands.
 
@@ -75,12 +77,13 @@ Dependency arrows point one way; there are no cycles. `jose` and `pg` do not dep
 core-fd-handles → core-component-abi → core-bytes
 core-component-abi → core-tasks
 core-bytes + core-tasks → core-http-server → spool → multipart
-core-bytes → jose
+core-http-server → rust-runtime → jose, multipart, store-gcs
 core-bytes → core-db-driver-v2 → pg
 spool → store → store-gcs (also needs jose)
+spool → multipart
 ```
 
-`core-tasks` is the long pole (large). `jose` and `core-db-driver-v2`/`pg` can proceed in parallel with it, since they only need `core-bytes`. `store` with the `file` backend is usable end to end before `store-gcs` exists, which keeps local dev and CI free of GCP credentials.
+`core-tasks` was the long pole and is done, along with `core-http-server`. `rust-runtime` gates the three Rust components; `core-db-driver-v2`/`pg` proceed independently. `store` with the `file` backend is usable end to end before `store-gcs` exists, which keeps local dev and CI free of GCP credentials.
 
 ## Reference Flow: Upload to Storage
 
@@ -91,6 +94,45 @@ carrier acceptor ─► connection task (keep-alive loop)
   ─► multipart (cap 10 MB, body deadline) ─► spool file (LLM_SPOOL_DIR)
   ─► store put_file (consumes spool) ─► file:// or gs:// backend (curl multi)
 ```
+
+## Rust Components
+
+### Decision
+
+`jose`, `multipart` and `store-gcs` are Rust crates exporting `#[no_mangle] extern "C"` functions that match their `.llmi` signatures. Nothing changes for llmlang programs: `I jose verify_iap` resolves through the same interface file and `@ffi` ownership rules as a C component. Everything on the task reactor's critical path (tasks, Bytes, the HTTP server, the type registry) and the thin `pg` glue over libpq stay in C.
+
+Why these three: they are parsers and protocol clients that consume untrusted input (JWTs and JWKS documents, multipart bodies, GCS JSON responses). Memory safety there is worth a second toolchain. The core runtime is small, heavily tested and must control its own stacks, which Rust's std does not expect.
+
+### Constraints
+
+- **Synchronous crates only, no tokio.** Rust code runs inside llmlang tasks on coroutine stacks. Blocking is done by the C runtime (`llm_fetch`, `llm_http_req_body_read`, `llm_task_sleep_ns`), which parks the task.
+- **No locks held across a park.** Tasks on one carrier share a thread. A task that holds a `std::sync::Mutex` and then parks inside `llm_fetch` deadlocks the carrier as soon as a sibling task tries the same lock. Locks guard only in-memory swaps; network fetches happen outside them, with an atomic flag for single-flight refresh (JWKS, OAuth tokens).
+- **No Rust thread-locals for per-request state.** `thread_local!` is per carrier, shared by every task on it.
+- **Panics never cross the FFI boundary.** Every export wraps its body in `catch_unwind` and maps a panic to the function's error value. The staticlib is built with `panic = "unwind"` so this works; `abort` would take the whole server down on one malformed JWKS.
+- **Crypto.** `jose` uses `josekit` with its `openssl` backend; `store-gcs` signs with the `openssl` crate. Both link the system OpenSSL 3 dynamically, the same libcrypto libpq uses, so one FIPS provider configuration covers every component. `jsonwebtoken` was rejected: its backends are aws-lc-rs (a second crypto stack, FIPS only via a separate CMake/Go build of aws-lc-fips) or RustCrypto (not FIPS-capable).
+
+### Build integration
+
+- Rust crates live in a Cargo workspace at `lib/Cargo.toml` with a committed `lib/Cargo.lock`: `lib/llm-rt-sys` (bindings), `lib/llm-components` (umbrella `staticlib`, one Cargo feature per Rust component), and each component crate in its own `lib/<id>/` next to its `component.toml` and `.llmi`.
+- `component.toml` gains `rust = true` (the component's code comes from the umbrella feature of the same name) and `init = "symbol"` (a registration function to call at startup).
+- `llm-clang` collects the selected Rust components and runs one `cargo build --release` of `llm-components` with exactly those features, then links the single resulting archive plus the native libraries rustc reports (`--print native-static-libs`). One staticlib means one copy of std, `compiler_builtins` and the allocator shims; linking a separate staticlib per component would produce duplicate-symbol errors.
+- Startup registration (store backends) uses a generated C file that calls every selected component's `init` symbol from a constructor. That avoids whole-archive linking of the Rust staticlib, which would drag all of std in and can collide with libgcc builtins.
+
+### Trade-offs
+
+| Cost | Size or impact | Mitigation |
+|---|---|---|
+| Binary size | Rust std, `josekit`, `serde_json` and the `openssl` bindings add roughly 1 to 2 MB to binaries that import a Rust component. Programs importing none are unchanged. | `opt-level = "s"`, `lto = "thin"`, `codegen-units = 1`, `--gc-sections` in the final link. Measured numbers go in the module specs. |
+| Cargo in the build | `llm-clang` now runs cargo when a Rust component is imported. First build of the umbrella takes tens of seconds; later builds reuse `target/components/rust`. Offline builds need the crates cached or vendored (`cargo vendor` into `lib/vendor`). | The compiler is already a Rust project, so CI and developer machines have the toolchain. A lock file serializes concurrent `llm-clang` runs. |
+| Two languages in the runtime | Contributors touching these components need Rust; bindings in `llm-rt-sys` must track `common.h` by hand. | `llm-rt-sys` is small and covered by the components' tests; layout assertions (`size_of` checks) catch struct drift. |
+| Debugging across FFI | Backtraces cross C and Rust frames; valgrind is noisier on Rust std. | Panics are caught and logged with the export name at the boundary. |
+
+### Alternatives considered
+
+- **All C (original plan).** Smallest binaries and one toolchain, but three hand-written parsers of hostile input in C.
+- **One staticlib per Rust component.** Duplicate std symbols at link time. Rejected.
+- **Rust `cdylib` components.** Avoids the duplicate-symbol problem, but brings runtime library paths, deployment of `.so` files beside the binary, and a second copy of std per library. Rejected.
+- **tokio-based crates (`reqwest`, `google-cloud-storage`).** Their own reactor would fight the task scheduler for threads and sockets, and transfers would leave the carrier reactor. Rejected by constraint.
 
 ## FIPS-Capable: Definition and Check
 
@@ -106,9 +148,15 @@ carrier acceptor ─► connection task (keep-alive loop)
 3. The spool directory is local, writable, and not shared between replicas. The default is `$TMPDIR/llm-spool`, and capacity is the operator's problem.
 4. `store` metadata in v1 is content type, size and CRC32C. Arbitrary user metadata is deferred.
 5. `store-gcs` skips Workload Identity Federation (external account credentials) in v1.
-6. Components are C plus a thin `.llm` wrapper and `.llmi` interface. Pure-llmlang components are allowed by the manifest but none are planned.
+6. Components are C or Rust plus a `.llmi` interface (and an optional thin `.llm` wrapper). Pure-llmlang components are allowed by the manifest but none are planned.
 7. The macOS build keeps working through Homebrew `pkg-config` paths, but FIPS checks are Linux-only.
 
-## Next Step
+## Progress
 
-Review module boundaries, ids and build order. On approval, module specs follow in build order as `SPEC-<module-id>.md`, starting with `core-fd-handles`, `core-component-abi` and `core-tasks`.
+| Module | State |
+|---|---|
+| `core-fd-handles`, `core-component-abi`, `core-bytes`, `core-tasks` | Done; C tests in `tests/runtime/` |
+| `core-http-server` | Done; 27 integration tests in `tests/integration/test_http_server.py` |
+| `rust-runtime` | Next |
+| `core-db-driver-v2`, `pg` | Pending |
+| `jose`, `spool`, `multipart`, `store`, `store-gcs` | Pending |
