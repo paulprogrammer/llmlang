@@ -304,6 +304,7 @@ impl<'ctx> CodeGen<'ctx> {
         let mut fn_param_ptrs = self.fn_param_ptrs.borrow_mut();
         
         // 1. Initialize user-defined functions
+        let mut aliases: HashMap<String, Vec<String>> = HashMap::new();
         for expr in exprs {
             let actual_expr = match expr {
                 Expr::Metadata(_, _, t) => &**t,
@@ -319,8 +320,13 @@ impl<'ctx> CodeGen<'ctx> {
                 fn_param_ptrs.insert(name.clone(), vec![false; params.len()]);
                 fn_param_ptrs.insert(mangled.clone(), vec![false; params.len()]);
                 fn_param_ptrs.insert(resolved.clone(), vec![false; params.len()]);
+                let all = vec![name.clone(), mangled.clone(), resolved.clone()];
+                for a in &all {
+                    aliases.insert(a.clone(), all.clone());
+                }
             }
         }
+        self.pending_param_marks.borrow_mut().clear();
         
         // 2. Iterate to fixed point
         let mut changed = true;
@@ -361,6 +367,24 @@ impl<'ctx> CodeGen<'ctx> {
                             fn_returns_ptr.insert(mangled.clone(), true);
                             fn_returns_ptr.insert(resolved.clone(), true);
                             changed = true;
+                        }
+                    }
+                }
+            }
+            // Call-site inference: a parameter that any caller passes a
+            // pointer to is a pointer parameter, so the callee drops it and
+            // the caller duplicates borrowed arguments for it. Without this,
+            // a parameter used only by FFI calls (bytes, store handles) was
+            // never dropped while the caller had already taken a reference.
+            let marks: Vec<(String, usize)> = self.pending_param_marks.borrow_mut().drain(..).collect();
+            for (callee, i) in marks {
+                if let Some(names) = aliases.get(&callee) {
+                    for n in names {
+                        if let Some(v) = fn_param_ptrs.get_mut(n) {
+                            if i < v.len() && !v[i] {
+                                v[i] = true;
+                                changed = true;
+                            }
                         }
                     }
                 }
@@ -461,9 +485,12 @@ impl<'ctx> CodeGen<'ctx> {
                             self.mark_as_ptr(&args[1], stack_ptrs, param_ptrs);
                         }
                     } else if let Some(param_types) = fn_param_ptrs.get(&resolved).or_else(|| fn_param_ptrs.get(callee_name)) {
-                        for (arg, &is_ptr) in args.iter().zip(param_types.iter()) {
+                        let key = if fn_param_ptrs.contains_key(&resolved) { resolved.clone() } else { callee_name.clone() };
+                        for (i, (arg, &is_ptr)) in args.iter().zip(param_types.iter()).enumerate() {
                             if is_ptr {
                                 self.mark_as_ptr(arg, stack_ptrs, param_ptrs);
+                            } else if arg.returns_ptr_with_stack(stack_ptrs, fn_returns_ptr) {
+                                self.pending_param_marks.borrow_mut().push((key.clone(), i));
                             }
                         }
                     }

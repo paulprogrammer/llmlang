@@ -376,11 +376,24 @@ impl<'ctx> CodeGen<'ctx> {
                         };
                         let is_user_defined = !is_ffi;
 
-                        for (arg, val) in args.iter().zip(args_vals.clone().into_iter()) {
+                        // The callee drops exactly its pointer parameters, so a
+                        // borrowed argument gets a reference of its own for
+                        // those (llm_dup leaves plain integers untouched).
+                        // Functions from other modules have no inferred
+                        // parameters here; fall back to the argument's type.
+                        let callee_params = {
+                            let fpp = self.fn_param_ptrs.borrow();
+                            fpp.get(name).or_else(|| fpp.get(&final_func_name)).cloned()
+                        };
+                        for (i, (arg, val)) in args.iter().zip(args_vals.clone().into_iter()).enumerate() {
                             let mut final_val = val;
                             if is_user_defined && matches!(arg, Expr::Borrow(_) | Expr::MutBorrow(_)) {
                                 let stack_ptrs: Vec<bool> = stack.iter().map(|item| item.is_ptr).collect();
-                                if arg.returns_ptr_with_stack(&stack_ptrs, &self.fn_returns_ptr.borrow()) {
+                                let callee_drops = match &callee_params {
+                                    Some(p) => p.get(i).copied().unwrap_or(false),
+                                    None => arg.returns_ptr_with_stack(&stack_ptrs, &self.fn_returns_ptr.borrow()),
+                                };
+                                if callee_drops {
                                     let dup_fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into()], false);
                                     let dup_fn = self.get_or_add_external_fn("llm_dup", dup_fn_type);
                                     let call = self.builder.build_call(dup_fn, &[val.into()], "dup_val").unwrap();

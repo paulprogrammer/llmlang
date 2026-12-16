@@ -177,6 +177,26 @@ for f in tests/lang/negative/*.llm; do
     fi
 done
 
+# Leak regressions: tests/lang/leak programs must exit 0 with an empty heap
+# under valgrind (skipped when valgrind is not installed).
+for f in tests/lang/leak/*.llm; do
+    [ -f "$f" ] || continue
+    if ! command -v valgrind >/dev/null 2>&1; then
+        echo -e "${YELLOW:-}[SKIP]${NC} leak/$(basename "$f") (valgrind not installed)"
+        continue
+    fi
+    bin="target/leak_$(basename "${f%.llm}")"
+    if ./llm-clang "$f" "${OTHER_ARGS[@]}" -o "$bin" >/dev/null 2>&1 \
+        && out=$(valgrind --leak-check=full --error-exitcode=9 "./$bin" 2>&1) \
+        && echo "$out" | grep -q "in use at exit: 0 bytes in 0 blocks"; then
+        echo -e "${GREEN}[PASS]${NC} leak/$(basename "$f")"
+        PASSED=$((PASSED + 1))
+    else
+        echo -e "${RED}[FAIL]${NC} leak/$(basename "$f") ($(echo "$out" | grep -E "in use at exit|ERROR SUMMARY" | tr -s ' ' | tr '\n' ' '))"
+        FAILED=$((FAILED + 1))
+    fi
+done
+
 # 3. Raw-fd stdin regression test: needs piped input, so it is excluded
 # from the plain loop above and run here with three lines on stdin.
 STDIN_TEST="tests/lang/stdin_multiline_test.llm"

@@ -70,6 +70,9 @@ pub struct CodeGen<'ctx> {
     pub ffi_modules: std::cell::RefCell<std::collections::HashSet<String>>,
     pub fn_returns_ptr: std::cell::RefCell<HashMap<String, bool>>,
     pub fn_param_ptrs: std::cell::RefCell<HashMap<String, Vec<bool>>>,
+    // (callee, param index) pairs found during inference where a caller
+    // passes a pointer; applied between fixed-point iterations.
+    pub pending_param_marks: std::cell::RefCell<Vec<(String, usize)>>,
     pub parallel_depth: std::cell::Cell<usize>,
     pub max_parallel_depth: usize,
     pub stack_bottom: usize,
@@ -151,6 +154,7 @@ impl<'ctx> CodeGen<'ctx> {
             ffi_modules: std::cell::RefCell::new(std::collections::HashSet::new()),
             fn_returns_ptr: std::cell::RefCell::new(fn_returns_ptr),
             fn_param_ptrs: std::cell::RefCell::new(HashMap::new()),
+            pending_param_marks: std::cell::RefCell::new(Vec::new()),
             parallel_depth: std::cell::Cell::new(0),
             max_parallel_depth,
             stack_bottom,
