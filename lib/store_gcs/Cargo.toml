@@ -1,0 +1,15 @@
+[package]
+name = "llm-store-gcs"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "llm_store_gcs"
+path = "src/lib.rs"
+
+[dependencies]
+llm-rt-sys.workspace = true
+serde_json.workspace = true
+base64.workspace = true

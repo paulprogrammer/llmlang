@@ -1,0 +1,27 @@
+# Rust component libraries (see COMPONENTS_CAPABILITY_MAP.md, "Rust
+# Components"). llm-clang builds llm-components as ONE staticlib holding
+# every Rust component a program imports, selected by Cargo feature.
+[workspace]
+resolver = "2"
+members = ["llm-rt-sys", "llm-components", "jose", "multipart", "store_gcs"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+llm-rt-sys = { path = "llm-rt-sys" }
+josekit = "0.11.1"
+openssl = "0.10.81"
+serde_json = "1.0.151"
+base64 = "0.22.1"
+
+[profile.release]
+# panic = "unwind" is required: every export catches panics at the FFI
+# boundary; "abort" would take a whole server down on one bad input.
+panic = "unwind"
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+debug = false

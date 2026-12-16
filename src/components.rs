@@ -26,6 +26,13 @@ pub struct Manifest {
     /// drivers, storage backends) must be linked whole-archive, or the
     /// linker drops them as unreferenced.
     pub self_register: bool,
+    /// The component's code is a Rust crate: a Cargo feature of the same
+    /// name on the `llm-components` umbrella crate. All selected Rust
+    /// components build into one staticlib (one copy of std).
+    pub rust: bool,
+    /// Registration function called from a generated constructor at
+    /// startup (store backends). Avoids whole-archive linking.
+    pub init: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -140,6 +147,23 @@ pub fn parse_manifest(text: &str, dir: &Path) -> Result<Manifest, String> {
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err("'self_register' must be true or false".to_string()),
     };
+    let get_bool = |k: &str| -> Result<bool, String> {
+        match kv.get(k) {
+            None => Ok(false),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(_) => Err(format!("'{}' must be true or false", k)),
+        }
+    };
+    let rust = get_bool("rust")?;
+    let init = get_str("init")?;
+    if let Some(sym) = &init {
+        if sym.is_empty() || !sym.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(format!("'init' must be a C identifier, got '{}'", sym));
+        }
+    }
+    if rust && !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(format!("Rust component name '{}' must be a valid Cargo feature", name));
+    }
     let sources = get_list("sources")?;
     for s in &sources {
         if s.contains("..") || Path::new(s).is_absolute() {
@@ -155,6 +179,8 @@ pub fn parse_manifest(text: &str, dir: &Path) -> Result<Manifest, String> {
         cflags: get_list("cflags")?,
         ldflags: get_list("ldflags")?,
         self_register,
+        rust,
+        init,
     })
 }
 
@@ -250,6 +276,14 @@ pub fn render_plan(components: &[Manifest]) -> String {
         for f in &c.ldflags {
             out.push_str(&format!("LDFLAG {}\n", f));
         }
+        if c.rust {
+            // The umbrella crate sits beside the component directories.
+            let umbrella = c.dir.parent().unwrap_or(Path::new(".")).join("llm-components").join("Cargo.toml");
+            out.push_str(&format!("RUST {} {}\n", c.name, umbrella.display()));
+        }
+        if let Some(sym) = &c.init {
+            out.push_str(&format!("INIT {}\n", sym));
+        }
         out.push_str("END\n");
     }
     out
@@ -277,6 +311,23 @@ mod tests {
         assert_eq!(m.sources, vec!["gcs.c", "crc32c.c"]);
         assert_eq!(m.depends, vec!["store", "jose"]);
         assert!(m.self_register);
+    }
+
+    #[test]
+    fn parses_rust_component_with_init() {
+        let m = parse_manifest(
+            "name = \"store_gcs\"\nrust = true\ninit = \"store_gcs_register\"\ndepends = [\"store\", \"jose\"]\n",
+            Path::new("/repo/lib/store_gcs"),
+        )
+        .unwrap();
+        assert!(m.rust);
+        assert_eq!(m.init.as_deref(), Some("store_gcs_register"));
+        let plan = render_plan(&[m]);
+        assert!(plan.contains("RUST store_gcs /repo/lib/llm-components/Cargo.toml\n"), "{}", plan);
+        assert!(plan.contains("INIT store_gcs_register\n"));
+        assert!(parse_manifest("name = \"a\"\ninit = \"x(); evil\"\n", Path::new("/x")).is_err(), "init must be an identifier");
+        assert!(parse_manifest("name = \"a\"\nrust = \"yes\"\n", Path::new("/x")).is_err(), "rust must be a bool");
+        assert!(parse_manifest("name = \"a-b\"\nrust = true\n", Path::new("/x")).is_err(), "feature name");
     }
 
     #[test]

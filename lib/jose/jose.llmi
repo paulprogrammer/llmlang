@@ -1,0 +1,6 @@
+@ffi
+: verify_iap 2 owned
+: verify 3 owned
+: verify_jwks 4 owned
+: sign_rs256 3 owned
+: claim 2 owned

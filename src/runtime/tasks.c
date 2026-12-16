@@ -138,6 +138,7 @@ struct LlmTask {
     long span_id;
     int otel_depth;
     char* panic_msg;
+    LlmError last_error;
     LlmOtelFrame otel_stack[LLM_OTEL_STACK_DEPTH];
 };
 
@@ -424,6 +425,7 @@ static LlmTask* task_new(LlmCarrier* c, llm_task_fn fn, void* arg) {
 static void task_free(LlmCarrier* c, LlmTask* t) {
     stack_free(c, t->stack_map, t->stack_map_size);
     free(t->panic_msg);
+    free(t->last_error.msg);
     free(t);
     atomic_fetch_sub(&g_live_tasks, 1);
 }
@@ -439,6 +441,8 @@ static void run_task(LlmCarrier* c, LlmTask* t) {
     llm_otel_depth = t->otel_depth;
     char* saved_panic = llm_panic_msg;
     llm_panic_msg = t->panic_msg;
+    LlmError saved_error = llm_last_error;
+    llm_last_error = t->last_error;
 
     llm_ctx_swap(&c->sched_sp, t->sp);
 
@@ -448,12 +452,14 @@ static void run_task(LlmCarrier* c, LlmTask* t) {
     t->span_id = current_span_id;
     t->otel_depth = llm_otel_depth;
     t->panic_msg = llm_panic_msg;
+    t->last_error = llm_last_error;
     llm_trap_stack = NULL;
     current_trace_id = 0;
     current_span_id = 0;
     llm_otel_stack = NULL;
     llm_otel_depth = 0;
     llm_panic_msg = saved_panic;
+    llm_last_error = saved_error;
     c->current = NULL;
 
     if (t->state == T_DONE) {

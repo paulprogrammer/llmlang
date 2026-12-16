@@ -240,6 +240,20 @@ int llm_bytes_view(long v, const unsigned char** data, size_t* len);
 char* llm_b64_encode(const unsigned char* in, size_t len, int url);
 LlmBytes* llm_b64_decode(const char* in, size_t len, int url);
 char* llm_rt_strdup(const char* s);
+
+// Last error (per task, like errno). Components set it when they return
+// their failure value; llmlang reads it with `I err code` / `I err msg`.
+// code is an HTTP-style status where one applies (400, 401, 404, 413, 502),
+// otherwise 500. Success paths do not clear it; llm_clear_error does.
+typedef struct {
+    int code;
+    char* msg; // malloc'd
+} LlmError;
+extern __thread LlmError llm_last_error;
+void llm_set_error(int code, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+void llm_clear_error(void);
+int llm_error_code(void);
+const char* llm_error_msg(void); // "" when none
 void llm_drop(long s);
 long llm_dup(long s);
 

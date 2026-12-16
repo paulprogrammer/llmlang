@@ -52,11 +52,10 @@ class SlowInventory(BaseHTTPRequestHandler):
 
 
 class Server:
-    def __init__(self, extra_env=None):
+    def __init__(self, extra_env=None, bin_path=None, port_var="ORDERS_PORT"):
         self.port = free_port()
         env = dict(os.environ)
         env.update({
-            "ORDERS_PORT": str(self.port),
             "LLM_HTTP_MAX_BODY": str(1024 * 1024),
             "LLM_HTTP_HEADER_TIMEOUT_MS": "1000",
             "LLM_HTTP_BODY_TIMEOUT_MS": "1500",
@@ -64,8 +63,10 @@ class Server:
             "LLM_CARRIERS": "4",
         })
         env.update(extra_env or {})
-        self.log = open(f"target/orders_api_{self.port}.log", "w+")
-        self.proc = subprocess.Popen([BIN], env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        env[port_var] = str(self.port)
+        name = os.path.basename(bin_path or BIN)
+        self.log = open(f"target/{name}_{self.port}.log", "w+")
+        self.proc = subprocess.Popen([bin_path or BIN], env=env, stdout=self.log, stderr=subprocess.STDOUT)
         deadline = time.time() + 10
         while time.time() < deadline:
             try:
