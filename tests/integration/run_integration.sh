@@ -22,8 +22,7 @@ mkdir -p target/integration
 . "$ROOT/tests/lib/timing.sh"
 
 T_SUITE_BUILD=25
-# Driver ceilings per suite; pg and e2e_payables include starting the
-# Postgres container.
+# Driver ceilings per suite; pg and e2e_payables include starting Postgres.
 suite_ceiling() {
     case "$1" in
         http_server) echo 45 ;;
@@ -100,8 +99,9 @@ run_suite multipart tests/integration/multipart/vendor_onboarding.llm VENDOR_APP
 run_suite store tests/integration/store/invoice_archive.llm INVOICE_APP_BIN tests/integration/test_store.py
 run_suite guards tests/integration/guards/expense_api.llm EXPENSE_API_BIN tests/integration/test_guards.py
 
-# pg needs libpq headers to build and podman/docker with postgres:17-alpine to
-# run; the suite skips itself when no container runtime is available.
+# pg needs libpq headers to build and a local Homebrew postgres on macOS (or
+# podman/docker with postgres:17-alpine elsewhere) to run; the suite skips
+# itself when no backend is available.
 if pkg-config --exists libpq 2>/dev/null; then
     run_suite pg tests/integration/pg/ap_ledger.llm AP_LEDGER_BIN tests/integration/test_pg.py
     run_suite e2e_payables tests/integration/e2e/payables.llm PAYABLES_BIN tests/integration/test_e2e_payables.py

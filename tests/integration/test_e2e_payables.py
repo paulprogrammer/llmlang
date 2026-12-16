@@ -68,7 +68,7 @@ PG = None
 def setUpModule():
     global PG
     if not test_pg.container_available():
-        raise unittest.SkipTest(f"{test_pg.CLI} with {test_pg.IMAGE} not available")
+        raise unittest.SkipTest(test_pg.unavailable_reason())
     PG = test_pg.Postgres()
     PG.psql(SCHEMA)
 

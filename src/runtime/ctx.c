@@ -54,8 +54,18 @@ void* llm_ctx_init(void* base, size_t size, void (*entry)(void)) {
     ucontext_t* uc = (ucontext_t*)top;
     memset(uc, 0, sizeof(*uc));
     getcontext(uc);
+#if defined(__APPLE__) && defined(__aarch64__)
+    // macOS arm64 makecontext() bzeros [ss_sp, ss_sp + ss_size) and only uses
+    // ss_sp + ss_size as the initial top-of-stack. Handing it the full 8 MiB
+    // reservation would commit every page up front; pass just the top 64 bytes
+    // while the stack grows freely down to the guard page.
+    size_t init_slice = top - (uintptr_t)base < 64 ? top - (uintptr_t)base : 64;
+    uc->uc_stack.ss_sp = (void*)(top - init_slice);
+    uc->uc_stack.ss_size = init_slice;
+#else
     uc->uc_stack.ss_sp = base;
     uc->uc_stack.ss_size = top - (uintptr_t)base;
+#endif
     uc->uc_link = NULL; // entry never returns
     makecontext(uc, entry, 0);
     return uc;

@@ -2,14 +2,15 @@
 """pg component integration tests against a real PostgreSQL 17.
 
 Drives tests/integration/pg/ap_ledger.llm (AP_LEDGER_BIN). A disposable
-postgres:17-alpine container runs with TLS on, using a CA generated per
-run; the app connects with sslmode=verify-full. Requires podman (or docker
-via PG_CONTAINER_CLI).
+PostgreSQL 17 instance (local Homebrew postgres on macOS; postgres:17-alpine
+container via podman/docker elsewhere) runs with TLS on, using a CA generated
+per run; the app connects with sslmode=verify-full.
 """
 import concurrent.futures
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -17,7 +18,7 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(__file__))
-from test_http_server import Server  # noqa: E402
+from test_http_server import Server, free_port  # noqa: E402
 
 BIN = os.environ.get("AP_LEDGER_BIN", "target/ap_ledger")
 CLI = os.environ.get("PG_CONTAINER_CLI", "podman")
@@ -49,8 +50,46 @@ CREATE TABLE remittances (vendor_id int NOT NULL REFERENCES vendors(id),
 """
 
 
+def _openssl_bin():
+    openssl_dir = os.environ.get("OPENSSL_DIR")
+    if openssl_dir:
+        cand = os.path.join(openssl_dir, "bin", "openssl")
+        if os.path.isfile(cand):
+            return cand
+    if sys.platform == "darwin":
+        for p in ("/opt/homebrew/opt/openssl@3/bin/openssl", "/usr/local/opt/openssl@3/bin/openssl"):
+            if os.path.isfile(p):
+                return p
+    return "openssl"
+
+
 def openssl(*args, cwd):
-    subprocess.run(["openssl", *args], cwd=cwd, check=True, capture_output=True)
+    subprocess.run([_openssl_bin(), *args], cwd=cwd, check=True, capture_output=True)
+
+
+def _find_local_pg_dir():
+    """Locate Homebrew PostgreSQL binaries on macOS."""
+    tools = ("initdb", "postgres", "pg_isready", "psql")
+    if all(shutil.which(t) for t in tools):
+        return os.path.dirname(shutil.which("initdb"))
+    candidates = [
+        "/opt/homebrew/opt/postgresql@17/bin",
+        "/opt/homebrew/opt/postgresql@18/bin",
+        "/opt/homebrew/opt/postgresql@16/bin",
+        "/opt/homebrew/opt/postgresql/bin",
+        "/usr/local/opt/postgresql@17/bin",
+        "/usr/local/opt/postgresql@18/bin",
+        "/usr/local/opt/postgresql@16/bin",
+        "/usr/local/opt/postgresql/bin",
+    ]
+    for d in candidates:
+        if all(os.path.isfile(os.path.join(d, t)) for t in tools):
+            return d
+    return None
+
+
+def _use_local_pg():
+    return sys.platform == "darwin"
 
 
 def make_ca(d, name):
@@ -64,17 +103,81 @@ def make_ca(d, name):
 class Postgres:
     def __init__(self):
         self.dir = tempfile.mkdtemp(prefix="llm-pg-certs-")
-        make_ca(self.dir, "ap-test-ca")
-        make_ca(self.dir, "rogue-ca")
-        with open(os.path.join(self.dir, "san.cnf"), "w") as f:
-            f.write("subjectAltName=DNS:localhost,IP:127.0.0.1\n")
-        openssl("req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-keyout", "server.key",
-                "-out", "server.csr", cwd=self.dir)
-        openssl("x509", "-req", "-in", "server.csr", "-CA", "ap-test-ca.crt", "-CAkey", "ap-test-ca.key",
-                "-CAcreateserial", "-days", "2", "-extfile", "san.cnf", "-out", "server.crt", cwd=self.dir)
-        os.chmod(self.dir, 0o755)
-        for f in os.listdir(self.dir):
-            os.chmod(os.path.join(self.dir, f), 0o644)
+        self.local_bin = None
+        self.local_data = None
+        self.proc = None
+        self.name = None
+        try:
+            make_ca(self.dir, "ap-test-ca")
+            make_ca(self.dir, "rogue-ca")
+            with open(os.path.join(self.dir, "san.cnf"), "w") as f:
+                f.write("subjectAltName=DNS:localhost,IP:127.0.0.1\n")
+            openssl("req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-keyout", "server.key",
+                    "-out", "server.csr", cwd=self.dir)
+            openssl("x509", "-req", "-in", "server.csr", "-CA", "ap-test-ca.crt", "-CAkey", "ap-test-ca.key",
+                    "-CAcreateserial", "-days", "2", "-extfile", "san.cnf", "-out", "server.crt", cwd=self.dir)
+            os.chmod(self.dir, 0o755)
+            for f in os.listdir(self.dir):
+                os.chmod(os.path.join(self.dir, f), 0o644)
+            if _use_local_pg():
+                self._start_local()
+            else:
+                self._start_container()
+            self.psql(SCHEMA)
+        except Exception:
+            self.stop()
+            raise
+
+    def _pg_cmd(self, name):
+        return os.path.join(self.local_bin, name)
+
+    def _start_local(self):
+        self.local_bin = _find_local_pg_dir()
+        if not self.local_bin:
+            raise RuntimeError("local PostgreSQL binaries not found (brew install postgresql@17)")
+        self.local_data = os.path.join(self.dir, "pgdata")
+        pwfile = os.path.join(self.dir, "pgpass")
+        with open(pwfile, "w") as f:
+            f.write(PASSWORD + "\n")
+        os.chmod(pwfile, 0o600)
+        os.chmod(os.path.join(self.dir, "server.key"), 0o600)
+        subprocess.run(
+            [self._pg_cmd("initdb"), "-D", self.local_data, "-U", "ap",
+             "--pwfile", pwfile, "--auth=scram-sha-256", "--encoding=UTF8", "--no-locale"],
+            check=True, capture_output=True, text=True,
+        )
+        os.unlink(pwfile)
+        self.port = free_port()
+        log_path = os.path.join(self.dir, "pg.log")
+        with open(log_path, "wb") as log_f:
+            self.proc = subprocess.Popen(
+                [self._pg_cmd("postgres"), "-D", self.local_data,
+                 "-h", "127.0.0.1", "-p", str(self.port),
+                 "-c", "unix_socket_directories=",
+                 "-c", "ssl=on",
+                 "-c", f"ssl_cert_file={os.path.join(self.dir, 'server.crt')}",
+                 "-c", f"ssl_key_file={os.path.join(self.dir, 'server.key')}",
+                 "-c", "max_connections=60"],
+                stdin=subprocess.DEVNULL, stdout=log_f, stderr=subprocess.STDOUT,
+            )
+        deadline = time.time() + 60
+        while True:
+            if self.proc.poll() is not None:
+                log = open(log_path).read() if os.path.isfile(log_path) else ""
+                raise RuntimeError(f"local postgres exited early ({self.proc.returncode}):\n{log}")
+            r = subprocess.run(
+                [self._pg_cmd("pg_isready"), "-h", "127.0.0.1", "-p", str(self.port), "-U", "ap", "-d", "postgres"],
+                capture_output=True,
+            )
+            if r.returncode == 0:
+                break
+            if time.time() > deadline:
+                log = open(log_path).read() if os.path.isfile(log_path) else ""
+                raise RuntimeError(f"local postgres did not become ready:\n{log}")
+            time.sleep(0.2)
+        self.psql("CREATE DATABASE ledger;", database="postgres")
+
+    def _start_container(self):
         self.name = f"llm-pg-test-{os.getpid()}"
         start = ("cp /certs/server.crt /certs/server.key /var/lib/postgresql/ && "
                  "chown postgres /var/lib/postgresql/server.* && chmod 600 /var/lib/postgresql/server.key && "
@@ -96,30 +199,56 @@ class Postgres:
             if time.time() > deadline:
                 raise RuntimeError("postgres did not become ready")
             time.sleep(0.3)
-        self.psql(SCHEMA)
 
     def url(self, password=PASSWORD, ca="ap-test-ca.crt", host="localhost", port=None, extra=""):
         from urllib.parse import quote
         return (f"postgresql://ap:{quote(password, safe='')}@{host}:{port or self.port}/ledger"
                 f"?sslmode=verify-full&sslrootcert={self.dir}/{ca}{extra}")
 
-    def psql(self, sql):
-        r = subprocess.run([CLI, "exec", "-i", self.name, "psql", "-U", "ap", "-d", "ledger", "-v", "ON_ERROR_STOP=1",
-                            "-At", "-q"], input=sql, capture_output=True, text=True)
+    def psql(self, sql, database="ledger"):
+        if self.local_data:
+            env = dict(os.environ, PGPASSWORD=PASSWORD, PGSSLMODE="require")
+            r = subprocess.run(
+                [self._pg_cmd("psql"), "-h", "127.0.0.1", "-p", str(self.port),
+                 "-U", "ap", "-d", database, "-v", "ON_ERROR_STOP=1", "-At", "-q"],
+                input=sql, capture_output=True, text=True, env=env,
+            )
+        else:
+            r = subprocess.run([CLI, "exec", "-i", self.name, "psql", "-U", "ap", "-d", database,
+                                "-v", "ON_ERROR_STOP=1", "-At", "-q"], input=sql, capture_output=True, text=True)
         if r.returncode:
             raise RuntimeError(r.stderr)
         return r.stdout.strip()
 
     def stop(self):
-        subprocess.run([CLI, "rm", "-f", self.name], capture_output=True)
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                self.proc.send_signal(signal.SIGINT)
+                try:
+                    self.proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait()
+            self.proc = None
+        elif self.name:
+            subprocess.run([CLI, "rm", "-f", self.name], capture_output=True)
+            self.name = None
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
 def container_available():
+    if _use_local_pg():
+        return _find_local_pg_dir() is not None
     if not shutil.which(CLI):
         return False
     r = subprocess.run([CLI, "image", "exists", IMAGE], capture_output=True)
     return r.returncode == 0 or subprocess.run([CLI, "pull", IMAGE], capture_output=True).returncode == 0
+
+
+def unavailable_reason():
+    if _use_local_pg():
+        return "local PostgreSQL (brew install postgresql@17) not available"
+    return f"{CLI} with {IMAGE} not available"
 
 
 PG = None
@@ -128,7 +257,7 @@ PG = None
 def setUpModule():
     global PG
     if not container_available():
-        raise unittest.SkipTest(f"{CLI} with {IMAGE} not available")
+        raise unittest.SkipTest(unavailable_reason())
     PG = Postgres()
 
 

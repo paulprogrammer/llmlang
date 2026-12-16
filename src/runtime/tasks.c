@@ -379,7 +379,7 @@ static LlmTask* task_new(LlmCarrier* c, llm_task_fn fn, void* arg) {
     t->fn = fn;
     t->arg = arg;
     t->carrier = c;
-    t->sp = llm_ctx_init(t->stack_map, t->stack_map_size, task_trampoline);
+    t->sp = llm_ctx_init((char*)t->stack_map + g_page, t->stack_map_size - g_page, task_trampoline);
     atomic_fetch_add(&g_live_tasks, 1);
     return t;
 }
@@ -416,7 +416,7 @@ static void run_task(LlmCarrier* c, LlmTask* t) {
     LlmError saved_error = llm_last_error;
     llm_last_error = t->last_error;
 
-    SAN_START(&c->sched_san_fake, t->stack_map, t->stack_map_size);
+    SAN_START(&c->sched_san_fake, (char*)t->stack_map + g_page, t->stack_map_size - g_page);
     llm_ctx_swap(&c->sched_sp, t->sp);
     SAN_FINISH(c->sched_san_fake, NULL, NULL);
 

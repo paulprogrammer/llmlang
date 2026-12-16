@@ -94,12 +94,16 @@ jobs:
 
     - name: Install LLVM (macOS)
       run: |
-        brew install llvm mbedtls@3 openssl@3 libpq pkg-config
+        brew install llvm mbedtls@3 openssl@3 postgresql@17 pkg-config
+        PG_PREFIX="$(brew --prefix postgresql@17)"
+        PG_LIBDIR="$("${PG_PREFIX}/bin/pg_config" --libdir)"
         echo "LLVM_SYS_221_PREFIX=$(brew --prefix llvm)" >> $GITHUB_ENV
         echo "$(brew --prefix llvm)/bin" >> $GITHUB_PATH
-        # openssl@3 and libpq are keg-only. No container runtime here, so
-        # the pg and e2e suites build but skip their database tests.
-        echo "PKG_CONFIG_PATH=$(brew --prefix libpq)/lib/pkgconfig:$(brew --prefix openssl@3)/lib/pkgconfig" >> $GITHUB_ENV
+        echo "${PG_PREFIX}/bin" >> $GITHUB_PATH
+        echo "$(brew --prefix openssl@3)/bin" >> $GITHUB_PATH
+        # openssl@3 and postgresql@17 are keg-only. On macOS, the pg and e2e
+        # suites run a local Homebrew postgres server instead of containers.
+        echo "PKG_CONFIG_PATH=${PG_LIBDIR}/pkgconfig:${PG_PREFIX}/lib/postgresql/pkgconfig:$(brew --prefix openssl@3)/lib/pkgconfig" >> $GITHUB_ENV
         echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> $GITHUB_ENV
 
     - name: Fetch libduckdb

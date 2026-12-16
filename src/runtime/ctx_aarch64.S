@@ -3,17 +3,31 @@
 #if defined(LLM_CTX_ASM) && defined(__aarch64__)
 
 #if defined(__APPLE__)
-#define FUNC(name) .globl LLM_CSYM(name); .p2align 2; LLM_CSYM(name):
-#define END(name)
+// On Darwin AArch64, ';' starts a comment, so multi-directive macros cannot
+// use ';' as a separator; use assembler macros with newlines instead.
+.macro FUNC name
+    .globl _\name
+    .p2align 2
+_\name:
+.endm
+.macro END name
+.endm
 #else
-#define FUNC(name) .globl name; .type name,%function; .p2align 2; name:
-#define END(name) .size name, .-name
+.macro FUNC name
+    .globl \name
+    .type \name,%function
+    .p2align 2
+\name:
+.endm
+.macro END name
+    .size \name, .-\name
+.endm
 #endif
 
     .text
 
 // void llm_ctx_swap(void** save, void* next)
-FUNC(llm_ctx_swap)
+FUNC llm_ctx_swap
     .cfi_startproc
     sub sp, sp, #176
     .cfi_adjust_cfa_offset 176
@@ -46,13 +60,13 @@ FUNC(llm_ctx_swap)
     .cfi_adjust_cfa_offset -176
     ret
     .cfi_endproc
-END(llm_ctx_swap)
+END llm_ctx_swap
 
 // First instruction of every fresh context, with x19 = entry. x29 and x30
 // are cleared and the return address is undefined, so the unwinder stops
 // here. (Previously x30 held the trampoline's own address, which could
 // send an unwinder that walked past the root around in a loop.)
-FUNC(llm_task_entry)
+FUNC llm_task_entry
     .cfi_startproc
     .cfi_undefined x30
     mov x29, #0
@@ -60,7 +74,7 @@ FUNC(llm_task_entry)
     blr x19
     brk #0x1
     .cfi_endproc
-END(llm_task_entry)
+END llm_task_entry
 
 #endif
 
