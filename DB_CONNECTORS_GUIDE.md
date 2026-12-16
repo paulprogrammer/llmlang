@@ -131,7 +131,62 @@ X # DummyParams val
 
 ---
 
-## 7. Complete Reference Example
+## 7. Driver v2: Cell Types, NULL and Errors
+
+Drivers follow one set of conventions (SQLite and PostgreSQL implement them):
+
+| SQL value | llmlang cell |
+|---|---|
+| Integer, boolean | `i64` (booleans as `1` / `0`) |
+| Text, `REAL`, `NUMERIC`, timestamps, UUID, JSON | String in the database's own text form. `NUMERIC(14,2)` `6123.45` stays `"6123.45"`; no binary float rounding. |
+| `BLOB` / `bytea` | Bytes |
+| `NULL` | The NULL sentinel: test with `@1 is_null $ v`; it also reads as `""` |
+
+Parameters may be integers, strings, Bytes (bound as binary) or `@0 null`. Integers of any size bind as integers, including values above the runtime's pointer floor.
+
+```llm
+I db null
+I db is_null
+I err code
+
+. S $ p note 0 ? = sl $ note 0 @0 null $ note   // empty input -> SQL NULL
+L n @3 exec $ db "INSERT ..." $ p
+? lt $ n 0
+    @0 code        // 409 constraint, 503 busy/unavailable, 400 bad SQL, 500 other
+    ...
+```
+
+Failed `query` and `exec` calls also set the per-task last error (`I err code`, `I err msg`), which carries an HTTP-style code. `I db error` still returns the connection's last message.
+
+## 8. PostgreSQL
+
+Import `I pg enabled` to link the driver, then connect with a URL:
+
+```llm
+L db @2 connect "postgresql" "postgresql://ap:secret@db.internal:5432/ledger?sslmode=verify-full&sslrootcert=/etc/ssl/db-ca.pem"
+```
+
+* **Placeholders:** `?` works as in SQLite and is rewritten to `$1, $2, ...` outside string literals, quoted identifiers, comments and dollar quotes. SQL that already uses `$n` is passed through unchanged; use that form when a query needs a jsonb `?` operator.
+* **Pooling:** `connect` is cheap and lazy. Connections come from a process-wide pool per URL, and `PG_POOL_SIZE` (default 10) is the database concurrency limit. Configuration errors (bad URL, wrong password, untrusted certificate) surface on the first `query` or `exec`.
+* **Transactions:** autocommit by default. For several statements that must succeed together, take a transaction handle and use it in place of the connection:
+
+```llm
+L tx @1 begin $ db
+? = $ tx 0
+    @1 deny > req
+    L n1 @3 exec $ tx "UPDATE ..." $ a
+    ? lt $ n1 0
+        @1 deny > req                    // tx dropped here: rolled back
+        ? @1 commit $ tx
+            @4 reply > req 200 "" "ok"
+            @1 deny > req
+```
+
+`BEGIN`, `COMMIT` and `ROLLBACK` sent through `exec` on a pooled connection are rejected. Service Bindings with `type: postgresql` resolve through `connect_binding "postgresql" name`; credentials are percent-encoded into the URL.
+
+The full set of `PG_*` settings and error mappings is in [COMPONENTS_GUIDE.md](./COMPONENTS_GUIDE.md#7-pg-postgresql-c-over-libpq).
+
+## 9. Complete Reference Example
 
 The following code demonstrates establishing an SQLite connection, inserting records using a parameter shape, performing a query, and reading results.
 

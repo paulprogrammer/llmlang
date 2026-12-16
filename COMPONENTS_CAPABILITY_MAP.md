@@ -60,9 +60,9 @@ Core enablers come first; everything else is a component. SMTP/IMAP and OpenAPI 
 | `core-bytes` | core | Length-prefixed `Bytes` runtime type: len, slice, concat, string conversion, base64url, hex. No new syntax. | `core-component-abi` |
 | `core-tasks` | core | Coroutine runtime as described above: carriers, reactors, guarded stacks, per-task state, blocking pool, task-aware `llm_join`, panic containment. Fixes maturity #5. | `core-component-abi` |
 | `core-http-server` | core | Nonblocking server on `core-tasks`: one acceptor, one task per connection; HTTP/1.1 keep-alive; separate header, body and idle deadlines; streaming body read; `Content-Length` cap (default 10 MB, `LLM_HTTP_MAX_BODY` and per-server override); connection cap with backpressure; mbedtls handshake that yields on `WANT_READ`/`WANT_WRITE` instead of the current `usleep` loop; graceful drain on SIGTERM. `rt` expansion spawns the handler per request instead of calling it inline. Fixes maturity #8. The low-level `srv`/`(` API stays serial and is documented as such. | `core-bytes`, `core-tasks` |
-| `core-db-driver-v2` | core | Driver interface with typed cells (int, float, text, bytes, money, timestamp) and real NULL. SQLite migrated; fixes maturity #9 for the DB path. | `core-bytes` |
+| `core-db-driver-v2` | core | Driver conventions: integers and booleans as `i64`; text, `REAL`, `NUMERIC` and timestamps as the database's exact text (no binary float rounding of money); binary as Bytes; NULL as an immortal sentinel (`I db null`, `I db is_null`). Parameters classified without dereferencing integers above the pointer floor. Failures set the per-task last error with HTTP-style codes. SQLite migrated; fixes maturity #9 for the DB path. Dedicated money and timestamp cell types were dropped: exact text covers the money case without a new runtime type. | `core-bytes` |
 | `jose` | component (Rust) | JWS/JWK/JWKS via `josekit` on the `openssl` crate: `verify`, `verify_iap`, `oidc_issuer`. Per-issuer algorithm pinning, `kid` required, exact `iss`/`aud`, bounded skew. JWKS cache shared across carriers; fetches go through `llm_fetch`. Also exposes RS256 signing for service-account assertions. `lib/jwt.llm` is now a deprecated wrapper over `jose` legacy entry points (same API, signature-only checks, one-time warning; ES256 output switches from DER to RFC 7518 raw `r||s`, and verify accepts both). | `core-bytes`, `rust-runtime` |
-| `pg` | component | libpq-backed driver registered under `db_*`; `$n` parameters, typed decode, Service Binding `type=postgresql`. Uses libpq's async API on the carrier reactor; pool size is the database concurrency limit, and checkout parks the task when the pool is empty. Hostname resolution goes through `llm_rt_blocking` and is passed as `hostaddr`. | `core-db-driver-v2` |
+| `pg` | component | libpq-backed driver registered as `postgresql` / `postgres`; `?` placeholders rewritten to `$n` (or `$n` used directly), typed decode, Service Binding `type=postgresql`. Uses libpq's async API on the carrier reactor; pool size is the database concurrency limit, and checkout parks the task when the pool is empty. Hostname resolution goes through `llm_rt_blocking` and is passed as `hostaddr` (every resolved address, so libpq keeps its fallback). Pinned transactions via `I pg begin/commit/rollback`; transaction control through the pool is refused. | `core-db-driver-v2` |
 | `rust-runtime` | core | Rust side of the component ABI: `llm-rt-sys` crate (FFI bindings to the C runtime: Bytes, strings, `llm_drop`, `llm_fetch`, body reads, spool, task sleep), the `llm-components` umbrella crate that builds every selected Rust component into one staticlib, manifest keys `rust` and `init`, and `llm-clang` support. | `core-component-abi`, `core-http-server` |
 | `spool` | component | Managed spool files in `LLM_SPOOL_DIR`: random names, `0600` files in a `0700` dir, created with `O_EXCL`. Drop deletes the file unless a consumer took it. Startup sweep of stale files. Raw-body-to-spool helper. | `core-http-server` |
 | `multipart` | component (Rust) | RFC 7578 synchronous streaming parser that pulls from `llm_http_req_body_read`; each file part lands in a `spool` file, small fields stay in memory. Limits on part count, header size, part size. | `core-http-server`, `spool`, `rust-runtime` |
@@ -157,6 +157,22 @@ Why these three: they are parsers and protocol clients that consume untrusted in
 |---|---|
 | `core-fd-handles`, `core-component-abi`, `core-bytes`, `core-tasks` | Done; C tests in `tests/runtime/` |
 | `core-http-server` | Done; 27 integration tests in `tests/integration/test_http_server.py` |
-| `rust-runtime` | Next |
-| `core-db-driver-v2`, `pg` | Pending |
-| `jose`, `spool`, `multipart`, `store`, `store-gcs` | Pending |
+| `rust-runtime` | Done; `lib/llm-rt-sys`, `lib/llm-components`, cargo build in `llm-clang` |
+| `jose` | Done; 28 integration tests (`test_jose.py`), Rust unit tests |
+| `spool`, `multipart` | Done; 20 integration tests (`test_multipart.py`) |
+| `store`, `store-gcs` | Done; 37 integration tests (`test_store.py`) against `file://` and a mock GCS |
+| `core-db-driver-v2`, `pg` | Done; SQLite v2 test, 29 integration tests (`test_pg.py`) against PostgreSQL 17 with verify-full TLS |
+| End to end | Done; 12 tests (`test_e2e_payables.py`): IAP, multipart upload, GCS and a Postgres transaction in one service, also run under valgrind |
+
+### Defects found and fixed along the way
+
+Building realistic services on the components surfaced defects in the core that predate this work. Each has a regression test.
+
+| Defect | Effect | Fix |
+|---|---|---|
+| `. S $ p f 0 $ x` dropped `x` | Every DB call with a borrowed string or Bytes parameter read freed memory | `S` results are never owned temporaries |
+| Shapes named only in `db query`'s string argument were pruned | `G` on the result failed with E007 | Count the string as a use |
+| `G` on untyped values searched all shapes for the field | Wrong column, or reads past the row set (segfault), when shapes share a field name | Shapes inferred through `db query` and function returns; remaining ambiguity is E020 |
+| Timer heap kept entries for finished tasks | Use-after-free in the carrier loop under load | Tasks count their heap entries |
+| Type registry kept callers' name pointers | Reads of freed memory at startup | Names are copied |
+| Identifiers starting with `M` stopped parsing (commit `832240b`) | `tests/lang/http_db_test.llm` no longer compiles; it is not in `llm-test` | Not fixed: documented as a pitfall (`N G S M X L I` are reserved initials) |

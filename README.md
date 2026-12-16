@@ -111,7 +111,8 @@ Precision math types (`Money`) and automatic Struct-of-Arrays (SoA) layout mappi
 - **[Design Guide](./DESIGN.md):** Deep dive into the philosophy, memory layout (SoA), and linear ownership system.
 - **[User Guide](./USER_GUIDE.md):** End-to-end build-to-binary pipeline and syntax quick reference.
 - **[Setup Guide](./SETUP.md):** Building from source, installation, and troubleshooting.
-- **[Database Connectors](./DB_CONNECTORS_GUIDE.md):** SQLite, Redis, MongoDB drivers with Kubernetes Service Bindings.
+- **[Database Connectors](./DB_CONNECTORS_GUIDE.md):** SQLite, PostgreSQL, Redis, MongoDB drivers with Kubernetes Service Bindings.
+- **[Component Libraries](./COMPONENTS_GUIDE.md):** `pg`, `jose` (IAP and OIDC tokens), `multipart`, `spool`, and `store` (local files and Google Cloud Storage): interfaces, settings and error codes.
 - **[MCP Server Guide](./MCP_GUIDE.md):** How to use the `llm-mcp` binary for structural codebase traversal and agent workflows.
 - **[Diagnostics](./DIAGNOSTICS.md):** Mapping of token-efficient error and warning codes (`E00x`, `W00x`).
 - **[Release Guide](./RELEASE_GUIDE.md):** Versioning strategy and automated release process.

@@ -1,0 +1,180 @@
+# llmlang Component Libraries Reference
+
+Services built in llmlang need PostgreSQL, IAP and OIDC token verification, file uploads and object storage. None of these belong in the core language. They ship as component libraries under `lib/`, and a program pays for one only when it imports it. This guide is the reference for those components: what each one exports, how it is configured, and how it fails. Design rationale and trade-offs live in [COMPONENTS_CAPABILITY_MAP.md](./COMPONENTS_CAPABILITY_MAP.md).
+
+A complete service that uses every component is in `tests/integration/e2e/payables.llm`.
+
+---
+
+## 1. How Components Are Linked
+
+A component is a directory `lib/<id>/` with a `component.toml` manifest and a `<id>.llmi` interface. Importing any symbol from it (`I pg begin`) makes `llm-clang` compile the component, resolve its dependencies and link it. Programs that import no component link nothing extra.
+
+| Manifest key | Meaning |
+|---|---|
+| `name` | Component id; must match the directory. |
+| `sources` | C sources, compiled with the runtime headers on the include path. |
+| `depends` | Other components; linked in dependency order. |
+| `pkg_config` | System libraries resolved with `pkg-config` (for example `libpq`). |
+| `rust = true` | The component is a Rust crate. All selected Rust components build into one staticlib (one copy of `std`). Requires cargo. |
+| `init = "symbol"` | Registration function called from a generated constructor at startup. Used by plugins (`pg`, `store_gcs`) that nothing calls directly. |
+
+Some components exist only to register a plugin. Import their `enabled` symbol to link them: `I pg enabled`, `I store_gcs enabled`.
+
+Build requirements: OpenSSL 3 development files for `jose` and `store_gcs`; libpq development files for `pg` (`libpq-dev` on Debian and Ubuntu; on macOS `brew install libpq` and add its `lib/pkgconfig` to `PKG_CONFIG_PATH`).
+
+## 2. Errors
+
+Components return a failure value (`0` for handles and strings, `-1` or `0` for counts) and set a per-task last error with an HTTP-style code:
+
+```llm
+I err code
+I err msg
+
+: deny req
+    L c @0 code
+    L m @0 msg
+    @4 reply > req $ c "Content-Type: text/plain" $ m
+```
+
+| Code | Meaning across components |
+|---|---|
+| 400 | Bad input: malformed token, invalid key, bad SQL, bad URL. |
+| 401 | Token rejected: signature, expiry, issuer, audience. |
+| 404 | Object or file not found. |
+| 409 | Conflict: unique, foreign key or CHECK violation; finished transaction. |
+| 412, 416 | Precondition failed; range not satisfiable. |
+| 413 | Over a configured size limit. |
+| 501 | Not supported by this backend (for example `signed_url` on `file://`). |
+| 502 | Upstream returned corrupt data (CRC32C mismatch). |
+| 503 | Dependency unavailable: database down, pool exhausted, GCS outage, JWKS unreachable. Retryable. |
+| 504 | Upstream timeout (PostgreSQL statement timeout). |
+
+The last error is per task, like `errno`. Success paths do not clear it, with one exception: `I num int` clears it on success so that `? @0 code` works immediately after a parse.
+
+`I num int` parses a decimal integer strictly (optional sign, digits only, no whitespace, range-checked). Bad input returns `0` and sets error 400.
+
+## 3. `jose`: Token Verification and Signing (Rust)
+
+```llm
+I jose verify_iap      // token audience -> claims (0 on failure, 401)
+I jose verify          // token issuer audience -> claims, keys via OIDC discovery
+I jose verify_jwks     // token jwks_url issuer audience -> claims
+I jose sign_rs256      // claims_json pem kid -> compact JWS
+I jose claim           // claims name -> string claim value
+```
+
+Only ES256 and RS256 are accepted. `kid` is required; `iss` and `aud` must match exactly; `exp` is required and `nbf` and `iat` are honored with bounded clock skew. JWKS documents are cached process-wide, fetched single-flight, refreshed on `Cache-Control: max-age` (clamped to 60..86400 s), served stale while the endpoint is down, and refetched for an unknown `kid` at most once per `JOSE_JWKS_MIN_REFRESH_S`.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `JOSE_IAP_JWKS_URL` | `https://www.gstatic.com/iap/verify/public_key-jwk` | IAP key set. |
+| `JOSE_IAP_ISSUER` | `https://cloud.google.com/iap` | Expected IAP issuer. |
+| `JOSE_CLOCK_SKEW_S` | 60 (max 300) | Allowed clock skew. |
+| `JOSE_JWKS_MIN_REFRESH_S` | 30 | Minimum interval between unknown-`kid` refetches. |
+| `JOSE_ALLOW_INSECURE_HTTP` | unset | `1` permits `http://` key URLs (tests only). |
+
+`lib/jwt.llm` is a deprecated wrapper over `jose` legacy entry points and prints a one-time warning.
+
+## 4. `spool`: Managed Upload Files (C)
+
+```llm
+I spool from_body      // req -> spool handle holding the raw request body
+I spool create         // -> empty spool handle
+I spool write          // spool bytes -> bytes written
+I spool size           // spool -> size
+I spool path           // spool -> filesystem path
+I spool contents       // spool max -> Bytes (0 and 413 when larger than max)
+```
+
+Spool files live in `LLM_SPOOL_DIR` (default `$TMPDIR/llm-spool-<uid>`), which must be a `0700` directory owned by the process user. Files are created `0600` with `O_EXCL` and random names. Dropping a handle deletes its file unless a consumer (`store put_file`) moved it. Files older than `LLM_SPOOL_MAX_AGE_S` (default 3600) are swept at startup.
+
+## 5. `multipart`: Form Uploads (Rust)
+
+```llm
+I multipart parse          // req -> form (streams the body; file parts go to spool files)
+I multipart field          // form name -> string value
+I multipart file           // form name -> spool handle (0 when absent)
+I multipart filename       // form name -> client file name, path components stripped
+I multipart content_type   // form name -> part content type
+I multipart part_size      // form name -> size in bytes
+I multipart count          // form -> number of parts
+```
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `LLM_MULTIPART_MAX_PARTS` | 32 | Maximum parts per form. |
+| `LLM_MULTIPART_MAX_FIELD` | 65536 | Maximum size of a non-file field. |
+| `LLM_MULTIPART_MAX_HEADER` | 8192 | Maximum part header size. |
+
+The request body limit (`LLM_HTTP_MAX_BODY`, default 10 MiB) applies first: an oversized upload gets 413 before the handler runs.
+
+## 6. `store`: Object Storage (C) and `store_gcs` (Rust)
+
+```llm
+I store open           // url -> store ("file:///srv/archive", "gs://bucket/prefix")
+I store open_binding   // binding name -> store (Service Binding, type gcs or file)
+I store put_file       // store key spool content_type -> 1 (moves the spooled file)
+I store put_bytes      // store key data content_type -> 1
+I store get_bytes      // store key max -> Bytes
+I store get_range      // store key offset length -> Bytes
+I store get_file       // store key -> spool handle
+I store stat           // store key -> JSON {key, size, content_type, crc32c}
+I store list           // store prefix page_token -> JSON {items: [{key, size}], next_page_token}
+I store delete         // store key -> 1
+I store signed_url     // store key method expiry_s -> URL (GET, PUT or HEAD; 1..604800 s)
+```
+
+Keys are relative paths of at most 1024 bytes: no leading or trailing `/`, no empty, `.` or `..` segments, no control characters or backslashes, and no segment starting with `.llm-` (reserved for backend metadata). Violations return 400. Every write carries a CRC32C.
+
+**`file://` backend.** Writes go to a temp file, are fsynced on the blocking pool and renamed into place. Every path is resolved and confined to the root (symlink escapes return 403). Metadata lives in a `.llm-meta/` sidecar. `signed_url` returns 501.
+
+**`gs://` backend** (`I store_gcs enabled`). Credentials follow Application Default Credentials order: `?credentials=<key file>` on the URL, then `GOOGLE_APPLICATION_CREDENTIALS`, then the metadata server. Access tokens are cached process-wide per credential and refreshed once on 401. Uploads at or below the resumable threshold are single requests; larger ones are resumable and resume from the committed offset after a failed chunk. A CRC32C mismatch deletes the object and returns 502. Signed URLs (V4) need a service-account key; metadata-server credentials return 501.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `LLM_STORE_MAX_DOWNLOAD` | 64 MiB | Cap for `get_bytes` and `get_file`. |
+| `LLM_STORE_LIST_PAGE` | 1000 | Page size for `list`. |
+| `STORE_GCS_RESUMABLE_THRESHOLD` | 8 MiB | Above this, uploads are resumable. |
+| `STORE_GCS_CHUNK_BYTES` | 8 MiB | Resumable chunk size, rounded to 256 KiB. |
+| `STORE_GCS_RETRIES` | 4 | Attempts for transport errors, 408, 429 and 5xx. |
+| `STORE_GCS_RETRY_BASE_MS` | 100 | Exponential backoff base. |
+| `STORE_GCS_ENDPOINT` | `https://storage.googleapis.com` | API endpoint (emulators, tests). |
+
+## 7. `pg`: PostgreSQL (C over libpq)
+
+Used through the `db` module (see [DB_CONNECTORS_GUIDE.md](./DB_CONNECTORS_GUIDE.md)) with the driver name `postgresql` or `postgres`:
+
+```llm
+I pg enabled
+I pg begin             // db -> transaction handle (use with db query / db exec)
+I pg commit            // tx -> 1, or 0 with 409 when the transaction had failed
+I pg rollback          // tx -> 1
+I pg stats             // db -> JSON {max, open, idle, in_use, waiting, created, timeouts}
+```
+
+All socket waits park the calling task; the server keeps serving other requests while a query runs. Hostname lookup runs on the blocking pool and is passed to libpq as `hostaddr`, so TLS still verifies the certificate against the host name. Use `sslmode=verify-full&sslrootcert=<ca.pem>` in the URL; with OpenSSL's FIPS provider enabled, the database link uses FIPS-approved algorithms.
+
+Pools are process-wide, one per URL. `PG_POOL_SIZE` is therefore the database concurrency limit for the process: request number `PG_POOL_SIZE + 1` waits for a free connection and gets 503 after `PG_ACQUIRE_TIMEOUT_MS`. Idle connections the server has closed (restart, failover) are detected before reuse and replaced, without resending any statement.
+
+Outside a transaction, each statement runs alone on a leased connection. `BEGIN` sent through `db exec` is rejected with 400 and rolled back, so a connection never returns to the pool mid-transaction. A transaction handle dropped without `commit` rolls back.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PG_POOL_SIZE` | 10 | Connections per URL (the concurrency limit). |
+| `PG_ACQUIRE_TIMEOUT_MS` | 5000 | Wait for a free connection before 503. |
+| `PG_CONNECT_TIMEOUT_MS` | 5000 | TCP, TLS and authentication. |
+| `PG_STATEMENT_TIMEOUT_MS` | 30000 | Server-side `statement_timeout` (0 disables); expiry returns 504. |
+| `PG_IDLE_TIMEOUT_S` | 300 | Idle connections older than this are closed. |
+| `PG_MAX_ROWS` | 100000 | Larger result sets return 413; paginate instead. |
+
+Errors carry the SQLSTATE in the message (`pg: 23505: duplicate key value ...`). Class 23 maps to 409, serialization failures and deadlocks to 503 (retry), syntax and data errors to 400.
+
+## 8. Language Pitfalls Found While Building These
+
+These apply to all llmlang code, and most often surface when using components.
+
+- **Reserved initial letters.** `N`, `G`, `S`, `M`, `X`, `L` and `I` are single-character tokens, so an identifier starting with one of them (`InvoiceRow`, `MongoResult`, `SubmitIn`) fails with E002. Choose names that start with another letter.
+- **Parameters bind by shape field order.** A params shape `# BlobIn sku image` binds `sku` to the first placeholder. Declare fields in placeholder order.
+- **Query result cells are read once.** `G` returns the cell itself. Consume a string cell once (pass it, or bind it with `L`); reading the same cell into two bindings frees it twice.
+- **Unknown shapes are an error.** When `G` or `S` cannot tell a value's shape and the field sits at different positions in different shapes, compilation fails with E020. Values from `N`, `ju`, `db query` and functions returning those are typed.

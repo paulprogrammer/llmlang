@@ -87,6 +87,9 @@ Always prefer columnar access. Instead of an array of objects, use a single inst
 *   **Fatal:** Use `! "msg"` for unrecoverable errors.
 *   **Recoverable:** Wrap risky code in trap (`^`).
 *   **Result Pattern:** Return `0` (null) for soft failures (common in `ju` JSON unpack).
+*   **Last Error:** Runtime and component calls that fail set a per-task error. `I err code` (HTTP-style: 400, 401, 404, 409, 413, 503...), `I err msg`, `I err clear`.
+*   **Integer Parsing:** `I num int` parses decimal text strictly; bad input returns `0` with error 400, success clears the error (`? @0 code` right after).
+*   **Identifiers:** must not start with `N G S M X L I` (single-letter tokens): `InvoiceRow` fails with E002.
 
 ## 8. Canonical Patterns
 **Recursive Loop:**
