@@ -1,0 +1,5 @@
+# Abstract object storage addressed by URL (file:///dir, gs://bucket/prefix)
+# with pluggable backends. Ships the file backend; store_gcs registers gs://.
+name = "store"
+sources = ["store.c", "store_file.c", "crc32c.c"]
+depends = ["spool"]

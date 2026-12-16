@@ -1,0 +1,12 @@
+@ffi
+: open 1 owned
+: open_binding 1 owned
+: put_file 4
+: put_bytes 4
+: get_bytes 3 owned
+: get_range 4 owned
+: get_file 2 owned
+: stat 2 owned
+: list 3 owned
+: delete 2
+: signed_url 4 owned

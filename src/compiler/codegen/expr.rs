@@ -370,7 +370,7 @@ impl<'ctx> CodeGen<'ctx> {
                         
                         let is_ffi = if let Some(module) = self.imports.borrow().get(name) {
                             module == "crypto" || module == "cms" || module == "file" || module == "http" || module == "json" || module == "db"
-                                || module == "bytes" || module == "err" || self.ffi_modules.borrow().contains(module)
+                                || module == "bytes" || module == "err" || module == "num" || self.ffi_modules.borrow().contains(module)
                         } else {
                             false
                         };

@@ -29,6 +29,9 @@ impl SignatureResolver for FsSignatureResolver {
         if module == "cms" {
             return Ok(": unwrap 2\n".to_string());
         }
+        if module == "num" {
+            return Ok("@ffi\n: int 1\n".to_string());
+        }
         if module == "err" {
             // Per-task last error set by components (see errors.c).
             return Ok("@ffi\n: code 0\n: msg 0 owned\n: clear 0\n".to_string());

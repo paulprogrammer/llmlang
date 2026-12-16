@@ -1,0 +1,119 @@
+// Accounts-payable invoice archive: the server under test for
+// test_store.py. The same program runs on file:// (dev, CI) and gs://
+// (production); only STORE_URL differs.
+I http reply
+I store open
+I store put_file
+I store put_bytes
+I store get_bytes
+I store get_range
+I store stat
+I store list
+I store delete
+I store signed_url
+I store_gcs enabled
+I spool from_body
+I multipart parse
+I multipart file
+I err code
+I err msg
+I num int
+
+: deny req
+    L c @0 code
+    L m @0 msg
+    @4 reply > req $ c "Content-Type: text/plain" $ m
+
+: inv_key id
+    sc "invoices/" sc $ id ".pdf"
+
+// Scanner appliances PUT the PDF as the raw body.
+: h_put req id
+    L st @1 open env "STORE_URL"
+    L scan @1 from_body $ req
+    ? = $ scan 0
+        @1 deny > req
+        L ok @4 put_file $ st @1 inv_key $ id $ scan "application/pdf"
+        ? = $ ok 0
+            @1 deny > req
+            @4 reply > req 201 "" "stored"
+
+// Browser uploads: multipart form with a "pdf" file part.
+: h_upload req id
+    L st @1 open env "STORE_URL"
+    L form @1 parse $ req
+    ? = $ form 0
+        @1 deny > req
+        L pdf @2 file $ form "pdf"
+        L ok @4 put_file $ st @1 inv_key $ id $ pdf "application/pdf"
+        ? = $ ok 0
+            @1 deny > req
+            @4 reply > req 201 "" "stored"
+
+: h_get req id
+    L st @1 open env "STORE_URL"
+    L data @3 get_bytes $ st @1 inv_key $ id 0
+    ? = $ data 0
+        @1 deny > req
+        @4 reply > req 200 "Content-Type: application/pdf" $ data
+
+: h_range req id off n
+    L st @1 open env "STORE_URL"
+    L data @4 get_range $ st @1 inv_key $ id @1 int $ off @1 int $ n
+    ? = $ data 0
+        @1 deny > req
+        @4 reply > req 206 "Content-Type: application/octet-stream" $ data
+
+: h_meta req id
+    L st @1 open env "STORE_URL"
+    L meta @2 stat $ st @1 inv_key $ id
+    ? = $ meta 0
+        @1 deny > req
+        @4 reply > req 200 "Content-Type: application/json" $ meta
+
+: h_list req
+    L st @1 open env "STORE_URL"
+    L page @3 list $ st hdr $ req "X-Prefix" hdr $ req "X-Page-Token"
+    ? = $ page 0
+        @1 deny > req
+        @4 reply > req 200 "Content-Type: application/json" $ page
+
+: h_delete req id
+    L st @1 open env "STORE_URL"
+    L ok @2 delete $ st @1 inv_key $ id
+    ? = $ ok 0
+        @1 deny > req
+        @4 reply > req 204 "" ""
+
+: h_link req id
+    L st @1 open env "STORE_URL"
+    L url @4 signed_url $ st @1 inv_key $ id "GET" 900
+    ? = $ url 0
+        @1 deny > req
+        @4 reply > req 200 "" $ url
+
+// Arbitrary keys from a header: used to probe key validation.
+: h_raw_key req
+    L st @1 open env "STORE_URL"
+    L ok @4 put_bytes $ st hdr $ req "X-Key" "probe" "text/plain"
+    ? = $ ok 0
+        @1 deny > req
+        @4 reply > req 201 "" "stored"
+
+: h_fallback req
+    @4 reply > req 404 "" "no such route"
+
+: main
+    .
+        rt env "APP_PORT" 9
+            "PUT" "/invoices/:id" h_put
+            "POST" "/invoices/:id/upload" h_upload
+            "GET" "/invoices/:id" h_get
+            "GET" "/invoices/:id/range/:off/:n" h_range
+            "GET" "/invoices/:id/meta" h_meta
+            "GET" "/invoices" h_list
+            "DELETE" "/invoices/:id" h_delete
+            "GET" "/invoices/:id/link" h_link
+            "PUT" "/raw-key" h_raw_key
+            h_fallback
+        0

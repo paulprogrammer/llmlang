@@ -1,0 +1,7 @@
+# Google Cloud Storage backend for store (gs://bucket/prefix). Rust; all
+# HTTP goes through the runtime's task-aware llm_fetch. Import anything from
+# store_gcs (I store_gcs enabled) to link it; it registers at startup.
+name = "store_gcs"
+rust = true
+init = "store_gcs_register"
+depends = ["store", "jose"]

@@ -27,6 +27,7 @@ run_suite() {
 run_suite http_server tests/integration/http/orders_api.llm ORDERS_API_BIN tests/integration/test_http_server.py
 run_suite jose tests/integration/jose/approvals_api.llm APPROVALS_API_BIN tests/integration/test_jose.py
 run_suite multipart tests/integration/multipart/vendor_onboarding.llm VENDOR_APP_BIN tests/integration/test_multipart.py
+run_suite store tests/integration/store/invoice_archive.llm INVOICE_APP_BIN tests/integration/test_store.py
 
 # Rust component unit tests (pure logic, linked against runtime stubs).
 if cargo test --release --quiet --manifest-path lib/Cargo.toml --workspace > target/integration/rust_units.log 2>&1; then

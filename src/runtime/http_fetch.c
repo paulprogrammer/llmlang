@@ -174,6 +174,9 @@ int llm_fetch(const LlmFetch* rq, LlmFetchResult* res) {
     Upload up = {.fd = rq->upload_fd, .offset = rq->upload_offset, .remaining = rq->upload_len};
     struct curl_slist* hdrs = NULL;
     for (int i = 0; i < rq->nheaders; i++) hdrs = curl_slist_append(hdrs, rq->headers[i]);
+    // No "Expect: 100-continue" round trip: curl would stall up to 1 s for
+    // servers that never send the interim response.
+    hdrs = curl_slist_append(hdrs, "Expect:");
     long timeout_ms = rq->timeout_ms > 0 ? rq->timeout_ms : 30000;
     const char* method = rq->method ? rq->method : "GET";
 
