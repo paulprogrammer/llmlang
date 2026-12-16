@@ -503,7 +503,7 @@ impl<'ctx> CodeGen<'ctx> {
             }
             Expr::Len(e) => {
                 let s_val = self.gen_expr(e, stack, expand_map);
-                if let Some(_shape) = self.infer_shape(e, stack) {
+                let res = if let Some(_shape) = self.infer_shape(e, stack) {
                     let s_int = self.as_int(s_val);
                     let ptr = self.builder.build_int_to_ptr(s_int, self.context.ptr_type(inkwell::AddressSpace::default()), "soa_ptr").unwrap();
                     self.builder.build_load(self.context.i64_type(), ptr, "count").unwrap()
@@ -512,7 +512,10 @@ impl<'ctx> CodeGen<'ctx> {
                     let func = self.get_or_add_external_fn("llm_len", fn_type);
                     let call = self.builder.build_call(func, &[s_val.into()], "len").unwrap();
                     self.get_call_res(call)
-                }
+                };
+                // `sl hdr $ req "x"` measures a fresh string: drop it (as sf does).
+                self.maybe_drop_val(e, s_val, stack);
+                res
             }
             Expr::Cat(l, r) => {
                 let l_val = self.gen_expr(l, stack, expand_map);
