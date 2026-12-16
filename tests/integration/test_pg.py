@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+"""pg component integration tests against a real PostgreSQL 17.
+
+Drives tests/integration/pg/ap_ledger.llm (AP_LEDGER_BIN). A disposable
+postgres:17-alpine container runs with TLS on, using a CA generated per
+run; the app connects with sslmode=verify-full. Requires podman (or docker
+via PG_CONTAINER_CLI).
+"""
+import concurrent.futures
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+sys.path.insert(0, os.path.dirname(__file__))
+from test_http_server import Server  # noqa: E402
+
+BIN = os.environ.get("AP_LEDGER_BIN", "target/ap_ledger")
+CLI = os.environ.get("PG_CONTAINER_CLI", "podman")
+IMAGE = os.environ.get("PG_IMAGE", "docker.io/library/postgres:17-alpine")
+PASSWORD = "s3cret/with@odd:chars"
+
+SCHEMA = """
+CREATE TABLE vendors (id int PRIMARY KEY, name text NOT NULL CHECK (name <> ''));
+CREATE TABLE budgets (vendor_id int PRIMARY KEY REFERENCES vendors(id),
+                      remaining_cents bigint NOT NULL CHECK (remaining_cents >= 0));
+CREATE TABLE invoices (number text PRIMARY KEY,
+                       vendor_id int NOT NULL REFERENCES vendors(id),
+                       amount_cents bigint NOT NULL CHECK (amount_cents > 0),
+                       total numeric(14,2) GENERATED ALWAYS AS (amount_cents / 100.0) STORED,
+                       note text,
+                       approved boolean NOT NULL DEFAULT false,
+                       approved_by text,
+                       scan bytea);
+CREATE TABLE audit (id bigserial PRIMARY KEY,
+                    invoice_number text NOT NULL REFERENCES invoices(number),
+                    actor text NOT NULL CHECK (actor <> ''),
+                    action text NOT NULL,
+                    at timestamptz NOT NULL DEFAULT now());
+"""
+
+
+def openssl(*args, cwd):
+    subprocess.run(["openssl", *args], cwd=cwd, check=True, capture_output=True)
+
+
+def make_ca(d, name):
+    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", f"/CN={name}",
+            "-keyout", f"{name}.key", "-out", f"{name}.crt", cwd=d)
+
+
+class Postgres:
+    def __init__(self):
+        self.dir = tempfile.mkdtemp(prefix="llm-pg-certs-")
+        make_ca(self.dir, "ap-test-ca")
+        make_ca(self.dir, "rogue-ca")
+        with open(os.path.join(self.dir, "san.cnf"), "w") as f:
+            f.write("subjectAltName=DNS:localhost,IP:127.0.0.1\n")
+        openssl("req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-keyout", "server.key",
+                "-out", "server.csr", cwd=self.dir)
+        openssl("x509", "-req", "-in", "server.csr", "-CA", "ap-test-ca.crt", "-CAkey", "ap-test-ca.key",
+                "-CAcreateserial", "-days", "2", "-extfile", "san.cnf", "-out", "server.crt", cwd=self.dir)
+        os.chmod(self.dir, 0o755)
+        for f in os.listdir(self.dir):
+            os.chmod(os.path.join(self.dir, f), 0o644)
+        self.name = f"llm-pg-test-{os.getpid()}"
+        start = ("cp /certs/server.crt /certs/server.key /var/lib/postgresql/ && "
+                 "chown postgres /var/lib/postgresql/server.* && chmod 600 /var/lib/postgresql/server.key && "
+                 "exec docker-entrypoint.sh postgres -c ssl=on "
+                 "-c ssl_cert_file=/var/lib/postgresql/server.crt -c ssl_key_file=/var/lib/postgresql/server.key "
+                 "-c max_connections=60")
+        subprocess.run([CLI, "run", "-d", "--rm", "--name", self.name, "-e", f"POSTGRES_PASSWORD={PASSWORD}",
+                        "-e", "POSTGRES_USER=ap", "-e", "POSTGRES_DB=ledger", "-p", "127.0.0.1::5432",
+                        "-v", f"{self.dir}:/certs:ro,Z", "--entrypoint", "sh", IMAGE, "-c", start],
+                       check=True, capture_output=True)
+        out = subprocess.run([CLI, "port", self.name, "5432/tcp"], check=True, capture_output=True, text=True)
+        self.port = int(out.stdout.strip().splitlines()[0].rsplit(":", 1)[1])
+        deadline = time.time() + 60
+        while True:
+            r = subprocess.run([CLI, "exec", self.name, "pg_isready", "-h", "127.0.0.1", "-U", "ap", "-d", "ledger"],
+                               capture_output=True)
+            if r.returncode == 0:
+                break
+            if time.time() > deadline:
+                raise RuntimeError("postgres did not become ready")
+            time.sleep(0.3)
+        self.psql(SCHEMA)
+
+    def url(self, password=PASSWORD, ca="ap-test-ca.crt", host="localhost", port=None, extra=""):
+        from urllib.parse import quote
+        return (f"postgresql://ap:{quote(password, safe='')}@{host}:{port or self.port}/ledger"
+                f"?sslmode=verify-full&sslrootcert={self.dir}/{ca}{extra}")
+
+    def psql(self, sql):
+        r = subprocess.run([CLI, "exec", "-i", self.name, "psql", "-U", "ap", "-d", "ledger", "-v", "ON_ERROR_STOP=1",
+                            "-At", "-q"], input=sql, capture_output=True, text=True)
+        if r.returncode:
+            raise RuntimeError(r.stderr)
+        return r.stdout.strip()
+
+    def stop(self):
+        subprocess.run([CLI, "rm", "-f", self.name], capture_output=True)
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def container_available():
+    if not shutil.which(CLI):
+        return False
+    r = subprocess.run([CLI, "image", "exists", IMAGE], capture_output=True)
+    return r.returncode == 0 or subprocess.run([CLI, "pull", IMAGE], capture_output=True).returncode == 0
+
+
+PG = None
+
+
+def setUpModule():
+    global PG
+    if not container_available():
+        raise unittest.SkipTest(f"{CLI} with {IMAGE} not available")
+    PG = Postgres()
+
+
+def tearDownModule():
+    if PG:
+        PG.stop()
+
+
+class LedgerBase(unittest.TestCase):
+    env = {}
+
+    @classmethod
+    def setUpClass(cls):
+        env = {"APP_PORT": "0", "PG_URL": PG.url(), "PG_POOL_SIZE": "4", "PG_ACQUIRE_TIMEOUT_MS": "3000"}
+        env.update(cls.env)
+        cls.srv = Server(env, bin_path=BIN, port_var="APP_PORT")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+
+    def setUp(self):
+        PG.psql("TRUNCATE audit, invoices, budgets, vendors RESTART IDENTITY CASCADE;"
+                "INSERT INTO vendors VALUES (42, 'Acme Industrial Supply'), (77, 'Globex Freight');"
+                "INSERT INTO budgets VALUES (42, 1000000);")
+
+    def req(self, path, method="GET", body=b"", headers=None):
+        return self.srv.get(path, method, body, headers or {})
+
+    def invoice(self, number, vendor=42, cents=612345, note="net 30"):
+        return self.req("/invoices", "POST", b"", {"X-Invoice": number, "X-Vendor": str(vendor),
+                                                   "X-Cents": str(cents), "X-Note": note.encode()})
+
+
+class LedgerTests(LedgerBase):
+    def test_vendor_onboarding_and_duplicate(self):
+        self.assertEqual(self.req("/vendors/501", "PUT", b"", {"X-Name": "Initech"})[0], 201)
+        status, _, body = self.req("/vendors/501", "PUT", b"", {"X-Name": "Initech again"})
+        self.assertEqual(status, 409)
+        self.assertIn(b"23505", body)
+        self.assertEqual(PG.psql("SELECT name FROM vendors WHERE id = 501"), "Initech")
+
+    def test_invoice_roundtrip_with_large_amount_and_numeric_total(self):
+        # 612345 cents is above the runtime's pointer floor (RLIMIT_NOFILE
+        # hard limit): it must bind as an integer, not be dereferenced.
+        self.assertEqual(self.invoice("INV-1001")[0], 201)
+        status, _, body = self.req("/invoices/INV-1001")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body.decode(), "INV-1001|42|612345|6123.45|net 30|0")
+
+    def test_empty_note_stored_as_null(self):
+        self.invoice("INV-1002", note="")
+        self.assertEqual(PG.psql("SELECT note IS NULL FROM invoices WHERE number = 'INV-1002'"), "t")
+        self.assertTrue(self.req("/invoices/INV-1002")[2].decode().endswith("|<null>|0"))
+
+    def test_hostile_and_unicode_text_is_data(self):
+        note = "Robert'); DROP TABLE invoices;-- Zürich ☕ ? $1"
+        self.assertEqual(self.invoice("INV-1003", note=note)[0], 201)
+        self.assertEqual(PG.psql("SELECT note FROM invoices WHERE number = 'INV-1003'"), note)
+        self.assertEqual(PG.psql("SELECT count(*) FROM invoices"), "1")
+
+    def test_unknown_vendor_is_foreign_key_conflict(self):
+        status, _, body = self.invoice("INV-2001", vendor=999)
+        self.assertEqual(status, 409)
+        self.assertIn(b"23503", body)
+
+    def test_non_positive_amount_violates_check(self):
+        status, _, body = self.invoice("INV-2002", cents=0)
+        self.assertEqual(status, 409)
+        self.assertIn(b"23514", body)
+
+    def test_malformed_amount_rejected_before_sql(self):
+        status, _, body = self.invoice("INV-2003", cents="12.50")
+        self.assertEqual(status, 400)
+        self.assertIn(b"not a decimal integer", body)
+        self.assertEqual(PG.psql("SELECT count(*) FROM invoices"), "0")
+
+    def test_missing_invoice(self):
+        self.assertEqual(self.req("/invoices/INV-NOPE")[0], 404)
+
+    def test_approval_commits_all_three_writes(self):
+        self.invoice("INV-3001")
+        status, _, body = self.req("/invoices/INV-3001/approve", "POST", b"", {"X-Approver": "dana.controller"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(PG.psql("SELECT remaining_cents FROM budgets WHERE vendor_id = 42"), "387655")
+        self.assertEqual(PG.psql("SELECT approved, approved_by FROM invoices WHERE number = 'INV-3001'"),
+                         "t|dana.controller")
+        self.assertEqual(PG.psql("SELECT actor FROM audit WHERE invoice_number = 'INV-3001'"), "dana.controller")
+
+    def test_approval_over_budget_rolls_back_everything(self):
+        self.invoice("INV-3002", cents=1500000)
+        status, _, body = self.req("/invoices/INV-3002/approve", "POST", b"", {"X-Approver": "dana.controller"})
+        self.assertEqual(status, 409)
+        self.assertIn(b"23514", body)
+        self.assertEqual(PG.psql("SELECT approved FROM invoices WHERE number = 'INV-3002'"), "f")
+        self.assertEqual(PG.psql("SELECT remaining_cents FROM budgets WHERE vendor_id = 42"), "1000000")
+        self.assertEqual(PG.psql("SELECT count(*) FROM audit"), "0")
+
+    def test_failure_in_last_statement_rolls_back_earlier_ones(self):
+        self.invoice("INV-3003")
+        status, _, body = self.req("/invoices/INV-3003/approve", "POST", b"", {"X-Approver": ""})
+        self.assertEqual(status, 409)
+        self.assertEqual(PG.psql("SELECT approved FROM invoices WHERE number = 'INV-3003'"), "f")
+        self.assertEqual(PG.psql("SELECT remaining_cents FROM budgets WHERE vendor_id = 42"), "1000000")
+
+    def test_double_approval_and_vendor_without_budget(self):
+        self.invoice("INV-3004", cents=100)
+        self.assertEqual(self.req("/invoices/INV-3004/approve", "POST", b"", {"X-Approver": "a"})[0], 200)
+        status, _, body = self.req("/invoices/INV-3004/approve", "POST", b"", {"X-Approver": "b"})
+        self.assertEqual((status, body), (409, b"invoice not found or already approved"))
+        self.invoice("INV-3005", vendor=77, cents=100)
+        status, _, body = self.req("/invoices/INV-3005/approve", "POST", b"", {"X-Approver": "a"})
+        self.assertEqual((status, body), (409, b"vendor has no budget"))
+        self.assertEqual(PG.psql("SELECT approved FROM invoices WHERE number = 'INV-3005'"), "f")
+
+    def test_concurrent_approvals_cannot_overspend(self):
+        for i in range(10):
+            self.invoice(f"INV-4{i:03d}", cents=150000)
+        with concurrent.futures.ThreadPoolExecutor(10) as ex:
+            results = list(ex.map(lambda i: self.req(f"/invoices/INV-4{i:03d}/approve", "POST", b"",
+                                                     {"X-Approver": "batch"})[0], range(10)))
+        self.assertEqual(results.count(200), 6, results)  # 6 x 150000 fits in 1000000
+        self.assertTrue(all(s in (200, 409, 503) for s in results), results)
+        self.assertEqual(PG.psql("SELECT remaining_cents FROM budgets WHERE vendor_id = 42"), "100000")
+        self.assertEqual(PG.psql("SELECT count(*) FROM invoices WHERE approved"), "6")
+        self.assertEqual(PG.psql("SELECT count(*) FROM audit"), "6")
+
+    def test_scan_bytea_roundtrip_binary_safe(self):
+        self.invoice("INV-5001")
+        scan = b"%PDF-1.7\n" + bytes(range(256)) * 400 + b"\x00\x00tail"
+        self.assertEqual(self.req("/invoices/INV-5001/scan", "PUT", scan)[0], 204)
+        self.assertEqual(PG.psql("SELECT octet_length(scan) FROM invoices WHERE number = 'INV-5001'"), str(len(scan)))
+        status, headers, body = self.req("/invoices/INV-5001/scan")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, scan)
+
+    def test_scan_for_missing_invoice(self):
+        self.assertEqual(self.req("/invoices/INV-NONE/scan", "PUT", b"%PDF")[0], 404)
+        self.invoice("INV-5002")
+        self.assertEqual(self.req("/invoices/INV-5002/scan")[0], 404)
+
+    def test_totals_beyond_32_bits(self):
+        for i in range(3):
+            self.invoice(f"INV-6{i}", cents=999999999)
+        self.assertEqual(self.req("/vendors/42/totals")[2], b"3 2999999997")
+        self.assertEqual(self.req("/vendors/77/totals")[2], b"0 0")
+
+    def test_sql_errors_are_client_errors(self):
+        status, _, body = self.req("/raw", "POST", b"", {"X-SQL": "SELEC 1"})
+        self.assertEqual(status, 400)
+        self.assertIn(b"42601", body)
+        status, _, body = self.req("/raw", "POST", b"", {"X-SQL": "DELETE FROM payroll"})
+        self.assertEqual(status, 400)
+        self.assertIn(b"42P01", body)
+
+    def test_transaction_control_outside_handle_is_refused(self):
+        status, _, body = self.req("/raw", "POST", b"", {"X-SQL": "BEGIN"})
+        self.assertEqual(status, 400)
+        self.assertIn(b"use I pg begin", body)
+        time.sleep(0.2)
+        self.assertEqual(PG.psql("SELECT count(*) FROM pg_stat_activity WHERE application_name = 'llmlang' "
+                                 "AND state LIKE 'idle in transaction%'"), "0")
+        self.assertEqual(self.req("/vendors/42/totals")[0], 200)
+
+    def test_connections_use_tls(self):
+        self.req("/vendors/42/totals")
+        self.assertEqual(PG.psql("SELECT bool_and(s.ssl) FROM pg_stat_ssl s JOIN pg_stat_activity a USING (pid) "
+                                 "WHERE a.application_name = 'llmlang'"), "t")
+
+    def test_pool_reuses_connections(self):
+        for _ in range(20):
+            self.assertEqual(self.req("/vendors/42/totals")[0], 200)
+        import json
+        stats = json.loads(self.req("/pool")[2])
+        self.assertLessEqual(stats["created"], 4)
+        self.assertEqual(stats["in_use"], 0)
+
+    def test_terminated_backends_are_replaced_transparently(self):
+        for _ in range(4):
+            self.req("/vendors/42/totals")
+        PG.psql("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'llmlang'")
+        time.sleep(0.3)
+        for _ in range(6):
+            status, _, body = self.req("/vendors/42/totals")
+            self.assertEqual(status, 200, body)
+
+
+class PoolConcurrencyTests(LedgerBase):
+    env = {"PG_POOL_SIZE": "4"}
+
+    def test_pool_size_bounds_database_concurrency_without_blocking_server(self):
+        t0 = time.time()
+        with concurrent.futures.ThreadPoolExecutor(9) as ex:
+            slow = [ex.submit(self.req, "/slow/600") for _ in range(8)]
+            time.sleep(0.15)
+            p0 = time.time()
+            ping = self.req("/ping")
+            ping_latency = time.time() - p0
+            peak = int(PG.psql("SELECT count(*) FROM pg_stat_activity WHERE application_name = 'llmlang' "
+                               "AND state = 'active'"))
+            results = [f.result()[0] for f in slow]
+        elapsed = time.time() - t0
+        self.assertEqual(results, [200] * 8)
+        self.assertEqual(ping[2], b"pong")
+        self.assertLess(ping_latency, 0.3, "server blocked while queries ran")
+        self.assertLessEqual(peak, 4)
+        self.assertGreaterEqual(elapsed, 1.15, "8 x 600ms on 4 connections needs two waves")
+        self.assertLess(elapsed, 3.0)
+
+
+class PoolExhaustionTests(LedgerBase):
+    env = {"PG_POOL_SIZE": "2", "PG_ACQUIRE_TIMEOUT_MS": "300"}
+
+    def test_waiters_time_out_with_503(self):
+        with concurrent.futures.ThreadPoolExecutor(4) as ex:
+            results = list(ex.map(lambda _: self.req("/slow/1500"), range(4)))
+        statuses = sorted(r[0] for r in results)
+        self.assertEqual(statuses, [200, 200, 503, 503])
+        self.assertTrue(all(b"pool exhausted" in r[2] for r in results if r[0] == 503))
+        import json
+        self.assertEqual(json.loads(self.req("/pool")[2])["timeouts"], 2)
+
+
+class StatementTimeoutTests(LedgerBase):
+    env = {"PG_STATEMENT_TIMEOUT_MS": "300"}
+
+    def test_runaway_query_cancelled_and_connection_reusable(self):
+        t0 = time.time()
+        status, _, body = self.req("/slow/5000")
+        self.assertEqual(status, 504)
+        self.assertIn(b"57014", body)
+        self.assertLess(time.time() - t0, 2)
+        self.assertEqual(self.req("/slow/10")[0], 200)
+
+
+class ConnectionFailureTests(unittest.TestCase):
+    def status_for(self, url, path="/vendors/42/totals", **env):
+        srv = Server(dict({"APP_PORT": "0", "PG_URL": url, "PG_CONNECT_TIMEOUT_MS": "2000"}, **env),
+                     bin_path=BIN, port_var="APP_PORT")
+        try:
+            t0 = time.time()
+            status, _, body = srv.get(path)
+            return status, body, time.time() - t0
+        finally:
+            srv.stop()
+
+    def test_wrong_password(self):
+        status, body, _ = self.status_for(PG.url(password="hunter2"))
+        self.assertEqual(status, 503)
+        self.assertIn(b"password authentication failed", body)
+        self.assertNotIn(b"hunter2", body)
+
+    def test_untrusted_server_certificate(self):
+        status, body, _ = self.status_for(PG.url(ca="rogue-ca.crt"))
+        self.assertEqual(status, 503)
+        self.assertIn(b"certificate verify failed", body)
+
+    def test_database_down(self):
+        import socket
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        status, body, elapsed = self.status_for(PG.url(port=port))
+        self.assertEqual(status, 503)
+        self.assertIn(b"connection failed", body)
+        self.assertLess(elapsed, 2)
+
+    def test_unresolvable_host(self):
+        status, body, _ = self.status_for(PG.url(host="ledger-db.invalid"))
+        self.assertEqual(status, 503)
+        self.assertIn(b"cannot resolve host", body)
+
+    def test_unsupported_url_scheme(self):
+        status, body, _ = self.status_for("mysql://ap@localhost/ledger")
+        self.assertEqual(status, 400)
+        self.assertIn(b"postgresql://", body)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

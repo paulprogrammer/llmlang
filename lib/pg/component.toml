@@ -1,0 +1,8 @@
+# PostgreSQL driver for `I db connect "postgresql" url`: libpq async API on
+# the task reactor, a process-wide pool per URL (its size is the database
+# concurrency limit), and pinned transactions. TLS is libpq + OpenSSL 3,
+# FIPS-capable when OpenSSL runs with the FIPS provider.
+name = "pg"
+sources = ["pg.c"]
+pkg_config = ["libpq"]
+init = "pg_register"
