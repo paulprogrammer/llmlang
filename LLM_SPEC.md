@@ -32,8 +32,8 @@
   * `)` : Write. `) handle string`
   * `str` : Stringify. `str int`
   * `sp` : Split. `sp str delim idx`
-  * `jp` : Pack (Serialize). `jp inst` -> JSON string.
-  * `ju` : Unpack (Deserialize). `ju json "Shape"` -> inst.
+  * `jp` : Pack (Serialize). `jp inst` -> JSON string. Strings that came from `ju` are written as JSON strings; every other cell as a number.
+  * `ju` : Unpack (Deserialize). `ju json "Shape"` -> inst. JSON numbers become integers, strings become strings owned by the instance, `true`/`false` become 1/0, `null` or a missing value becomes 0.
   * `map` : Map (Iterator). `map inst "field" func` -> new inst.
   * `flt` : Filter (Iterator). `flt inst func` -> new inst.
   * `%` : Money. `%+`, `%-`, `%*`, `%/` (Fixed-point, 4 decimals).

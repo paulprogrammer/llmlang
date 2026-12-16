@@ -69,6 +69,15 @@ char* llm_rt_strdup(const char* s);
 void register_json_root(void* cell);
 void unregister_json_root(void* cell);
 void llm_drop(long s);
+// Shape (SoA) instances do not own their cells in general: an integer cell
+// can look like a pointer, so cells are never dropped blindly. A producer
+// that knows which cells it allocated (ju building string cells) hands them
+// to the instance with llm_soa_adopt_cells; llm_drop_soa drops exactly
+// those values when the instance is freed. vals is copied; n may be 0.
+void llm_soa_adopt_cells(long* instance, const long* vals, long n);
+// The values adopted by `instance`, sorted, as a malloc'd array the caller
+// frees (*out is NULL when there are none). Returns how many.
+long llm_soa_adopted_sorted(long* instance, long** out);
 long llm_dup(long s);
 
 extern __thread long current_trace_id;

@@ -45,6 +45,11 @@ static cJSON* get_node(long handle) {
     return (cJSON*)handle;
 }
 
+static int cmp_cell(const void* a, const void* b) {
+    long x = *(const long*)a, y = *(const long*)b;
+    return (x > y) - (x < y);
+}
+
 long llm_pack(long* instance, const char* fields_csv) {
     if (!instance || !fields_csv) return (long)llm_rt_strdup("{}");
 
@@ -59,15 +64,26 @@ long llm_pack(long* instance, const char* fields_csv) {
         token = strtok_r(NULL, ",", &saveptr);
     }
 
+    // Cells the instance owns as strings (from ju) are written as JSON
+    // strings; every other cell is a number. Ownership is looked up, never
+    // probed: an integer cell is not dereferenced.
+    long* strs = NULL;
+    long n_strs = llm_soa_adopted_sorted(instance, &strs);
     cJSON* root = cJSON_CreateObject();
     for (int i = 0; i < field_count; i++) {
         cJSON* arr = cJSON_CreateArray();
         long* col = (long*)instance[i + 1];
         for (long j = 0; j < count; j++) {
-            cJSON_AddItemToArray(arr, cJSON_CreateNumber((double)col[j]));
+            long v = col[j];
+            if (n_strs && bsearch(&v, strs, (size_t)n_strs, sizeof(long), cmp_cell)) {
+                cJSON_AddItemToArray(arr, cJSON_CreateString((const char*)v));
+            } else {
+                cJSON_AddItemToArray(arr, cJSON_CreateNumber((double)v));
+            }
         }
         cJSON_AddItemToObject(root, field_names[i], arr);
     }
+    free(strs);
 
     char* s = cJSON_PrintUnformatted(root);
     long res = (long)llm_rt_strdup(s);
@@ -109,21 +125,34 @@ long llm_unpack(const char* json, const char* fields_csv) {
 
     long* instance = malloc((field_count + 1) * sizeof(long));
     instance[0] = count;
+    // Cells: numbers as integers, true/false as 1/0, strings as runtime
+    // strings owned by the instance (dropped with it), null or missing as 0.
+    long* owned = NULL;
+    long n_owned = 0, cap_owned = 0;
     for (int i = 0; i < field_count; i++) {
         instance[i + 1] = (long)malloc(count * sizeof(long));
         cJSON* arr = cJSON_GetObjectItemCaseSensitive(root, field_names[i]);
         long* col = (long*)instance[i + 1];
-        if (cJSON_IsArray(arr)) {
-            for (long j = 0; j < count; j++) {
-                cJSON* item = cJSON_GetArrayItem(arr, (int)j);
-                col[j] = cJSON_IsNumber(item) ? (long)item->valuedouble : 0;
-            }
-        } else {
-            for (long j = 0; j < count; j++) {
+        for (long j = 0; j < count; j++) {
+            cJSON* item = cJSON_IsArray(arr) ? cJSON_GetArrayItem(arr, (int)j) : NULL;
+            if (cJSON_IsNumber(item)) {
+                col[j] = (long)item->valuedouble;
+            } else if (cJSON_IsBool(item)) {
+                col[j] = cJSON_IsTrue(item) ? 1 : 0;
+            } else if (cJSON_IsString(item)) {
+                col[j] = (long)llm_rt_strdup(item->valuestring);
+                if (n_owned == cap_owned) {
+                    cap_owned = cap_owned ? cap_owned * 2 : 16;
+                    owned = realloc(owned, (size_t)cap_owned * sizeof(long));
+                }
+                owned[n_owned++] = col[j];
+            } else {
                 col[j] = 0;
             }
         }
     }
+    if (n_owned) llm_soa_adopt_cells(instance, owned, n_owned);
+    free(owned);
 
     cJSON_Delete(root);
     free(fields);
