@@ -140,7 +140,7 @@ For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://
 | **Regex** | `sr s regex` | Match string against regex. |
 | **System** | `( h`, `) h s` | Read/Write to/from file handles. |
 | **Stringify**| `str i64` | Convert integer to string. |
-| **Split** | `sp s d idx` | Extract segment by delimiter. |
+| **Split** | `sp s d idx` | Field `idx` of `s` split on the literal delimiter `d`; empty fields are skipped. |
 | **JSON** | `jp inst`, `ju json "Shape"` | Serialize to/Deserialize from JSON. |
 | **Map** | `map inst "f" func` | Map function over SoA column. |
 | **Filter** | `flt inst func` | Filter SoA instance by predicate. |

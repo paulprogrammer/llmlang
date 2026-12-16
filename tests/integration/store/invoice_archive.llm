@@ -113,7 +113,8 @@ I num int
                 L take ? gt $ avail 24 24 $ avail
                 L numb @3 slice $ tail $ start $ take
                 L numtxt @1 to_str $ numb
-                L off @1 int sp $ numtxt "\r\n" 0
+                // The offset ends at the next line break, LF, CRLF or CR.
+                L off @1 int sp sp $ numtxt "\r" 0 "\n" 0
                 ? @0 code
                     @1 deny > req
                     L head @3 read_at $ r $ off 4

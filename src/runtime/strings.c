@@ -64,31 +64,39 @@ long llm_strdup(long s) {
     return (long)llm_rt_strdup((char*)s);
 }
 
+// Splits on `delim` as a literal substring and returns field `index`,
+// skipping empty fields (so "/orders/7" on "/" gives "orders", "7", and
+// "a,,b" on "," gives "a", "b"). strtok_r treated the delimiter as a set of
+// characters, so ", " also split on a lone space or comma.
 long llm_split(long s, long d, long index) {
-    char* src = (char*)s;
-    char* delim = (char*)d;
-    if (!src || !delim) return (long)llm_rt_strdup("");
-    char* copy = strdup(src);
-    char* saveptr = NULL;
-    char* token = strtok_r(copy, delim, &saveptr);
+    const char* src = (const char*)s;
+    const char* delim = (const char*)d;
+    if (!src || !delim || !*delim) return (long)llm_rt_strdup("");
+    size_t delim_len = strlen(delim);
+    const char* cursor = src;
     long current = 0;
-    while (token != NULL) {
-        if (current == index) {
-            char* res = llm_rt_strdup(token);
-            free(copy);
-            return (long)res;
+    for (;;) {
+        const char* found = strstr(cursor, delim);
+        size_t tok_len = found ? (size_t)(found - cursor) : strlen(cursor);
+        if (tok_len > 0) {
+            if (current == index) {
+                char* res = llm_rt_alloc(tok_len + 1, RT_TYPE_STRING);
+                memcpy(res, cursor, tok_len);
+                res[tok_len] = '\0';
+                return (long)res;
+            }
+            current++;
         }
-        token = strtok_r(NULL, delim, &saveptr);
-        current++;
+        if (!found) break;
+        cursor = found + delim_len;
     }
-    free(copy);
     return (long)llm_rt_strdup("");
 }
 
 long llm_money_format(long val) {
     char buf[64];
-    long whole = val / 10000;
-    long frac = val % 10000;
+    long whole = val / LLM_MONEY_SCALE;
+    long frac = val % LLM_MONEY_SCALE;
     if (frac < 0) frac = -frac;
     sprintf(buf, "%ld.%04ld", whole, frac);
     return (long)llm_rt_strdup(buf);

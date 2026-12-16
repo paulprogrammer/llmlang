@@ -36,12 +36,13 @@ def remittance_export(rows):
                     for i in range(rows))
 
 
-def pdf_with_xref(body_bytes, seed=5):
-    """A minimal PDF layout: header, object bytes, xref table, trailer."""
+def pdf_with_xref(body_bytes, seed=5, eol=b"\n"):
+    """A minimal PDF layout: header, object bytes, xref table, trailer.
+    eol is the trailer's line ending (Windows tools write CRLF)."""
     head = b"%PDF-1.7\n" + bytes((i * seed) % 251 for i in range(body_bytes))
     xref_at = len(head)
     xref = b"xref\n0 1\n0000000000 65535 f \n"
-    trailer = b"trailer\n<< /Size 1 >>\nstartxref\n%d\n%%%%EOF\n" % xref_at
+    trailer = (b"trailer\n<< /Size 1 >>\nstartxref\n%d\n%%%%EOF\n" % xref_at).replace(b"\n", eol)
     return head + xref + trailer, xref_at
 
 
@@ -146,6 +147,15 @@ class StoreContract:
         status, _, body = self.srv.get("/invoices/XREF-1/xref")
         self.assertEqual(status, 200, body)
         self.assertEqual(body.decode(), f"xref at {xref_at} gen {gen}: xref")
+
+    def test_pdf_xref_lookup_with_crlf_and_cr_trailers(self):
+        for inv, eol in (("XREF-3", b"\r\n"), ("XREF-4", b"\r")):
+            pdf, xref_at = pdf_with_xref(20_000, seed=7, eol=eol)
+            self.put(inv, pdf)
+            gen = self.meta(inv)["generation"]
+            status, _, body = self.srv.get(f"/invoices/{inv}/xref")
+            self.assertEqual(status, 200, (eol, body))
+            self.assertEqual(body.decode(), f"xref at {xref_at} gen {gen}: xref")
 
     def test_pdf_without_trailer_and_missing_pdf(self):
         self.put("XREF-2", invoice_pdf(5_000))

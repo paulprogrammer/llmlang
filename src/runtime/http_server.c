@@ -86,10 +86,15 @@ static int is_server(long v) {
 // ---------------------------------------------------------------------------
 static HttpConn* conn_new(int fd, HttpServer* server) {
     HttpConn* c = calloc(1, sizeof(HttpConn));
+    if (!c) return NULL;
     c->fd = fd;
     c->server = server;
     c->cap = 8192;
     c->buf = malloc(c->cap);
+    if (!c->buf) {
+        free(c);
+        return NULL;
+    }
     int flags = fcntl(fd, F_GETFL, 0);
     fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     int one = 1;
@@ -232,6 +237,10 @@ static int conn_reply(HttpConn* c, int status, const char* headers, const unsign
     size_t hl = headers ? strlen(headers) : 0;
     size_t cap = 256 + hl * 2;
     char* head = malloc(cap);
+    if (!head) {
+        c->close_after = 1;
+        return 0;
+    }
     int off = snprintf(head, cap, "HTTP/1.1 %d %s\r\n", status, reason_phrase(status));
     if (!has_header_line(headers, "Content-Type") && status != 204 && status != 304) {
         const char* ctype = "text/plain; charset=utf-8";
@@ -381,7 +390,12 @@ static HttpRequest* conn_read_request(HttpConn* c, long idle_deadline, int* stat
                 req->method = dup_token(method, method_len);
                 req->path = dup_token(path, path_len);
                 req->header_count = (int)num_headers;
-                req->headers = num_headers ? malloc(num_headers * sizeof(HttpHeader)) : NULL;
+                req->headers = num_headers ? calloc(num_headers, sizeof(HttpHeader)) : NULL;
+                if (num_headers && !req->headers) {
+                    llm_drop((long)req);
+                    *status = 500;
+                    return NULL;
+                }
                 for (size_t i = 0; i < num_headers; i++) {
                     req->headers[i].name = dup_token(hs[i].name, hs[i].name_len);
                     req->headers[i].value = dup_token(hs[i].value, hs[i].value_len);
@@ -587,10 +601,16 @@ static LlmBytes* read_full_body(HttpRequest* req) {
     size_t cap = req->content_length > 0 ? (size_t)req->content_length : 4096;
     size_t len = 0;
     unsigned char* tmp = malloc(cap + 1);
+    if (!tmp) return NULL;
     for (;;) {
         if (len == cap) {
             cap *= 2;
-            tmp = realloc(tmp, cap + 1);
+            unsigned char* grown = realloc(tmp, cap + 1);
+            if (!grown) {
+                free(tmp);
+                return NULL;
+            }
+            tmp = grown;
         }
         long n = llm_http_req_body_read(req, tmp + len, cap - len);
         if (n < 0) {
@@ -713,6 +733,10 @@ long llm_http_server_accept(HttpServer* server) {
         int fd = accept_conn(server, 0);
         if (fd < 0) return 0;
         HttpConn* c = conn_new(fd, server);
+        if (!c) {
+            close(fd);
+            continue;
+        }
         c->close_after = 1;
         if (!conn_start_tls(c)) {
             conn_free(c);
@@ -897,6 +921,10 @@ static void acceptor_task(void* arg) {
             continue;
         }
         HttpConn* c = conn_new(fd, s);
+        if (!c) {
+            close(fd); // out of memory: refuse this connection, keep serving
+            continue;
+        }
         atomic_fetch_add(&s->active, 1);
         if (!llm_task_spawn_on((int)(next++ % (unsigned)ncar), connection_task, c)) {
             reply_error(c, 503, "Service Unavailable");
@@ -1016,7 +1044,12 @@ long http_set_ctx(long req_ptr, long key_ptr, long value) {
         }
     }
     LlmCtxEntry* e = malloc(sizeof *e);
+    if (!e) return 0;
     e->key = strdup(key);
+    if (!e->key) {
+        free(e);
+        return 0;
+    }
     e->value = value;
     e->managed = managed;
     e->next = req->ctx;
@@ -1248,6 +1281,7 @@ static void* emission_flusher_thread(void* arg) {
 
 long llm_emit_async(long type, long arg1, long arg2, long arg3) {
     EmissionTask* task = malloc(sizeof(EmissionTask));
+    if (!task) return 0; // telemetry is best effort: drop this emission
     task->type = type;
     task->arg1 = arg1;
     task->arg2 = arg2;

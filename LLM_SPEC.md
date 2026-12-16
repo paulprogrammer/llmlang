@@ -31,7 +31,7 @@
   * `(` : Read. `( handle`
   * `)` : Write. `) handle string`
   * `str` : Stringify. `str int`
-  * `sp` : Split. `sp str delim idx`
+  * `sp` : Split. `sp str delim idx` returns field `idx` (from 0) of `str` split on `delim`, matched as a literal string. Empty fields are skipped (`sp "/orders/7" "/" 0` is `"orders"`; `sp "a,,b" "," 1` is `"b"`); an index past the last field gives `""`.
   * `jp` : Pack (Serialize). `jp inst` -> JSON string. Strings that came from `ju` are written as JSON strings; every other cell as a number.
   * `ju` : Unpack (Deserialize). `ju json "Shape"` -> inst. JSON numbers become integers, strings become strings owned by the instance, `true`/`false` become 1/0, `null` or a missing value becomes 0.
   * `map` : Map (Iterator). `map inst "field" func` -> new inst.

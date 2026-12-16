@@ -35,6 +35,9 @@ typedef enum {
 } LlmRtType;
 
 #define LLM_RT_MAGIC 0x4C4C4D52u
+// Fixed-point scale of the money type (4 decimals); must match MONEY_SCALE
+// in src/compiler/codegen/mod.rs.
+#define LLM_MONEY_SCALE 10000L
 
 // Managed-pointer discrimination (core-fd-handles).
 //
