@@ -113,6 +113,7 @@ void llm_drop(long s) {
     if (!LLM_MAYBE_PTR(s)) return;
     LlmRtHeader* header = (LlmRtHeader*)(s - sizeof(LlmRtHeader));
     if (header->magic == LLM_RT_MAGIC) {
+        if (atomic_load_explicit(&header->ref_cnt, memory_order_relaxed) == LLM_RT_IMMORTAL) return;
         // fetch_sub returns the pre-decrement value: only the caller that
         // releases the last reference proceeds to destroy. acq_rel pairs
         // the release of every other drop with the acquire of the final
@@ -184,6 +185,7 @@ long llm_dup(long s) {
     if (!LLM_MAYBE_PTR(s)) return s;
     LlmRtHeader* header = (LlmRtHeader*)(s - sizeof(LlmRtHeader));
     if (header->magic == LLM_RT_MAGIC) {
+        if (atomic_load_explicit(&header->ref_cnt, memory_order_relaxed) == LLM_RT_IMMORTAL) return s;
         // relaxed is enough: taking a new reference needs no ordering,
         // only that the increment itself is not lost.
         atomic_fetch_add_explicit(&header->ref_cnt, 1, memory_order_relaxed);

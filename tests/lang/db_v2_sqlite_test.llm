@@ -1,0 +1,55 @@
+// Database driver v2 on SQLite: typed cells, NULL, exact REAL text, BLOB as
+// Bytes, large integer parameters, and error codes through I err code.
+I db connect
+I db query
+I db exec
+I db null
+I db is_null
+I err code
+I bytes from_str
+I bytes len
+
+# PriceRow sku price note
+# PriceIn sku cents price note
+# BySku sku
+# BlobIn image sku
+# BlobRow image
+# OneParam val
+
+: main
+    L db @2 connect "sqlite" ":memory:"
+    L z N OneParam 1
+    . S $ z val 0 0
+    . @3 exec $ db "CREATE TABLE prices (sku TEXT PRIMARY KEY, cents INTEGER NOT NULL, price REAL, note TEXT, image BLOB)" $ z
+    L p N PriceIn 1
+    . S $ p sku 0 "SKU-881"
+    . S $ p cents 0 612345
+    . S $ p price 0 "19.99"
+    . S $ p note 0 @0 null
+    L ins @3 exec $ db "INSERT INTO prices (sku, cents, price, note) VALUES (?, ?, CAST(? AS REAL), ?)" $ p
+    L dup @3 exec $ db "INSERT INTO prices (sku, cents, price, note) VALUES (?, ?, CAST(? AS REAL), ?)" $ p
+    L dup_code @0 code
+    L k N BySku 1
+    . S $ k sku 0 "SKU-881"
+    L rows @4 query $ db "SELECT sku, price, note FROM prices WHERE sku = ?" "PriceRow" $ k
+    L big @4 query $ db "SELECT sku, cents, note FROM prices WHERE cents = 612345" "PriceRow" $ z
+    L b N BlobIn 1
+    . S $ b sku 0 "SKU-881"
+    . S $ b image 0 @1 from_str "PNG\n"
+    L upd @3 exec $ db "UPDATE prices SET image = ? WHERE sku = ?" $ b
+    L img @4 query $ db "SELECT image FROM prices WHERE sku = ?" "BlobRow" $ k
+    ? = $ ins 1
+        ? lt $ dup 0
+            ? = $ dup_code 409
+                ? = sl G $ rows price 0 5
+                    ? @1 is_null G $ rows note 0
+                        ? = sl $ big 1
+                            ? = $ upd 1
+                                ? = @1 len G $ img image 0 4 0 8
+                                7
+                            6
+                        5
+                    4
+                3
+            2
+        1

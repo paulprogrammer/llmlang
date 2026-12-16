@@ -15,7 +15,7 @@ impl SignatureResolver for FsSignatureResolver {
 : serve_rt 2\n: set_limit 3\n: reply 4\n: body 1 owned\n: read_body 2 owned\n: body_error 1\n: fetch 4 owned\n".to_string());
         }
         if module == "db" {
-            return Ok(": connect 2\n: connect_binding 2\n: query 4\n: exec 3\n: error 1\n".to_string());
+            return Ok(": connect 2\n: connect_binding 2\n: query 4\n: exec 3\n: error 1\n: null 0\n: is_null 1\n".to_string());
         }
         if module == "json" {
             return Ok(": parse 1\n: stringify 1\n: get_int 2\n: get_float 2\n: get_str 2\n: get_obj 2\n: get_arr 2\n: arr_len 1\n: arr_get 2\n".to_string());

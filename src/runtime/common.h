@@ -47,6 +47,9 @@ typedef enum {
 // hard fd limit; llm_rt_selfcheck() aborts if any address falls below it.
 // Nothing below the floor is ever dereferenced as an object header.
 extern unsigned long llm_ptr_floor;
+// A ref_cnt of LLM_RT_IMMORTAL marks a static object (the DB NULL sentinel):
+// llm_dup and llm_drop leave it alone.
+#define LLM_RT_IMMORTAL 0xFFFFFFFFu
 #define LLM_MAYBE_PTR(v) ((unsigned long)(v) >= llm_ptr_floor)
 
 // Layout note: this header is also materialized by the compiler for string
