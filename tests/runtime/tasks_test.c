@@ -384,6 +384,55 @@ static void test_stack_depth_and_guard(void) {
           "stack overflow terminates with SIGSEGV/SIGBUS (status 0x%x)", status);
 }
 
+// --- 10. tasks that finish before their wait deadline -----------------------
+// The common request shape: wait on a socket with a long deadline, data
+// arrives early, the task finishes. Its timer heap entry stays queued; later
+// timer activity on the carrier must not read the freed task (found by
+// valgrind in the pg suite as an invalid read in timer_prune_top).
+static void early_reader(void* arg) {
+    SockCtx* ctx = arg;
+    ctx->rc = llm_wait_fd(ctx->fd, LLM_WAIT_READ, llm_monotonic_ns() + 30000000000L);
+    if (ctx->rc > 0) {
+        ssize_t n = read(ctx->fd, ctx->got, sizeof(ctx->got) - 1);
+        if (n > 0) ctx->got[n] = 0;
+    }
+    mark_done();
+}
+
+static void short_sleeper(void* arg) {
+    (void)arg;
+    for (int i = 0; i < 5; i++) llm_task_sleep_ns(2 * 1000000L);
+    mark_done();
+}
+
+static void test_finished_before_deadline(void) {
+    enum { N = 64 };
+    static SockCtx ctx[N];
+    static int sv[N][2];
+    reset_done();
+    for (int i = 0; i < N; i++) {
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv[i]) == 0, "socketpair");
+        fcntl(sv[i][0], F_SETFL, O_NONBLOCK);
+        memset(&ctx[i], 0, sizeof ctx[i]);
+        ctx[i].fd = sv[i][0];
+        llm_task_spawn(early_reader, &ctx[i]);
+    }
+    usleep(50 * 1000);
+    for (int i = 0; i < N; i++) CHECK(write(sv[i][1], "PO-7731", 7) == 7, "write");
+    CHECK(wait_done(N, 5000), "early readers finished");
+    // Now drive the timer heap on every carrier past the stale entries.
+    reset_done();
+    for (int i = 0; i < 32; i++) llm_task_spawn(short_sleeper, NULL);
+    CHECK(wait_done(32, 5000), "sleepers finished");
+    int ok = 0;
+    for (int i = 0; i < N; i++) {
+        ok += ctx[i].rc == LLM_WAIT_READ && strcmp(ctx[i].got, "PO-7731") == 0;
+        close(sv[i][0]);
+        close(sv[i][1]);
+    }
+    CHECK(ok == N, "%d of %d readers got their data", ok, N);
+}
+
 int main(int argc, char** argv) {
     g_self = argv[0];
     if (argc > 1 && strcmp(argv[1], "--overflow") == 0) {
@@ -403,6 +452,7 @@ int main(int argc, char** argv) {
     RUN(test_otel_isolation);
     RUN(test_join_parks);
     RUN(test_stack_depth_and_guard);
+    RUN(test_finished_before_deadline);
     CHECK(llm_task_live_count() <= 1, "live tasks leaked: %ld", llm_task_live_count());
     TEST_EXIT();
 }

@@ -129,6 +129,10 @@ struct LlmTask {
     void* data;
     LlmCarrier* carrier;
     int state;
+    // Heap entries still naming this task. A task can finish while an entry
+    // from an earlier park (woken early by fd readiness) is still queued, so
+    // the struct outlives the task until the last entry is popped.
+    int timer_refs;
     LlmTask* next;     // run queue link
     unsigned long park_token;
     int wake_reason;   // 1 woken, 0 timeout
@@ -291,6 +295,8 @@ static void resume_parked(LlmCarrier* c, LlmTask* t, unsigned long token, int re
 }
 
 // --- timer min-heap -------------------------------------------------------
+static void timer_release(LlmCarrier* c, LlmTask* t);
+
 static void timer_push(LlmCarrier* c, long deadline, LlmTask* t, unsigned long token) {
     if (c->ntimers == c->cap_timers) {
         c->cap_timers = c->cap_timers ? c->cap_timers * 2 : 64;
@@ -298,6 +304,7 @@ static void timer_push(LlmCarrier* c, long deadline, LlmTask* t, unsigned long t
     }
     int i = c->ntimers++;
     c->timers[i] = (TimerEntry){deadline, t, token};
+    t->timer_refs++;
     while (i > 0) {
         int p = (i - 1) / 2;
         if (c->timers[p].deadline <= c->timers[i].deadline) break;
@@ -327,7 +334,8 @@ static void timer_prune_top(LlmCarrier* c) {
     while (c->ntimers > 0) {
         TimerEntry* e = &c->timers[0];
         if (e->task->state == T_PARKED && e->task->park_token == e->token) break;
-        timer_pop(c);
+        TimerEntry dead = timer_pop(c);
+        timer_release(c, dead.task);
     }
 }
 
@@ -423,11 +431,21 @@ static LlmTask* task_new(LlmCarrier* c, llm_task_fn fn, void* arg) {
 }
 
 static void task_free(LlmCarrier* c, LlmTask* t) {
-    stack_free(c, t->stack_map, t->stack_map_size);
-    free(t->panic_msg);
-    free(t->last_error.msg);
-    free(t);
-    atomic_fetch_sub(&g_live_tasks, 1);
+    if (t->stack_map) {
+        stack_free(c, t->stack_map, t->stack_map_size);
+        t->stack_map = NULL;
+        free(t->panic_msg);
+        t->panic_msg = NULL;
+        free(t->last_error.msg);
+        t->last_error.msg = NULL;
+        atomic_fetch_sub(&g_live_tasks, 1);
+    }
+    if (t->timer_refs == 0) free(t); // else freed by timer_release
+}
+
+// Called for every popped heap entry once nothing else will read it.
+static void timer_release(LlmCarrier* c, LlmTask* t) {
+    if (--t->timer_refs == 0 && t->state == T_DONE) task_free(c, t);
 }
 
 static void run_task(LlmCarrier* c, LlmTask* t) {
@@ -573,6 +591,7 @@ static void* carrier_main(void* arg) {
         while (c->ntimers > 0 && c->timers[0].deadline <= now) {
             TimerEntry e = timer_pop(c);
             resume_parked(c, e.task, e.token, 0);
+            timer_release(c, e.task);
         }
     }
     return NULL;

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds and runs the runtime C unit tests (tests/runtime/*_test.c) against
 # the full core runtime. refcount_race_test.c links memory.c alone and is run
-# by llm-test directly.
+# by llm-test directly. Set LLM_C_TESTS_VALGRIND=1 to run them under valgrind.
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT" || exit 1
 "$ROOT/tests/runtime/build_runtime.sh" || exit 1
@@ -23,7 +23,13 @@ for t in "$ROOT"/tests/runtime/*_test.c; do
         FAILED=$((FAILED + 1))
         continue
     fi
-    if "$bin" 2>"$ROOT/target/rt-test/$name.log"; then
+    # LLM_C_TESTS_VALGRIND=1 runs each test under valgrind (memory errors
+    # fail the test). Slower; use when touching tasks.c or memory.c.
+    runner=()
+    if [ "${LLM_C_TESTS_VALGRIND:-0}" = "1" ]; then
+        runner=(valgrind -q --error-exitcode=99 --leak-check=no)
+    fi
+    if "${runner[@]}" "$bin" 2>"$ROOT/target/rt-test/$name.log"; then
         echo "[PASS] $name ($(tail -1 "$ROOT/target/rt-test/$name.log"))"
     else
         echo "[FAIL] $name"
