@@ -200,7 +200,9 @@ for f in tests/lang/leak/*.llm; do
         continue
     fi
     bin="target/leak_$(basename "${f%.llm}")"
-    if ./llm-clang "$f" "${OTHER_ARGS[@]}" -o "$bin" >/dev/null 2>&1 \
+    # x86-64-v2: valgrind cannot decode AVX-512, which a native build on an
+    # AVX-512 machine emits for any loop the vectorizer touches (SIGILL).
+    if LLM_CPU=x86-64-v2 ./llm-clang "$f" "${OTHER_ARGS[@]}" -o "$bin" >/dev/null 2>&1 \
         && out=$(valgrind --leak-check=full --error-exitcode=9 "./$bin" 2>&1) \
         && echo "$out" | grep -q "in use at exit: 0 bytes in 0 blocks"; then
         echo -e "${GREEN}[PASS]${NC} leak/$(basename "$f")"

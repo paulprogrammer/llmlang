@@ -36,6 +36,10 @@ OPTIONS:
     --queue <NUM>       Set the thread pool queue size (default: 64)
     --target <TRIPLE>   Emit code for another target (e.g. aarch64-unknown-linux-gnu;
                         default: host). See --version for the built-in backends.
+    --cpu <NAME>        CPU to generate code for: native (the build machine; the
+                        default for host builds), or an LLVM CPU name such as
+                        x86-64-v2, x86-64-v3 or neoverse-n1. Name one when the
+                        binary runs on other machines. Also read from LLM_CPU.
     -h, --help          Print help information
     -V, --version       Print version information
 ", env!("CARGO_PKG_VERSION"));
@@ -326,6 +330,19 @@ fn main() {
             arg if arg.starts_with("--target=") => {
                 config.target = Some(arg["--target=".len()..].to_string());
             }
+            "--cpu" => {
+                i += 1;
+                match args.get(i) {
+                    Some(c) if !c.starts_with('-') => config.cpu = Some(c.clone()),
+                    _ => {
+                        eprintln!("E021: --cpu requires a CPU name (native, x86-64-v2, neoverse-n1, ...)");
+                        process::exit(1);
+                    }
+                }
+            }
+            arg if arg.starts_with("--cpu=") => {
+                config.cpu = Some(arg["--cpu=".len()..].to_string());
+            }
             "--emit-ir" | "-S" => {
                 emit_ir = true;
             }
@@ -343,8 +360,11 @@ fn main() {
         i += 1;
     }
 
-    if config.target.is_some() {
-        if let Err(e) = llmlang::compiler::targets::select(config.target.as_deref()) {
+    if config.cpu.is_none() {
+        config.cpu = std::env::var("LLM_CPU").ok().filter(|c| !c.trim().is_empty());
+    }
+    if config.target.is_some() || config.cpu.is_some() {
+        if let Err(e) = llmlang::compiler::targets::select(config.target.as_deref(), config.cpu.as_deref()) {
             eprintln!("{}", e);
             process::exit(1);
         }

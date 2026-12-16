@@ -27,6 +27,12 @@ pub struct Config {
     /// Target triple for object emission (`--target`); None is the host.
     #[serde(default)]
     pub target: Option<String>,
+    /// CPU to generate code for (`--cpu`, or LLM_CPU): "native" is the
+    /// build machine's CPU and its features, any other name (x86-64-v2,
+    /// neoverse-n1, ...) is passed to LLVM. None means native for host
+    /// builds and generic for cross builds.
+    #[serde(default)]
+    pub cpu: Option<String>,
 }
 
 impl Default for Config {
@@ -36,6 +42,7 @@ impl Default for Config {
             max_threads: 8,
             queue_size: 64,
             target: None,
+            cpu: None,
         }
     }
 }

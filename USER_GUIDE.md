@@ -43,6 +43,9 @@ echo $?
 | `--threads <n>` | Number of worker threads in the pool. | `8` |
 | `--queue <n>` | Work-stealing queue size. | `64` |
 | `--target <triple>` | Emit the object for another 64-bit target, e.g. `aarch64-unknown-linux-gnu` (`llmlang` only; `llm-clang` links for the host). | host |
+| `--cpu <name>` | CPU to generate code for: `native` (the build machine), or an LLVM CPU name such as `x86-64-v2`, `x86-64-v3` or `neoverse-n1`. Also read from `LLM_CPU`; `llm-clang` passes it through. | `native` for host builds, `generic` for `--target` |
+
+**Choosing a CPU.** A host build is tuned for the machine that compiles it, instruction set extensions included. A binary built on an AVX-512 workstation dies with SIGILL (illegal instruction) on a server or container host without AVX-512, so name a baseline for anything deployed elsewhere: `--cpu x86-64-v2` runs on any x86-64 server from roughly 2009 on, `x86-64-v3` (AVX2) on most from 2015 on. valgrind cannot decode AVX-512 either; `llm-test` builds its leak tests with `x86-64-v2` for that reason. `--cpu native` with `--target` is E021.
 
 **Code generation backends.** LLVM is linked into `llmlang` statically, and each backend adds its whole code generator to the binary, so backends are Cargo features: `target-x86` and `target-aarch64` by default, `target-riscv` on request (`cargo build --release --features target-riscv`). `llmlang --version` lists the backends a build contains; asking for a target whose backend is missing fails with E021 and names the feature to enable. Only 64-bit targets are accepted (the runtime assumes 64-bit integers and pointers); WebAssembly is not offered because the runtime needs threads and sockets.
 

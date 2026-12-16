@@ -56,9 +56,14 @@ pub struct Selected {
     pub target: Target,
 }
 
-/// Resolves `--target` (None or "host" means the machine llmlang runs on).
-/// Host builds are tuned for the host CPU; cross builds use the generic CPU.
-pub fn select(requested: Option<&str>) -> Result<Selected, String> {
+/// Resolves `--target` (None or "host" means the machine llmlang runs on)
+/// and `--cpu`. Host builds are tuned for the host CPU unless a CPU is
+/// named; cross builds use the generic CPU unless one is named.
+///
+/// A binary tuned for the build machine (AVX-512 here, say) dies with
+/// SIGILL on a CPU without those instructions, so a build that is deployed
+/// elsewhere should name a baseline: `--cpu x86-64-v2` or `x86-64-v3`.
+pub fn select(requested: Option<&str>, cpu: Option<&str>) -> Result<Selected, String> {
     initialize();
     let host = TargetMachine::get_default_triple();
     let host_str = host.as_str().to_string_lossy().into_owned();
@@ -94,13 +99,25 @@ pub fn select(requested: Option<&str>) -> Result<Selected, String> {
     }
     let triple = TargetTriple::create(&triple_str);
     let target = Target::from_triple(&triple).map_err(|e| format!("E021: target '{}': {}", triple_str, e))?;
-    let (cpu, features) = if is_host {
+    let cpu = cpu.map(str::trim).filter(|c| !c.is_empty());
+    let native = match cpu {
+        Some("native") => true,
+        Some(_) => false,
+        None => is_host,
+    };
+    if native && !is_host {
+        return Err(format!(
+            "E021: --cpu native describes the build machine and cannot be used with --target {}; name a CPU for that target (e.g. generic)",
+            triple_str
+        ));
+    }
+    let (cpu, features) = if native {
         (
             TargetMachine::get_host_cpu_name().to_str().unwrap_or("generic").to_string(),
             TargetMachine::get_host_cpu_features().to_str().unwrap_or("").to_string(),
         )
     } else {
-        ("generic".to_string(), String::new())
+        (cpu.unwrap_or("generic").to_string(), String::new())
     };
     Ok(Selected { triple, cpu, features, target })
 }

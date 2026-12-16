@@ -1015,3 +1015,22 @@ fn test_uncalled_function_is_verified() {
     let src = ": twice x\n    . > x > x\n\n: main\n    0\n";
     assert_eq!(module_error(src), Some("E005".to_string()));
 }
+
+#[test]
+fn test_cpu_selection() {
+    use llmlang::compiler::targets::select;
+    // Host builds default to the build machine's CPU and features.
+    let native = select(None, None).unwrap();
+    assert_ne!(native.cpu, "generic");
+    // A named baseline drops the host feature string, so the binary runs on
+    // any CPU of that level (a deploy host without AVX-512, valgrind).
+    let v2 = select(None, Some("x86-64-v2")).unwrap();
+    assert_eq!(v2.cpu, "x86-64-v2");
+    assert_eq!(v2.features, "");
+    // "native" describes the build machine: meaningless for a cross build.
+    let err = select(Some("aarch64-unknown-linux-gnu"), Some("native")).err().unwrap();
+    assert!(err.starts_with("E021"), "{}", err);
+    // Cross builds stay generic unless a CPU is named.
+    assert_eq!(select(Some("aarch64-unknown-linux-gnu"), None).unwrap().cpu, "generic");
+    assert_eq!(select(Some("aarch64-unknown-linux-gnu"), Some("neoverse-n1")).unwrap().cpu, "neoverse-n1");
+}
