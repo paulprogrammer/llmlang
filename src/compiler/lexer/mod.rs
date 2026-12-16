@@ -93,6 +93,8 @@ impl Lexer {
         let tok = match ch {
             '@' => self.lex_arity_token(Token::Apply(1)),
             '+' => Token::Add,
+            // `-1` (no space) is a negative literal; `- a b` is subtraction.
+            '-' if self.pos < self.input.len() && self.input[self.pos].is_ascii_digit() => self.lex_number('-'),
             '-' => Token::Sub,
             '*' => Token::Mul,
             '/' => self.lex_slash()?,

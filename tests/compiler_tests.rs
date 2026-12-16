@@ -1,4 +1,4 @@
-use llmlang::compiler::lexer::{Lexer};
+use llmlang::compiler::lexer::{Lexer, Token};
 use llmlang::compiler::parser::{Parser};
 use llmlang::compiler::ast::{Expr};
 use llmlang::compiler::codegen::{CodeGen};
@@ -804,4 +804,37 @@ fn test_negative_self_hosted() {
 }
 
 
+
+
+fn module_error(input: &str) -> Option<String> {
+    let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
+    match parser.parse_module() {
+        Err(e) => Some(e.code),
+        Ok(exprs) => llmlang::compiler::analysis::verify::verify_module(&exprs, "test.llm").err().map(|e| e.code),
+    }
+}
+
+#[test]
+fn test_negative_literals_lex_as_numbers() {
+    let mut lexer = Lexer::new("-1 -2.5 - 5 3 -0");
+    assert_eq!(lexer.next_token().unwrap(), Token::Integer(-1));
+    assert_eq!(lexer.next_token().unwrap(), Token::Float(-2.5));
+    assert_eq!(lexer.next_token().unwrap(), Token::Sub);
+    assert_eq!(lexer.next_token().unwrap(), Token::Integer(5));
+    assert_eq!(lexer.next_token().unwrap(), Token::Integer(3));
+    assert_eq!(lexer.next_token().unwrap(), Token::Integer(0));
+}
+
+#[test]
+fn test_negative_literal_in_comparison_parses() {
+    assert_eq!(module_error(": f n\n    ? = $ n -1\n        7\n        9\n\n: main\n    0\n"), None);
+}
+
+#[test]
+fn test_definition_inside_body_is_rejected() {
+    // `- 1` swallows the 7; the if then reads `: main` as its else branch.
+    assert_eq!(module_error(": f n\n    ? = $ n - 1\n        7\n        9\n\n: main\n    0\n"), Some("E001".to_string()));
+    // So does a call that declares more arguments than are written.
+    assert_eq!(module_error(": g a b c\n    + $ a $ b\n\n: f n\n    @3 g $ n 1\n\n: main\n    0\n"), Some("E001".to_string()));
+}
 

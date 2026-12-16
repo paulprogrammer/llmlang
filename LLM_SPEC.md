@@ -51,6 +51,7 @@
   * `oe` : OtelEmit. `oe type arg1 arg2 arg3` (Push telemetry payload to async MPSC queue).
   * `.` : Sequence. `. expr1 expr2` (Returns expr2).
   * `"` : String Literal. `"text"`
+  * `-1` : Negative literal (no space after `-`; also `-2.5`). `- 5 3` (with a space) is subtraction.
 
 ## 2. Memory & Ownership (AFFINE_TYPING)
 1. **Rule:** Bindings can be consumed at most ONCE. Unconsumed bindings are auto-dropped at end of scope.

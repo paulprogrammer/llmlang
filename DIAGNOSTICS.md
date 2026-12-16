@@ -4,7 +4,7 @@ This document maps the token-efficient diagnostic codes emitted by the compiler 
 
 ## Errors (E)
 - **E000**: Unexpected EOF during parsing.
-- **E001**: Unexpected token encountered.
+- **E001**: Unexpected token encountered. Also reported for a function definition (`:`) inside another function's body: an operator or call in the previous function took more operands than were written, so its body ran on into the next definition (often `- 1` written for `-1`).
 - **E002**: Expected identifier after definition marker (`:` or `#`).
 - **E003**: De Bruijn index out of bounds.
 - **E004**: Variable already moved; cannot access.

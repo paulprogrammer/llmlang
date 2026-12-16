@@ -1,0 +1,48 @@
+// Negative literals: -1 (no space) is a number, - a b is subtraction.
+// Ledger adjustments: credit memos are negative amounts, -1 is the "not
+// found" sentinel, and a balance can go below zero. Exit 0 on success; each
+// failed check has its own code.
+
+# Entry ref cents
+
+// Index of the first of the n entries with `cents`, or -1. (A parameter
+// has no known shape, so the row count comes from the caller.)
+: find_amount e n i cents
+    ? lt $ i $ n
+        ? = G $ e cents $ i $ cents
+            $ i
+            @4 find_amount $ e $ n + $ i 1 $ cents
+        -1
+
+: balance e n i acc
+    ? lt $ i $ n
+        @4 balance $ e $ n + $ i 1 + $ acc G $ e cents $ i
+        $ acc
+
+: main
+    L e N Entry 3
+    . S $ e ref 0 1001
+    . S $ e cents 0 125000
+    . S $ e ref 1 1002
+    . S $ e cents 1 -40000
+    . S $ e ref 2 1003
+    . S $ e cents 2 -99000
+    L n sl $ e
+    L bal @4 balance $ e $ n 0 0
+    ? = $ bal -14000
+        ? = @4 find_amount $ e $ n 0 -40000 1
+            ? = @4 find_amount $ e $ n 0 777 -1
+                ? lt @4 find_amount $ e $ n 0 5 0
+                    ? = - 10 3 7
+                        ? = - -5 -8 3
+                            ? = * -3 -4 12
+                                ? lt -2.5 0.0
+                                    0
+                                    8
+                                7
+                            6
+                        5
+                    4
+                3
+            2
+        1

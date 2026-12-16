@@ -76,6 +76,8 @@ pub struct Parser {
     pub imported_shapes: Vec<(String, String)>,
     pub resolver: Box<dyn SignatureResolver>,
     pub generated_funcs: Vec<Expr>,
+    /// Function bodies being parsed; a `:` inside one is an error.
+    body_depth: usize,
 }
 
 impl Parser {
@@ -91,6 +93,7 @@ impl Parser {
             imported_shapes: Vec::new(),
             resolver: Box::new(FsSignatureResolver),
             generated_funcs: Vec::new(),
+            body_depth: 0,
         })
     }
 
@@ -237,6 +240,12 @@ impl Parser {
                 }
             }
             Token::Define => {
+                if self.body_depth > 0 {
+                    // Usually an operator took one operand too many (`- 1` for
+                    // -1), so the previous body ran on into this definition.
+                    eprintln!("note: function definition inside another function's body; check the expression above for an operator with the wrong number of operands (write negative numbers as -1, with no space)");
+                    return Err(self.error("E001"));
+                }
                 self.consume()?;
                 let name = if let Token::Identifier(s) = self.consume()? { s } else { return Err(self.error("E002")); };
                 self.push_scope();
@@ -252,7 +261,10 @@ impl Parser {
                     self.add_variable(p_name.clone());
                     params.push(Param { name: p_name, expand });
                 }
-                let body = self.parse_expr()?;
+                self.body_depth += 1;
+                let body = self.parse_expr();
+                self.body_depth -= 1;
+                let body = body?;
                 self.pop_scope();
                 Expr::Define(name, params, Box::new(body), false)
             }
