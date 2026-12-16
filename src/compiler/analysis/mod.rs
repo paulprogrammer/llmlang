@@ -111,7 +111,7 @@ impl Expr {
                 true
             }
             Expr::Import(..) => false,
-            Expr::Shape(_, _, _) => true,
+            Expr::Shape(..) => true,
         }
     }
 
@@ -153,7 +153,7 @@ impl Expr {
             Expr::HttpServer(op, arg) => 10 + op.complexity() + arg.complexity(),
             Expr::HttpHeader(req, name) => 10 + req.complexity() + name.complexity(),
             Expr::FileOpen(path, mode) => 10 + path.complexity() + mode.complexity(),
-            Expr::Import(..) | Expr::Shape(_, _, _) => 1,
+            Expr::Import(..) | Expr::Shape(..) => 1,
         }
     }
 
@@ -292,9 +292,14 @@ impl Expr {
             Expr::Unpack(e, shape) => { s.push_str("ju"); s.push_str(shape); e.collect_fingerprint(s); }
             Expr::Map(e, _, f) => { s.push_str("map"); e.collect_fingerprint(s); f.collect_fingerprint(s); }
             Expr::Filter(e, f) => { s.push_str("flt"); e.collect_fingerprint(s); f.collect_fingerprint(s); }
-            Expr::Shape(_, fields, _) => {
+            Expr::Shape(_, fields, _, types) => {
                 s.push_str("#");
-                for _ in fields { s.push_str("t"); }
+                for i in 0..fields.len() {
+                    s.push_str("t");
+                    if let Some(Some(t)) = types.get(i) {
+                        s.push_str(t.name());
+                    }
+                }
             }
             Expr::New(_, count) => {
                 s.push_str("N");
@@ -449,7 +454,7 @@ pub fn prune_dead_code(expressions: Vec<Expr>) -> Vec<Expr> {
                     to_visit.push(expr);
                 }
             }
-            Expr::Shape(name, _, exported) => {
+            Expr::Shape(name, _, exported, _) => {
                 if *exported {
                     reachable.insert(name.clone());
                 }
@@ -489,7 +494,7 @@ pub fn prune_dead_code(expressions: Vec<Expr>) -> Vec<Expr> {
         match actual {
             Expr::Define(name, _, _, _) => reachable.contains(name),
             Expr::Import(_, symbol, _) => reachable.contains(symbol),
-            Expr::Shape(name, _, exported) => reachable.contains(name) || *exported,
+            Expr::Shape(name, _, exported, _) => reachable.contains(name) || *exported,
             _ => true, 
         }
     }).collect()

@@ -137,8 +137,17 @@ impl CodebaseIndex {
                     });
                     count += 1;
                 }
-                Expr::Shape(name, fields, _) => {
-                    self.shapes.insert(name, (fields, path.to_string(), 0));
+                Expr::Shape(name, fields, _, types) => {
+                    // Typed fields read as `name:type`, as declared.
+                    let shown = fields
+                        .iter()
+                        .enumerate()
+                        .map(|(i, f)| match types.get(i).copied().flatten() {
+                            Some(t) => format!("{}:{}", f, t.name()),
+                            None => f.clone(),
+                        })
+                        .collect();
+                    self.shapes.insert(name, (shown, path.to_string(), 0));
                 }
                 _ => {}
             }

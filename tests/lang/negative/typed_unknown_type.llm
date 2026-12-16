@@ -1,0 +1,7 @@
+// expect: E022
+// "decimal" is not a field type (money is the fixed-point type).
+# Bill number:str cents:decimal
+
+: main
+    L b N Bill 1
+    0

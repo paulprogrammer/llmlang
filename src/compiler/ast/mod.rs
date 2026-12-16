@@ -7,6 +7,58 @@ pub struct Param {
     pub expand: bool, // true if marked with !
 }
 
+/// Declared type of a shape field (`# Bill vendor:str cents:money`). Fields
+/// without one stay untyped and accept any value.
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Hash, serde::Serialize, serde::Deserialize)]
+pub enum FieldType {
+    Int,
+    Money,
+    F64,
+    Bool,
+    Str,
+    Bytes,
+}
+
+impl FieldType {
+    pub const NAMES: &'static str = "int, money, f64, bool, str, bytes";
+
+    pub fn parse(name: &str) -> Option<FieldType> {
+        match name {
+            "int" => Some(FieldType::Int),
+            "money" => Some(FieldType::Money),
+            "f64" => Some(FieldType::F64),
+            "bool" => Some(FieldType::Bool),
+            "str" => Some(FieldType::Str),
+            "bytes" => Some(FieldType::Bytes),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            FieldType::Int => "int",
+            FieldType::Money => "money",
+            FieldType::F64 => "f64",
+            FieldType::Bool => "bool",
+            FieldType::Str => "str",
+            FieldType::Bytes => "bytes",
+        }
+    }
+
+    /// Whether a value of kind `value` may be stored in a field of this
+    /// type. Integers fit int, money (raw fixed-point units) and bool;
+    /// comparison results (bool) fit int and bool.
+    pub fn accepts(self, value: FieldType) -> bool {
+        use FieldType::*;
+        match (self, value) {
+            (a, b) if a == b => true,
+            (Money, Int) | (Int, Money) => true,
+            (Bool, Int) | (Int, Bool) => true,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 pub enum Expr {
     Integer(i64),
@@ -19,7 +71,7 @@ pub enum Expr {
     Borrow(Box<Expr>),                     // $ expr
     MutBorrow(Box<Expr>),                  // ~ expr
     Define(String, Vec<Param>, Box<Expr>, bool), // : name (args) body, exported?
-    Shape(String, Vec<String>, bool),             // # name field1 field2 ..., exported?
+    Shape(String, Vec<String>, bool, Vec<Option<FieldType>>), // # name field[:type] ..., exported?, field types
     New(String, Box<Expr>),                 // N shape_name count
     Get(Box<Expr>, String, Box<Expr>),      // G instance field index
     Set(Box<Expr>, String, Box<Expr>, Box<Expr>), // S instance field index value

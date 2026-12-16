@@ -1151,7 +1151,7 @@ impl<'ctx> CodeGen<'ctx> {
                 let call = self.builder.build_call(try_func, &[try_fn_int.into(), env_int.into(), fallback_fn_int.into(), env_int.into()], "try_res").unwrap();
                 self.get_call_res(call)
             }
-            Expr::Shape(_, _, _) | Expr::Import(..) | Expr::Define(_, _, _, _) => {
+            Expr::Shape(..) | Expr::Import(..) | Expr::Define(_, _, _, _) => {
                 self.context.i64_type().const_int(0, false).into()
             }
             Expr::Metadata(_, _, t) => {

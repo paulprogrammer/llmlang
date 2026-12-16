@@ -24,6 +24,10 @@ This document maps the token-efficient diagnostic codes emitted by the compiler 
 - **E018**: Imported symbol not found in module signature.
 - **E019**: `M "test"` metadata must target a function definition (`:`).
 - **E020**: Ambiguous field: the instance's shape is unknown and the field sits at different positions in different shapes. Bind the value from `N`, `ju`, `db query`, or a function that returns one of them.
+- **E021**: Bad or unsupported `--target` triple, or its backend is not built in.
+- **E022**: Field type error: an unknown type in a shape declaration (`cents:decimal`), or a `name:type` annotation outside one (`L total:int 5`).
+- **E023**: A shape declares the same field twice.
+- **E024**: Type mismatch on a typed shape field: a value of a known, incompatible kind stored with `S` (text into `money`, a number into `str`, a float into `int`), or a typed value used where its kind cannot work (arithmetic on `str`, `sc`/`ss`/`sf` on numbers, `str` on text). Values of unknown kind (parameters, function results, untyped fields) are not checked.
 
 ## Warnings (W)
 - **W001**: Variable leaked; defined but never consumed (linear typing violation).

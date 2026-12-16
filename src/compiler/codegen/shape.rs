@@ -1,13 +1,14 @@
-use crate::compiler::ast::Expr;
+use crate::compiler::ast::{Expr, FieldType};
 use crate::compiler::codegen::{CodeGen, StackItem};
 
 impl<'ctx> CodeGen<'ctx> {
-    pub fn gen_shape(&self, name: &str, fields: &[String], exported: bool) {
+    pub fn gen_shape(&self, name: &str, fields: &[String], types: &[Option<FieldType>], exported: bool) {
         if exported { 
             self.has_exports.set(true); 
             self.exports.borrow_mut().push(name.to_string());
         }
         self.shapes.borrow_mut().insert(name.to_string(), fields.to_vec());
+        self.shape_types.borrow_mut().insert(name.to_string(), types.to_vec());
     }
 
     pub fn infer_shape(&self, expr: &Expr, stack: &[StackItem<'ctx>]) -> Option<String> {

@@ -218,8 +218,8 @@ fn compile_harness(
     codegen.analyze_module_types(&exprs);
     for expr in exprs {
         match expr {
-            Expr::Shape(name, fields, exported) => {
-                codegen.gen_shape(&name, &fields, exported);
+            Expr::Shape(name, fields, exported, types) => {
+                codegen.gen_shape(&name, &fields, &types, exported);
             }
             Expr::Define(name, params, body, exported) => {
                 codegen

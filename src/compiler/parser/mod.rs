@@ -1,5 +1,5 @@
 use crate::compiler::lexer::{Token, Lexer};
-use crate::compiler::ast::{Expr, Param};
+use crate::compiler::ast::{Expr, FieldType, Param};
 use crate::compiler::error::CompileError;
 
 pub trait SignatureResolver {
@@ -111,8 +111,23 @@ pub fn parse_signature(content: &str) -> Signature {
             let parts: Vec<&str> = line.split_whitespace().collect();
             if parts.len() >= 2 {
                 let name = parts[1].to_string();
-                let fields = parts[2..].iter().map(|s| s.to_string()).collect();
-                shapes.push((name, fields));
+                // `field` or `field:type`; an unknown type leaves the field
+                // untyped (interfaces are trusted, not verified).
+                let mut fields = Vec::new();
+                let mut types = Vec::new();
+                for p in &parts[2..] {
+                    match p.split_once(':') {
+                        Some((f, t)) => {
+                            fields.push(f.to_string());
+                            types.push(FieldType::parse(t));
+                        }
+                        None => {
+                            fields.push(p.to_string());
+                            types.push(None);
+                        }
+                    }
+                }
+                shapes.push((name, fields, types));
             }
         }
     }
@@ -139,7 +154,7 @@ pub struct Parser {
 /// One parsed `.llmi` signature file.
 pub struct Signature {
     pub funcs: Vec<(String, usize, bool)>,
-    pub shapes: Vec<(String, Vec<String>)>,
+    pub shapes: Vec<(String, Vec<String>, Vec<Option<FieldType>>)>,
     pub ffi: bool,
 }
 
@@ -226,6 +241,10 @@ impl Parser {
                 self.consume()?;
                 Expr::Float(val)
             }
+            Token::TypedName(f, t) => {
+                eprintln!("note: '{}:{}': field types are only written in shape declarations (# Name {}:{})", f, t, f, t);
+                return Err(self.error("E022"));
+            }
             Token::Identifier(s) => {
                 let val = s.clone();
                 if let Some(idx) = self.resolve_variable(&val) {
@@ -272,6 +291,10 @@ impl Parser {
             }
             Token::Let => {
                 self.consume()?;
+                if let Token::TypedName(f, t) = &self.current_token {
+                    eprintln!("note: 'L {}:{}': field types are only written in shape declarations; bindings take the type of their value", f, t);
+                    return Err(self.error("E022"));
+                }
                 if let Token::Identifier(name) = self.consume()? {
                     let val = self.parse_expr()?;
                     self.add_variable(name.clone());
@@ -307,12 +330,29 @@ impl Parser {
             Token::Shape => {
                 self.consume()?;
                 let name = if let Token::Identifier(s) = self.consume()? { s } else { return Err(self.error("E002")); };
-                let mut fields = Vec::new();
-                while let Token::Identifier(f) = &self.current_token {
-                    fields.push(f.clone());
+                let mut fields: Vec<String> = Vec::new();
+                let mut types = Vec::new();
+                loop {
+                    let (field, ty) = match &self.current_token {
+                        Token::Identifier(f) => (f.clone(), None),
+                        Token::TypedName(f, t) => match FieldType::parse(t) {
+                            Some(ft) => (f.clone(), Some(ft)),
+                            None => {
+                                eprintln!("note: field '{}' of shape '{}' has unknown type '{}' (types: {})", f, name, t, FieldType::NAMES);
+                                return Err(self.error("E022"));
+                            }
+                        },
+                        _ => break,
+                    };
+                    if fields.contains(&field) {
+                        eprintln!("note: shape '{}' declares field '{}' twice", name, field);
+                        return Err(self.error("E023"));
+                    }
+                    fields.push(field);
+                    types.push(ty);
                     self.consume()?;
                 }
-                Expr::Shape(name, fields, false)
+                Expr::Shape(name, fields, false, types)
             }
             Token::New => {
                 self.consume()?;
@@ -374,7 +414,7 @@ impl Parser {
                 let mut inner = self.parse_expr()?;
                 match &mut inner {
                     Expr::Define(_, _, _, exported) => *exported = true,
-                    Expr::Shape(_, _, exported) => *exported = true,
+                    Expr::Shape(_, _, exported, _) => *exported = true,
                     _ => return Err(self.error("E015")),
                 }
                 inner
@@ -419,10 +459,10 @@ impl Parser {
                 }
 
                 // If the symbol is a shape, return it as a Shape expr so codegen registers it
-                if let Some((name, fields)) = sig.shapes.iter().find(|(name, _)| name == &symbol) {
+                if let Some((name, fields, types)) = sig.shapes.iter().find(|(name, _, _)| name == &symbol) {
                     self.imported_shapes.push((name.clone(), module.clone()));
                     let mangled_name = format!("{}_{}", module, name);
-                    Expr::Shape(mangled_name, fields.clone(), false)
+                    Expr::Shape(mangled_name, fields.clone(), false, types.clone())
                 } else if let Some((_, arity, owned)) = sig.funcs.iter().find(|(name, _, _)| name == &symbol) {
                     if *owned {
                         self.owned_imports.push((module.clone(), symbol.clone()));

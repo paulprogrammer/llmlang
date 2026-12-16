@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use crate::compiler::ast::{Expr};
+use crate::compiler::ast::{Expr, FieldType};
 use crate::compiler::analysis::VariableState;
 use crate::compiler::lexer::Token;
 
@@ -10,7 +10,75 @@ pub struct VerificationContext {
     pub stack_shapes: Vec<Option<String>>,
     pub expand_map: HashMap<String, usize>,
     pub fn_shapes: HashMap<String, String>,
+    /// Declared field types per shape (None for untyped fields).
+    pub shape_types: HashMap<String, Vec<Option<FieldType>>>,
+    /// Kind of each bound value when known (parallel to `stack`).
+    pub stack_kinds: Vec<Option<FieldType>>,
 }
+
+/// The declared type of `field` on the shape of `instance`, when both are known.
+fn field_type(instance: &Expr, field: &str, ctx: &VerificationContext) -> Option<FieldType> {
+    let shape = infer_shape(instance, &ctx.stack_shapes, &ctx.fn_shapes)?;
+    let fields = ctx.shapes.get(&shape)?;
+    let pos = fields.iter().position(|f| f == field)?;
+    ctx.shape_types.get(&shape)?.get(pos).copied().flatten()
+}
+
+/// What kind of value an expression produces, when that is evident from
+/// literals, operators and typed shape fields. None means unknown (always
+/// accepted): parameters, function results and untyped fields.
+fn infer_kind(expr: &Expr, ctx: &VerificationContext) -> Option<FieldType> {
+    use crate::compiler::lexer::Token;
+    match expr {
+        Expr::Integer(_) | Expr::Len(_) | Expr::Loc(_, _) | Expr::TimeNow | Expr::TimeNano => Some(FieldType::Int),
+        Expr::Float(_) => Some(FieldType::F64),
+        Expr::String(_) | Expr::Cat(_, _) | Expr::Sub(_, _, _) | Expr::Str(_) | Expr::MoneyStr(_)
+        | Expr::Env(_) | Expr::Pack(_) | Expr::TimeZone => Some(FieldType::Str),
+        Expr::MoneyOp(_, _, _) => Some(FieldType::Money),
+        Expr::BinaryOp(op, l, r) => match op {
+            Token::Eq | Token::Lt | Token::Gt => Some(FieldType::Bool),
+            _ => {
+                let (lk, rk) = (infer_kind(l, ctx), infer_kind(r, ctx));
+                if lk == Some(FieldType::F64) || rk == Some(FieldType::F64) {
+                    Some(FieldType::F64)
+                } else if lk == Some(FieldType::Money) || rk == Some(FieldType::Money) {
+                    Some(FieldType::Money)
+                } else {
+                    Some(FieldType::Int)
+                }
+            }
+        },
+        Expr::Get(inst, field, _) => field_type(inst, field, ctx),
+        Expr::DeBruijn(idx) => {
+            if *idx < ctx.stack_kinds.len() {
+                ctx.stack_kinds[ctx.stack_kinds.len() - 1 - idx]
+            } else {
+                None
+            }
+        }
+        Expr::Move(e) | Expr::Borrow(e) | Expr::MutBorrow(e) => infer_kind(e, ctx),
+        Expr::Seq(_, e) => infer_kind(e, ctx),
+        Expr::If(_, t, e) => {
+            let (tk, ek) = (infer_kind(t, ctx), infer_kind(e, ctx));
+            if tk == ek { tk } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// E024 when `expr` is known to be of a kind in `bad`.
+fn expect_not(expr: &Expr, bad: &[FieldType], what: &str, ctx: &VerificationContext) -> Result<(), String> {
+    if let Some(k) = infer_kind(expr, ctx) {
+        if bad.contains(&k) {
+            eprintln!("note: {} given a {} value ({})", what, k.name(), crate::compiler::ast::display::PrettyExpr::new(expr, 0));
+            return Err("E024".to_string());
+        }
+    }
+    Ok(())
+}
+
+const NUMERIC: [FieldType; 4] = [FieldType::Int, FieldType::Money, FieldType::F64, FieldType::Bool];
+const TEXTUAL: [FieldType; 2] = [FieldType::Str, FieldType::Bytes];
 
 fn infer_shape(expr: &Expr, stack_shapes: &[Option<String>], fns: &HashMap<String, String>) -> Option<String> {
     match expr {
@@ -41,6 +109,7 @@ use crate::compiler::error::CompileError;
 pub fn verify_module(exprs: &[Expr], filename: &str) -> Result<(), CompileError> {
     let fn_shapes = crate::compiler::analysis::function_result_shapes(exprs);
     let mut shapes = HashMap::new();
+    let mut shape_types = HashMap::new();
     let mut functions = HashMap::new();
 
     // First pass: register shapes, functions, and imports
@@ -50,8 +119,9 @@ pub fn verify_module(exprs: &[Expr], filename: &str) -> Result<(), CompileError>
             _ => expr,
         };
         match actual {
-            Expr::Shape(name, fields, _) => {
+            Expr::Shape(name, fields, _, types) => {
                 shapes.insert(name.clone(), fields.clone());
+                shape_types.insert(name.clone(), types.clone());
             }
             Expr::Import(_, symbol, arity) => {
                 functions.insert(symbol.clone(), *arity);
@@ -90,6 +160,8 @@ pub fn verify_module(exprs: &[Expr], filename: &str) -> Result<(), CompileError>
                 stack_shapes,
                 expand_map,
                 fn_shapes: fn_shapes.clone(),
+                shape_types: shape_types.clone(),
+                stack_kinds: vec![None; params.len()],
             };
 
             verify_expr(body, &mut context).map_err(|err_code| {
@@ -174,11 +246,14 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
         Expr::Let(_, val_expr, body_expr) => {
             verify_expr(val_expr, context)?;
             let val_shape = infer_shape(val_expr, &context.stack_shapes, &context.fn_shapes);
+            let val_kind = infer_kind(val_expr, context);
             context.stack.push(VariableState::Available);
             context.stack_shapes.push(val_shape);
+            context.stack_kinds.push(val_kind);
             let res = verify_expr(body_expr, context);
             context.stack.pop();
             context.stack_shapes.pop();
+            context.stack_kinds.pop();
             res
         }
         Expr::If(cond, then_branch, else_branch) => {
@@ -254,6 +329,13 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
             verify_expr(instance, context)?;
             verify_expr(index, context)?;
             verify_expr(value, context)?;
+            if let (Some(declared), Some(given)) = (field_type(instance, field, context), infer_kind(value, context)) {
+                if !declared.accepts(given) {
+                    let shape = infer_shape(instance, &context.stack_shapes, &context.fn_shapes).unwrap_or_default();
+                    eprintln!("note: field '{}' of shape '{}' is {}; the value stored is {}", field, shape, declared.name(), given.name());
+                    return Err("E024".to_string());
+                }
+            }
             let inferred = infer_shape(instance, &context.stack_shapes, &context.fn_shapes);
             let mut found = false;
             if let Some(ref shape_name) = inferred {
@@ -368,10 +450,12 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
         Expr::Trap(try_expr, fallback_expr) => {
             let mut captures_states = Vec::new();
             let mut captures_shapes = Vec::new();
+            let mut captures_kinds = Vec::new();
             for (i, state) in context.stack.iter().enumerate() {
                 if *state == VariableState::Available || *state == VariableState::Borrowed {
                     captures_states.push(VariableState::Borrowed);
                     captures_shapes.push(context.stack_shapes[i].clone());
+                    captures_kinds.push(context.stack_kinds.get(i).copied().flatten());
                 }
             }
 
@@ -382,6 +466,8 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
                 stack_shapes: captures_shapes.clone(),
                 expand_map: context.expand_map.clone(),
                 fn_shapes: context.fn_shapes.clone(),
+                shape_types: context.shape_types.clone(),
+                stack_kinds: captures_kinds.clone(),
             };
             verify_expr(try_expr, &mut try_context)?;
 
@@ -392,6 +478,8 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
                 stack_shapes: captures_shapes,
                 expand_map: context.expand_map.clone(),
                 fn_shapes: context.fn_shapes.clone(),
+                shape_types: context.shape_types.clone(),
+                stack_kinds: captures_kinds,
             };
             verify_expr(fallback_expr, &mut fallback_context)?;
             Ok(())
@@ -399,20 +487,38 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
         Expr::BinaryOp(op, left, right) => {
             match op {
                 Token::Add | Token::Sub | Token::Mul | Token::Div |
-                Token::Eq | Token::Lt | Token::Gt |
                 Token::BitAnd | Token::BitOr | Token::BitXor => {
+                    verify_expr(left, context)?;
+                    verify_expr(right, context)?;
+                    expect_not(left, &TEXTUAL, "arithmetic", context)?;
+                    expect_not(right, &TEXTUAL, "arithmetic", context)
+                }
+                Token::Eq | Token::Lt | Token::Gt => {
                     verify_expr(left, context)?;
                     verify_expr(right, context)
                 }
                 _ => Err("E008".to_string()),
             }
         }
-        Expr::Cat(l, r) | Expr::Loc(l, r) | Expr::Reg(l, r) | Expr::Write(l, r) => {
+        Expr::Cat(l, r) => {
+            verify_expr(l, context)?;
+            verify_expr(r, context)?;
+            expect_not(l, &NUMERIC, "sc (string concatenation)", context)?;
+            expect_not(r, &NUMERIC, "sc (string concatenation)", context)
+        }
+        Expr::Loc(l, r) | Expr::Reg(l, r) => {
+            verify_expr(l, context)?;
+            verify_expr(r, context)?;
+            expect_not(l, &NUMERIC, "a string search", context)?;
+            expect_not(r, &NUMERIC, "a string search", context)
+        }
+        Expr::Write(l, r) => {
             verify_expr(l, context)?;
             verify_expr(r, context)
         }
         Expr::Sub(s, b, l) | Expr::Split(s, b, l) => {
             verify_expr(s, context)?;
+            expect_not(s, &NUMERIC, "ss/sp (substring)", context)?;
             verify_expr(b, context)?;
             verify_expr(l, context)
         }
@@ -428,7 +534,13 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
             verify_expr(mn, context)?;
             verify_expr(s, context)
         }
-        Expr::MoneyOp(_, l, r) | Expr::TimeOp(_, l, r) => {
+        Expr::MoneyOp(_, l, r) => {
+            verify_expr(l, context)?;
+            verify_expr(r, context)?;
+            expect_not(l, &TEXTUAL, "money arithmetic", context)?;
+            expect_not(r, &TEXTUAL, "money arithmetic", context)
+        }
+        Expr::TimeOp(_, l, r) => {
             verify_expr(l, context)?;
             verify_expr(r, context)
         }
@@ -449,10 +561,17 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
             verify_expr(path, context)?;
             verify_expr(mode, context)
         }
-        Expr::Len(e) | Expr::Str(e) | Expr::Read(e) | Expr::Env(e) |
-        Expr::MoneyStr(e) | Expr::Panic(e) => verify_expr(e, context),
+        Expr::Str(e) => {
+            verify_expr(e, context)?;
+            expect_not(e, &TEXTUAL, "str (number to text)", context)
+        }
+        Expr::MoneyStr(e) => {
+            verify_expr(e, context)?;
+            expect_not(e, &TEXTUAL, "% str (money to text)", context)
+        }
+        Expr::Len(e) | Expr::Read(e) | Expr::Env(e) | Expr::Panic(e) => verify_expr(e, context),
         Expr::Define(_, _, body, _) => verify_expr(body, context),
-        Expr::Shape(_, _, _) | Expr::Import(..) => Ok(()),
+        Expr::Shape(..) | Expr::Import(..) => Ok(()),
         Expr::Metadata(tag, val, t) => {
             verify_expr(tag, context)?;
             verify_expr(val, context)?;

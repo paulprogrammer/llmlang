@@ -1,0 +1,8 @@
+// expect: E024
+// Arithmetic on a text field (adding to an invoice number).
+# Bill number:str cents:money
+
+: main
+    L b N Bill 1
+    . S $ b number 0 "INV-7731"
+    + G $ b number 0 1

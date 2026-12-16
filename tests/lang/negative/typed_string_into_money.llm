@@ -1,0 +1,8 @@
+// expect: E024
+// An amount pasted from a CSV as text into a money field.
+# Bill number:str cents:money
+
+: main
+    L b N Bill 1
+    . S $ b cents 0 "12.50"
+    0

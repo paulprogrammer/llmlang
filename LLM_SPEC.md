@@ -13,7 +13,7 @@
   * `=` , `<`, `gt`, `lt` : Binary Comparison (`<` or `lt` for less-than, `gt` for greater-than).
   * `&`, `|`, `xor` : Bitwise operations.
   * `:` : Define. `: name args body`
-  * `#` : Shape (SoA). `# Name f1 f2 ...`
+  * `#` : Shape (SoA). `# Name f1 f2 ...`; fields may be typed: `# Bill vendor:str cents:money memo` (§3a).
   * `?` : Branch. `? cond t f`
   * `` ` `` : Expand (Template). `` ` name ``
   * `N` : New (SoA). `N Shape count`
@@ -61,6 +61,15 @@
 ## 3. Data Layout (SoA)
 * **Principle:** Struct of Arrays for SIMD-readiness.
 * **Metadata:** Index 0 = Count. Index 1..n = Column Pointers.
+
+## 3a. Typed Shape Fields
+* **Syntax:** `field:type`, no spaces. Types: `int`, `money` (fixed-point, 4 decimals), `f64`, `bool`, `str`, `bytes`. Untyped fields stay legal and accept anything; typed and untyped fields mix in one shape.
+* **Layout:** unchanged. Every column is still 64 bits; the type is checked at compile time.
+* **Checked (E024):** `S` of a value whose kind is known and incompatible; arithmetic on `str`/`bytes`; `sc`, `ss`, `sp`, `sf`, `sr` on numbers; `str`/`% str` on text. Kinds come from literals, operators (`sc`→str, `+`→int, `%+`→money, `=`→bool), typed fields read with `G`, and `L` bindings of those. Parameters and function results are unknown and pass.
+* **Compatible kinds:** `int` with `money` and `bool`. `f64` only with `f64`; `str` and `bytes` are distinct.
+* **Errors:** unknown type or annotation outside a shape E022; duplicate field E023.
+* **Interfaces:** `.llmi` shape lines take the same syntax: `# Row id:int label:str`.
+* Example: `# Bill number:str cents:money qty:int` then `S $ b cents 0 "12.50"` fails with E024.
 
 ## 4. Examples (Dense)
 - Add: `+ 10 20`

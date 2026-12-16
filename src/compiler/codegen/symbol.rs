@@ -107,6 +107,8 @@ impl<'ctx> CodeGen<'ctx> {
                 stack_shapes: verify_shapes,
                 expand_map: verify_expand,
                 fn_shapes: self.fn_result_shapes.borrow().clone(),
+                shape_types: self.shape_types.borrow().clone(),
+                stack_kinds: vec![None; params.len()],
             };
             if let Err(err_code) = crate::compiler::analysis::verify::verify_expr(body, &mut verify_ctx) {
                 return Err(CompileError::new(&err_code, &self.input_path, 1));

@@ -85,11 +85,14 @@ impl<'a> fmt::Display for PrettyExpr<'a> {
                 }
                 write!(f, "\n    {}{}", ind, PrettyExpr::new(body, self.depth + 1))
             }
-            Expr::Shape(name, fields, exported) => {
+            Expr::Shape(name, fields, exported, types) => {
                 let exp = if *exported { "X " } else { "" };
                 write!(f, "{}# {}", exp, name)?;
-                for field in fields {
-                    write!(f, " {}", field)?;
+                for (i, field) in fields.iter().enumerate() {
+                    match types.get(i).copied().flatten() {
+                        Some(t) => write!(f, " {}:{}", field, t.name())?,
+                        None => write!(f, " {}", field)?,
+                    }
                 }
                 Ok(())
             }

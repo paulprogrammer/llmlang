@@ -51,6 +51,8 @@ pub struct CodeGen<'ctx> {
     pub module: Module<'ctx>,
     pub builder: Builder<'ctx>,
     pub shapes: std::cell::RefCell<HashMap<String, Vec<String>>>,
+    /// Declared field types per shape, parallel to `shapes`.
+    pub shape_types: std::cell::RefCell<HashMap<String, Vec<Option<crate::compiler::ast::FieldType>>>>,
     pub warnings: std::cell::RefCell<Vec<String>>,
     pub templates: std::cell::RefCell<HashMap<String, (Vec<Param>, Expr)>>,
     /// Result shape of each user function (analysis::function_result_shapes).
@@ -137,6 +139,7 @@ impl<'ctx> CodeGen<'ctx> {
             module, 
             builder,
             shapes: std::cell::RefCell::new(HashMap::new()),
+            shape_types: std::cell::RefCell::new(HashMap::new()),
             warnings: std::cell::RefCell::new(Vec::new()),
             templates: std::cell::RefCell::new(HashMap::new()),
             fn_result_shapes: std::cell::RefCell::new(HashMap::new()),

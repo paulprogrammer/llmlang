@@ -1,0 +1,55 @@
+// Typed shape fields in an accounts-payable flow: typed and untyped fields
+// side by side, typed values from literals, operators, other typed fields
+// and helper results, and a typed shape returned from a helper's db query.
+// Exits 0 when every check holds.
+I db connect
+I db query
+
+# Bill number:str vendor:str cents:money qty:int paid:bool fx:f64 memo
+# Approval approver:str level:int note
+# KeyRow pdf_key:str
+# OneParam val
+
+: lookup db
+    L p N OneParam 1
+    . S $ p val 0 0
+    @4 query $ db "SELECT 'bills/INV-7731.pdf'" "KeyRow" $ p
+
+// Untyped parameter: any value is accepted, as before.
+: approve bill who
+    L a N Approval 1
+    . S $ a approver 0 $ who
+    . S $ a level 0 ? gt G $ bill cents 0 500000 2 1
+    . S $ a note 0 "auto"
+    > a
+
+: main
+    L bill N Bill 1
+    . S $ bill number 0 "INV-7731"
+    . S $ bill vendor 0 sc "Acme " "Industrial"
+    . S $ bill cents 0 %+ 612345 0
+    . S $ bill qty 0 * 3 4
+    . S $ bill paid 0 = 1 0
+    . S $ bill fx 0 1.0825
+    // memo is untyped: a number today, text tomorrow.
+    . S $ bill memo 0 42
+    . S $ bill memo 0 "net 30"
+    // Copy between fields of the same type, through a let binding.
+    L vendor G $ bill vendor 0
+    L hold N Bill 1
+    . S $ hold vendor 0 $ vendor
+    . S $ hold cents 0 + G $ bill cents 0 100
+    L appr @2 approve $ bill "j.ortiz"
+    L db @2 connect "sqlite" ":memory:"
+    L rows @1 lookup $ db
+    ? = sl G $ rows pdf_key 0 18
+        ? = G $ appr level 0 2
+            ? = G $ hold cents 0 612445
+                ? = sl G $ hold vendor 0 15
+                    ? = G $ bill qty 0 12
+                        0
+                        6
+                    5
+                4
+            3
+        2
