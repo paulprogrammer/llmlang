@@ -71,6 +71,13 @@
 * **Interfaces:** `.llmi` shape lines take the same syntax: `# Row id:int label:str`.
 * Example: `# Bill number:str cents:money qty:int` then `S $ b cents 0 "12.50"` fails with E024.
 
+## 3b. Typed JSON and Named Parameters
+* **`jp` on typed fields:** `str` → JSON string (0 → null), `money` → exact decimal number (`612345` → `61.2345`, at least 2 places), `int` → exact integer, `bool` → true/false, `f64` → number, `bytes` → base64 string. Untyped fields stay numbers. Layout stays columnar: `{"field":[v0,v1,...]}`.
+* **`ju` on typed fields** validates: a value of the wrong JSON type returns 0 with error 400 naming the field (`ju: field 'cents' must be money, got a string`). `money` accepts a number or a decimal string (`"1250.00"`, at most 4 places); `bytes` accepts base64 or base64url; null reads as 0 for every type. Untyped fields keep the lenient number-only behavior.
+* **f64 fields** store IEEE bits: `G` yields a float, `S` of an integer converts it.
+* **Named parameters:** in a literal SQL string passed to `db query`/`db exec`, `:name` binds the params field `name` (repeatable, any order). Checked at compile time (E025). Details: DB_CONNECTORS_GUIDE.md §5 B2.
+* **Batch:** `db exec` binds row 0 of its params instance; one statement per row.
+
 ## 4. Examples (Dense)
 - Add: `+ 10 20`
 - Let: `L x 10 + $ x 5`

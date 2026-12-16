@@ -24,6 +24,7 @@
 // interrupts the query and reports 504), DUCKDB_MAX_ROWS (default 100000;
 // larger results report 413).
 #define _GNU_SOURCE
+#include <ctype.h>
 #include "common.h"
 #include "db.h"
 #include <duckdb.h>
@@ -289,30 +290,100 @@ static duckdb_prepared_statement prepare(DuckHandle* h, const char* sql, int is_
     return st;
 }
 
-static int bind_params(DuckHandle* h, duckdb_prepared_statement st, long params) {
+// --- parameters -------------------------------------------------------------
+// Named :params compile to ?N by field position, so a statement may use ?2
+// and ?3 but not ?1. DuckDB's C API counts such a statement as having two
+// parameters and refuses to bind index 3, so numbered placeholders ($N or
+// ?N) are renumbered densely in order of first use before preparing, and
+// `fields` maps each new number back to its params field. Quoted text,
+// comments and dollar quotes are left alone. Returns the number of distinct
+// placeholders, or 0 (and *out NULL) when the SQL has no numbered ones.
+#define DUCK_MAX_PARAMS 256
+static int renumber(const char* sql, char** out, int* fields) {
+    size_t n = strlen(sql);
+    char* o = malloc(n * 2 + 16);
+    size_t j = 0;
+    int m = 0;
+    for (size_t i = 0; i < n;) {
+        char ch = sql[i];
+        size_t start = i;
+        if (ch == '\'' || ch == '"') {
+            i++;
+            while (i < n && !(sql[i] == ch && (i + 1 >= n || sql[i + 1] != ch))) i += (sql[i] == ch) ? 2 : 1;
+            i++;
+        } else if (ch == '-' && i + 1 < n && sql[i + 1] == '-') {
+            while (i < n && sql[i] != '\n') i++;
+        } else if (ch == '/' && i + 1 < n && sql[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < n && !(sql[i] == '*' && sql[i + 1] == '/')) i++;
+            i += 2;
+        } else if ((ch == '?' || ch == '$') && i + 1 < n && isdigit((unsigned char)sql[i + 1])) {
+            int k = 0;
+            i++;
+            while (i < n && isdigit((unsigned char)sql[i])) k = k * 10 + (sql[i++] - '0');
+            int slot = -1;
+            for (int q = 0; q < m; q++) if (fields[q] == k) slot = q;
+            if (slot < 0 && m < DUCK_MAX_PARAMS) {
+                fields[m] = k;
+                slot = m++;
+            }
+            j += (size_t)sprintf(o + j, "$%d", slot + 1);
+            continue;
+        } else if (ch == '$') {
+            size_t t = i + 1;
+            while (t < n && (sql[t] == '_' || isalnum((unsigned char)sql[t]))) t++;
+            if (t < n && sql[t] == '$') {
+                size_t taglen = t - i + 1;
+                i = t + 1;
+                while (i < n && strncmp(sql + i, sql + start, taglen)) i++;
+                i += taglen;
+            } else {
+                i++;
+            }
+        } else {
+            i++;
+        }
+        if (i > n) i = n;
+        memcpy(o + j, sql + start, i - start);
+        j += i - start;
+    }
+    o[j] = 0;
+    if (m == 0) {
+        free(o);
+        *out = NULL;
+        return 0;
+    }
+    *out = o;
+    return m;
+}
+
+// Binds parameter i (1-based) from params field fields[i-1] when the SQL was
+// renumbered, else from field i.
+static int bind_params(DuckHandle* h, duckdb_prepared_statement st, long params, const int* fields, int nfields) {
     idx_t n = duckdb_nparams(st);
-    for (idx_t i = 0; i < n; i++) {
-        long v = db_param(params, (int)i);
+    for (idx_t i = 1; i <= n; i++) {
+        int field = (nfields && (int)i <= nfields) ? fields[i - 1] : (int)i;
+        long v = db_param(params, field - 1);
         duckdb_state rc;
         switch (db_param_kind(v)) {
             case DB_PARAM_NULL:
-                rc = duckdb_bind_null(st, i + 1);
+                rc = duckdb_bind_null(st, i);
                 break;
             case DB_PARAM_BYTES: {
                 const unsigned char* p;
                 size_t len;
                 llm_bytes_view(v, &p, &len);
-                rc = duckdb_bind_blob(st, i + 1, p, len);
+                rc = duckdb_bind_blob(st, i, p, len);
                 break;
             }
             case DB_PARAM_TEXT:
-                rc = duckdb_bind_varchar_length(st, i + 1, (const char*)v, strlen((const char*)v));
+                rc = duckdb_bind_varchar_length(st, i, (const char*)v, strlen((const char*)v));
                 break;
             default:
-                rc = duckdb_bind_int64(st, i + 1, v);
+                rc = duckdb_bind_int64(st, i, v);
         }
         if (rc == DuckDBError) {
-            set_err(h, 400, "duckdb: cannot bind parameter %llu", (unsigned long long)(i + 1));
+            set_err(h, 400, "duckdb: cannot bind parameter %d", field);
             return -1;
         }
     }
@@ -411,10 +482,14 @@ static long stmt_job(void* arg) {
     int is_query = j->fields_csv != NULL;
     j->result = is_query ? 0 : -1;
     char* sql = trim_sql(j->sql);
-    duckdb_prepared_statement st = prepare(h, sql, is_query);
+    int fields[DUCK_MAX_PARAMS];
+    char* dense = NULL;
+    int nfields = renumber(sql, &dense, fields);
+    duckdb_prepared_statement st = prepare(h, dense ? dense : sql, is_query);
+    free(dense);
     free(sql);
     if (!st) return 0;
-    if (bind_params(h, st, j->params) != 0) {
+    if (bind_params(h, st, j->params, fields, nfields) != 0) {
         duckdb_destroy_prepare(&st);
         return 0;
     }

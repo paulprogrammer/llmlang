@@ -8,6 +8,7 @@ error mapping (409 constraints, 400 bad input, 404 missing files, 413 row
 cap, 504 statement timeout, 503 locked database) and that a long query
 parks only its own task.
 """
+import json
 import os
 import shutil
 import sys
@@ -99,6 +100,23 @@ class PaymentsAndReports(DuckDBBase):
         # A quote in the name is data, never SQL.
         status, _ = self.app.call("/spend/vendor/" + urllib.parse.quote("x' OR '1'='1"))
         self.assertEqual(status, 404)
+
+    def since(self, vendor, month):
+        status, body = self.app.call("/spend/vendor/" + urllib.parse.quote(vendor) + "/since/" + month)
+        self.assertEqual(status, 200, body)
+        return json.loads(body)
+
+    def test_named_params_repeat_and_skip_a_field(self):
+        # :vendor appears twice, :note never (the statement has no ?1).
+        # total is DECIMAL cast to text by the SQL, declared money in the
+        # row shape: jp parses it and writes an exact JSON number.
+        self.assertEqual(self.since("Acme Paper", "2026-12"), {"paid_count": [1], "paid_total": [0.20]})
+        self.assertEqual(self.since("Acme Paper", "2026-11"), {"paid_count": [3], "paid_total": [1250.29]})
+
+    def test_named_params_no_match_and_quoted_vendor(self):
+        self.assertEqual(self.since("Umbrella Corp", "2026-01"), {"paid_count": [0], "paid_total": [0]})
+        # A quote in the name is data, never SQL.
+        self.assertEqual(self.since("x' OR '1'='1", "2000-01")["paid_count"], [0])
 
     def test_top_vendors_ordered_by_spend_with_limit(self):
         rows = self.app.lines("/spend/top/2")

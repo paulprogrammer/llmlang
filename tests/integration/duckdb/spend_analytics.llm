@@ -27,6 +27,10 @@ I num int
 # WorkRow checksum
 # PaymentRow id payee amount paid_on memo
 # EmptyQ unused
+// Named parameters: :vendor twice, :since once, :note never (so the
+// statement has no ?1); rows come back typed for jp.
+# FromMonthQ note vendor since
+# VendorSince paid_count:int paid_total:money
 
 : deny req
     L c @0 code
@@ -134,6 +138,16 @@ I num int
             @4 reply > req 404 "" "no payments for vendor"
             @4 reply > req 200 "" @4 spend_lines $ rows 0 sl $ rows ""
 
+: h_since req vendor since
+    L db @0 db_open
+    L p N FromMonthQ 1
+    . S $ p vendor 0 @1 decode $ vendor
+    . S $ p since 0 $ since
+    L rows @4 query $ db "SELECT count(*), CAST(coalesce(sum(amount), 0) AS VARCHAR) FROM payments WHERE vendor = :vendor AND strftime(paid_on, '%Y-%m') >= :since" "VendorSince" $ p
+    ? = $ rows 0
+        @1 deny > req
+        @4 reply > req 200 "Content-Type: application/json" jp $ rows
+
 : h_top req n
     L db @0 db_open
     L limit @1 int $ n
@@ -203,13 +217,14 @@ I num int
 
 : main
     .
-        rt env "APP_PORT" 12
+        rt env "APP_PORT" 13
             "POST" "/setup" h_setup
             "POST" "/payments" h_payment
             "POST" "/batches" h_batch
             "POST" "/imports" h_import
             "GET" "/spend/vendor/:vendor" h_vendor
             "GET" "/spend/top/:n" h_top
+            "GET" "/spend/vendor/:vendor/since/:since" h_since
             "GET" "/spend/monthly" h_monthly
             "GET" "/payments" h_all
             "PUT" "/receipts/:id" h_put_receipt

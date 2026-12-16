@@ -1,3 +1,4 @@
+pub mod sql_params;
 pub mod verify;
 
 /// Linear-ownership state of a binding, shared by the verifier and codegen.

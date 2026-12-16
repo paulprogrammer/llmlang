@@ -27,6 +27,10 @@ I num int
 # DelayRow slept
 # TotalsRow invoices cents
 # ByVendor vendor
+// Named parameters: the SQL uses :vendor_id and :min_cents but not :note,
+// so $1 is never referenced (sent as typed NULL). Rows come back typed for jp.
+# BigFilter note min_cents vendor_id
+# BigRow number:str amount_cents:int approved:bool note:str
 
 : deny req
     L c @0 code
@@ -143,6 +147,25 @@ I num int
         @1 deny > req
         @4 reply > req 200 "" sc str G $ rows invoices 0 sc " " str G $ rows cents 0
 
+: large_for req vendor min
+    L db @0 db_open
+    L p N BigFilter 1
+    . S $ p vendor_id 0 @1 int $ vendor
+    . S $ p min_cents 0 $ min
+    L rows @4 query $ db "SELECT number, amount_cents, approved, note FROM invoices WHERE vendor_id = :vendor_id AND amount_cents >= :min_cents ORDER BY number" "BigRow" $ p
+    ? = $ rows 0
+        ? @0 code
+            @1 deny > req
+            @4 reply > req 200 "Content-Type: application/json" "{}"
+        @4 reply > req 200 "Content-Type: application/json" jp $ rows
+
+// Invoices of a vendor at or above an amount, as typed JSON.
+: h_large req vendor min
+    L m @1 int $ min
+    ? @0 code
+        @1 deny > req
+        @3 large_for > req $ vendor $ m
+
 // Simulates a slow report query; used for pool and timeout behavior.
 : h_slow req ms
     L db @0 db_open
@@ -173,7 +196,7 @@ I num int
 
 : main
     .
-        rt env "APP_PORT" 11
+        rt env "APP_PORT" 12
             "PUT" "/vendors/:id" h_vendor
             "POST" "/invoices" h_invoice
             "GET" "/invoices/:no" h_get_invoice
@@ -181,6 +204,7 @@ I num int
             "PUT" "/invoices/:no/scan" h_put_scan
             "GET" "/invoices/:no/scan" h_get_scan
             "GET" "/vendors/:vendor/totals" h_totals
+            "GET" "/vendors/:vendor/large/:min" h_large
             "GET" "/slow/:ms" h_slow
             "POST" "/raw" h_raw
             "GET" "/pool" h_stats

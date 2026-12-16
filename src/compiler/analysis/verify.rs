@@ -434,6 +434,24 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
             Ok(())
         }
         Expr::Apply(func_expr, args) => {
+            // `db query conn sql "Shape" params` / `db exec conn sql params`:
+            // :name placeholders must name fields of the params shape.
+            if let (Expr::Identifier(name), Some(Expr::String(sql))) = (&**func_expr, args.get(1)) {
+                let params = match (name.as_str(), args.len()) {
+                    ("query", 4) => args.get(3),
+                    ("exec", 3) => args.get(2),
+                    _ => None,
+                };
+                if let Some(params) = params {
+                    let shape = infer_shape(params, &context.stack_shapes, &context.fn_shapes);
+                    let fields = shape.as_ref().and_then(|s| context.shapes.get(s)).cloned().unwrap_or_default();
+                    let known = shape.as_deref().map(|s| (s, fields.as_slice()));
+                    if let Err(e) = crate::compiler::analysis::sql_params::resolve(sql, known, context.shapes.iter()) {
+                        eprintln!("note: {}", e);
+                        return Err("E025".to_string());
+                    }
+                }
+            }
             if let Expr::Identifier(name) = &**func_expr {
                 if !context.functions.contains_key(name) {
                     eprintln!("note: unknown function '{}' (not defined or imported)", name);

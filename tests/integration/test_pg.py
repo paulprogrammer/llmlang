@@ -7,6 +7,7 @@ run; the app connects with sslmode=verify-full. Requires podman (or docker
 via PG_CONTAINER_CLI).
 """
 import concurrent.futures
+import json
 import os
 import shutil
 import subprocess
@@ -308,6 +309,40 @@ class LedgerTests(LedgerBase):
         for _ in range(6):
             status, _, body = self.req("/vendors/42/totals")
             self.assertEqual(status, 200, body)
+
+
+class NamedParamsJsonTests(LedgerBase):
+    """Named :params on Postgres (with an unreferenced $1) and typed jp."""
+
+    def test_large_invoices_as_typed_json(self):
+        self.assertEqual(self.invoice("INV-2001", cents=612345, note='net 30, "rush"')[0], 201)
+        self.assertEqual(self.invoice("INV-2002", cents=5000)[0], 201)
+        self.assertEqual(self.invoice("INV-2003", vendor=77, cents=900000)[0], 201)
+        self.assertEqual(self.req("/invoices/INV-2001/approve", "POST", b"", {"X-Approver": "j.ortiz"})[0], 200)
+        status, headers, body = self.req("/vendors/42/large/100000")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(json.loads(body), {"number": ["INV-2001"], "amount_cents": [612345],
+                                            "approved": [True], "note": ['net 30, "rush"']})
+
+    def test_threshold_is_inclusive_and_rows_are_ordered(self):
+        for n, c in (("INV-2101", 100000), ("INV-2102", 250000), ("INV-2100", 99999)):
+            self.assertEqual(self.invoice(n, cents=c)[0], 201)
+        status, _, body = self.req("/vendors/42/large/100000")
+        self.assertEqual(status, 200, body)
+        doc = json.loads(body)
+        self.assertEqual(doc["number"], ["INV-2101", "INV-2102"])
+        self.assertEqual(doc["approved"], [False, False])
+
+    def test_no_matching_invoices(self):
+        self.assertEqual(self.invoice("INV-2201", cents=5000)[0], 201)
+        status, _, body = self.req("/vendors/42/large/100000")
+        self.assertEqual(status, 200, body)
+        # An empty result is an instance with no rows: empty typed arrays.
+        self.assertEqual(json.loads(body), {"number": [], "amount_cents": [], "approved": [], "note": []})
+
+    def test_bad_threshold_is_rejected(self):
+        status, _, body = self.req("/vendors/42/large/lots")
+        self.assertEqual(status, 400, body)
 
 
 class PoolConcurrencyTests(LedgerBase):

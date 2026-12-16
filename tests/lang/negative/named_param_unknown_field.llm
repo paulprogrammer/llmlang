@@ -1,0 +1,14 @@
+// expect: E025
+// A typo in a named parameter (:vendr): caught at compile time instead of
+// binding NULL at runtime.
+I db connect
+I db query
+
+# BillRow number cents
+# VendorFilter vendor min_cents
+
+: main
+    L db @2 connect "sqlite" ":memory:"
+    L f N VendorFilter 1
+    . S $ f vendor 0 "Acme"
+    @4 query $ db "SELECT number, cents FROM bills WHERE vendor = :vendr AND cents >= :min_cents" "BillRow" $ f

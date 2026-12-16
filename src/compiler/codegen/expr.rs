@@ -1,4 +1,4 @@
-use crate::compiler::ast::Expr;
+use crate::compiler::ast::{Expr, FieldType};
 use crate::compiler::lexer::Token;
 use crate::compiler::codegen::{CodeGen, StackItem, VariableState};
 use inkwell::values::{BasicValueEnum, BasicValue};
@@ -196,7 +196,12 @@ impl<'ctx> CodeGen<'ctx> {
                 }
 
                 if !found { panic!("E007: field '{}' not found in shape '{:?}'", field_name, inferred); }
-                let llvm_field_type = self.get_llvm_type(field_type_name);
+                // A typed f64 field holds IEEE bits: load it as a double.
+                let llvm_field_type = if self.field_type_at(inferred.as_deref(), field_idx) == Some(FieldType::F64) {
+                    self.context.f64_type().into()
+                } else {
+                    self.get_llvm_type(field_type_name)
+                };
                 let col_ptr_ptr = unsafe { self.builder.build_gep(self.context.i64_type(), struct_ptr, &[self.context.i64_type().const_int(field_idx as u64, false)], "col_ptr_ptr").unwrap() };
                 let col_ptr_int_val = self.builder.build_load(self.context.i64_type(), col_ptr_ptr, "col_ptr_int").unwrap();
                 let col_ptr_int = self.as_int(col_ptr_int_val);
@@ -242,7 +247,21 @@ impl<'ctx> CodeGen<'ctx> {
                 }
 
                 if !found { panic!("E007"); }
-                let llvm_field_type = self.get_llvm_type(field_type_name);
+                // A typed f64 field holds IEEE bits; an integer value (a
+                // parameter, say) is converted rather than stored raw.
+                let (llvm_field_type, value) = if self.field_type_at(inferred.as_deref(), field_idx) == Some(FieldType::F64) {
+                    let v = if value.is_int_value() {
+                        self.builder.build_signed_int_to_float(value.into_int_value(), self.context.f64_type(), "to_f64").unwrap().into()
+                    } else if value.is_pointer_value() {
+                        let i = self.as_int(value);
+                        self.builder.build_signed_int_to_float(i, self.context.f64_type(), "to_f64").unwrap().into()
+                    } else {
+                        value
+                    };
+                    (self.context.f64_type().into(), v)
+                } else {
+                    (self.get_llvm_type(field_type_name), value)
+                };
                 let col_ptr_ptr = unsafe { self.builder.build_gep(self.context.i64_type(), struct_ptr, &[self.context.i64_type().const_int(field_idx as u64, false)], "col_ptr_ptr").unwrap() };
                 let col_ptr_int_val = self.builder.build_load(self.context.i64_type(), col_ptr_ptr, "col_ptr_int").unwrap();
                 let col_ptr_int = self.as_int(col_ptr_int_val);
@@ -312,7 +331,25 @@ impl<'ctx> CodeGen<'ctx> {
                     let parallel_threshold = self.config.parallel_threshold;
                     for (i, arg) in args.iter().enumerate() {
                         let is_db_query = name == "query" && self.imports.borrow().get(name).map(|m| m == "db").unwrap_or(false);
-                        let final_arg = if is_db_query && i == 2 {
+                        let is_db_call = (name == "query" || name == "exec")
+                            && self.imports.borrow().get(name).map(|m| m == "db").unwrap_or(false);
+                        let params_idx = if name == "query" { 3 } else { 2 };
+                        let final_arg = if is_db_call && i == 1 && args.len() == params_idx + 1 {
+                            // :name placeholders become ?N by params field position.
+                            match arg {
+                                Expr::String(sql) => {
+                                    let shape = self.infer_shape(&args[params_idx], stack);
+                                    let shapes = self.shapes.borrow();
+                                    let fields = shape.as_ref().and_then(|s| shapes.get(s)).cloned().unwrap_or_default();
+                                    let known = shape.as_deref().map(|s| (s, fields.as_slice()));
+                                    match crate::compiler::analysis::sql_params::resolve(sql, known, shapes.iter()) {
+                                        Ok(Some(rewritten)) => Expr::String(rewritten),
+                                        _ => arg.clone(),
+                                    }
+                                }
+                                _ => arg.clone(),
+                            }
+                        } else if is_db_query && i == 2 {
                             if let Expr::String(shape_name) = arg {
                                 if let Some(fields) = self.shapes.borrow().get(shape_name) {
                                     Expr::String(fields.join(","))
@@ -710,9 +747,7 @@ impl<'ctx> CodeGen<'ctx> {
             Expr::Pack(e) => {
                 let val = self.gen_expr(e, stack, expand_map);
                 let shape_name = self.infer_shape(e, stack).expect("E006");
-                let shapes = self.shapes.borrow();
-                let fields = shapes.get(&shape_name).expect("E006");
-                let fields_csv = fields.join(",");
+                let fields_csv = self.typed_fields_csv(&shape_name).expect("E006");
                 let val_int = self.as_int(val);
                 let fields_val = self.gen_string_constant(&fields_csv);
                 let fields_int = self.as_int(fields_val);
@@ -752,9 +787,7 @@ impl<'ctx> CodeGen<'ctx> {
             }
             Expr::Unpack(e, shape_name) => {
                 let json_val = self.gen_expr(e, stack, expand_map);
-                let shapes = self.shapes.borrow();
-                let fields = shapes.get(shape_name).expect("E006");
-                let fields_csv = fields.join(",");
+                let fields_csv = self.typed_fields_csv(shape_name).expect("E006");
                 let fields_val = self.gen_string_constant(&fields_csv);
                 let fields_int = self.as_int(fields_val);
                 let fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into(), self.context.i64_type().into()], false);

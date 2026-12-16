@@ -111,6 +111,21 @@ X # DummyParams val
   L affected @3 db exec $ conn "DELETE FROM users" $ dummy
   ```
 
+### B2. Named Parameters (`:name`)
+`?` binds params fields by position. In a literal SQL string, `:name` binds the params field of that name instead; a name may repeat and the order is free:
+```llm
+# BillFilter min_cents vendor
+L rows @4 query $ db "SELECT number FROM bills WHERE vendor = :vendor AND cents >= :min_cents OR payee = :vendor" "BillRow" $ f
+```
+* The compiler rewrites `:name` to `?N` (N = the field's position) and checks every name against the params shape: a typo, or mixing `:name` with `?` in one statement, fails with **E025**.
+* Fields the SQL never names are fine (sent as NULL where the driver needs a value).
+* Inside a helper, a params parameter has no known shape. `:name` still resolves when every shape holding those fields puts them at the same positions; otherwise E025 lists the shapes. Keep request and row shapes in one field order, or build the params with `N` in the function that runs the query.
+* Not placeholders: `::` casts, `[1:2]` slices, anything in quotes, comments or dollar quotes. Non-literal SQL (built with `sc` or read from config) is not rewritten; use `?` there.
+* Drivers: SQLite takes `?N` natively, pg sends `$N`, DuckDB renumbers densely before preparing.
+
+### B3. Typed Rows and JSON
+Typed row shapes (`# BillRow number:str cents:money approved:bool`) make `jp` write JSON strings, exact decimals and booleans, and `ju` validate input (400 naming the field). See LLM_SPEC.md §3b. A typed numeric field that receives text from the driver (pg `numeric`, a `CAST(... AS VARCHAR)`) is parsed by `jp` for its declared type.
+
 ### C. Error Checking (`error`)
 * **Syntax**: `L err_msg @1 db error $ conn`
 * **Behavior**: Obtains the last driver-specific error. Returns an owned, garbage-collected string (returns empty string `""` if no error occurred).

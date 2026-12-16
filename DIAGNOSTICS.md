@@ -27,6 +27,7 @@ This document maps the token-efficient diagnostic codes emitted by the compiler 
 - **E021**: Bad or unsupported `--target` triple, or its backend is not built in.
 - **E022**: Field type error: an unknown type in a shape declaration (`cents:decimal`), or a `name:type` annotation outside one (`L total:int 5`).
 - **E023**: A shape declares the same field twice.
+- **E025**: Named query parameter error: `:name` is not a field of the params shape, the SQL mixes `:name` with `?`, or the params value's shape is unknown and the named fields sit at different positions in the shapes that have them.
 - **E024**: Type mismatch on a typed shape field: a value of a known, incompatible kind stored with `S` (text into `money`, a number into `str`, a float into `int`), or a typed value used where its kind cannot work (arithmetic on `str`, `sc`/`ss`/`sf` on numbers, `str` on text). Values of unknown kind (parameters, function results, untyped fields) are not checked.
 
 ## Warnings (W)

@@ -347,11 +347,15 @@ static void pool_release(PgConn* c) {
 // --- placeholders and parameters ---------------------------------------------
 // Rewrites SQLite-style ? placeholders to $n (outside literals, quoted
 // identifiers, comments and dollar quotes) so the same SQL runs on both
-// drivers. SQL that already uses $n is left alone; that is also the escape
-// hatch for jsonb's ? operators. Returns the parameter count.
-static int scan_sql(const char* sql, char** out) {
+// drivers. Numbered ?N (from named :name parameters) becomes $N. SQL that
+// already uses $n is left alone; that is also the escape hatch for jsonb's ?
+// operators. Returns the parameter count.
+// `used` (when not NULL) marks which numbered parameters ($N or ?N) appear,
+// for N up to used_cap; sequential ? parameters are all used.
+#define PG_USED_CAP 256
+static int scan_sql(const char* sql, char** out, unsigned char* used) {
     size_t n = strlen(sql);
-    int has_dollar_param = 0, maxn = 0, q = 0;
+    int has_dollar_param = 0, maxn = 0, q = 0, q_numbered = 0;
     // First pass: detect $n parameters outside quoted regions.
     for (int pass = 0; pass < 2; pass++) {
         char* o = pass ? malloc(n * 4 + 1) : NULL;
@@ -376,6 +380,7 @@ static int scan_sql(const char* sql, char** out) {
                 while (i < n && sql[i] >= '0' && sql[i] <= '9') k = k * 10 + (sql[i++] - '0');
                 has_dollar_param = 1;
                 if (k > maxn) maxn = k;
+                if (used && k >= 1 && k <= PG_USED_CAP) used[k - 1] = 1;
             } else if (ch == '$') {
                 // Dollar quote: $tag$ ... $tag$
                 size_t t = i + 1;
@@ -387,6 +392,16 @@ static int scan_sql(const char* sql, char** out) {
                     i += taglen;
                 } else {
                     i++;
+                }
+            } else if (ch == '?' && i + 1 < n && sql[i + 1] >= '0' && sql[i + 1] <= '9') {
+                int k = 0;
+                i++;
+                while (i < n && sql[i] >= '0' && sql[i] <= '9') k = k * 10 + (sql[i++] - '0');
+                if (pass == 0 && k > q_numbered) q_numbered = k;
+                if (pass == 0 && used && k >= 1 && k <= PG_USED_CAP) used[k - 1] = 1;
+                if (pass == 1 && !has_dollar_param) {
+                    j += (size_t)sprintf(o + j, "$%d", k);
+                    continue;
                 }
             } else if (ch == '?' && pass == 1 && !has_dollar_param) {
                 j += (size_t)sprintf(o + j, "$%d", ++q);
@@ -411,7 +426,7 @@ static int scan_sql(const char* sql, char** out) {
         }
         if (pass == 0) q = 0;
     }
-    return q;
+    return q_numbered > q ? q_numbered : q;
 }
 
 typedef struct {
@@ -470,7 +485,8 @@ static void params_free(PgParams* pp) {
 // On a transport failure the connection is marked broken (closed on release).
 static PGresult* run(PgHandle* h, PgConn* c, const char* sql, long params_soa) {
     char* text = NULL;
-    int n = scan_sql(sql, &text);
+    unsigned char used[PG_USED_CAP] = {0};
+    int n = scan_sql(sql, &text, used);
     if (n > 0 && !params_soa) {
         free(text);
         set_err(h, 400, "pg: statement has %d parameters but no parameter shape was passed", n);
@@ -478,6 +494,19 @@ static PGresult* run(PgHandle* h, PgConn* c, const char* sql, long params_soa) {
     }
     PgParams pp;
     params_build(&pp, params_soa, n);
+    // Named parameters number by field position, so a statement may skip
+    // some ($2 without $1). The server cannot infer a type for a parameter
+    // it never sees: send those as NULL text.
+    int numbered = 0;
+    for (int i = 0; i < n && i < PG_USED_CAP; i++) numbered |= used[i];
+    for (int i = 0; numbered && i < n && i < PG_USED_CAP; i++) {
+        if (!used[i]) {
+            pp.values[i] = NULL;
+            pp.lengths[i] = 0;
+            pp.formats[i] = 0;
+            pp.types[i] = 25; // text
+        }
+    }
     PGconn* pg = c->pg;
     int sent = PQsendQueryParams(pg, text, n, pp.types, pp.values, pp.lengths, pp.formats, 0);
     params_free(&pp);
