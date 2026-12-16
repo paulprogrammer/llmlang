@@ -8,7 +8,7 @@ mkdir -p "$OUT/obj"
 for c in "$ROOT"/src/runtime/*.c; do
     o="$OUT/obj/$(basename "$c" .c).o"
     if [ "$c" -nt "$o" ] || [ "$ROOT/src/runtime/common.h" -nt "$o" ]; then
-        clang -g -O1 -fPIC -c "$c" -o "$o" -I"$ROOT/src/runtime" $LLM_EXTRA_CFLAGS
+        clang -g -O1 -fexceptions -funwind-tables -fPIC -c "$c" -o "$o" -I"$ROOT/src/runtime" $LLM_EXTRA_CFLAGS
     fi
 done
 rm -f "$OUT/libllm_rt_test.a"

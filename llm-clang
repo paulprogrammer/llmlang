@@ -88,6 +88,9 @@ done
 # native build. Objects go to separate directories so instrumented and
 # plain builds never mix. Rust components are linked uninstrumented (their
 # allocations still go through ASan's malloc).
+# Panics unwind through C frames (SPEC-panic-unwinding.md): unwind tables
+# everywhere, and -fexceptions so C cleanup attributes run on the way.
+UNWIND_FLAGS="-fexceptions -funwind-tables"
 SAN_FLAGS=""
 if [ "${LLM_SANITIZE:-0}" = "1" ]; then
     SAN_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g"
@@ -175,7 +178,7 @@ fi
 for c_file in "$RT_DIR"/*.c; do
     obj_file="$RT_OBJ_DIR/$(basename "$c_file" .c).o"
     if [ "$c_file" -nt "$obj_file" ] || [ "$RT_DIR/common.h" -nt "$obj_file" ]; then
-        if ! clang $debug_flags $SAN_FLAGS -fPIC -c "$c_file" -o "$obj_file" -I"$RT_DIR" $EXTRA_CFLAGS; then
+        if ! clang $debug_flags $UNWIND_FLAGS $SAN_FLAGS -fPIC -c "$c_file" -o "$obj_file" -I"$RT_DIR" $EXTRA_CFLAGS; then
             echo "Error: failed to compile runtime file $(basename "$c_file")" >&2
             rm -f "$obj_file"
             exit 1
@@ -259,7 +262,7 @@ if [ ${#scan_files[@]} -gt 0 ]; then
                     obj="$out_dir/$(basename "${src%.c}").o"
                     if [ "$src" -nt "$obj" ] || [ "$RT_DIR/common.h" -nt "$obj" ] || [ "$cur_dir/component.toml" -nt "$obj" ] || \
                        [ -n "$(find "$cur_dir" -maxdepth 1 -name '*.h' -newer "$obj" 2>/dev/null)" ]; then
-                        clang $debug_flags $SAN_FLAGS -fPIC -c "$src" -o "$obj" -I"$RT_DIR" -I"$cur_dir" -I"$(dirname "$cur_dir")" \
+                        clang $debug_flags $UNWIND_FLAGS $SAN_FLAGS -fPIC -c "$src" -o "$obj" -I"$RT_DIR" -I"$cur_dir" -I"$(dirname "$cur_dir")" \
                             $pkg_cflags "${cur_cflags[@]}" $EXTRA_CFLAGS $LLM_EXTRA_CFLAGS || exit 1
                     fi
                     objs+=("$obj")

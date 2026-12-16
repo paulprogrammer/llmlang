@@ -14,6 +14,10 @@
 typedef struct llm_trap_frame {
     jmp_buf buf;
     struct llm_trap_frame* next;
+    // Frame address (__builtin_frame_address(0)) of the function that owns
+    // this trap: a panic unwinds every frame below it, running their
+    // cleanups, and stops there (llm_panic).
+    uintptr_t anchor;
 } llm_trap_frame_t;
 
 extern __thread llm_trap_frame_t* llm_trap_stack;

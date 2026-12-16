@@ -850,14 +850,9 @@ static void connection_panic_hook(LlmTask* t, const char* msg) {
     HttpServer* s = c->server;
     if (!c->responded) reply_error(c, 500, "Internal Server Error");
     if (c->current) {
-        // The panic skipped every frame between the handler and the task
-        // root: the dispatcher's and handler's references to the request
-        // died with them, and only this connection's remains. Release them
-        // all (each panicking request used to leak the request, its head
-        // and its tokens). Temporaries those frames owned still leak:
-        // panics do not unwind.
-        LlmRtHeader* h = llm_rt_header((long)c->current);
-        if (h) atomic_store(&h->ref_cnt, 1);
+        // The unwind released the dispatcher's and handler's references
+        // to the request (SPEC-panic-unwinding.md); this connection's own
+        // reference, taken before dispatch, is the one left.
         llm_drop((long)c->current);
         c->current = NULL;
     }

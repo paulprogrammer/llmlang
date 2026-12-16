@@ -17,7 +17,7 @@ for t in "$ROOT"/tests/runtime/*_test.c; do
     name="$(basename "$t" .c)"
     [ "$name" = "refcount_race_test" ] && continue
     bin="$ROOT/target/rt-test/$name"
-    if ! clang -g -O1 -fPIE -pie "$t" -I"$ROOT/src/runtime" -I"$ROOT/tests/runtime" -o "$bin" \
+    if ! clang -g -O1 -fexceptions -fPIE -pie "$t" -I"$ROOT/src/runtime" -I"$ROOT/tests/runtime" -o "$bin" \
         "${WHOLE[@]}" -lpthread -ldl -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lsqlite3 $LLM_EXTRA_LDFLAGS; then
         echo "[FAIL] $name (build)"
         FAILED=$((FAILED + 1))

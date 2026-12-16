@@ -45,6 +45,10 @@ static void llm_complete(llm_task_handle_t* h, void* result) {
     if (waiter) llm_task_wake(waiter, token);
 }
 
+static void complete_on_unwind(llm_work_item_t** w) {
+    if (*w) llm_complete((*w)->handle, NULL);
+}
+
 static void llm_do_work() {
     pthread_mutex_lock(&pool->mutex);
     if (pool->count == 0) {
@@ -56,7 +60,13 @@ static void llm_do_work() {
     pool->count--;
     pthread_mutex_unlock(&pool->mutex);
 
+    // A work item can run on a joiner's stack (llm_join helps): if it
+    // panics there, the unwind passes through here on its way to the
+    // joiner's trap. Complete the handle (result 0) first, or anything
+    // else waiting on it waits forever.
+    llm_work_item_t* unfinished __attribute__((cleanup(complete_on_unwind))) = &work;
     void* result = work.fn(work.arg);
+    unfinished = NULL;
     llm_complete(work.handle, result);
 }
 

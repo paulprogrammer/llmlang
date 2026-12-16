@@ -1,5 +1,6 @@
 #include "common.h"
 #include <errno.h>
+#include <unwind.h>
 
 // Read one line from a raw fd byte-by-byte. stdio would be faster, but a
 // FILE* here either leaks (fresh fdopen per call) or reads ahead past the
@@ -89,6 +90,36 @@ long llm_getenv(long k) {
 __thread llm_trap_frame_t* llm_trap_stack = NULL;
 __thread char* llm_panic_msg = NULL;
 
+// Panics unwind (SPEC-panic-unwinding.md). llm_panic raises a forced
+// unwind, the mechanism pthread cancellation uses: every frame between the
+// panic and the nearest trap runs its cleanup (the compiler's landing pads,
+// C cleanup attributes) and the stop function then jumps into the trap's
+// setjmp. Frames without unwind information end the walk early; the trap
+// is still reached, only their cleanups are lost (the old behavior).
+static __thread struct _Unwind_Exception tl_panic_exc;
+
+static void panic_exc_cleanup(_Unwind_Reason_Code reason, struct _Unwind_Exception* exc) {
+    (void)reason;
+    (void)exc;
+}
+
+static _Unwind_Reason_Code panic_stop(int version, _Unwind_Action actions,
+                                      _Unwind_Exception_Class cls,
+                                      struct _Unwind_Exception* exc,
+                                      struct _Unwind_Context* ctx, void* arg) {
+    (void)version;
+    (void)cls;
+    (void)exc;
+    llm_trap_frame_t* trap = arg;
+    // The trap owner's own frame is next (its CFA lies above its frame
+    // address; every frame it called has a CFA at or below it), or the
+    // walk cannot continue: land in the trap.
+    if ((actions & _UA_END_OF_STACK) || _Unwind_GetCFA(ctx) > trap->anchor) {
+        longjmp(trap->buf, 1);
+    }
+    return _URC_NO_REASON;
+}
+
 void llm_panic(long msg) {
     char* s = LLM_MAYBE_PTR(msg) ? (char*)msg : NULL;
     // Record the message so trap fallbacks can recover it via
@@ -96,11 +127,28 @@ void llm_panic(long msg) {
     // core-tasks): setenv is not safe once requests run concurrently.
     free(llm_panic_msg);
     llm_panic_msg = strdup(s ? s : "Unknown error");
-    if (llm_trap_stack) {
-        longjmp(llm_trap_stack->buf, 1);
+    llm_trap_frame_t* trap = llm_trap_stack;
+    if (trap) {
+        memset(&tl_panic_exc, 0, sizeof(tl_panic_exc));
+        tl_panic_exc.exception_class = 0x4C4C4D0050414E43ull; // "LLM\0PANC"
+        tl_panic_exc.exception_cleanup = panic_exc_cleanup;
+        _Unwind_ForcedUnwind(&tl_panic_exc, panic_stop, trap);
+        // Only reached if the unwinder could not start at all.
+        static _Atomic int warned;
+        if (!atomic_exchange(&warned, 1))
+            fprintf(stderr, "llmlang: panic unwinding unavailable; skipped frames are not released\n");
+        longjmp(trap->buf, 1);
     }
     fprintf(stderr, "🚨 PANIC: %s\n", s ? s : "Unknown error");
     exit(1);
+}
+
+// The last panic message stays readable by trap fallbacks until the next
+// panic; the main thread's copy is released at exit (task copies are
+// released with their tasks).
+__attribute__((destructor)) static void free_panic_msg(void) {
+    free(llm_panic_msg);
+    llm_panic_msg = NULL;
 }
 
 void llm_push_trap(llm_trap_frame_t* frame) {
@@ -116,6 +164,7 @@ void llm_pop_trap() {
 
 long llm_try(long (*body)(void*), void* arg, long (*fallback)(void*), void* farg) {
     llm_trap_frame_t frame;
+    frame.anchor = (uintptr_t)__builtin_frame_address(0);
     llm_push_trap(&frame);
     if (setjmp(frame.buf) == 0) {
         long res = body(arg);
