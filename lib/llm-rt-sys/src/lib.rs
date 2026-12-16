@@ -396,3 +396,45 @@ mod tests {
         assert_eq!(std::mem::size_of::<super::raw::LlmFetchResult>(), 24 + 256);
     }
 }
+
+/// Link-only stand-ins for unit tests (feature `stubs`). Any call panics:
+/// tests must exercise pure logic and never reach the runtime.
+#[cfg(feature = "stubs")]
+pub mod stubs {
+    use std::ffi::{c_char, c_int, c_long, c_uint, c_void};
+    macro_rules! stub {
+        ($($name:ident ( $($a:ident : $t:ty),* ) -> $r:ty;)*) => {
+            $(#[no_mangle] pub extern "C" fn $name($(_: $t),*) -> $r { panic!(concat!("C runtime stub called: ", stringify!($name))) })*
+        };
+    }
+    stub! {
+        llm_rt_alloc(a: usize, b: c_uint) -> *mut c_void;
+        llm_rt_register_type(a: *const c_char, b: Option<super::raw::DropFn>) -> c_uint;
+        llm_rt_is_type(a: c_long, b: c_uint) -> c_int;
+        llm_rt_strdup(a: *const c_char) -> *mut c_char;
+        llm_drop(a: c_long) -> ();
+        llm_dup(a: c_long) -> c_long;
+        llm_bytes_from(a: *const c_void, b: usize) -> *mut c_void;
+        llm_bytes_view(a: c_long, b: *mut *const u8, c: *mut usize) -> c_int;
+        llm_set_error(a: c_int, b: *const c_char, c: *const c_char) -> ();
+        llm_clear_error() -> ();
+        llm_fetch(a: *const super::raw::LlmFetch, b: *mut super::raw::LlmFetchResult) -> c_int;
+        llm_fetch_header(a: *const super::raw::LlmFetchResult, b: *const c_char) -> *mut c_char;
+        llm_fetch_free(a: *mut super::raw::LlmFetchResult) -> ();
+        llm_task_sleep_ns(a: c_long) -> ();
+        llm_monotonic_ns() -> c_long;
+        llm_in_task() -> c_int;
+        llm_rt_blocking(a: extern "C" fn(*mut c_void) -> c_long, b: *mut c_void) -> c_long;
+        llm_is_http_request(a: c_long) -> c_int;
+        llm_http_req_body_read(a: c_long, b: *mut u8, c: usize) -> c_long;
+        llm_http_req_header(a: c_long, b: *const c_char) -> *const c_char;
+        llm_http_req_max_body(a: c_long) -> c_long;
+        http_body_error(a: c_long) -> c_long;
+        llm_spool_create() -> c_long;
+        llm_spool_write(a: c_long, b: *const u8, c: usize) -> c_int;
+        llm_spool_fd(a: c_long) -> c_int;
+        llm_spool_size(a: c_long) -> c_long;
+        llm_spool_is(a: c_long) -> c_int;
+        llm_crc32c(a: u32, b: *const u8, c: usize) -> u32;
+    }
+}

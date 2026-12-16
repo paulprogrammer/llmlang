@@ -179,9 +179,8 @@ dependencies = [
 name = "llm-multipart"
 version = "0.1.0"
 dependencies = [
- "base64",
  "llm-rt-sys",
- "serde_json",
+ "memchr",
 ]
 
 [[package]]

@@ -8,3 +8,8 @@ description = "Bindings from Rust components to the llmlang C runtime"
 
 [lib]
 path = "src/lib.rs"
+
+[features]
+# Panicking stand-ins for the C runtime symbols, so component unit tests
+# link without libllm_rt. Enable only as a dev-dependency.
+stubs = []

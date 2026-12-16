@@ -1,0 +1,5 @@
+# RFC 7578 multipart/form-data: streaming parser over the request body.
+# File parts land in spool files; small fields stay in memory. Rust.
+name = "multipart"
+rust = true
+depends = ["spool"]

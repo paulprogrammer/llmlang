@@ -1,0 +1,74 @@
+// Vendor onboarding: the server under test for test_multipart.py.
+// Suppliers upload a W-9 (required) and an insurance certificate
+// (optional) with their name and tax id as multipart/form-data.
+I http reply
+I multipart parse
+I multipart field
+I multipart file
+I multipart filename
+I multipart content_type
+I multipart part_size
+I multipart count
+I spool from_body
+I spool contents
+I spool size
+I bytes b64
+I err code
+I err msg
+
+: deny req
+    L c @0 code
+    L m @0 msg
+    @4 reply > req $ c "Content-Type: text/plain" $ m
+
+// {"filename":..,"type":..,"size":..,"b64":..} for one file part. Small
+// files are echoed back in full so the test can compare every byte.
+: describe form name
+    L f @2 file $ form $ name
+    ? = $ f 0
+        "null"
+        L data @2 contents $ f 2097152
+        L enc ? = $ data 0 "" @1 b64 $ data
+        L fname @2 filename $ form $ name
+        L ftype @2 content_type $ form $ name
+        sc "{\"filename\":\"" sc $ fname sc "\",\"type\":\"" sc $ ftype sc "\",\"size\":" sc str @2 part_size $ form $ name sc ",\"b64\":\"" sc $ enc "\"}"
+
+: h_documents req vendor_id
+    L form @1 parse $ req
+    ? = $ form 0
+        @1 deny > req
+        L name @2 field $ form "vendor_name"
+        L tax @2 field $ form "tax_id"
+        L w9 @2 describe $ form "w9"
+        L ins @2 describe $ form "insurance"
+        ? sr $ w9 "^null$"
+            @4 reply > req 422 "" "w9 is required"
+            @4 reply > req 201 "Content-Type: application/json" sc "{\"vendor\":\"" sc $ vendor_id sc "\",\"name\":\"" sc $ name sc "\",\"tax_id\":\"" sc $ tax sc "\",\"parts\":" sc str @1 count $ form sc ",\"w9\":" sc $ w9 sc ",\"insurance\":" sc $ ins "}"
+
+// Second take of the same file part must fail cleanly.
+: h_double_take req
+    L form @1 parse $ req
+    ? = $ form 0
+        @1 deny > req
+        L first @2 file $ form "w9"
+        L second @2 file $ form "w9"
+        @4 reply > req 200 "" sc "first=" sc str gt $ first 0 sc " second=" str $ second
+
+// Raw body straight to a spool file (scanner appliances POST the PDF).
+: h_raw req
+    L scan @1 from_body $ req
+    ? = $ scan 0
+        @1 deny > req
+        @4 reply > req 200 "" str @1 size $ scan
+
+: h_fallback req
+    @4 reply > req 404 "" "no such route"
+
+: main
+    .
+        rt env "APP_PORT" 3
+            "POST" "/vendors/:id/documents" h_documents
+            "POST" "/double-take" h_double_take
+            "PUT" "/scans" h_raw
+            h_fallback
+        0

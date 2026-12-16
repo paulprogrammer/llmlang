@@ -1,0 +1,7 @@
+@ffi
+: create 0 owned
+: from_body 1 owned
+: write 2
+: size 1
+: path 1 owned
+: contents 2 owned
