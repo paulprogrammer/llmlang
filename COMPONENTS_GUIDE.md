@@ -74,6 +74,8 @@ Only ES256 and RS256 are accepted. `kid` is required; `iss` and `aud` must match
 | `JOSE_JWKS_MIN_REFRESH_S` | 30 | Minimum interval between unknown-`kid` refetches. |
 | `JOSE_ALLOW_INSECURE_HTTP` | unset | `1` permits `http://` key URLs (tests only). |
 
+Keys come from the JWK set and are checked before use: EC keys must be P-256 points on the curve, RSA keys 2048 to 8192 bits. ES256 signatures must use the RFC 7518 raw form; DER-encoded signatures are refused. All cryptography goes through OpenSSL 3 EVP, so the FIPS provider covers it (`tests/integration/run_fips_check.sh`).
+
 `lib/jwt.llm` is a deprecated wrapper over `jose` legacy entry points and prints a one-time warning.
 
 ## 4. `spool`: Managed Upload Files (C)
