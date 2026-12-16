@@ -1,4 +1,4 @@
-use crate::compiler::ast::{Expr, FieldType};
+use crate::compiler::ast::{infer_shape_from_stack, Expr, FieldType};
 use crate::compiler::codegen::{CodeGen, StackItem};
 
 impl<'ctx> CodeGen<'ctx> {
@@ -39,26 +39,7 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     pub fn infer_shape(&self, expr: &Expr, stack: &[StackItem<'ctx>]) -> Option<String> {
-        match expr {
-            Expr::New(name, _) => Some(name.clone()),
-            Expr::Unpack(_, name) | Expr::Join(_, _, _, name) => Some(name.clone()),
-            Expr::Map(e, _, _) => self.infer_shape(e, stack),
-            Expr::Filter(e, _) => self.infer_shape(e, stack),
-            Expr::DeBruijn(idx) => {
-                if *idx < stack.len() {
-                    stack[stack.len() - 1 - idx].shape.clone()
-                } else {
-                    None
-                }
-            }
-            Expr::Move(inner) | Expr::Borrow(inner) | Expr::MutBorrow(inner) => self.infer_shape(inner, stack),
-            // `db query conn sql "Shape" params` returns rows of that shape.
-            Expr::Apply(f, args) => match (&**f, args.get(2)) {
-                (Expr::Identifier(name), Some(Expr::String(shape))) if name == "query" || (name == "get" && args.len() == 4) => Some(shape.clone()),
-                (Expr::Identifier(name), _) => self.fn_result_shapes.borrow().get(name).cloned(),
-                _ => None,
-            },
-            _ => None,
-        }
+        let stack_shapes: Vec<Option<String>> = stack.iter().map(|item| item.shape.clone()).collect();
+        infer_shape_from_stack(expr, &stack_shapes, &self.fn_result_shapes.borrow())
     }
 }

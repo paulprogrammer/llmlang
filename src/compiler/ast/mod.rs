@@ -137,3 +137,42 @@ pub enum Expr {
     HttpHeader(Box<Expr>, Box<Expr>),       // hdr req header_name
     FileOpen(Box<Expr>, Box<Expr>),         // fo path mode
 }
+
+/// Shared shape-inference logic used by both codegen (`codegen/shape.rs`) and
+/// semantic verification (`analysis/verify.rs`). `stack_shapes` is indexed
+/// like the runtime stack: index 0 is the bottom, so a De Bruijn index of 0
+/// refers to the last element. `fn_shapes` maps a user function to the shape
+/// its result has (analysis::function_result_shapes).
+pub fn infer_shape_from_stack(
+    expr: &Expr,
+    stack_shapes: &[Option<String>],
+    fn_shapes: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    match expr {
+        Expr::New(name, _) => Some(name.clone()),
+        Expr::Unpack(_, name) | Expr::Join(_, _, _, name) => Some(name.clone()),
+        Expr::Map(e, _, _) => infer_shape_from_stack(e, stack_shapes, fn_shapes),
+        Expr::Filter(e, _) => infer_shape_from_stack(e, stack_shapes, fn_shapes),
+        Expr::DeBruijn(idx) => {
+            if *idx < stack_shapes.len() {
+                stack_shapes[stack_shapes.len() - 1 - idx].clone()
+            } else {
+                None
+            }
+        }
+        Expr::Move(inner) | Expr::Borrow(inner) | Expr::MutBorrow(inner) => {
+            infer_shape_from_stack(inner, stack_shapes, fn_shapes)
+        }
+        // `db query conn sql "Shape" params` and `db get` return rows of that shape.
+        Expr::Apply(f, args) => match (&**f, args.get(2)) {
+            (Expr::Identifier(name), Some(Expr::String(shape)))
+                if name == "query" || (name == "get" && args.len() == 4) =>
+            {
+                Some(shape.clone())
+            }
+            (Expr::Identifier(name), _) => fn_shapes.get(name).cloned(),
+            _ => None,
+        },
+        _ => None,
+    }
+}

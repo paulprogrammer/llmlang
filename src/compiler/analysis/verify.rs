@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use crate::compiler::ast::{Expr, FieldType};
+use crate::compiler::ast::{infer_shape_from_stack as infer_shape, Expr, FieldType};
 use crate::compiler::analysis::VariableState;
 use crate::compiler::lexer::Token;
 
@@ -82,29 +82,6 @@ fn expect_not(expr: &Expr, bad: &[FieldType], what: &str, ctx: &VerificationCont
 const NUMERIC: [FieldType; 4] = [FieldType::Int, FieldType::Money, FieldType::F64, FieldType::Bool];
 const TEXTUAL: [FieldType; 2] = [FieldType::Str, FieldType::Bytes];
 
-fn infer_shape(expr: &Expr, stack_shapes: &[Option<String>], fns: &HashMap<String, String>) -> Option<String> {
-    match expr {
-        Expr::New(name, _) => Some(name.clone()),
-        Expr::Unpack(_, name) | Expr::Join(_, _, _, name) => Some(name.clone()),
-        Expr::Map(e, _, _) => infer_shape(e, stack_shapes, fns),
-        Expr::Filter(e, _) => infer_shape(e, stack_shapes, fns),
-        Expr::DeBruijn(idx) => {
-            if *idx < stack_shapes.len() {
-                stack_shapes[stack_shapes.len() - 1 - idx].clone()
-            } else {
-                None
-            }
-        }
-        Expr::Move(inner) | Expr::Borrow(inner) | Expr::MutBorrow(inner) => infer_shape(inner, stack_shapes, fns),
-        // `db query conn sql "Shape" params` returns rows of that shape.
-        Expr::Apply(f, args) => match (&**f, args.get(2)) {
-            (Expr::Identifier(name), Some(Expr::String(shape))) if name == "query" || (name == "get" && args.len() == 4) => Some(shape.clone()),
-            (Expr::Identifier(name), _) => fns.get(name).cloned(),
-            _ => None,
-        },
-        _ => None,
-    }
-}
 
 use crate::compiler::error::CompileError;
 
