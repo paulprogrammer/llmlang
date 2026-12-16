@@ -130,6 +130,7 @@ Always prefer columnar access. Instead of an array of objects, use a single inst
 ## 7. Error Handling
 *   **Fatal:** Use `! "msg"` for unrecoverable errors.
 *   **Recoverable:** Wrap risky code in trap (`^`).
+*   **Panics do not unwind:** a panic jumps straight to the nearest trap (or the task's root, which ends the task), so strings and buffers owned by the frames in between are never released. In an HTTP handler the server still answers 500 and releases the request; the route dispatcher's method, path and path segments leak (about 66 bytes per panicking request with the stock router) along with the handler's own locals. Keep `!` for conditions that should not recur; report expected failures with a reply and an error code.
 *   **Result Pattern:** Return `0` (null) for soft failures (common in `ju` JSON unpack).
 *   **Last Error:** Runtime and component calls that fail set a per-task error. `I err code` (HTTP-style: 400, 401, 404, 409, 413, 503...), `I err msg`, `I err clear`.
 *   **Integer Parsing:** `I num int` parses decimal text strictly; bad input returns `0` with error 400, success clears the error (`? @0 code` right after).

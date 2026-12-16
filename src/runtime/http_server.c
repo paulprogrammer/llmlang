@@ -50,6 +50,7 @@ struct HttpConn {
     int close_after;
     int responded;
     long requests;
+    HttpRequest* current; // the request being dispatched, for the panic hook
 };
 
 #define MS(x) ((long)(x) * 1000000L)
@@ -848,6 +849,18 @@ static void connection_panic_hook(LlmTask* t, const char* msg) {
     if (!c) return;
     HttpServer* s = c->server;
     if (!c->responded) reply_error(c, 500, "Internal Server Error");
+    if (c->current) {
+        // The panic skipped every frame between the handler and the task
+        // root: the dispatcher's and handler's references to the request
+        // died with them, and only this connection's remains. Release them
+        // all (each panicking request used to leak the request, its head
+        // and its tokens). Temporaries those frames owned still leak:
+        // panics do not unwind.
+        LlmRtHeader* h = llm_rt_header((long)c->current);
+        if (h) atomic_store(&h->ref_cnt, 1);
+        llm_drop((long)c->current);
+        c->current = NULL;
+    }
     conn_free(c);
     connection_closed(s);
 }
@@ -886,7 +899,9 @@ static void connection_task(void* arg) {
                 break;
             }
             llm_dup((long)req); // keep the request alive until dispatch returns
+            c->current = req;
             long rv = s->dispatch((long)req);
+            c->current = NULL;
             (void)rv;
             if (!c->responded) {
                 fprintf(stderr, "http: handler for %s %s returned without responding\n", req->method, req->path);
@@ -932,6 +947,10 @@ static void acceptor_task(void* arg) {
             connection_closed(s);
         }
     }
+    // Taken by http_serve_rt before spawning this task; it waits for the
+    // flag so the listener is not left referenced at exit.
+    atomic_store(&s->acceptor_done, 1);
+    llm_drop((long)s);
 }
 
 static void on_stop_signal(int sig) {
@@ -976,11 +995,15 @@ long http_serve_rt(long server_ptr, long dispatch_ptr) {
         nanosleep(&ts, NULL);
     }
     long left = atomic_load(&s->active);
+    // The acceptor wakes at least every 250 ms; let it release the listener.
+    long acc_deadline = llm_monotonic_ns() + MS(1000);
+    while (!atomic_load(&s->acceptor_done) && llm_monotonic_ns() < acc_deadline) {
+        struct timespec ts = {0, 10 * 1000000L};
+        nanosleep(&ts, NULL);
+    }
     fprintf(stderr, "http: shutdown complete (%ld requests served, %ld connections abandoned)\n",
             (long)atomic_load(&s->served), left);
     fflush(stdout);
-    // The listener stays referenced by the acceptor if it is still running;
-    // the process is about to exit.
     return 0;
 }
 

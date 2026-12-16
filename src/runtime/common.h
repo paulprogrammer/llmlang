@@ -110,6 +110,7 @@ typedef struct {
     _Atomic long active;    // open connections
     _Atomic long served;    // completed requests
     _Atomic int shutting_down;
+    _Atomic int acceptor_done; // the acceptor released its reference
     long (*dispatch)(long req);
 } HttpServer;
 
