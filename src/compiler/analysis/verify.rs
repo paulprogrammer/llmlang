@@ -25,6 +25,11 @@ fn infer_shape(expr: &Expr, stack_shapes: &[Option<String>]) -> Option<String> {
             }
         }
         Expr::Move(inner) | Expr::Borrow(inner) | Expr::MutBorrow(inner) => infer_shape(inner, stack_shapes),
+        // `db query conn sql "Shape" params` returns rows of that shape.
+        Expr::Apply(f, args) => match (&**f, args.get(2)) {
+            (Expr::Identifier(name), Some(Expr::String(shape))) if name == "query" => Some(shape.clone()),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -221,6 +226,10 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
                 }
             }
             if !found {
+                match inferred {
+                    Some(ref shape) => eprintln!("note: shape '{}' has no field '{}'", shape, field),
+                    None => eprintln!("note: no shape has a field '{}'", field),
+                }
                 return Err("E007".to_string());
             }
             Ok(())
@@ -246,6 +255,10 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
                 }
             }
             if !found {
+                match inferred {
+                    Some(ref shape) => eprintln!("note: shape '{}' has no field '{}'", shape, field),
+                    None => eprintln!("note: no shape has a field '{}'", field),
+                }
                 return Err("E007".to_string());
             }
             Ok(())
@@ -283,6 +296,7 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
                 return Err("E006".to_string());
             };
             if !fields.iter().any(|f| f == field) {
+                eprintln!("note: shape '{}' has no field '{}'", inferred.as_deref().unwrap_or("?"), field);
                 return Err("E007".to_string());
             }
             if let Expr::Identifier(name) = &**func_expr {

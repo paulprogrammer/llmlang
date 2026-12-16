@@ -1133,6 +1133,11 @@ impl<'ctx> CodeGen<'ctx> {
         }
         match expr {
             Expr::Borrow(_) | Expr::MutBorrow(_) => false,
+            // S stores its value in the shape and returns it: the shape
+            // holds that pointer now, so the result is never an owned
+            // temporary. Dropping it (`. S $ p f 0 $ x`) freed x while the
+            // shape and x's own binding still referenced it.
+            Expr::Set(..) => false,
             Expr::DeBruijn(_) => false,
             Expr::Expand(_) => false,
             Expr::Move(_) => true,

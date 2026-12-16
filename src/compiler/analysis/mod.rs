@@ -161,6 +161,14 @@ impl Expr {
             }
             Expr::Apply(func_expr, args) => {
                 func_expr.collect_calls(calls);
+                // `db query conn sql "Shape" params` names its result shape
+                // with a string; count it as a use, or pruning drops the
+                // shape and every G on the result fails with E007.
+                if let (Expr::Identifier(name), Some(Expr::String(shape))) = (&**func_expr, args.get(2)) {
+                    if name == "query" {
+                        calls.push(shape.clone());
+                    }
+                }
                 for arg in args {
                     arg.collect_calls(calls);
                 }
