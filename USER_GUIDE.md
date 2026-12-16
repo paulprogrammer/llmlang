@@ -114,7 +114,7 @@ When you compile a module with an output path, `llmlang` automatically generates
 
 `llm-clang` handles linking multiple `.llm` and `.o` files automatically.
 
-Typed parameters and typed shape fields are written into the `.llmi` file (`: bill_total 2 b:Bill n:int`, `# Bill number:str cents:money`), so the client's calls are checked against them (E024) and strings are handed over the way the library expects.
+Typed parameters and typed shape fields are written into the `.llmi` file (`: bill_total 2 b:Bill n:int`, `# Bill number:str cents:money`), so the client's calls are checked against them (E024) and strings are handed over the way the library expects. Untyped parameters carry their ownership too: `ref:_` when the library function releases the argument, `ref:&` when it only borrows it, and `owned` marks a returned string the caller must release (`: wire_ref 1 owned ref:&`). Rebuild a library's `.llmi` after upgrading `llmlang`; an interface without these markers makes clients leak or free values the library still uses.
 
 ### Typed Parameters
 A parameter may declare its type with the shape-field types (`int`, `money`, `f64`, `bool`, `str`, `bytes`) or a shape name:

@@ -89,6 +89,8 @@ pub struct CodeGen<'ctx> {
     /// Declared parameter types of imported functions, from `.llmi`
     /// signatures (under the symbol and module_symbol names).
     pub import_param_decl: std::cell::RefCell<HashMap<String, Vec<Option<crate::compiler::ast::ParamType>>>>,
+    /// Untyped parameters of imported functions that the callee only borrows.
+    pub import_param_borrowed: std::cell::RefCell<HashMap<String, Vec<bool>>>,
     /// Parameters used as shape (SoA) instances. Instances have no reference
     /// count, so they are never duplicated for or dropped by a callee.
     pub fn_param_insts: std::cell::RefCell<HashMap<String, Vec<bool>>>,
@@ -121,6 +123,16 @@ impl<'ctx> CodeGen<'ctx> {
         for (symbol, (module, types)) in params {
             decl.insert(symbol.clone(), types.clone());
             decl.insert(format!("{}_{}", module, symbol), types.clone());
+        }
+    }
+
+    /// Registers which untyped parameters of imported functions the callee
+    /// only borrows (`name:&` in its .llmi).
+    pub fn register_imported_borrows(&self, borrows: &HashMap<String, (String, Vec<bool>)>) {
+        let mut b = self.import_param_borrowed.borrow_mut();
+        for (symbol, (module, flags)) in borrows {
+            b.insert(symbol.clone(), flags.clone());
+            b.insert(format!("{}_{}", module, symbol), flags.clone());
         }
     }
 
@@ -213,6 +225,7 @@ impl<'ctx> CodeGen<'ctx> {
             fn_param_decl: std::cell::RefCell::new(HashMap::new()),
             fn_param_names: std::cell::RefCell::new(HashMap::new()),
             import_param_decl: std::cell::RefCell::new(HashMap::new()),
+            import_param_borrowed: std::cell::RefCell::new(HashMap::new()),
             fn_param_insts: std::cell::RefCell::new(HashMap::new()),
             inst_marks: std::cell::RefCell::new(Vec::new()),
             parallel_depth: std::cell::Cell::new(0),

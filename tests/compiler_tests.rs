@@ -1034,3 +1034,23 @@ fn test_cpu_selection() {
     assert_eq!(select(Some("aarch64-unknown-linux-gnu"), None).unwrap().cpu, "generic");
     assert_eq!(select(Some("aarch64-unknown-linux-gnu"), Some("neoverse-n1")).unwrap().cpu, "neoverse-n1");
 }
+
+#[test]
+fn test_interface_ownership_markers() {
+    use llmlang::compiler::ast::{FieldType, ParamType};
+    let sig = llmlang::compiler::parser::parse_signature(
+        ": wire_ref 1 owned ref:&\n: stamp 1 owned ref:_\n: post 2 memo:str key:&\n: legacy 1\n",
+    );
+    // `&` is untyped (no ParamType) but recorded as borrowed.
+    assert_eq!(sig.params.get("wire_ref"), Some(&vec![None]));
+    assert_eq!(sig.borrows.get("wire_ref"), Some(&vec![true]));
+    assert!(sig.funcs.iter().any(|(n, _, owned)| n == "wire_ref" && *owned));
+    // `_` is untyped and released by the callee: no borrow entry.
+    assert!(sig.borrows.get("stamp").is_none());
+    // Mixed with a declared type.
+    assert_eq!(sig.params.get("post"), Some(&vec![Some(ParamType::Kind(FieldType::Str)), None]));
+    assert_eq!(sig.borrows.get("post"), Some(&vec![false, true]));
+    // Older interfaces: no list, no markers.
+    assert!(sig.borrows.get("legacy").is_none());
+    assert!(sig.funcs.iter().any(|(n, _, owned)| n == "legacy" && !*owned));
+}

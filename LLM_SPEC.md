@@ -95,7 +95,7 @@
 * **Shape parameters** are borrowed and carry their shape inside the body: `G`/`S` fields are checked (E007), and `jn`, `insert` and `get` accept them.
 * **Checked (E024):** inside the body, the parameter has its declared kind (arithmetic on a `str` parameter fails). At a call, an argument whose kind or shape is known and does not match fails: text to `money`, a number to `str`, a `Vendor` to `b:Bill`, an instance to a scalar, a scalar to a shape. Arguments of unknown kind (other untyped parameters, untyped function results) pass.
 * **Errors:** unknown type E022 (`rate:float`); unknown shape E006 (`r:Reciept`).
-* **Interfaces:** `.llmi` function lines list the types after the arity, one `name:type` per parameter (`name:_` when untyped): `: bill_total 2 b:Bill n:int`. Importers check calls and pass ownership by them; a shape type names the module's exported shape. Exported shapes keep their field types.
+* **Interfaces:** `.llmi` function lines list the types after the arity, one `name:type` per parameter: `: bill_total 2 b:Bill n:int`. An untyped parameter is `name:_` when the function releases it and `name:&` when it only borrows it; `owned` after the arity marks a result the caller now owns (`: wire_ref 1 owned ref:&`). Importers check calls and pass ownership by them; a shape type names the module's exported shape. Exported shapes keep their field types. A line with no parameter list (older interfaces) is read as untyped parameters the callee releases and a result that is not a pointer.
 * Example: `: post ref:str cents:money` then `@2 post "PAY-1001" "12.50"` fails with E024.
 
 ## 3d. Row Helpers and Joins

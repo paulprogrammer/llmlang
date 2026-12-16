@@ -98,6 +98,7 @@ pub fn parse_signature(content: &str) -> Signature {
     let mut funcs = Vec::new();
     let mut shapes = Vec::new();
     let mut params = std::collections::HashMap::new();
+    let mut borrows = std::collections::HashMap::new();
     let mut ffi = false;
     for line in content.lines() {
         let line = line.trim();
@@ -119,6 +120,11 @@ pub fn parse_signature(content: &str) -> Signature {
                             .map(|p| p.split_once(':').and_then(|(_, t)| ParamType::parse(t)))
                             .collect();
                         params.insert(parts[0].to_string(), types);
+                        // `name:&`: untyped, and the callee only borrows it.
+                        let borrowed: Vec<bool> = typed.iter().map(|p| p.ends_with(":&")).collect();
+                        if borrowed.iter().any(|b| *b) {
+                            borrows.insert(parts[0].to_string(), borrowed);
+                        }
                     }
                 }
             }
@@ -146,7 +152,7 @@ pub fn parse_signature(content: &str) -> Signature {
             }
         }
     }
-    Signature { funcs, shapes, ffi, params }
+    Signature { funcs, shapes, ffi, params, borrows }
 }
 
 pub struct Parser {
@@ -171,6 +177,8 @@ pub struct Parser {
     /// Imported function name -> (module, declared parameter types). Shape
     /// types name the importer's copy of the shape (`module_Name`).
     pub imported_params: std::collections::HashMap<String, (String, Vec<Option<ParamType>>)>,
+    /// Untyped parameters of imported functions that the callee borrows.
+    pub imported_borrows: std::collections::HashMap<String, (String, Vec<bool>)>,
     /// Function bodies being parsed; a `:` inside one is an error.
     body_depth: usize,
 }
@@ -182,6 +190,8 @@ pub struct Signature {
     pub ffi: bool,
     /// Declared parameter types per function, when the signature has them.
     pub params: std::collections::HashMap<String, Vec<Option<ParamType>>>,
+    /// Untyped parameters the callee only borrows (`name:&`), per function.
+    pub borrows: std::collections::HashMap<String, Vec<bool>>,
 }
 
 impl Parser {
@@ -203,6 +213,7 @@ impl Parser {
             guard_sites: Vec::new(),
             imported_fns: std::collections::HashMap::new(),
             imported_params: std::collections::HashMap::new(),
+            imported_borrows: std::collections::HashMap::new(),
         })
     }
 
@@ -566,6 +577,9 @@ impl Parser {
                             })
                             .collect();
                         self.imported_params.insert(symbol.clone(), (module.clone(), types));
+                    }
+                    if let Some(b) = sig.borrows.get(&symbol) {
+                        self.imported_borrows.insert(symbol.clone(), (module.clone(), b.clone()));
                     }
                     Expr::Import(module, symbol, *arity)
                 } else {

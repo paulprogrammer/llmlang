@@ -299,15 +299,36 @@ impl<'ctx> CodeGen<'ctx> {
             if exports.contains(&name.to_string()) {
                 let param_count = func.count_params();
                 sig.push_str(&format!(": {} {}", name, param_count));
-                // Declared parameter types, so importers check calls and
-                // pass ownership the way this function expects.
-                let decl = self.fn_param_decl.borrow().get(name).cloned();
+                // `owned`: the result is a pointer the caller now owns. Without
+                // it an importer took the result for a plain number: it never
+                // released it, and passed it to functions that release their
+                // parameters without a reference of its own (use after free).
+                // Shape instances are left out (no header, not releasable as
+                // a value).
+                let returns_ptr = self.fn_returns_ptr.borrow().get(name).copied().unwrap_or(false);
+                let returns_shape = self.fn_result_shapes.borrow().contains_key(name);
+                if returns_ptr && !returns_shape {
+                    sig.push_str(" owned");
+                }
+                // One entry per parameter, so importers check calls and pass
+                // ownership the way this function expects: the declared type,
+                // or for an untyped parameter `_` when this function releases
+                // it and `&` when it only borrows it (passes it to @ffi
+                // calls, reads it, uses it as an instance). Without `&` an
+                // importer took a reference for the callee that nobody
+                // released.
+                let decl = self.fn_param_decl.borrow().get(name).cloned().unwrap_or_default();
                 let names = self.fn_param_names.borrow().get(name).cloned();
-                if let (Some(decl), Some(names)) = (decl, names) {
-                    if decl.len() == param_count as usize {
-                        for (n, t) in names.iter().zip(decl.iter()) {
-                            sig.push_str(&format!(" {}:{}", n, t.as_ref().map(|t| t.name()).unwrap_or("_")));
-                        }
+                let drops = self.fn_param_ptrs.borrow().get(name).cloned().unwrap_or_default();
+                let insts = self.fn_param_insts.borrow().get(name).cloned().unwrap_or_default();
+                if let Some(names) = names.filter(|n| n.len() == param_count as usize) {
+                    for (i, n) in names.iter().enumerate() {
+                        let ty = match decl.get(i).cloned().flatten() {
+                            Some(t) => t.name().to_string(),
+                            None if drops.get(i).copied().unwrap_or(false) && !insts.get(i).copied().unwrap_or(false) => "_".to_string(),
+                            None => "&".to_string(),
+                        };
+                        sig.push_str(&format!(" {}:{}", n, ty));
                     }
                 }
                 sig.push('\n');
@@ -364,8 +385,8 @@ impl<'ctx> CodeGen<'ctx> {
                     insts.insert(k.clone(), inst.clone());
                     if decl.iter().any(Option::is_some) {
                         decls.insert(k.clone(), decl.clone());
-                        self.fn_param_names.borrow_mut().insert(k, params.iter().map(|p| p.name.clone()).collect());
                     }
+                    self.fn_param_names.borrow_mut().insert(k, params.iter().map(|p| p.name.clone()).collect());
                 }
             }
         }

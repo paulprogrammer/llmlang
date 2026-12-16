@@ -405,6 +405,13 @@ impl<'ctx> CodeGen<'ctx> {
                                 p.iter().enumerate().map(|(i, d)| *d && !insts.get(i).copied().unwrap_or(false)).collect()
                             })
                         };
+                        // Owned arguments (moved or fresh) to parameters the
+                        // callee only borrows: the caller still holds them and
+                        // releases them after the call. An imported function
+                        // whose .llmi marks a parameter `&` used to leak a
+                        // moved string. Instances are left alone, since the
+                        // callee may return the same instance.
+                        let mut release_after: Vec<usize> = Vec::new();
                         for (i, (arg, val)) in args.iter().zip(args_vals.clone().into_iter()).enumerate() {
                             let mut final_val = val;
                             // A shape cell read with G stays owned by its instance.
@@ -421,7 +428,11 @@ impl<'ctx> CodeGen<'ctx> {
                                 (Some(p), _) => p.get(i).copied().unwrap_or(false),
                                 // An imported function with a declared type here.
                                 (None, Some(t)) => t.callee_drops(),
-                                (None, None) => !is_cell,
+                                (None, None) => {
+                                    let b = self.import_param_borrowed.borrow();
+                                    let borrowed = b.get(&final_func_name).or_else(|| b.get(name)).and_then(|v| v.get(i).copied()).unwrap_or(false);
+                                    !borrowed && !is_cell
+                                }
                             };
                             // The callee drops this parameter: give it a reference
                             // of its own unless the caller hands over one it owns
@@ -429,6 +440,9 @@ impl<'ctx> CodeGen<'ctx> {
                             // shape cells (`G`) stay owned by the caller.
                             let caller_keeps = matches!(arg, Expr::Borrow(_) | Expr::MutBorrow(_)) || is_cell;
                             let is_instance = self.infer_shape(arg, stack).is_some();
+                            if is_user_defined && !param_dropped && !is_cell && !is_instance {
+                                release_after.push(i);
+                            }
                             if is_user_defined && param_dropped && caller_keeps && !is_instance {
                                 let stack_ptrs: Vec<bool> = stack.iter().map(|item| item.is_ptr).collect();
                                 if is_cell || arg.returns_ptr_with_stack(&stack_ptrs, &self.fn_returns_ptr.borrow()) {
@@ -452,6 +466,10 @@ impl<'ctx> CodeGen<'ctx> {
                         if is_ffi {
                             for (arg, val) in args.iter().zip(args_vals.into_iter()) {
                                 self.maybe_drop_val(arg, val, stack);
+                            }
+                        } else {
+                            for i in release_after {
+                                self.maybe_drop_val(&args[i], args_vals[i], stack);
                             }
                         }
                         res
