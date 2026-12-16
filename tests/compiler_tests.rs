@@ -769,8 +769,9 @@ fn test_negative_self_hosted() {
         let lexer = Lexer::new(&content);
         if let Ok(mut parser) = Parser::new(lexer, path_str.clone()) {
             if let Ok(expressions) = parser.parse_module() {
+                let verified = llmlang::compiler::analysis::verify::verify_module(&expressions, &path_str).is_ok();
                 let expressions = llmlang::compiler::analysis::prune_dead_code(expressions);
-                if llmlang::compiler::analysis::verify::verify_module(&expressions, &path_str).is_ok() {
+                if verified {
                     let codegen = CodeGen::new(&context, &path_str, llmlang::Config::default());
                     for expr in expressions {
                         match expr {
@@ -838,3 +839,10 @@ fn test_definition_inside_body_is_rejected() {
     assert_eq!(module_error(": g a b c\n    + $ a $ b\n\n: f n\n    @3 g $ n 1\n\n: main\n    0\n"), Some("E001".to_string()));
 }
 
+#[test]
+fn test_uncalled_function_is_verified() {
+    let src = "# Bill cents\n\n: late_fee b\n    G $ b amount 0\n\n: main\n    0\n";
+    assert_eq!(module_error(src), Some("E007".to_string()));
+    let src = ": twice x\n    . > x > x\n\n: main\n    0\n";
+    assert_eq!(module_error(src), Some("E005".to_string()));
+}

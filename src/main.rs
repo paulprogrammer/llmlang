@@ -294,14 +294,16 @@ fn main() {
         }
     };
 
-    // 1. Dead Function Elimination (DFE)
-    let expressions = llmlang::compiler::analysis::prune_dead_code(expressions);
-
-    // 2. Semantic Verification Pass
+    // 1. Semantic Verification Pass, over every function: a function that
+    //    nothing calls yet is still checked, so its errors surface now
+    //    instead of when a caller is added.
     if let Err(err_code) = llmlang::compiler::analysis::verify::verify_module(&expressions, input_path_str) {
         eprintln!("{}", err_code);
         process::exit(1);
     }
+
+    // 2. Dead Function Elimination (DFE)
+    let expressions = llmlang::compiler::analysis::prune_dead_code(expressions);
 
     codegen.analyze_module_types(&expressions);
 
