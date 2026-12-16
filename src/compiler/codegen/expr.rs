@@ -375,11 +375,30 @@ impl<'ctx> CodeGen<'ctx> {
                         };
                         let is_user_defined = !is_ffi;
 
-                        for (arg, val) in args.iter().zip(args_vals.clone().into_iter()) {
+                        // A borrowed pointer gets its own reference only when the
+                        // callee drops that parameter (its analysis marked it a
+                        // pointer); otherwise the reference would never be freed.
+                        let callee_drops: Option<Vec<bool>> = {
+                            let fpp = self.fn_param_ptrs.borrow();
+                            let fpi = self.fn_param_insts.borrow();
+                            let insts = fpi.get(&final_func_name).or_else(|| fpi.get(name)).cloned().unwrap_or_default();
+                            // An instance parameter is never dropped by the callee.
+                            fpp.get(&final_func_name).or_else(|| fpp.get(name)).map(|p| {
+                                p.iter().enumerate().map(|(i, d)| *d && !insts.get(i).copied().unwrap_or(false)).collect()
+                            })
+                        };
+                        for (i, (arg, val)) in args.iter().zip(args_vals.clone().into_iter()).enumerate() {
                             let mut final_val = val;
-                            if is_user_defined && matches!(arg, Expr::Borrow(_) | Expr::MutBorrow(_)) {
+                            let param_dropped = callee_drops.as_ref().map(|p| p.get(i).copied().unwrap_or(false)).unwrap_or(true);
+                            // The callee drops this parameter: give it a reference
+                            // of its own unless the caller hands over one it owns
+                            // (a moved binding or a fresh temporary). Borrows and
+                            // shape cells (`G`) stay owned by the caller.
+                            let caller_keeps = matches!(arg, Expr::Borrow(_) | Expr::MutBorrow(_) | Expr::Get(_, _, _));
+                            let is_instance = self.infer_shape(arg, stack).is_some();
+                            if is_user_defined && param_dropped && caller_keeps && !is_instance {
                                 let stack_ptrs: Vec<bool> = stack.iter().map(|item| item.is_ptr).collect();
-                                if arg.returns_ptr_with_stack(&stack_ptrs, &self.fn_returns_ptr.borrow()) {
+                                if matches!(arg, Expr::Get(_, _, _)) || arg.returns_ptr_with_stack(&stack_ptrs, &self.fn_returns_ptr.borrow()) {
                                     let dup_fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into()], false);
                                     let dup_fn = self.get_or_add_external_fn("llm_dup", dup_fn_type);
                                     let call = self.builder.build_call(dup_fn, &[val.into()], "dup_val").unwrap();

@@ -66,6 +66,13 @@ pub struct CodeGen<'ctx> {
     pub imports: std::cell::RefCell<HashMap<String, String>>,
     pub fn_returns_ptr: std::cell::RefCell<HashMap<String, bool>>,
     pub fn_param_ptrs: std::cell::RefCell<HashMap<String, Vec<bool>>>,
+    /// (callee, parameter index) pairs where some call site passes a pointer.
+    pub call_site_ptrs: std::cell::RefCell<Vec<(String, usize)>>,
+    /// Parameters used as shape (SoA) instances. Instances have no reference
+    /// count, so they are never duplicated for or dropped by a callee.
+    pub fn_param_insts: std::cell::RefCell<HashMap<String, Vec<bool>>>,
+    /// Parameter indices of the function being analyzed seen used as instances.
+    pub inst_marks: std::cell::RefCell<Vec<usize>>,
     pub parallel_depth: std::cell::Cell<usize>,
     pub max_parallel_depth: usize,
     pub stack_bottom: usize,
@@ -133,6 +140,9 @@ impl<'ctx> CodeGen<'ctx> {
             imports: std::cell::RefCell::new(HashMap::new()),
             fn_returns_ptr: std::cell::RefCell::new(fn_returns_ptr),
             fn_param_ptrs: std::cell::RefCell::new(HashMap::new()),
+            call_site_ptrs: std::cell::RefCell::new(Vec::new()),
+            fn_param_insts: std::cell::RefCell::new(HashMap::new()),
+            inst_marks: std::cell::RefCell::new(Vec::new()),
             parallel_depth: std::cell::Cell::new(0),
             max_parallel_depth,
             stack_bottom,

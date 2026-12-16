@@ -192,7 +192,13 @@ impl<'ctx> CodeGen<'ctx> {
             let exit_span_fn = self.get_or_add_external_fn("llm_otel_exit_span", self.context.void_type().fn_type(&[], false));
             self.builder.build_call(exit_span_fn, &[], "exit_span").unwrap();
         }
-        for item in stack.iter() {
+        // Instance parameters arrive borrowed: an instance has no reference
+        // count, so the caller keeps (and frees) it.
+        let param_insts = self.fn_param_insts.borrow().get(name).cloned().unwrap_or_default();
+        for (i, item) in stack.iter().enumerate() {
+            if param_insts.get(i).copied().unwrap_or(false) {
+                continue;
+            }
             if item.state == VariableState::Available {
                 self.emit_auto_drop(item.value, item.shape.as_deref(), item.is_ptr);
             }
@@ -315,6 +321,10 @@ impl<'ctx> CodeGen<'ctx> {
                 fn_param_ptrs.insert(name.clone(), vec![false; params.len()]);
                 fn_param_ptrs.insert(mangled.clone(), vec![false; params.len()]);
                 fn_param_ptrs.insert(resolved.clone(), vec![false; params.len()]);
+                let mut insts = self.fn_param_insts.borrow_mut();
+                for k in [name.clone(), mangled.clone(), resolved.clone()] {
+                    insts.insert(k, vec![false; params.len()]);
+                }
             }
         }
         
@@ -342,6 +352,50 @@ impl<'ctx> CodeGen<'ctx> {
                     
                     self.infer_constraints(body, &mut stack_ptrs, &mut new_params, &fn_returns_ptr, &fn_param_ptrs);
                     
+                    // Parameters this function uses as instances.
+                    let marks: Vec<usize> = self.inst_marks.borrow_mut().drain(..).collect();
+                    if !marks.is_empty() {
+                        let mut insts = self.fn_param_insts.borrow_mut();
+                        let mut cur = insts.get(name).cloned().unwrap_or_else(|| vec![false; params.len()]);
+                        let before = cur.clone();
+                        for i in marks {
+                            if i < cur.len() { cur[i] = true; }
+                        }
+                        if cur != before {
+                            for k in [name.clone(), mangled.clone(), resolved.clone()] {
+                                insts.insert(k, cur.clone());
+                            }
+                            changed = true;
+                        }
+                    }
+
+                    // Parameters some caller passes a pointer to.
+                    let site_ptrs: Vec<(String, usize)> = self.call_site_ptrs.borrow_mut().drain(..).collect();
+                    for (callee, i) in site_ptrs {
+                        let keys = [callee.clone(), self.mangle_name(&callee), self.resolve_func_name(&callee)];
+                        let mut updated = None;
+                        if let Some(p) = keys.iter().find_map(|k| fn_param_ptrs.get(k)) {
+                            if i < p.len() && !p[i] {
+                                let mut p = p.clone();
+                                p[i] = true;
+                                updated = Some(p);
+                            }
+                        }
+                        if let Some(p) = updated {
+                            for k in &keys {
+                                if fn_param_ptrs.contains_key(k) {
+                                    fn_param_ptrs.insert(k.clone(), p.clone());
+                                }
+                            }
+                            changed = true;
+                        }
+                    }
+                    // Keep flags a call site just set on this function (recursion).
+                    let new_params: Vec<bool> = match fn_param_ptrs.get(name) {
+                        Some(cur) => cur.iter().zip(new_params.iter()).map(|(a, b)| *a || *b).collect(),
+                        None => new_params,
+                    };
+
                     if new_params != current_params {
                         fn_param_ptrs.insert(name.clone(), new_params.clone());
                         fn_param_ptrs.insert(mangled.clone(), new_params.clone());
@@ -457,20 +511,36 @@ impl<'ctx> CodeGen<'ctx> {
                             self.mark_as_ptr(&args[1], stack_ptrs, param_ptrs);
                         }
                     } else if let Some(param_types) = fn_param_ptrs.get(&resolved).or_else(|| fn_param_ptrs.get(callee_name)) {
-                        for (arg, &is_ptr) in args.iter().zip(param_types.iter()) {
+                        let callee_insts = {
+                            let fpi = self.fn_param_insts.borrow();
+                            fpi.get(&resolved).or_else(|| fpi.get(callee_name)).cloned().unwrap_or_default()
+                        };
+                        for (i, arg) in args.iter().enumerate() {
+                            if callee_insts.get(i).copied().unwrap_or(false) {
+                                self.mark_as_inst(arg, stack_ptrs.len(), param_ptrs.len());
+                            }
+                        }
+                        for (i, (arg, &is_ptr)) in args.iter().zip(param_types.iter()).enumerate() {
                             if is_ptr {
                                 self.mark_as_ptr(arg, stack_ptrs, param_ptrs);
+                            } else if arg.returns_ptr_with_stack(stack_ptrs, fn_returns_ptr) {
+                                // The caller passes a pointer here, so the callee
+                                // owns (and must drop) this parameter even if its
+                                // body never uses it as one.
+                                self.call_site_ptrs.borrow_mut().push((callee_name.clone(), i));
                             }
                         }
                     }
                 }
             }
             Expr::Get(inst, _, idx) => {
+                self.mark_as_inst(inst, stack_ptrs.len(), param_ptrs.len());
                 self.mark_as_ptr(inst, stack_ptrs, param_ptrs);
                 self.infer_constraints(inst, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
                 self.infer_constraints(idx, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
             }
             Expr::Set(inst, _, idx, val) => {
+                self.mark_as_inst(inst, stack_ptrs.len(), param_ptrs.len());
                 self.mark_as_ptr(inst, stack_ptrs, param_ptrs);
                 self.infer_constraints(inst, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
                 self.infer_constraints(idx, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
@@ -481,15 +551,18 @@ impl<'ctx> CodeGen<'ctx> {
                 self.infer_constraints(expr, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
             }
             Expr::Pack(expr) => {
+                self.mark_as_inst(expr, stack_ptrs.len(), param_ptrs.len());
                 self.mark_as_ptr(expr, stack_ptrs, param_ptrs);
                 self.infer_constraints(expr, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
             }
             Expr::Map(inst, _, func) => {
+                self.mark_as_inst(inst, stack_ptrs.len(), param_ptrs.len());
                 self.mark_as_ptr(inst, stack_ptrs, param_ptrs);
                 self.infer_constraints(inst, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
                 self.infer_constraints(func, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
             }
             Expr::Filter(inst, func) => {
+                self.mark_as_inst(inst, stack_ptrs.len(), param_ptrs.len());
                 self.mark_as_ptr(inst, stack_ptrs, param_ptrs);
                 self.infer_constraints(inst, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
                 self.infer_constraints(func, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
@@ -512,6 +585,55 @@ impl<'ctx> CodeGen<'ctx> {
                 self.infer_constraints(p, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
                 self.infer_constraints(m, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
             }
+            // Text operands: the value is a string.
+            Expr::Env(e) | Expr::Panic(e) | Expr::Read(e) => {
+                self.mark_as_ptr(e, stack_ptrs, param_ptrs);
+                self.infer_constraints(e, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
+            }
+            Expr::HttpHeader(r, n) => {
+                self.mark_as_ptr(r, stack_ptrs, param_ptrs);
+                self.mark_as_ptr(n, stack_ptrs, param_ptrs);
+                self.infer_constraints(r, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
+                self.infer_constraints(n, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
+            }
+            // Numeric operands: nothing to mark, but a parameter used further
+            // down (`= sl $ s 2`) must still be found.
+            Expr::BinaryOp(_, l, r) | Expr::MoneyOp(_, l, r) | Expr::TimeGet(l, r) => {
+                self.infer_constraints(l, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
+                self.infer_constraints(r, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
+            }
+            Expr::Str(e) | Expr::MoneyStr(e) | Expr::New(_, e) => {
+                self.infer_constraints(e, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
+            }
+            Expr::TimeSet(a, b, c, d, e, f) => {
+                for x in [a, b, c, d, e, f] {
+                    self.infer_constraints(x, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
+                }
+            }
+            Expr::OtelEmit(t, a, b, c) => {
+                for x in [t, a, b, c] {
+                    self.infer_constraints(x, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
+                }
+            }
+            Expr::Metadata(_, _, t) => {
+                self.infer_constraints(t, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
+            }
+            _ => {}
+        }
+    }
+
+    /// Records that `expr`, if it names a parameter, is used as a shape instance.
+    fn mark_as_inst(&self, expr: &Expr, stack_len: usize, param_count: usize) {
+        match expr {
+            Expr::DeBruijn(idx) => {
+                if *idx < stack_len {
+                    let actual_idx = stack_len - 1 - idx;
+                    if actual_idx < param_count {
+                        self.inst_marks.borrow_mut().push(actual_idx);
+                    }
+                }
+            }
+            Expr::Move(e) | Expr::Borrow(e) | Expr::MutBorrow(e) => self.mark_as_inst(e, stack_len, param_count),
             _ => {}
         }
     }

@@ -1,0 +1,53 @@
+// Values passed to user functions are freed exactly once (run under
+// valgrind by llm-test: no invalid reads or frees, an empty heap at exit).
+// Payment-reference checks, repeated 200 times so any per-call leak shows:
+//   - a borrowed string to a parameter used only inside a comparison
+//   - a borrowed string to a parameter the callee never uses
+//   - a string moved into a parameter the callee never uses
+//   - a shape cell (G) passed to a function that compares strings
+//   - a shape instance passed through recursive helpers
+//   - a jp result compared by a helper
+# Pay ref cents
+
+// 1 when s and want have the same length and s contains want.
+: same s want
+    ? = sl $ s sl $ want
+        ? = sf $ s $ want 0
+            1
+            0
+        0
+
+// Audit hook: ignores the reference it is given.
+: audited ref note
+    + $ note 1
+
+: total p n i acc
+    ? lt $ i $ n
+        @4 total $ p $ n + $ i 1 + $ acc G $ p cents $ i
+        $ acc
+
+: round i hits
+    ? lt $ i 200
+        L ref sc "PAY-" str + 1000 $ i
+        L p N Pay 2
+        . S $ p ref 0 "PAY-1000"
+        . S $ p cents 0 125000
+        . S $ p ref 1 "PAY-1001"
+        . S $ p cents 1 4100
+        L a @2 same $ ref "PAY-1000"
+        L b @2 audited $ ref 0
+        L c @2 audited > ref 0
+        L d @2 same G $ p ref 1 "PAY-1001"
+        L e @4 total $ p 2 0 0
+        L j jp $ p
+        L f @2 same $ j "{\"ref\":[0,0],\"cents\":[125000,4100]}"
+        @2 round + $ i 1 + $ hits + + + $ a $ d $ f ? = $ e 129100 1 0
+        $ hits
+
+: main
+    L hits @2 round 0 0
+    // a matches once (i = 0), d and e every round; f never matches (the
+    // refs are string constants, which jp writes as numbers).
+    ? = $ hits 401
+        0
+        1

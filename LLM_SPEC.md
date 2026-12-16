@@ -58,6 +58,7 @@
 2. **Move (`>`):** Transfer ownership.
 3. **Borrow (`$`):** Read-only access.
 4. **MutBorrow (`~`):** Mutable access.
+5. **Calling user functions:** a function owns its string (pointer) parameters and drops them on return, whether or not its body uses them. `$ x` keeps `x` with the caller (the callee gets its own reference); `> x` hands it over; a `G` cell stays owned by its instance. Shape instances are always borrowed: the caller keeps and frees them.
 
 ## 3. Data Layout (SoA)
 * **Principle:** Struct of Arrays for SIMD-readiness.
