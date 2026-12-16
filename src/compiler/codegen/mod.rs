@@ -11,6 +11,7 @@ pub mod expr;
 pub mod symbol;
 pub mod shape;
 pub mod parallel;
+pub mod soa;
 
 pub use crate::compiler::analysis::VariableState;
 
