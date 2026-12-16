@@ -128,11 +128,17 @@ char* llm_rt_strdup(const char* s) {
     return copy;
 }
 
+// Shape (SoA) storage: the descriptor and each column. Zeroed, so a field
+// the program never sets reads as 0 (null to jp) instead of leftover heap
+// contents. Out of memory is fatal: generated code stores through the
+// result without checking it.
 void* llm_alloc(long size) {
     void* ptr = NULL;
-    if (posix_memalign(&ptr, 64, (size_t)size) != 0) {
-        return NULL;
+    if (size < 0 || posix_memalign(&ptr, 64, size ? (size_t)size : 1) != 0) {
+        fprintf(stderr, "llmlang: out of memory allocating a shape instance (%ld bytes)\n", size);
+        abort();
     }
+    memset(ptr, 0, (size_t)size);
     return ptr;
 }
 

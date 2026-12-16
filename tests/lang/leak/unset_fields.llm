@@ -1,0 +1,24 @@
+// Fields a program never sets read as 0 and serialize as null or 0, never
+// as leftover heap contents (valgrind, run by llm-test, reports any read
+// of uninitialized memory). A vendor import fills only the columns the
+// source file has: no tax id, no credit limit.
+# Vendor id:int name:str tax_id:str credit:money active:bool note
+
+: main
+    L v N Vendor 3
+    . S $ v id 0 17
+    . S $ v name 0 "Acme Industrial"
+    . S $ v id 2 42
+    // Row 1 is left entirely unset.
+    L j jp $ v
+    ? = G $ v credit 1 0
+        ? = G $ v id 1 0
+            ? lt sf $ j "\"tax_id\":[null,null,null]" 0
+                3
+                ? lt sf $ j "\"credit\":[0.00,0.00,0.00]" 0
+                    4
+                    ? lt sf $ j "\"note\":[0,0,0]" 0
+                        5
+                        0
+            2
+        1
