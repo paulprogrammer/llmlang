@@ -34,6 +34,8 @@ OPTIONS:
     --parallel <NUM>    Set the complexity threshold for auto-parallelism (default: 50)
     --threads <NUM>     Set the number of worker threads (default: 8)
     --queue <NUM>       Set the thread pool queue size (default: 64)
+    --target <TRIPLE>   Emit code for another target (e.g. aarch64-unknown-linux-gnu;
+                        default: host). See --version for the built-in backends.
     -h, --help          Print help information
     -V, --version       Print version information
 ", env!("CARGO_PKG_VERSION"));
@@ -44,7 +46,7 @@ fn print_version() {
     println!("llmlang {}", env!("CARGO_PKG_VERSION"));
     println!("Build Options:");
     println!("  LLVM Version: {}.{}.{}", llvm_version.0, llvm_version.1, llvm_version.2);
-    println!("  Targets: all, webassembly");
+    println!("  Targets: {} (64-bit; select with --target <triple>)", llmlang::compiler::targets::built().join(", "));
     println!("  Ownership: linear state checking enabled");
     println!("  Optimization: monomorphization expansion enabled");
 }
@@ -294,6 +296,19 @@ fn main() {
                     config.queue_size = args[i].parse().unwrap_or(64);
                 }
             }
+            "--target" => {
+                i += 1;
+                match args.get(i) {
+                    Some(t) if !t.starts_with('-') => config.target = Some(t.clone()),
+                    _ => {
+                        eprintln!("E021: --target requires a triple (e.g. aarch64-unknown-linux-gnu)");
+                        process::exit(1);
+                    }
+                }
+            }
+            arg if arg.starts_with("--target=") => {
+                config.target = Some(arg["--target=".len()..].to_string());
+            }
             "--emit-ir" | "-S" => {
                 emit_ir = true;
             }
@@ -309,6 +324,13 @@ fn main() {
             }
         }
         i += 1;
+    }
+
+    if config.target.is_some() {
+        if let Err(e) = llmlang::compiler::targets::select(config.target.as_deref()) {
+            eprintln!("{}", e);
+            process::exit(1);
+        }
     }
 
     let input_path_str = input_path.expect("E998: No input file specified");
@@ -411,6 +433,9 @@ fn main() {
             println!("{}", ir);
         }
     } else if let Some(out) = output_path {
-        codegen.emit_to_file(out).expect("E997: Object emission failed");
+        if let Err(e) = codegen.emit_to_file(out) {
+            eprintln!("{}", e);
+            process::exit(1);
+        }
     }
 }

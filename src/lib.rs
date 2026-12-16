@@ -5,6 +5,7 @@ pub mod compiler {
     pub mod parser;
     pub mod codegen;
     pub mod analysis;
+    pub mod targets;
 }
 
 pub mod testing;
@@ -17,6 +18,9 @@ pub struct Config {
     pub parallel_threshold: usize,
     pub max_threads: usize,
     pub queue_size: usize,
+    /// Target triple for object emission (`--target`); None is the host.
+    #[serde(default)]
+    pub target: Option<String>,
 }
 
 impl Default for Config {
@@ -25,6 +29,7 @@ impl Default for Config {
             parallel_threshold: 50,
             max_threads: 8,
             queue_size: 64,
+            target: None,
         }
     }
 }

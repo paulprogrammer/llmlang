@@ -2,7 +2,7 @@ use crate::compiler::ast::{Expr, Param};
 use crate::compiler::codegen::{CodeGen, StackItem, VariableState};
 use crate::compiler::error::CompileError;
 use inkwell::values::FunctionValue;
-use inkwell::targets::{Target, TargetMachine, InitializationConfig, FileType};
+use inkwell::targets::FileType;
 use inkwell::OptimizationLevel;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -213,20 +213,12 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     pub fn emit_to_file(&self, path: &str) -> Result<(), String> {
-        Target::initialize_all(&InitializationConfig::default());
-        let target_triple = TargetMachine::get_default_triple();
-        let target = Target::from_triple(&target_triple).map_err(|e| e.to_string())?;
-        
-        let host_cpu = TargetMachine::get_host_cpu_name();
-        let host_features = TargetMachine::get_host_cpu_features();
-        let cpu_str = host_cpu.to_str().unwrap_or("generic");
-        let features_str = host_features.to_str().unwrap_or("");
-
-        let target_machine = target
+        let sel = crate::compiler::targets::select(self.config.target.as_deref())?;
+        let target_machine = sel.target
             .create_target_machine(
-                &target_triple,
-                cpu_str,
-                features_str,
+                &sel.triple,
+                &sel.cpu,
+                &sel.features,
                 OptimizationLevel::Aggressive,
                 // PIC: binaries are linked as PIE so the runtime can tell file
                 // descriptors from heap pointers (core-fd-handles).
@@ -234,6 +226,11 @@ impl<'ctx> CodeGen<'ctx> {
                 inkwell::targets::CodeModel::Default,
             )
             .ok_or_else(|| "Could not create target machine".to_string())?;
+
+        // The module carries the chosen target, so data layout and ABI
+        // lowering match it (cross builds included).
+        self.module.set_triple(&sel.triple);
+        self.module.set_data_layout(&target_machine.get_target_data().get_data_layout());
 
         // Run LLVM vectorization passes via PassBuilderOptions
         let options = PassBuilderOptions::create();

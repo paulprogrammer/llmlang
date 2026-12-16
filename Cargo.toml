@@ -4,7 +4,7 @@ version = "0.5.0"
 edition = "2024"
 
 [dependencies]
-inkwell = { git = "https://github.com/TheDan64/inkwell", branch = "master", features = ["llvm22-1", "target-all", "target-webassembly"] }
+inkwell = { git = "https://github.com/TheDan64/inkwell", branch = "master", features = ["llvm22-1"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 mcp-sdk-rs = "0.3.4"
@@ -15,6 +15,14 @@ async-trait = "0.1"
 hex = "0.4.3"
 libc = "0.2"
 
+# Code generation backends compiled into the compiler (LLVM is linked
+# statically; each backend adds its code generator). Default: x86_64 and
+# aarch64. Example: cargo build --release --features target-riscv
+[features]
+default = ["target-x86", "target-aarch64"]
+target-x86 = ["inkwell/target-x86"]
+target-aarch64 = ["inkwell/target-aarch64"]
+target-riscv = ["inkwell/target-riscv"]
 
 [[bin]]
 name = "llmlang"

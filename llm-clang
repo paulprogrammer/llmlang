@@ -45,6 +45,12 @@ while [ $i -lt ${#args[@]} ]; do
             i=$((i + 1))
             compiler_args+=("${args[$i]}")
             ;;
+        --target|--target=*)
+            # Linking needs a runtime and component libraries built for the
+            # target, which this script does not cross-build.
+            echo "llm-clang: --target is not supported here (it links for the host). Emit an object with: llmlang <file.llm> --target <triple> -o <file.o>" >&2
+            exit 2
+            ;;
         -c)
             compile_only=true
             ;;
