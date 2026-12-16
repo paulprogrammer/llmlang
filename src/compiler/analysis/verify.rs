@@ -312,6 +312,7 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
         Expr::Apply(func_expr, args) => {
             if let Expr::Identifier(name) = &**func_expr {
                 if !context.functions.contains_key(name) {
+                    eprintln!("note: unknown function '{}' (not defined or imported)", name);
                     return Err("E010".to_string());
                 }
             } else {

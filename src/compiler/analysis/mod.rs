@@ -202,7 +202,7 @@ impl Expr {
             Expr::HttpServer(op, arg) => { op.collect_calls(calls); arg.collect_calls(calls); }
             Expr::HttpHeader(req, name) => { req.collect_calls(calls); name.collect_calls(calls); }
             Expr::FileOpen(path, mode) => { path.collect_calls(calls); mode.collect_calls(calls); }
-            Expr::BinaryOp(_, l, r) | Expr::Seq(l, r) | Expr::TimeOp(_, l, r) | Expr::Loc(l, r) | Expr::Reg(l, r) | Expr::Write(l, r) | Expr::MoneyOp(_, l, r) => {
+            Expr::BinaryOp(_, l, r) | Expr::Seq(l, r) | Expr::TimeOp(_, l, r) | Expr::Loc(l, r) | Expr::Reg(l, r) | Expr::Write(l, r) | Expr::MoneyOp(_, l, r) | Expr::Cat(l, r) => {
                 l.collect_calls(calls); r.collect_calls(calls);
             }
             Expr::If(cond, t, f) => {
@@ -224,7 +224,10 @@ impl Expr {
                 y.collect_calls(calls); m.collect_calls(calls); d.collect_calls(calls); 
                 h.collect_calls(calls); mn.collect_calls(calls); s.collect_calls(calls); 
             }
-            _ => {}
+            // Leaves. No wildcard: a new variant with sub-expressions must be
+            // traversed here, or dead-code pruning drops functions it calls.
+            Expr::DeBruijn(_) | Expr::Float(_) | Expr::Import(..) | Expr::Integer(_) | Expr::Shape(..)
+            | Expr::String(_) | Expr::TimeNano | Expr::TimeNow | Expr::TimeZone => {}
         }
     }
 
