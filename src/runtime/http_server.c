@@ -20,6 +20,8 @@
 #include <poll.h>
 #include "picohttpparser.h"
 
+static void ctx_free_all(HttpRequest* req);
+
 const LlmTlsOps* llm_tls_ops = NULL;
 long (*llm_http_client_hook)(long method_ptr, long url_ptr, long body_ptr) = NULL;
 
@@ -752,6 +754,7 @@ void llm_drop_socket(long s) {
             conn_free(req->conn);
         }
         req->conn = NULL;
+        ctx_free_all(req);
         if (req->method) llm_drop((long)req->method);
         if (req->path) llm_drop((long)req->path);
         if (req->body) llm_drop((long)req->body);
@@ -968,6 +971,86 @@ long http_set_limit(long server_ptr, long name_ptr, long value) {
     else if (strcmp(n, "drain_ms") == 0) s->drain_ms = value;
     else return 0;
     return 1;
+}
+
+// --- request context and guards (SPEC-guards.md) ------------------------------
+// A request carries a small keyed list. Values the runtime manages (strings,
+// Bytes, JSON handles...) are reference-counted: set_ctx takes its own
+// reference and the request drops it; integers are stored as they are.
+typedef struct LlmCtxEntry {
+    char* key;
+    long value;
+    int managed;
+    struct LlmCtxEntry* next;
+} LlmCtxEntry;
+
+static void ctx_release(LlmCtxEntry* e) {
+    if (e->managed) llm_drop(e->value);
+    free(e->key);
+    free(e);
+}
+
+static void ctx_free_all(HttpRequest* req) {
+    LlmCtxEntry* e = req->ctx;
+    while (e) {
+        LlmCtxEntry* next = e->next;
+        ctx_release(e);
+        e = next;
+    }
+    req->ctx = NULL;
+}
+
+// http set_ctx req key value -> 1 (0 for a bad request or key)
+long http_set_ctx(long req_ptr, long key_ptr, long value) {
+    if (!llm_is_http_request(req_ptr) || !LLM_MAYBE_PTR(key_ptr)) return 0;
+    HttpRequest* req = (HttpRequest*)req_ptr;
+    const char* key = (const char*)key_ptr;
+    int managed = llm_rt_probe(value) >= 0;
+    if (managed) llm_dup(value);
+    for (LlmCtxEntry* e = req->ctx; e; e = e->next) {
+        if (strcmp(e->key, key) == 0) {
+            if (e->managed) llm_drop(e->value);
+            e->value = value;
+            e->managed = managed;
+            return 1;
+        }
+    }
+    LlmCtxEntry* e = malloc(sizeof *e);
+    e->key = strdup(key);
+    e->value = value;
+    e->managed = managed;
+    e->next = req->ctx;
+    req->ctx = e;
+    return 1;
+}
+
+// http ctx req key -> the stored value (borrowed) or 0
+long http_ctx(long req_ptr, long key_ptr) {
+    if (!llm_is_http_request(req_ptr) || !LLM_MAYBE_PTR(key_ptr)) return 0;
+    for (LlmCtxEntry* e = ((HttpRequest*)req_ptr)->ctx; e; e = e->next) {
+        if (strcmp(e->key, (const char*)key_ptr) == 0) return e->value;
+    }
+    return 0;
+}
+
+// Generated before each guard: a guard starts with no per-task error.
+long http_guard_reset(void) {
+    llm_clear_error();
+    return 0;
+}
+
+// Generated for a denial: the guard's error (400-599) or 403.
+long http_guard_deny(long req_ptr) {
+    if (!llm_is_http_request(req_ptr)) return 0;
+    int code = llm_error_code();
+    const char* msg = llm_error_msg();
+    if (code < 400 || code > 599) {
+        code = 403;
+        msg = "forbidden";
+    } else if (!msg || !*msg) {
+        msg = code == 401 ? "unauthorized" : "forbidden";
+    }
+    return llm_http_req_reply((HttpRequest*)req_ptr, code, "Content-Type: text/plain", (const unsigned char*)msg, strlen(msg));
 }
 
 // http reply req status headers body (body: string or Bytes)

@@ -1,0 +1,14 @@
+// expect: E026
+// role takes the role name after the colon; "role" alone calls it with
+// only the request.
+I http reply
+
+: role req wanted
+    1
+
+M "guard" "role"
+: h_approve req id
+    @4 reply > req 200 "" $ id
+
+: main
+    0

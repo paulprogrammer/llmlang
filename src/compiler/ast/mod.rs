@@ -59,6 +59,30 @@ impl FieldType {
     }
 }
 
+impl Expr {
+    /// For `M tag val M tag2 val2 ... target`: the (tag, value) pairs from
+    /// the outside in, and the target underneath.
+    pub fn metadata_chain(&self) -> (Vec<(&str, &Expr)>, &Expr) {
+        let mut tags = Vec::new();
+        let mut cur = self;
+        while let Expr::Metadata(tag, val, target) = cur {
+            if let Expr::String(t) = &**tag {
+                tags.push((t.as_str(), &**val));
+            }
+            cur = target;
+        }
+        (tags, cur)
+    }
+
+    /// The `M "otel"` span name in a metadata chain, if any.
+    pub fn otel_span(&self) -> Option<String> {
+        self.metadata_chain().0.into_iter().find_map(|(t, v)| match v {
+            Expr::String(s) if t == "otel" => Some(s.clone()),
+            _ => None,
+        })
+    }
+}
+
 #[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 pub enum Expr {
     Integer(i64),

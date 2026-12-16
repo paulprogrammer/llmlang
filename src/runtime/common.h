@@ -64,6 +64,11 @@ typedef struct {
     _Atomic unsigned int ref_cnt;
 } LlmRtHeader;
 
+// Header type of a managed runtime value, or -1 for anything else (plain
+// integers, constants, foreign pointers). Reads memory safely, so an integer
+// above the pointer floor (a large amount) is never dereferenced.
+int llm_rt_probe(long v);
+
 // Bytes (core-bytes): length-prefixed, binary-safe buffer. A Bytes value is a
 // pointer to this struct, allocated with RT_TYPE_BYTES. data is always
 // followed by one NUL byte so text payloads can be used as C strings.
@@ -125,6 +130,7 @@ typedef struct {
     long chunk_remaining;
     int chunk_state;
     long body_deadline;
+    struct LlmCtxEntry* ctx;  // request context (http set_ctx / ctx)
 } HttpRequest;
 
 // C API for components that need the request (multipart, spool, jose).

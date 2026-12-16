@@ -401,22 +401,19 @@ fn main() {
                     process::exit(1);
                 }
             }
-            Expr::Metadata(tag, val, target) => {
-                if let Expr::String(tag_str) = &*tag {
-                    // M "test" definitions are isolated to the test harness
-                    // (llmlang test) and stripped from the production target.
-                    if tag_str == "test" {
-                        continue;
-                    }
-                    if tag_str == "otel" {
-                        if let Expr::String(span_name) = &*val {
-                            if let Expr::Define(name, params, body, exported) = &*target {
-                                if let Err(err) = codegen.gen_function(&name, params.clone(), &body, *exported, Some(span_name.clone())) {
-                                    eprintln!("{}", err);
-                                    process::exit(1);
-                                }
-                            }
-                        }
+            meta @ Expr::Metadata(..) => {
+                let (tags, inner) = meta.metadata_chain();
+                // M "test" definitions are isolated to the test harness
+                // (llmlang test) and stripped from the production target.
+                if tags.iter().any(|(t, _)| *t == "test") {
+                    continue;
+                }
+                // Any other tags (otel, doc...) annotate the function; it is
+                // generated either way.
+                if let Expr::Define(name, params, body, exported) = inner {
+                    if let Err(err) = codegen.gen_function(name, params.clone(), body, *exported, meta.otel_span()) {
+                        eprintln!("{}", err);
+                        process::exit(1);
                     }
                 }
             }

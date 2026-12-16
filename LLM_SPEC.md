@@ -47,7 +47,7 @@
   * `env` : Environment. `env key` (Returns string).
   * `http` : HTTP client. `http method url body` (Returns response payload).
   * `srv` : HTTP server. `srv op_code arg` (Manage HTTP socket connection).
-  * `M` : Metadata. `M tag value target` (Attaches key-value metadata to a definition).
+  * `M` : Metadata. `M tag value target` (Attaches key-value metadata to a definition). Tags: `"test"`, `"otel"`, `"guard"` (§3c); others are kept as annotations.
   * `oe` : OtelEmit. `oe type arg1 arg2 arg3` (Push telemetry payload to async MPSC queue).
   * `.` : Sequence. `. expr1 expr2` (Returns expr2).
   * `"` : String Literal. `"text"`
@@ -77,6 +77,13 @@
 * **f64 fields** store IEEE bits: `G` yields a float, `S` of an integer converts it.
 * **Named parameters:** in a literal SQL string passed to `db query`/`db exec`, `:name` binds the params field `name` (repeatable, any order). Checked at compile time (E025). Details: DB_CONNECTORS_GUIDE.md §5 B2.
 * **Batch:** `db exec` binds row 0 of its params instance; one statement per row.
+
+## 3c. Route Guards and Request Context
+* **Guard:** `M "guard" "name" : h req ...` runs `name req` before `h`; `M "guard" "name:arg"` runs `name req "arg"`. Stack several (`M "guard" "a" M "guard" "b" : h ...`); they run in order and the first denial wins. A guarded function is guarded for every caller, not only the router.
+* **Guard function:** borrows `req`, never replies, returns nonzero to allow and 0 to deny. To deny with a status, set the error first: `@2 fail 403 "requires approver"` (`I err fail`, returns 0) or let a component set it (`jose verify_iap` → 401). No error → `403 forbidden`. Each guard starts with a clear error.
+* **Context:** `@3 set_ctx $ req "key" value` (`I http set_ctx`, returns 1; the request keeps its own reference) and `@2 ctx $ req "key"` (`I http ctx`, borrowed, 0 when unset). Typical guard tail: `@3 set_ctx $ req "email" $ email` (allows and records).
+* Read `ctx` before replying: `L who @2 ctx $ req "email"` then `@4 reply > req ...`.
+* **Errors:** E026 (see DIAGNOSTICS.md). Full design: SPEC-guards.md.
 
 ## 4. Examples (Dense)
 - Add: `+ 10 20`

@@ -39,6 +39,14 @@ long err_msg(void) {
     return (long)llm_rt_strdup(llm_error_msg());
 }
 
+// err fail code msg: sets the per-task error and returns 0, so a guard can
+// deny with a status in one expression: `@2 fail 403 "requires approver"`.
+long err_fail(long code, long msg_ptr) {
+    if (code < 100 || code > 599) code = 500;
+    llm_set_error((int)code, "%s", LLM_MAYBE_PTR(msg_ptr) ? (const char*)msg_ptr : "denied");
+    return 0;
+}
+
 long err_clear(void) {
     llm_clear_error();
     return 0;

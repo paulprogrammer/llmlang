@@ -1,7 +1,13 @@
+#ifdef __linux__
+#define _GNU_SOURCE // process_vm_readv (llm_rt_probe)
+#endif
 #include "common.h"
 
 // --- core-fd-handles: pointer floor and startup self-check -----------------
 #include <sys/resource.h>
+#ifdef __linux__
+#include <sys/uio.h>
+#endif
 
 // Conservative until the constructor runs: no fd can be >= 2^31.
 unsigned long llm_ptr_floor = 1UL << 31;
@@ -82,6 +88,19 @@ LlmRtHeader* llm_rt_header(long v) {
     LlmRtHeader* header = (LlmRtHeader*)(v - sizeof(LlmRtHeader));
     if (header->magic != LLM_RT_MAGIC) return NULL;
     return header;
+}
+
+int llm_rt_probe(long v) {
+    if (!LLM_MAYBE_PTR(v)) return -1;
+    LlmRtHeader h;
+#ifdef __linux__
+    struct iovec local = {&h, sizeof h};
+    struct iovec remote = {(void*)(v - (long)sizeof h), sizeof h};
+    if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != (ssize_t)sizeof h) return -1;
+#else
+    memcpy(&h, (const void*)(v - (long)sizeof h), sizeof h);
+#endif
+    return h.magic == LLM_RT_MAGIC ? (int)h.type : -1;
 }
 
 int llm_rt_is_type(long v, unsigned int type) {

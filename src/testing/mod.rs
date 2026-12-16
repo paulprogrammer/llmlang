@@ -226,15 +226,11 @@ fn compile_harness(
                     .gen_function(&name, params, &body, exported, None)
                     .map_err(|e| e.to_string())?;
             }
-            Expr::Metadata(tag, val, target) => {
-                if let (Expr::String(tag_str), Expr::String(span_name)) = (&*tag, &*val) {
-                    if tag_str == "otel" {
-                        if let Expr::Define(name, params, body, exported) = &*target {
-                            codegen
-                                .gen_function(name, params.clone(), body, *exported, Some(span_name.clone()))
-                                .map_err(|e| e.to_string())?;
-                        }
-                    }
+            meta @ Expr::Metadata(..) => {
+                if let Expr::Define(name, params, body, exported) = meta.metadata_chain().1 {
+                    codegen
+                        .gen_function(name, params.clone(), body, *exported, meta.otel_span())
+                        .map_err(|e| e.to_string())?;
                 }
             }
             Expr::Import(module, symbol, arity) => {

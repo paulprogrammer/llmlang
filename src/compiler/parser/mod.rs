@@ -2,6 +2,8 @@ use crate::compiler::lexer::{Token, Lexer};
 use crate::compiler::ast::{Expr, FieldType, Param};
 use crate::compiler::error::CompileError;
 
+pub mod guards;
+
 pub trait SignatureResolver {
     fn resolve(&self, module: &str, import_paths: &[String], filename: &str) -> Result<String, String>;
 }
@@ -12,7 +14,8 @@ impl SignatureResolver for FsSignatureResolver {
     fn resolve(&self, module: &str, import_paths: &[String], filename: &str) -> Result<String, String> {
         if module == "http" {
             return Ok(": get 1\n: post 2\n: serve 1\n: https_serve 4\n: accept 1\n: respond 2\n: decode 1\n: get_header 2\n\
-: serve_rt 2\n: set_limit 3\n: reply 4\n: body 1 owned\n: read_body 2 owned\n: body_error 1\n: fetch 4 owned\n".to_string());
+: serve_rt 2\n: set_limit 3\n: reply 4\n: body 1 owned\n: read_body 2 owned\n: body_error 1\n: fetch 4 owned\n\
+: ctx 2\n: set_ctx 3\n: guard_reset 0\n: guard_deny 1\n".to_string());
         }
         if module == "db" {
             return Ok(": connect 2\n: connect_binding 2\n: query 4\n: exec 3\n: error 1\n: null 0\n: is_null 1\n".to_string());
@@ -34,7 +37,7 @@ impl SignatureResolver for FsSignatureResolver {
         }
         if module == "err" {
             // Per-task last error set by components (see errors.c).
-            return Ok("@ffi\n: code 0\n: msg 0 owned\n: clear 0\n".to_string());
+            return Ok("@ffi\n: code 0\n: msg 0 owned\n: clear 0\n: fail 2\n".to_string());
         }
         if module == "bytes" {
             // core-bytes. `owned` marks functions that return a value the
@@ -149,6 +152,8 @@ pub struct Parser {
     /// Modules whose `.llmi` declares `@ffi`: C component libraries that
     /// borrow their arguments (the caller keeps ownership and drops).
     pub ffi_modules: std::collections::HashSet<String>,
+    /// `M "guard"` sites, for the desugaring pass (guards.rs).
+    pub guard_sites: Vec<guards::GuardSite>,
 }
 
 /// One parsed `.llmi` signature file.
@@ -173,6 +178,7 @@ impl Parser {
             generated_funcs: Vec::new(),
             owned_imports: Vec::new(),
             ffi_modules: std::collections::HashSet::new(),
+            guard_sites: Vec::new(),
         })
     }
 
@@ -397,6 +403,33 @@ impl Parser {
                 let val = self.parse_expr()?;
                 let target = self.parse_expr()?;
                 if let Expr::String(tag_str) = &tag {
+                    if tag_str == "guard" {
+                        let mut inner = &target;
+                        while let Expr::Metadata(_, _, t) = inner {
+                            inner = t;
+                        }
+                        let spec = match &val {
+                            Expr::String(v) => v.clone(),
+                            _ => String::new(),
+                        };
+                        match inner {
+                            Expr::Define(name, params, _, _) if !params.is_empty() => {
+                                if guards::parse_spec(&spec).is_none() {
+                                    eprintln!("note: M \"guard\" \"{}\": expected \"name\" or \"name:arg\" with an identifier name", spec);
+                                    return Err(self.error("E026"));
+                                }
+                                self.guard_sites.push(guards::GuardSite { handler: name.clone(), spec, line: self.lexer.line });
+                            }
+                            Expr::Define(name, _, _, _) => {
+                                eprintln!("note: guarded function '{}' takes no parameters; its first parameter must be the request", name);
+                                return Err(self.error("E026"));
+                            }
+                            _ => {
+                                eprintln!("note: M \"guard\" must be attached to a function definition (:)");
+                                return Err(self.error("E026"));
+                            }
+                        }
+                    }
                     if tag_str == "test" {
                         let mut inner = &target;
                         while let Expr::Metadata(_, _, t) = inner {
@@ -819,6 +852,7 @@ impl Parser {
             }
             expressions.push(expr);
         }
-        Ok(expressions)
+        let sites = std::mem::take(&mut self.guard_sites);
+        guards::desugar(expressions, &self.filename, &sites)
     }
 }

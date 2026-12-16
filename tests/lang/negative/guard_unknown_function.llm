@@ -1,0 +1,14 @@
+// expect: E026
+// A typo in the guard name (iap vs. iapp): without the check the route
+// would compile and run unprotected.
+I http reply
+
+: iap req
+    1
+
+M "guard" "iapp"
+: h_invoice req
+    @4 reply > req 200 "" "ok"
+
+: main
+    0
