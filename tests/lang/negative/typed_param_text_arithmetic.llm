@@ -1,0 +1,7 @@
+// expect: E024
+// Arithmetic on a memo string.
+: double_memo memo:str
+    * $ memo 2
+
+: main
+    0

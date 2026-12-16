@@ -4,7 +4,66 @@ use crate::compiler::lexer::Token;
 #[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Param {
     pub name: String,
-    pub expand: bool, // true if marked with !
+    pub expand: bool, // true if marked with a backtick (expand`)
+    /// Declared type (`: late_fee inv:Invoice days:int`); None is untyped.
+    #[serde(default)]
+    pub ty: Option<ParamType>,
+}
+
+/// Declared type of a function parameter: a value kind (the shape field
+/// types) or a shape, whose instances are always borrowed.
+#[derive(Debug, PartialEq, Eq, Clone, serde::Serialize, serde::Deserialize)]
+pub enum ParamType {
+    Kind(FieldType),
+    Shape(String),
+}
+
+impl ParamType {
+    /// `int`, `money`, `f64`, `bool`, `str`, `bytes`, or a shape name
+    /// (capitalized). None for anything else.
+    pub fn parse(name: &str) -> Option<ParamType> {
+        if let Some(k) = FieldType::parse(name) {
+            return Some(ParamType::Kind(k));
+        }
+        if name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+            return Some(ParamType::Shape(name.to_string()));
+        }
+        None
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            ParamType::Kind(k) => k.name(),
+            ParamType::Shape(s) => s,
+        }
+    }
+
+    /// The callee owns (and drops) values of this type: runtime strings and
+    /// byte buffers. Numbers are not references; shape instances are
+    /// borrowed from the caller.
+    pub fn callee_drops(&self) -> bool {
+        matches!(self, ParamType::Kind(FieldType::Str) | ParamType::Kind(FieldType::Bytes))
+    }
+}
+
+impl Param {
+    pub fn new(name: &str) -> Param {
+        Param { name: name.to_string(), expand: false, ty: None }
+    }
+
+    pub fn kind(&self) -> Option<FieldType> {
+        match &self.ty {
+            Some(ParamType::Kind(k)) => Some(*k),
+            _ => None,
+        }
+    }
+
+    pub fn shape(&self) -> Option<&str> {
+        match &self.ty {
+            Some(ParamType::Shape(s)) => Some(s),
+            _ => None,
+        }
+    }
 }
 
 /// Declared type of a shape field (`# Bill vendor:str cents:money`). Fields

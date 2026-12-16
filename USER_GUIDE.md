@@ -109,7 +109,25 @@ When you compile a module with an output path, `llmlang` automatically generates
     ./main
     ```
 
-`llm-clang` handles linking multiple `.llm` and `.o` files automatically. 
+`llm-clang` handles linking multiple `.llm` and `.o` files automatically.
+
+Typed parameters and typed shape fields are written into the `.llmi` file (`: bill_total 2 b:Bill n:int`, `# Bill number:str cents:money`), so the client's calls are checked against them (E024) and strings are handed over the way the library expects.
+
+### Typed Parameters
+A parameter may declare its type with the shape-field types (`int`, `money`, `f64`, `bool`, `str`, `bytes`) or a shape name:
+```llm
+# Bill number:str cents:money days_late:int
+
+: late_fee b:Bill i:int
+    L days G $ b days_late $ i
+    ? gt $ days 0
+        / * G $ b cents $ i 15 1000
+        0
+```
+* The type settles ownership: a `str` or `bytes` parameter belongs to the function, numbers are plain values (an amount of 99000000000 is never mistaken for a pointer), and a shape instance is borrowed.
+* A shape parameter carries its shape, so field typos are caught (E007) and `jn`, `insert` and `get` work on it.
+* Calls are checked: `@2 late_fee $ vendors 0` with a `Vendor` instance fails with E024, as does passing `"12.50"` to a `money` parameter.
+* Untyped parameters keep working as before; typed and untyped parameters mix. 
 
 ### Standard Libraries
 For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://github.com/paulprogrammer/llmlang-math) implementation. It serves as a reference for creating and importing portable modules.
@@ -118,13 +136,14 @@ For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://
 
 | Operation | Syntax | Description |
 | :--- | :--- | :--- |
+| **Define** | `: name p1 p2 body` | Define a function. Parameters may be typed: `: late_fee b:Bill days:int memo:str`. |
 | **Export** | `X ...` | Mark a definition for external consumption. |
 | **Apply** | `@<n> func args` | Call a function with `<n>` arguments (defaults to 1). |
 | **Branch** | `? cond t f` | Conditional branch (phi-merge). |
 | **Move** | `> ^index` | Consume a variable (Linear Ownership). |
 | **Borrow** | `$ ^index` | Read a variable without consuming. |
 | **De Bruijn** | `^0`, `^1` | Reference variables by scope depth. |
-| **Shape** | `# Name i64 ...` | Define a Struct of Arrays memory layout. |
+| **Shape** | `# Name f1 f2:money ...` | Define a Struct of Arrays memory layout; fields may be typed. |
 | **New** | `N Name count` | Allocate a new SoA instance. |
 | **Get** | `G instance f idx`| Load value from SoA column. |
 | **Set** | `S instance f idx v`| Store value to SoA column. |

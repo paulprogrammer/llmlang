@@ -384,9 +384,17 @@ impl<'ctx> CodeGen<'ctx> {
                             // For an unanalyzed callee it is not duplicated: a cell
                             // can be an integer above the pointer floor.
                             let is_cell = matches!(arg, Expr::Get(_, _, _));
-                            let param_dropped = match &callee_drops {
-                                Some(p) => p.get(i).copied().unwrap_or(false),
-                                None => !is_cell,
+                            let import_decl = if callee_drops.is_none() {
+                                let d = self.import_param_decl.borrow();
+                                d.get(&final_func_name).or_else(|| d.get(name)).and_then(|v| v.get(i).cloned()).flatten()
+                            } else {
+                                None
+                            };
+                            let param_dropped = match (&callee_drops, import_decl) {
+                                (Some(p), _) => p.get(i).copied().unwrap_or(false),
+                                // An imported function with a declared type here.
+                                (None, Some(t)) => t.callee_drops(),
+                                (None, None) => !is_cell,
                             };
                             // The callee drops this parameter: give it a reference
                             // of its own unless the caller hands over one it owns

@@ -1,0 +1,9 @@
+// expect: E006
+// A misspelled shape name in a parameter type.
+# Receipt number:str cents:money
+
+: first_cents r:Reciept
+    G $ r cents 0
+
+: main
+    0

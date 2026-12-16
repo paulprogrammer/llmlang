@@ -1,0 +1,13 @@
+// expect: E024
+// A vendor list handed to a helper that totals bills.
+# Bill number:str cents:money
+# Vendor id:int name:str
+
+: first_cents b:Bill
+    G $ b cents 0
+
+: main
+    L v N Vendor 1
+    . S $ v id 0 17
+    . S $ v name 0 "Acme Industrial"
+    @1 first_cents $ v

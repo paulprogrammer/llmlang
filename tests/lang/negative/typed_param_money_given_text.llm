@@ -1,0 +1,12 @@
+// expect: E024
+// A payment amount typed as text: cents is money, "12.50" is a string.
+# Pay ref:str cents:money
+
+: post ref:str cents:money
+    L p N Pay 1
+    . S $ p ref 0 $ ref
+    . S $ p cents 0 $ cents
+    0
+
+: main
+    @2 post "PAY-1001" "12.50"

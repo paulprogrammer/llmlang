@@ -129,6 +129,97 @@ fn test_typed_shape_interface_signature() {
 }
 
 #[test]
+fn test_typed_params_parse_and_round_trip() {
+    use llmlang::compiler::ast::{FieldType, ParamType};
+    let module = parse_module("# Bill number:str cents:money\n: late_fee b:Bill days:int memo:str note\n    0\n");
+    match &module[1] {
+        Expr::Define(name, params, _, _) => {
+            assert_eq!(name, "late_fee");
+            let types: Vec<Option<ParamType>> = params.iter().map(|p| p.ty.clone()).collect();
+            assert_eq!(
+                types,
+                vec![
+                    Some(ParamType::Shape("Bill".to_string())),
+                    Some(ParamType::Kind(FieldType::Int)),
+                    Some(ParamType::Kind(FieldType::Str)),
+                    None,
+                ]
+            );
+            assert_eq!(params[0].shape(), Some("Bill"));
+            assert_eq!(params[2].kind(), Some(FieldType::Str));
+            assert!(params[2].ty.as_ref().unwrap().callee_drops());
+            assert!(!params[1].ty.as_ref().unwrap().callee_drops());
+            assert!(!params[0].ty.as_ref().unwrap().callee_drops());
+        }
+        other => panic!("expected a definition, got {:?}", other),
+    }
+    // Semantic patching re-parses the pretty printer's output.
+    let printed = format!("{}", llmlang::compiler::ast::display::PrettyExpr::new(&module[1], 0));
+    assert!(printed.starts_with(": late_fee b:Bill days:int memo:str note"), "{}", printed);
+    // Typed and expanded together: the type comes first, then the backtick.
+    let module = parse_module(": twice n:int`\n    + $ n $ n\n");
+    match &module[0] {
+        Expr::Define(_, params, _, _) => {
+            assert!(params[0].expand);
+            assert_eq!(params[0].kind(), Some(FieldType::Int));
+        }
+        other => panic!("expected a definition, got {:?}", other),
+    }
+}
+
+#[test]
+fn test_typed_params_errors() {
+    // Unknown type name: E022 (lowercase names are not shapes).
+    assert_eq!(module_error(": fx cents:money rate:float\n    0\n").as_deref(), Some("E022"));
+    // Unknown shape: E006.
+    assert_eq!(module_error(": f r:Reciept\n    0\n").as_deref(), Some("E006"));
+    // A str argument to a money parameter: E024.
+    assert_eq!(module_error(": post cents:money\n    $ cents\n: main\n    @1 post \"12.50\"\n").as_deref(), Some("E024"));
+    // Untyped parameters accept anything, as before.
+    assert_eq!(module_error(": post cents\n    $ cents\n: main\n    @1 post \"12.50\"\n"), None);
+    // Unknown kinds (another parameter, a function result) are not checked.
+    assert_eq!(module_error(": post cents:money\n    $ cents\n: relay x\n    @1 post $ x\n: main\n    @1 relay 5\n"), None);
+}
+
+#[test]
+fn test_typed_params_interface_signature() {
+    use llmlang::compiler::ast::{FieldType, ParamType};
+    let sig = llmlang::compiler::parser::parse_signature(
+        "# Bill number:str cents:money\n: bill_total 2 b:Bill n:int\n: memo_len 1 memo:str\n: legacy 2\n: partial 2 a:int\n: mixed 2 owned a:str b:_\n",
+    );
+    assert_eq!(sig.params.get("bill_total"), Some(&vec![Some(ParamType::Shape("Bill".into())), Some(ParamType::Kind(FieldType::Int))]));
+    assert_eq!(sig.params.get("memo_len"), Some(&vec![Some(ParamType::Kind(FieldType::Str))]));
+    // No types, or a list that does not cover every parameter: untyped.
+    assert!(sig.params.get("legacy").is_none());
+    assert!(sig.params.get("partial").is_none());
+    // `owned` and `name:_` (untyped) mix with typed entries.
+    assert_eq!(sig.params.get("mixed"), Some(&vec![Some(ParamType::Kind(FieldType::Str)), None]));
+    assert!(sig.funcs.iter().any(|(n, a, owned)| n == "mixed" && *a == 2 && *owned));
+}
+
+#[test]
+fn test_typed_params_checked_across_modules() {
+    use llmlang::compiler::ast::{FieldType, ParamType};
+    use std::collections::HashMap;
+    // What the parser records for `I lib_ap memo_len` / `I lib_ap bill_total`.
+    let mut imported: HashMap<String, Vec<Option<ParamType>>> = HashMap::new();
+    imported.insert("memo_len".into(), vec![Some(ParamType::Kind(FieldType::Str))]);
+    imported.insert("bill_total".into(), vec![Some(ParamType::Shape("lib_ap_Bill".into())), Some(ParamType::Kind(FieldType::Int))]);
+    let check = |src: &str| {
+        let mut parser = new_parser(Lexer::new(src), "test.llm".to_string());
+        let mut exprs = parser.parse_module().expect("parses");
+        exprs.insert(0, Expr::Import("lib_ap".into(), "memo_len".into(), 1));
+        exprs.insert(0, Expr::Import("lib_ap".into(), "bill_total".into(), 2));
+        exprs.insert(0, Expr::Shape("lib_ap_Bill".into(), vec!["number".into()], false, vec![Some(FieldType::Str)]));
+        llmlang::compiler::analysis::verify::verify_module_with(&exprs, "test.llm", &imported).err().map(|e| e.code)
+    };
+    assert_eq!(check(": main\n    @1 memo_len \"remit INV-7731\"\n"), None);
+    assert_eq!(check(": main\n    @1 memo_len 99000000000\n").as_deref(), Some("E024"));
+    assert_eq!(check("# Vendor id\n: main\n    @2 bill_total N Vendor 1 1\n").as_deref(), Some("E024"));
+    assert_eq!(check(": main\n    @2 bill_total N lib_ap_Bill 1 1\n"), None);
+}
+
+#[test]
 fn test_field_type_compatibility() {
     use llmlang::compiler::ast::FieldType::*;
     assert!(Money.accepts(Int) && Int.accepts(Money));
@@ -784,6 +875,7 @@ fn test_verification_use_after_move() {
         shape_types: std::collections::HashMap::new(),
         stack_kinds: vec![],
         db_helpers: Default::default(),
+        param_types: Default::default(),
     };
     let result = llmlang::compiler::analysis::verify::verify_expr(&ast, &mut verify_ctx);
     assert_eq!(result, Err("E004".to_string()));
@@ -803,6 +895,7 @@ fn test_verification_double_move() {
         shape_types: std::collections::HashMap::new(),
         stack_kinds: vec![],
         db_helpers: Default::default(),
+        param_types: Default::default(),
     };
     let result = llmlang::compiler::analysis::verify::verify_expr(&ast, &mut verify_ctx);
     assert_eq!(result, Err("E005".to_string()));
@@ -822,6 +915,7 @@ fn test_verification_if_stack_mismatch() {
         shape_types: std::collections::HashMap::new(),
         stack_kinds: vec![],
         db_helpers: Default::default(),
+        param_types: Default::default(),
     };
     let result = llmlang::compiler::analysis::verify::verify_expr(&ast, &mut verify_ctx);
     assert_eq!(result, Err("E009".to_string()));

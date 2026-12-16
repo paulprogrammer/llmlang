@@ -83,7 +83,7 @@ L priced jn $ lines $ prices "sku" "Priced"
 
 **E027** (compile time):
 * `insert`/`get`: the table is not a string literal, or not a plain identifier (`invoices`, `ap.invoices`).
-* `insert`/`get`: the row or key value's shape cannot be determined. Bind it from `N`, `ju`, `db query`, `db get`, `jn` or a function returning one of them. Unlike `:name` parameters there is no fallback across shapes: `insert` writes every field, so the shape must be exact. A helper function that receives rows as a parameter must therefore build the call where the shape is known, or take the shape's rows from a function result.
+* `insert`/`get`: the row or key value's shape cannot be determined. Bind it from `N`, `ju`, `db query`, `db get`, `jn`, a function returning one of them, or a shape-typed parameter (`: archive db rows:Payment`, LLM_SPEC.md 3e). Unlike `:name` parameters there is no fallback across shapes: `insert` writes every field, so the shape must be exact. An untyped parameter has no known shape.
 * `get`: the result shape does not exist.
 * `jn`: either input's shape is unknown; the key field is missing on one side; `Out` does not exist; a field of `Out` exists on neither side.
 
@@ -154,4 +154,4 @@ LLM_SUITES=pg tests/integration/run_integration.sh
 8. **Table names** may be `name` or `schema.name`, letters, digits and `_` only; quoted identifiers are not supported (use SQL).
 9. **Column names are not quoted** in the generated SQL, so they follow the database's case rules (Postgres folds to lower case). Shapes use lower-case field names.
 10. **`get` shares its name with `http get`.** Importing both in one module is E028; the alternative was a different name (`fetch_by`, `lookup`). Kept `get` as the request named it.
-11. **Rows passed as a function parameter have no shape**, so `insert` and `jn` on a parameter are E027 (found while writing the Postgres handler: the `ju` had to move into the function that joins). Shape inference covers locals and function results only. The natural follow-up is a parameter annotation (`: save db rows:Payment`, reusing the `name:type` token from typed shape fields); not built here because it is a language change of its own.
+11. **Rows passed as a function parameter have no shape** unless the parameter is typed. Resolved on main (2026-12-16) by typed parameters: `: save db rows:Payment` gives the parameter its shape, so `insert`, `get` and `jn` accept it (tests/lang/typed_params_test.llm). An untyped parameter is still E027.

@@ -1,0 +1,10 @@
+// expect: E007
+// The helper reads a field the shape does not have (amount, not cents).
+// With an untyped parameter this compiled; the declared shape catches it.
+# Bill number:str cents:money
+
+: first_amount b:Bill
+    G $ b amount 0
+
+: main
+    0

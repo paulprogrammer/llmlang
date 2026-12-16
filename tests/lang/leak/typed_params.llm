@@ -1,0 +1,64 @@
+// Typed parameters release exactly what they own (run under valgrind by
+// llm-test: no invalid reads or frees, an empty heap at exit). Repeated
+// 200 times so a per-call leak shows:
+//   - a fresh string passed to a str parameter the callee never reads
+//   - a borrowed string passed to a str parameter (the caller keeps it)
+//   - amounts above the old pointer floor passed to money and int
+//     parameters (never dereferenced, never released)
+//   - a shape instance passed down a recursive helper and into jn
+
+# Bill number:str vendor_id:int cents:money
+# Vendor id:int name:str
+# BillVendor number:str name:str cents:money
+
+: same s:str want:str
+    ? = sl $ s sl $ want
+        ? = sf $ s $ want 0
+            1
+            0
+        0
+
+// Audit hook: records nothing, returns the code it was given.
+: audited memo:str code:int
+    $ code
+
+: over_limit cents:money limit:money
+    gt $ cents $ limit
+
+: total_from b:Bill i:int n:int acc:money
+    ? = $ i $ n
+        $ acc
+        @4 total_from $ b + $ i 1 $ n + $ acc G $ b cents $ i
+
+: matched b:Bill v:Vendor
+    L bv jn $ b $ v "vendor_id=id" "BillVendor"
+    @2 same G $ bv name 0 "Acme Industrial"
+
+: round i:int hits:int
+    ? lt $ i 200
+        L ref sc "INV-" str + 7000 $ i
+        L b N Bill 2
+        . S $ b number 0 "INV-7000"
+        . S $ b vendor_id 0 17
+        . S $ b cents 0 99000000000
+        . S $ b number 1 "INV-7001"
+        . S $ b vendor_id 1 17
+        . S $ b cents 1 4100
+        L v N Vendor 1
+        . S $ v id 0 17
+        . S $ v name 0 "Acme Industrial"
+        L a @2 same $ ref "INV-7000"
+        L c @2 audited sc "seen " $ ref 1
+        L d @2 audited $ ref 1
+        L e @2 over_limit 99000000000 2147483648
+        L f ? = @4 total_from $ b 0 2 0 99000004100 1 0
+        L g @2 matched $ b $ v
+        @2 round + $ i 1 + $ hits + + + + + $ a $ c $ d $ e $ f $ g
+        $ hits
+
+: main
+    L hits @2 round 0 0
+    // a matches once (i = 0); c, d, e, f and g every round.
+    ? = $ hits 1001
+        0
+        1

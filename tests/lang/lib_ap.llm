@@ -1,0 +1,22 @@
+// Library module: lib_ap. Exports a typed shape and functions with typed
+// parameters; their .llmi signature carries the parameter types, so an
+// importer checks its calls and passes ownership the way these expect.
+
+X # Bill number:str vendor_id:int cents:money
+
+: sum_from b:Bill i:int n:int acc:money
+    ? = $ i $ n
+        $ acc
+        @4 sum_from $ b + $ i 1 $ n + $ acc G $ b cents $ i
+
+// Total of the first n bills.
+X : bill_total b:Bill n:int
+    @4 sum_from $ b 0 $ n 0
+
+// Length of a remittance memo; the memo belongs to this function.
+X : memo_len memo:str
+    sl $ memo
+
+// Fee in basis points of an amount.
+X : fee_bp cents:money bp:int
+    / * $ cents $ bp 10000

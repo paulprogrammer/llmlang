@@ -1,0 +1,10 @@
+// expect: E024
+// One caller passes a payment reference, another passes an amount, to the
+// same str parameter. Untyped, the parameter was inferred to be a string
+// and the amount would have been released as if it were one.
+: audit ref:str
+    sl $ ref
+
+: main
+    . @1 audit "PAY-1001"
+    @1 audit 99000000000

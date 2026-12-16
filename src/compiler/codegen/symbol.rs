@@ -83,30 +83,27 @@ impl<'ctx> CodeGen<'ctx> {
             }
             functions.insert(name.to_string(), params.len());
 
-            let mut verify_stack = Vec::new();
-            let mut verify_shapes = Vec::new();
-            let mut verify_expand = HashMap::new();
-            for (i, param) in params.iter().enumerate() {
-                verify_stack.push(VariableState::Available);
-                verify_shapes.push(None);
-                if param.expand {
-                    verify_expand.insert(param.name.clone(), i);
-                }
+            if let Err(err_code) = crate::compiler::analysis::verify::check_param_shapes(name, &params, &shapes) {
+                return Err(CompileError::new(&err_code, &self.input_path, 1));
             }
+            let mut param_types = self.import_param_decl.borrow().clone();
+            param_types.extend(self.fn_param_decl.borrow().iter().map(|(k, v)| (k.clone(), v.clone())));
             let mut verify_ctx = crate::compiler::analysis::verify::VerificationContext {
                 shapes,
                 functions,
-                stack: verify_stack,
-                stack_shapes: verify_shapes,
-                expand_map: verify_expand,
+                stack: Vec::new(),
+                stack_shapes: Vec::new(),
+                expand_map: HashMap::new(),
                 fn_shapes: self.fn_result_shapes.borrow().clone(),
                 shape_types: self.shape_types.borrow().clone(),
-                stack_kinds: vec![None; params.len()],
+                stack_kinds: Vec::new(),
                 db_helpers: self.imports.borrow().iter()
                     .filter(|(n, m)| m.as_str() == "db" && (n.as_str() == "insert" || n.as_str() == "get"))
                     .map(|(n, _)| n.clone())
                     .collect(),
+                param_types,
             };
+            verify_ctx.seed_params(&params);
             if let Err(err_code) = crate::compiler::analysis::verify::verify_expr(body, &mut verify_ctx) {
                 return Err(CompileError::new(&err_code, &self.input_path, 1));
             }
@@ -157,8 +154,9 @@ impl<'ctx> CodeGen<'ctx> {
             stack.push(StackItem {
                 value: function.get_nth_param(i as u32).unwrap(),
                 state: VariableState::Available,
-                shape: None,
-                is_ptr, 
+                // A shape-typed parameter carries its shape (G, S, jn, insert).
+                shape: params[i].shape().map(str::to_string),
+                is_ptr,
             });
         }
         let mut start_time = None;
@@ -271,7 +269,18 @@ impl<'ctx> CodeGen<'ctx> {
                 name
             };
             if exports.contains(&clean_name.to_string()) {
-                sig.push_str(&format!("# {} {}\n", clean_name, fields.join(" ")));
+                // Typed fields keep their types (`cents:money`), so importers
+                // check and encode them the same way.
+                let types = self.shape_types.borrow().get(name).cloned().unwrap_or_default();
+                let cols: Vec<String> = fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| match types.get(i).copied().flatten() {
+                        Some(t) => format!("{}:{}", f, t.name()),
+                        None => f.clone(),
+                    })
+                    .collect();
+                sig.push_str(&format!("# {} {}\n", clean_name, cols.join(" ")));
             }
         }
         for func in self.module.get_functions() {
@@ -284,7 +293,19 @@ impl<'ctx> CodeGen<'ctx> {
             };
             if exports.contains(&name.to_string()) {
                 let param_count = func.count_params();
-                sig.push_str(&format!(": {} {}\n", name, param_count));
+                sig.push_str(&format!(": {} {}", name, param_count));
+                // Declared parameter types, so importers check calls and
+                // pass ownership the way this function expects.
+                let decl = self.fn_param_decl.borrow().get(name).cloned();
+                let names = self.fn_param_names.borrow().get(name).cloned();
+                if let (Some(decl), Some(names)) = (decl, names) {
+                    if decl.len() == param_count as usize {
+                        for (n, t) in names.iter().zip(decl.iter()) {
+                            sig.push_str(&format!(" {}:{}", n, t.as_ref().map(|t| t.name()).unwrap_or("_")));
+                        }
+                    }
+                }
+                sig.push('\n');
             }
         }
         for (name, (params, _)) in self.templates.borrow().iter() {
@@ -318,12 +339,20 @@ impl<'ctx> CodeGen<'ctx> {
                 fn_returns_ptr.insert(mangled.clone(), false);
                 fn_returns_ptr.insert(resolved.clone(), false);
                 
-                fn_param_ptrs.insert(name.clone(), vec![false; params.len()]);
-                fn_param_ptrs.insert(mangled.clone(), vec![false; params.len()]);
-                fn_param_ptrs.insert(resolved.clone(), vec![false; params.len()]);
+                // Declared types seed the flags; untyped parameters start
+                // as plain values and are inferred below.
+                let ptrs: Vec<bool> = params.iter().map(|p| p.ty.as_ref().is_some_and(|t| t.callee_drops())).collect();
+                let inst: Vec<bool> = params.iter().map(|p| p.shape().is_some()).collect();
+                let decl: Vec<Option<crate::compiler::ast::ParamType>> = params.iter().map(|p| p.ty.clone()).collect();
                 let mut insts = self.fn_param_insts.borrow_mut();
+                let mut decls = self.fn_param_decl.borrow_mut();
                 for k in [name.clone(), mangled.clone(), resolved.clone()] {
-                    insts.insert(k, vec![false; params.len()]);
+                    fn_param_ptrs.insert(k.clone(), ptrs.clone());
+                    insts.insert(k.clone(), inst.clone());
+                    if decl.iter().any(Option::is_some) {
+                        decls.insert(k.clone(), decl.clone());
+                        self.fn_param_names.borrow_mut().insert(k, params.iter().map(|p| p.name.clone()).collect());
+                    }
                 }
             }
         }
@@ -353,7 +382,9 @@ impl<'ctx> CodeGen<'ctx> {
                     self.infer_constraints(body, &mut stack_ptrs, &mut new_params, &fn_returns_ptr, &fn_param_ptrs);
                     
                     // Parameters this function uses as instances.
-                    let marks: Vec<usize> = self.inst_marks.borrow_mut().drain(..).collect();
+                    let declared = self.fn_param_decl.borrow().get(name).cloned().unwrap_or_default();
+                    let is_declared = |i: usize| declared.get(i).is_some_and(Option::is_some);
+                    let marks: Vec<usize> = self.inst_marks.borrow_mut().drain(..).filter(|i| !is_declared(*i)).collect();
                     if !marks.is_empty() {
                         let mut insts = self.fn_param_insts.borrow_mut();
                         let mut cur = insts.get(name).cloned().unwrap_or_else(|| vec![false; params.len()]);
@@ -373,6 +404,10 @@ impl<'ctx> CodeGen<'ctx> {
                     let site_ptrs: Vec<(String, usize)> = self.call_site_ptrs.borrow_mut().drain(..).collect();
                     for (callee, i) in site_ptrs {
                         let keys = [callee.clone(), self.mangle_name(&callee), self.resolve_func_name(&callee)];
+                        let callee_declared = keys.iter().find_map(|k| self.fn_param_decl.borrow().get(k).cloned());
+                        if callee_declared.is_some_and(|d| d.get(i).is_some_and(Option::is_some)) {
+                            continue; // a declared type is final
+                        }
                         let mut updated = None;
                         if let Some(p) = keys.iter().find_map(|k| fn_param_ptrs.get(k)) {
                             if i < p.len() && !p[i] {
@@ -391,10 +426,15 @@ impl<'ctx> CodeGen<'ctx> {
                         }
                     }
                     // Keep flags a call site just set on this function (recursion).
-                    let new_params: Vec<bool> = match fn_param_ptrs.get(name) {
+                    let mut new_params: Vec<bool> = match fn_param_ptrs.get(name) {
                         Some(cur) => cur.iter().zip(new_params.iter()).map(|(a, b)| *a || *b).collect(),
                         None => new_params,
                     };
+                    for (i, t) in declared.iter().enumerate() {
+                        if let (Some(t), Some(flag)) = (t, new_params.get_mut(i)) {
+                            *flag = t.callee_drops();
+                        }
+                    }
 
                     if new_params != current_params {
                         fn_param_ptrs.insert(name.clone(), new_params.clone());

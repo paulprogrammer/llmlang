@@ -1,0 +1,32 @@
+// Typed parameters across modules: lib_ap's signature carries its
+// parameter types. A borrowed memo stays usable after the call (the caller
+// gave the library its own reference), an imported shape instance is
+// borrowed, amounts above the old pointer floor stay numbers, and the
+// exported shape keeps its field types.
+// Exit 0 when every check holds.
+I lib_ap Bill
+I lib_ap bill_total
+I lib_ap memo_len
+I lib_ap fee_bp
+
+: main
+    L b N Bill 2
+    . S $ b number 0 "INV-7731"
+    . S $ b cents 0 99000000000
+    . S $ b number 1 "INV-7732"
+    . S $ b cents 1 612345
+    L memo sc "remit " G $ b number 0
+    ? = @2 bill_total $ b 2 99000612345
+        ? = @1 memo_len $ memo 14
+            // memo is still ours after the borrow.
+            ? = sl $ memo 14
+                ? = @2 fee_bp 99000000000 250 2475000000
+                    // The imported shape keeps its field types: jp writes
+                    // money as an exact decimal.
+                    ? lt sf jp $ b "\"cents\":[9900000.00,61.2345]" 0
+                        5
+                        0
+                    4
+                3
+            2
+        1

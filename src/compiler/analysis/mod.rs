@@ -365,14 +365,16 @@ pub fn function_result_shapes(exprs: &[Expr]) -> HashMap<String, String> {
             _ => e,
         };
         if let Expr::Define(name, params, body, _) = actual {
-            defs.push((name.clone(), params.len(), &**body));
+            // Declared shape parameters are known; the rest are not.
+            let seed: Vec<Option<String>> = params.iter().map(|p| p.shape().map(str::to_string)).collect();
+            defs.push((name.clone(), seed, &**body));
         }
     }
     let mut out: HashMap<String, String> = HashMap::new();
     for _ in 0..8 {
         let mut changed = false;
-        for (name, arity, body) in &defs {
-            let mut stack = vec![None; *arity];
+        for (name, seed, body) in &defs {
+            let mut stack = seed.clone();
             if let Some(shape) = result_shape(body, &mut stack, &out) {
                 if out.get(name) != Some(&shape) {
                     out.insert(name.clone(), shape);

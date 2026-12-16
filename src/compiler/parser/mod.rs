@@ -1,5 +1,5 @@
 use crate::compiler::lexer::{Token, Lexer};
-use crate::compiler::ast::{Expr, FieldType, Param};
+use crate::compiler::ast::{Expr, FieldType, Param, ParamType};
 use crate::compiler::error::CompileError;
 
 pub mod guards;
@@ -97,6 +97,7 @@ impl SignatureResolver for FsSignatureResolver {
 pub fn parse_signature(content: &str) -> Signature {
     let mut funcs = Vec::new();
     let mut shapes = Vec::new();
+    let mut params = std::collections::HashMap::new();
     let mut ffi = false;
     for line in content.lines() {
         let line = line.trim();
@@ -108,6 +109,17 @@ pub fn parse_signature(content: &str) -> Signature {
                 if let Ok(arity) = parts[1].parse::<usize>() {
                     let owned = parts[2..].iter().any(|p| *p == "owned");
                     funcs.push((parts[0].to_string(), arity, owned));
+                    // Declared parameter types: one `name:type` per parameter
+                    // (`name:_` when untyped). Partial or unreadable lists
+                    // are ignored (interfaces are trusted, not verified).
+                    let typed: Vec<&str> = parts[2..].iter().copied().filter(|p| p.contains(':')).collect();
+                    if typed.len() == arity && arity > 0 {
+                        let types: Vec<Option<ParamType>> = typed
+                            .iter()
+                            .map(|p| p.split_once(':').and_then(|(_, t)| ParamType::parse(t)))
+                            .collect();
+                        params.insert(parts[0].to_string(), types);
+                    }
                 }
             }
         } else if line.starts_with('#') {
@@ -134,7 +146,7 @@ pub fn parse_signature(content: &str) -> Signature {
             }
         }
     }
-    Signature { funcs, shapes, ffi }
+    Signature { funcs, shapes, ffi, params }
 }
 
 pub struct Parser {
@@ -156,6 +168,9 @@ pub struct Parser {
     pub guard_sites: Vec<guards::GuardSite>,
     /// Imported function name -> module (E028 on a second module).
     imported_fns: std::collections::HashMap<String, String>,
+    /// Imported function name -> (module, declared parameter types). Shape
+    /// types name the importer's copy of the shape (`module_Name`).
+    pub imported_params: std::collections::HashMap<String, (String, Vec<Option<ParamType>>)>,
     /// Function bodies being parsed; a `:` inside one is an error.
     body_depth: usize,
 }
@@ -165,6 +180,8 @@ pub struct Signature {
     pub funcs: Vec<(String, usize, bool)>,
     pub shapes: Vec<(String, Vec<String>, Vec<Option<FieldType>>)>,
     pub ffi: bool,
+    /// Declared parameter types per function, when the signature has them.
+    pub params: std::collections::HashMap<String, Vec<Option<ParamType>>>,
 }
 
 impl Parser {
@@ -185,6 +202,7 @@ impl Parser {
             ffi_modules: std::collections::HashSet::new(),
             guard_sites: Vec::new(),
             imported_fns: std::collections::HashMap::new(),
+            imported_params: std::collections::HashMap::new(),
         })
     }
 
@@ -254,7 +272,7 @@ impl Parser {
                 Expr::Float(val)
             }
             Token::TypedName(f, t) => {
-                eprintln!("note: '{}:{}': field types are only written in shape declarations (# Name {}:{})", f, t, f, t);
+                eprintln!("note: '{}:{}': types are written on shape fields (# Name {}:{}) and function parameters (: fn {}:{})", f, t, f, t, f, t);
                 return Err(self.error("E022"));
             }
             Token::Identifier(s) => {
@@ -304,7 +322,7 @@ impl Parser {
             Token::Let => {
                 self.consume()?;
                 if let Token::TypedName(f, t) = &self.current_token {
-                    eprintln!("note: 'L {}:{}': field types are only written in shape declarations; bindings take the type of their value", f, t);
+                    eprintln!("note: 'L {}:{}': bindings take the type of their value; types are written on shape fields and function parameters", f, t);
                     return Err(self.error("E022"));
                 }
                 if let Token::Identifier(name) = self.consume()? {
@@ -330,8 +348,22 @@ impl Parser {
                 let name = if let Token::Identifier(s) = self.consume()? { s } else { return Err(self.error("E002")); };
                 self.push_scope();
                 let mut params = Vec::new();
-                while let Token::Identifier(p) = &self.current_token {
-                    let p_name = p.clone();
+                loop {
+                    // `name` or `name:type` (int, money, f64, bool, str,
+                    // bytes or a shape name).
+                    let (p_name, ty) = match &self.current_token {
+                        Token::Identifier(p) => (p.clone(), None),
+                        Token::TypedName(p, t) => match ParamType::parse(t) {
+                            // An imported shape is named module_Shape here.
+                            Some(ParamType::Shape(n)) => (p.clone(), Some(ParamType::Shape(self.resolve_shape_name(n)))),
+                            Some(ty) => (p.clone(), Some(ty)),
+                            None => {
+                                eprintln!("note: parameter '{}:{}' of '{}': unknown type '{}' (expected {} or a shape name)", p, t, name, t, FieldType::NAMES);
+                                return Err(self.error("E022"));
+                            }
+                        },
+                        _ => break,
+                    };
                     self.consume()?;
                     let mut expand = false;
                     if let Token::Bang = self.current_token {
@@ -339,7 +371,7 @@ impl Parser {
                         expand = true;
                     }
                     self.add_variable(p_name.clone());
-                    params.push(Param { name: p_name, expand });
+                    params.push(Param { name: p_name, expand, ty });
                 }
                 self.body_depth += 1;
                 let body = self.parse_expr();
@@ -521,6 +553,19 @@ impl Parser {
                     self.imported_fns.insert(symbol.clone(), module.clone());
                     if *owned {
                         self.owned_imports.push((module.clone(), symbol.clone()));
+                    }
+                    if let Some(types) = sig.params.get(&symbol) {
+                        let exported_shapes: Vec<&String> = sig.shapes.iter().map(|(n, _, _)| n).collect();
+                        let types = types
+                            .iter()
+                            .map(|t| match t {
+                                Some(ParamType::Shape(n)) if exported_shapes.contains(&n) => {
+                                    Some(ParamType::Shape(format!("{}_{}", module, n)))
+                                }
+                                other => other.clone(),
+                            })
+                            .collect();
+                        self.imported_params.insert(symbol.clone(), (module.clone(), types));
                     }
                     Expr::Import(module, symbol, *arity)
                 } else {
@@ -860,7 +905,7 @@ impl Parser {
 
         let dispatch_def = Expr::Define(
             loop_name.clone(),
-            vec![Param { name: "req".to_string(), expand: false }],
+            vec![Param::new("req")],
             Box::new(raw_path_let),
             false
         );

@@ -378,11 +378,14 @@ fn main() {
     };
 
     codegen.register_component_imports(&parser.owned_imports, &parser.ffi_modules);
+    codegen.register_imported_params(&parser.imported_params);
+    let imported_params: std::collections::HashMap<_, _> =
+        parser.imported_params.iter().map(|(sym, (_, types))| (sym.clone(), types.clone())).collect();
 
     // 1. Semantic Verification Pass, over every function: a function that
     //    nothing calls yet is still checked, so its errors surface now
     //    instead of when a caller is added.
-    if let Err(err_code) = llmlang::compiler::analysis::verify::verify_module(&expressions, input_path_str) {
+    if let Err(err_code) = llmlang::compiler::analysis::verify::verify_module_with(&expressions, input_path_str, &imported_params) {
         eprintln!("{}", err_code);
         process::exit(1);
     }

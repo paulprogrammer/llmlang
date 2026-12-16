@@ -80,6 +80,15 @@ pub struct CodeGen<'ctx> {
     pub fn_param_ptrs: std::cell::RefCell<HashMap<String, Vec<bool>>>,
     /// (callee, parameter index) pairs where some call site passes a pointer.
     pub call_site_ptrs: std::cell::RefCell<Vec<(String, usize)>>,
+    /// Declared parameter types of this module's functions (under the
+    /// plain, mangled and resolved names). A declared type is final:
+    /// ownership inference never overrides it.
+    pub fn_param_decl: std::cell::RefCell<HashMap<String, Vec<Option<crate::compiler::ast::ParamType>>>>,
+    /// Parameter names of typed functions, for `.llmi` signatures.
+    pub fn_param_names: std::cell::RefCell<HashMap<String, Vec<String>>>,
+    /// Declared parameter types of imported functions, from `.llmi`
+    /// signatures (under the symbol and module_symbol names).
+    pub import_param_decl: std::cell::RefCell<HashMap<String, Vec<Option<crate::compiler::ast::ParamType>>>>,
     /// Parameters used as shape (SoA) instances. Instances have no reference
     /// count, so they are never duplicated for or dropped by a callee.
     pub fn_param_insts: std::cell::RefCell<HashMap<String, Vec<bool>>>,
@@ -103,6 +112,16 @@ impl<'ctx> CodeGen<'ctx> {
             returns.insert(format!("{}_{}", module, symbol), true);
         }
         self.ffi_modules.borrow_mut().extend(ffi_modules.iter().cloned());
+    }
+
+    /// Registers declared parameter types of imported functions, keyed by
+    /// symbol, with the module each comes from.
+    pub fn register_imported_params(&self, params: &HashMap<String, (String, Vec<Option<crate::compiler::ast::ParamType>>)>) {
+        let mut decl = self.import_param_decl.borrow_mut();
+        for (symbol, (module, types)) in params {
+            decl.insert(symbol.clone(), types.clone());
+            decl.insert(format!("{}_{}", module, symbol), types.clone());
+        }
     }
 
     /// Unique ID for synthesized helper functions (trap try/fallback,
@@ -191,6 +210,9 @@ impl<'ctx> CodeGen<'ctx> {
             fn_returns_ptr: std::cell::RefCell::new(fn_returns_ptr),
             fn_param_ptrs: std::cell::RefCell::new(HashMap::new()),
             call_site_ptrs: std::cell::RefCell::new(Vec::new()),
+            fn_param_decl: std::cell::RefCell::new(HashMap::new()),
+            fn_param_names: std::cell::RefCell::new(HashMap::new()),
+            import_param_decl: std::cell::RefCell::new(HashMap::new()),
             fn_param_insts: std::cell::RefCell::new(HashMap::new()),
             inst_marks: std::cell::RefCell::new(Vec::new()),
             parallel_depth: std::cell::Cell::new(0),

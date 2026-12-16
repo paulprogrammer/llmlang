@@ -77,10 +77,12 @@ impl<'a> fmt::Display for PrettyExpr<'a> {
                 let exp = if *exported { "X " } else { "" };
                 write!(f, "{}: {}", exp, name)?;
                 for p in params {
+                    write!(f, " {}", p.name)?;
+                    if let Some(t) = &p.ty {
+                        write!(f, ":{}", t.name())?;
+                    }
                     if p.expand {
-                        write!(f, " {}`", p.name)?;
-                    } else {
-                        write!(f, " {}", p.name)?;
+                        write!(f, "`")?;
                     }
                 }
                 write!(f, "\n    {}{}", ind, PrettyExpr::new(body, self.depth + 1))

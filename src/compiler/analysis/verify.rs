@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use crate::compiler::ast::{infer_shape_from_stack as infer_shape, Expr, FieldType};
+use crate::compiler::ast::{infer_shape_from_stack as infer_shape, Expr, FieldType, Param, ParamType};
 use crate::compiler::analysis::VariableState;
 use crate::compiler::lexer::Token;
 
@@ -16,6 +16,69 @@ pub struct VerificationContext {
     pub stack_kinds: Vec<Option<FieldType>>,
     /// `insert` / `get` when imported from db (SPEC-db-helpers.md).
     pub db_helpers: std::collections::HashSet<String>,
+    /// Declared parameter types of user and imported functions (None for
+    /// an untyped parameter); call sites are checked against them.
+    pub param_types: HashMap<String, Vec<Option<ParamType>>>,
+}
+
+impl VerificationContext {
+    /// A function body's starting context: its parameters bound with their
+    /// declared shapes and kinds.
+    pub fn seed_params(&mut self, params: &[Param]) {
+        self.stack = vec![VariableState::Available; params.len()];
+        self.stack_shapes = params.iter().map(|p| p.shape().map(str::to_string)).collect();
+        self.stack_kinds = params.iter().map(|p| p.kind()).collect();
+        self.expand_map = params.iter().enumerate().filter(|(_, p)| p.expand).map(|(i, p)| (p.name.clone(), i)).collect();
+    }
+}
+
+/// E006 for a parameter typed with a shape that does not exist.
+pub fn check_param_shapes(fn_name: &str, params: &[Param], shapes: &HashMap<String, Vec<String>>) -> Result<(), String> {
+    for p in params {
+        if let Some(shape) = p.shape() {
+            if !shapes.contains_key(shape) {
+                eprintln!("note: parameter '{}:{}' of '{}': no shape named '{}'", p.name, shape, fn_name, shape);
+                return Err("E006".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// E024 when an argument's known kind or shape does not match the declared
+/// type of the parameter it is passed to.
+fn check_call_args(name: &str, args: &[Expr], ctx: &VerificationContext) -> Result<(), String> {
+    let Some(types) = ctx.param_types.get(name) else { return Ok(()) };
+    for (i, (arg, ty)) in args.iter().zip(types.iter()).enumerate() {
+        match ty {
+            Some(ParamType::Kind(want)) => {
+                if let Some(given) = infer_kind(arg, ctx) {
+                    if !want.accepts(given) {
+                        eprintln!("note: parameter {} of '{}' is {}; the argument is {} ({})", i + 1, name, want.name(), given.name(), crate::compiler::ast::display::PrettyExpr::new(arg, 0));
+                        return Err("E024".to_string());
+                    }
+                }
+                // A shape instance is never a scalar or a string.
+                if let Some(shape) = infer_shape(arg, &ctx.stack_shapes, &ctx.fn_shapes) {
+                    eprintln!("note: parameter {} of '{}' is {}; the argument is a {} instance", i + 1, name, want.name(), shape);
+                    return Err("E024".to_string());
+                }
+            }
+            Some(ParamType::Shape(want)) => {
+                if let Some(given) = infer_shape(arg, &ctx.stack_shapes, &ctx.fn_shapes) {
+                    if &given != want {
+                        eprintln!("note: parameter {} of '{}' is a {} instance; the argument is a {} instance", i + 1, name, want, given);
+                        return Err("E024".to_string());
+                    }
+                } else if let Some(given) = infer_kind(arg, ctx) {
+                    eprintln!("note: parameter {} of '{}' is a {} instance; the argument is {}", i + 1, name, want, given.name());
+                    return Err("E024".to_string());
+                }
+            }
+            None => {}
+        }
+    }
+    Ok(())
 }
 
 /// The declared type of `field` on the shape of `instance`, when both are known.
@@ -86,7 +149,18 @@ const TEXTUAL: [FieldType; 2] = [FieldType::Str, FieldType::Bytes];
 use crate::compiler::error::CompileError;
 
 pub fn verify_module(exprs: &[Expr], filename: &str) -> Result<(), CompileError> {
+    verify_module_with(exprs, filename, &HashMap::new())
+}
+
+/// `imported_params`: declared parameter types of imported functions, from
+/// their modules' `.llmi` signatures.
+pub fn verify_module_with(
+    exprs: &[Expr],
+    filename: &str,
+    imported_params: &HashMap<String, Vec<Option<ParamType>>>,
+) -> Result<(), CompileError> {
     let fn_shapes = crate::compiler::analysis::function_result_shapes(exprs);
+    let mut param_types = imported_params.clone();
     let mut shapes = HashMap::new();
     let mut shape_types = HashMap::new();
     let mut functions = HashMap::new();
@@ -111,6 +185,9 @@ pub fn verify_module(exprs: &[Expr], filename: &str) -> Result<(), CompileError>
             }
             Expr::Define(name, params, _, _) => {
                 functions.insert(name.clone(), params.len());
+                if params.iter().any(|p| p.ty.is_some()) {
+                    param_types.insert(name.clone(), params.iter().map(|p| p.ty.clone()).collect());
+                }
             }
             _ => {}
         }
@@ -123,30 +200,21 @@ pub fn verify_module(exprs: &[Expr], filename: &str) -> Result<(), CompileError>
             Expr::Metadata(_, _, t) => &**t,
             _ => expr,
         };
-        if let Expr::Define(_name, params, body, _) = actual {
-            let mut stack = Vec::new();
-            let mut stack_shapes = Vec::new();
-            let mut expand_map = HashMap::new();
-
-            for (i, param) in params.iter().enumerate() {
-                stack.push(VariableState::Available);
-                stack_shapes.push(None);
-                if param.expand {
-                    expand_map.insert(param.name.clone(), i);
-                }
-            }
-
+        if let Expr::Define(name, params, body, _) = actual {
+            check_param_shapes(name, params, &shapes).map_err(|err_code| CompileError::new(&err_code, filename, 1))?;
             let mut context = VerificationContext {
                 shapes: shapes.clone(),
                 functions: functions.clone(),
-                stack,
-                stack_shapes,
-                expand_map,
+                stack: Vec::new(),
+                stack_shapes: Vec::new(),
+                expand_map: HashMap::new(),
                 fn_shapes: fn_shapes.clone(),
                 shape_types: shape_types.clone(),
-                stack_kinds: vec![None; params.len()],
+                stack_kinds: Vec::new(),
                 db_helpers: db_helpers.clone(),
+                param_types: param_types.clone(),
             };
+            context.seed_params(params);
 
             verify_expr(body, &mut context).map_err(|err_code| {
                 CompileError::new(&err_code, filename, 1)
@@ -505,6 +573,9 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
             for arg in args {
                 verify_expr(arg, context)?;
             }
+            if let Expr::Identifier(name) = &**func_expr {
+                check_call_args(name, args, context)?;
+            }
             Ok(())
         }
         Expr::Trap(try_expr, fallback_expr) => {
@@ -529,6 +600,7 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
                 shape_types: context.shape_types.clone(),
                 stack_kinds: captures_kinds.clone(),
                 db_helpers: context.db_helpers.clone(),
+                param_types: context.param_types.clone(),
             };
             verify_expr(try_expr, &mut try_context)?;
 
@@ -542,6 +614,7 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
                 shape_types: context.shape_types.clone(),
                 stack_kinds: captures_kinds,
                 db_helpers: context.db_helpers.clone(),
+                param_types: context.param_types.clone(),
             };
             verify_expr(fallback_expr, &mut fallback_context)?;
             Ok(())

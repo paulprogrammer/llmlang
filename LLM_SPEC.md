@@ -12,7 +12,7 @@
   * `~` : MutBorrow. `~ ^idx`
   * `=` , `<`, `gt`, `lt` : Binary Comparison (`<` or `lt` for less-than, `gt` for greater-than).
   * `&`, `|`, `xor` : Bitwise operations.
-  * `:` : Define. `: name args body`
+  * `:` : Define. `: name args body`. A parameter may declare a type: `: late_fee b:Bill days:int memo:str` (see 3e).
   * `#` : Shape (SoA). `# Name f1 f2 ...`; fields may be typed: `# Bill vendor:str cents:money memo` (§3a).
   * `?` : Branch. `? cond t f`
   * `` ` `` : Expand (Template). `` ` name ``
@@ -58,7 +58,7 @@
 2. **Move (`>`):** Transfer ownership.
 3. **Borrow (`$`):** Read-only access.
 4. **MutBorrow (`~`):** Mutable access.
-5. **Calling user functions:** a function owns its string (pointer) parameters and drops them on return, whether or not its body uses them. `$ x` keeps `x` with the caller (the callee gets its own reference); `> x` hands it over; a `G` cell stays owned by its instance. Shape instances are always borrowed: the caller keeps and frees them.
+5. **Calling user functions:** a function owns its string (pointer) parameters and drops them on return, whether or not its body uses them. `$ x` keeps `x` with the caller (the callee gets its own reference); `> x` hands it over; a `G` cell stays owned by its instance. Shape instances are always borrowed: the caller keeps and frees them. A typed parameter (3e) settles this from its type: `str`/`bytes` are owned by the callee, `int`/`money`/`f64`/`bool` are plain values, a shape is borrowed. An untyped parameter is inferred from the body and the call sites.
 
 ## 3. Data Layout (SoA)
 * **Principle:** Struct of Arrays for SIMD-readiness.
@@ -87,11 +87,20 @@
 * Read `ctx` before replying: `L who @2 ctx $ req "email"` then `@4 reply > req ...`.
 * **Errors:** E026 (see DIAGNOSTICS.md). Full design: SPEC-guards.md.
 
+## 3e. Typed Parameters
+* **Syntax:** `name:type` in a definition, no spaces: `: late_fee b:Bill days:int memo:str note`. Types are the field types (`int`, `money`, `f64`, `bool`, `str`, `bytes`) or a shape name. Typed and untyped parameters mix; untyped parameters behave as before. A backtick follows the type: `n:int\``.
+* **Ownership:** decided by the type, never by inference (section 2, rule 5). An `int` parameter holding 99000000000 is never treated as a pointer.
+* **Shape parameters** are borrowed and carry their shape inside the body: `G`/`S` fields are checked (E007), and `jn`, `insert` and `get` accept them.
+* **Checked (E024):** inside the body, the parameter has its declared kind (arithmetic on a `str` parameter fails). At a call, an argument whose kind or shape is known and does not match fails: text to `money`, a number to `str`, a `Vendor` to `b:Bill`, an instance to a scalar, a scalar to a shape. Arguments of unknown kind (other untyped parameters, untyped function results) pass.
+* **Errors:** unknown type E022 (`rate:float`); unknown shape E006 (`r:Reciept`).
+* **Interfaces:** `.llmi` function lines list the types after the arity, one `name:type` per parameter (`name:_` when untyped): `: bill_total 2 b:Bill n:int`. Importers check calls and pass ownership by them; a shape type names the module's exported shape. Exported shapes keep their field types.
+* Example: `: post ref:str cents:money` then `@2 post "PAY-1001" "12.50"` fails with E024.
+
 ## 3d. Row Helpers and Joins
 * **Insert:** `@3 insert $ db "table" $ rows` (`I db insert`) inserts every row; columns are the shape's field names. Returns rows inserted, or -1 with the error set ("row N: ..."). Not atomic: wrap in `pg begin`/`commit` (or `exec "BEGIN"`/`"COMMIT"`).
 * **Get:** `@4 get $ db "table" "Out" $ key` (`I db get`) selects `Out`'s fields where every field of the key's shape equals its value (ANDed). Same result as `db query`.
 * **Join:** `jn $ left $ right "key" "Out"` (or `"lkey=rkey"`): in-memory inner equi-join, one `Out` row per matching pair; fields filled by name, left first. Text keys compare by content; 0/NULL never matches. Left order, then right order.
-* The row, key and join inputs need a known shape (from `N`, `ju`, `db query`/`get`, `jn` or a function result), never a parameter. Table names are literal identifiers.
+* The row, key and join inputs need a known shape: from `N`, `ju`, `db query`/`get`, `jn`, a function result, or a shape-typed parameter (`: archive db b:Bill`). An untyped parameter's shape is unknown (E027). Table names are literal identifiers.
 * **Escape hatch:** ordering, ranges, `OR`/`IN`, aggregates, outer joins, upserts, `RETURNING`: use `db query`/`db exec` with `:name` parameters.
 * **Errors:** E027, E028 (see DIAGNOSTICS.md). Full design: SPEC-db-helpers.md.
 

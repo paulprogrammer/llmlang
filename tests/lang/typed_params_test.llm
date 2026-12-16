@@ -1,0 +1,124 @@
+// Typed function parameters in an accounts-payable run. Shape parameters
+// read their rows, recurse, join (jn) and insert without the caller's help;
+// str, money and int parameters keep their meaning whatever the caller
+// passes, including amounts above the old pointer floor and strings the
+// callee never reads. Untyped parameters still work beside typed ones.
+// Exit 0 when every check holds; each failed check has its own code.
+I db connect
+I db exec
+I db insert
+I db query
+
+# Bill number:str vendor_id:int cents:money days_late:int
+# Vendor id:int name:str terms_days:int
+# BillVendor number:str name:str cents:money terms_days:int
+# CountRow n:int
+# Ddl unused
+
+: same s:str want:str
+    ? = sl $ s sl $ want
+        ? = sf $ s $ want 0
+            1
+            0
+        0
+
+: bills
+    L b N Bill 3
+    . S $ b number 0 "INV-7731"
+    . S $ b vendor_id 0 17
+    . S $ b cents 0 612345
+    . S $ b days_late 0 0
+    . S $ b number 1 "INV-7732"
+    . S $ b vendor_id 1 42
+    . S $ b cents 1 99000000000
+    . S $ b days_late 1 45
+    . S $ b number 2 "INV-7740"
+    . S $ b vendor_id 2 17
+    . S $ b cents 2 25000
+    . S $ b days_late 2 90
+    > b
+
+: vendors
+    L v N Vendor 2
+    . S $ v id 0 17
+    . S $ v name 0 "Acme Industrial"
+    . S $ v terms_days 0 30
+    . S $ v id 1 42
+    . S $ v name 1 "Birch & Sons"
+    . S $ v terms_days 1 45
+    > v
+
+// Recursion over a shape parameter: the instance is borrowed all the way
+// down and never freed by a callee.
+: total_from b:Bill i:int n:int acc:money
+    ? = $ i $ n
+        $ acc
+        @4 total_from $ b + $ i 1 $ n + $ acc G $ b cents $ i
+
+// 1.5% per started 30 days late on row i (fixed point, truncated).
+: late_fee b:Bill i:int
+    L days G $ b days_late $ i
+    ? gt $ days 0
+        / * * G $ b cents $ i 15 + / - $ days 1 30 1 1000
+        0
+
+// jn on two shape parameters: before typed parameters this was E027-style
+// guesswork (the rows' shapes were unknown inside a helper).
+: with_vendor b:Bill v:Vendor
+    jn $ b $ v "vendor_id=id" "BillVendor"
+
+// insert from a shape parameter.
+: archive db b:Bill
+    @3 insert $ db "bills" $ b
+
+// A label from a string and an int: the int is never treated as a
+// pointer, however large.
+: label who:str n:int
+    sc $ who sc "/" str $ n
+
+// The memo is a string the body never reads; it is still released here.
+: ack memo:str code:int
+    $ code
+
+// Untyped parameters beside typed ones keep the old inference.
+: pick flag a b
+    ? $ flag
+        $ a
+        $ b
+
+: main
+    L b @0 bills
+    L v @0 vendors
+    L total @4 total_from $ b 0 3 0
+    ? = $ total 99000637345
+        L fee1 @2 late_fee $ b 1
+        L fee2 @2 late_fee $ b 2
+        ? = $ fee1 2970000000
+            ? = $ fee2 1125
+                L bv @2 with_vendor $ b $ v
+                ? @2 same G $ bv name 1 "Birch & Sons"
+                    ? = G $ bv terms_days 2 30
+                        L db @2 connect "sqlite" ":memory:"
+                        L z N Ddl 1
+                        . S $ z unused 0 0
+                        . @3 exec $ db "CREATE TABLE bills (number TEXT PRIMARY KEY, vendor_id INTEGER, cents INTEGER, days_late INTEGER)" $ z
+                        L wrote @2 archive $ db $ b
+                        L counted @4 query $ db "SELECT COUNT(*) AS n FROM bills WHERE cents > 100000" "CountRow" $ z
+                        ? = $ wrote 3
+                            ? = G $ counted n 0 2
+                                L lbl @2 label "AP" 99000000000
+                                ? @2 same $ lbl "AP/99000000000"
+                                    ? = @2 ack sc "late: " G $ b number 1 7 7
+                                        ? @2 same @3 pick 1 "keep" "drop" "keep"
+                                            0
+                                            11
+                                        10
+                                    9
+                                8
+                            7
+                        6
+                    5
+                4
+            3
+        2
+    1

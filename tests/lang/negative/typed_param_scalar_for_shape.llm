@@ -1,0 +1,9 @@
+// expect: E024
+// A bill count passed where the bills themselves are expected.
+# Bill number:str cents:money
+
+: first_cents b:Bill
+    G $ b cents 0
+
+: main
+    @1 first_cents 3
