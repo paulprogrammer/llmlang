@@ -19,6 +19,8 @@
 //! Error codes: 401 token rejected, 503 key source unavailable, 400 bad
 //! arguments.
 
+mod legacy;
+
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use josekit::jwk::{Jwk, JwkSet};

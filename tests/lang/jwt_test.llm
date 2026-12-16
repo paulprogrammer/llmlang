@@ -2,6 +2,8 @@
 I jwt sign
 I jwt verify
 I jwt decode
+I jwt encode_b64url
+I jwt decode_b64url
 
 : main
     L priv "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIN5MjHDK8Cf0wGogL8Q+i7t/9LlGUcOdHNef0BvTgxIcoAoGCCqGSM49\nAwEHoUQDQgAEwEj0uzk9p43fKTE5c+sJYdHYC6RKfppNSsEwACcGz9E9rwbsrZEb\nkqmGPtjLclRPIDhzT5Qkky2XycEAHniCnw==\n-----END EC PRIVATE KEY-----\n"
@@ -33,5 +35,13 @@ I jwt decode
     L tampered_token sc $ header_b64 sc "." sc $ bad_payload_b64 sc "." $ sig_b64
     L valid_tampered @2 verify > tampered_token $ pub
     . ? = $ valid_tampered 0 0 ! "JWT verification should have failed for tampered payload"
+
+    // 6. Deprecated base64url helpers still round-trip (now backed by bytes)
+    L enc @1 encode_b64url "invoice #4417?"
+    . ? sr $ enc "^aW52b2ljZSAjNDQxNz8$" 0 ! "encode_b64url output changed"
+    L dec @1 decode_b64url $ enc
+    . ? sr $ dec "^invoice #4417\\?$" 0 ! "decode_b64url did not round-trip"
+    L junk @1 decode_b64url "***"
+    . ? sr $ junk "^$" 0 ! "decode_b64url should return empty for invalid input"
 
     0

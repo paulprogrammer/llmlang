@@ -172,8 +172,16 @@ comp_ldflags=()
 rust_feats=()
 rust_manifest=""
 init_syms=()
-if [ ${#llm_files[@]} -gt 0 ]; then
-    plan="$("$LLMLANG_BIN" components "${llm_files[@]}" "${import_args[@]}")" || exit 1
+# A library object built from a .llm source (lib/jwt.o from lib/jwt.llm)
+# carries that source's component imports into the link.
+scan_files=("${llm_files[@]}")
+for arg in "${processed_args[@]}"; do
+    if [[ "$arg" == *.o ]] && [ -f "${arg%.o}.llm" ]; then
+        scan_files+=("${arg%.o}.llm")
+    fi
+done
+if [ ${#scan_files[@]} -gt 0 ]; then
+    plan="$("$LLMLANG_BIN" components "${scan_files[@]}" "${import_args[@]}")" || exit 1
     cur_name=""; cur_whole=0; cur_srcs=(); cur_cflags=(); cur_pkgs=()
     while read -r kind a b c; do
         case "$kind" in
