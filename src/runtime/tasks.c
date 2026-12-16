@@ -428,7 +428,7 @@ static void task_trampoline(void) {
     // Root trap frame: an unhandled panic ends this task, not the process.
     llm_trap_frame_t frame;
     frame.next = NULL;
-    frame.anchor = (uintptr_t)__builtin_frame_address(0);
+    frame.anchor = (uintptr_t)&frame;
     llm_trap_stack = &frame;
     if (setjmp(frame.buf) == 0) {
         t->fn(t->arg);

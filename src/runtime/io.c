@@ -111,9 +111,9 @@ static _Unwind_Reason_Code panic_stop(int version, _Unwind_Action actions,
     (void)cls;
     (void)exc;
     llm_trap_frame_t* trap = arg;
-    // The trap owner's own frame is next (its CFA lies above its frame
-    // address; every frame it called has a CFA at or below it), or the
-    // walk cannot continue: land in the trap.
+    // The trap owner's own frame is next (its CFA lies above the trap
+    // frame; every frame it called has a CFA at or below it), or the walk
+    // cannot continue: land in the trap.
     if ((actions & _UA_END_OF_STACK) || _Unwind_GetCFA(ctx) > trap->anchor) {
         longjmp(trap->buf, 1);
     }
@@ -164,7 +164,7 @@ void llm_pop_trap() {
 
 long llm_try(long (*body)(void*), void* arg, long (*fallback)(void*), void* farg) {
     llm_trap_frame_t frame;
-    frame.anchor = (uintptr_t)__builtin_frame_address(0);
+    frame.anchor = (uintptr_t)&frame;
     llm_push_trap(&frame);
     if (setjmp(frame.buf) == 0) {
         long res = body(arg);
