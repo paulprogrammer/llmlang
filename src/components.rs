@@ -201,6 +201,54 @@ pub fn imported_modules(source: &str) -> Vec<String> {
     out
 }
 
+/// Components a source needs without importing them by name: the builtin
+/// modules `http`, `cms` and `otel` are implemented by opt-in components,
+/// and the SQLite driver is selected by a string at runtime.
+///
+/// - `I http get|post|fetch`, `I otel ...`, the `oe` token or the `http`
+///   expression: `fetch`
+/// - `I http https_serve`: `tls`
+/// - `I cms ...`: `crypto` (`I crypto ...` resolves by name)
+/// - the literal `"sqlite"` anywhere (`connect "sqlite" ...`): `sqlite`
+///
+/// A driver name computed at runtime (`connect env "DB_DRIVER" ...`) cannot be
+/// seen here: such programs import `I sqlite enabled`, or `db connect` fails
+/// with 501 naming the import.
+pub fn implied_components(source: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let add = |n: &str, out: &mut Vec<String>| {
+        if !out.iter().any(|x| x == n) {
+            out.push(n.to_string());
+        }
+    };
+    for raw in source.lines() {
+        if raw.contains("\"sqlite\"") {
+            add("sqlite", &mut out);
+        }
+        let line = raw.split("//").next().unwrap_or("");
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        for (i, t) in toks.iter().enumerate() {
+            // `oe` exports spans over HTTP; `http method url body` is the
+            // outbound request expression (`I http ...` names the module).
+            if *t == "oe" || (*t == "http" && (i == 0 || toks[i - 1] != "I")) {
+                add("fetch", &mut out);
+            }
+            if *t != "I" || i + 1 >= toks.len() {
+                continue;
+            }
+            let module = toks[i + 1];
+            let symbol = toks.get(i + 2).copied().unwrap_or("");
+            match (module, symbol) {
+                ("http", "get" | "post" | "fetch") | ("otel", _) => add("fetch", &mut out),
+                ("http", "https_serve") => add("tls", &mut out),
+                ("cms", _) => add("crypto", &mut out),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 fn find_component(name: &str, import_paths: &[String]) -> Option<PathBuf> {
     for p in import_paths {
         let dir = Path::new(p).join(name);
@@ -292,6 +340,27 @@ pub fn render_plan(components: &[Manifest]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn implied_components_follow_builtin_use() {
+        // A pg-only API server: reply/body/decode are core, nothing implied.
+        let pg_only = "I http reply\nI http body\nI http decode\nI pg enabled\nI db connect\n: main\n    @2 connect \"postgresql\" env \"PG_URL\"\n";
+        assert!(implied_components(pg_only).is_empty());
+        assert_eq!(implied_components("I http fetch\nI http reply\n"), vec!["fetch"]);
+        assert_eq!(implied_components("I http get\nI http post\n"), vec!["fetch"]);
+        assert_eq!(implied_components("I http https_serve\n"), vec!["tls"]);
+        assert_eq!(implied_components("I cms unwrap\n"), vec!["crypto"]);
+        assert_eq!(implied_components("I otel span\n"), vec!["fetch"]);
+        assert_eq!(implied_components(": f\n    oe 3 \"POST\" $ u $ b\n"), vec!["fetch"]);
+        // The outbound request expression, as opposed to the module name.
+        assert_eq!(implied_components("    L stock http \"GET\" $ url \"\"\n"), vec!["fetch"]);
+        assert_eq!(implied_components("    L db @2 connect \"sqlite\" \":memory:\"\n"), vec!["sqlite"]);
+        // Mentions in comments: an unquoted name pulls nothing in; `I` and
+        // `http` after // are ignored.
+        assert!(implied_components("// talks to sqlite via http, see I http get\n").is_empty());
+        let both = implied_components("I http https_serve\nI http fetch\nL d @2 connect \"sqlite\" p\n");
+        assert_eq!(both, vec!["tls", "fetch", "sqlite"]);
+    }
 
     fn write_component(root: &Path, name: &str, body: &str) {
         let d = root.join(name);

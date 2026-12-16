@@ -188,3 +188,19 @@ ssize_t llm_tls_write(void* ctx, const unsigned char* buf, size_t len) {
     }
     return ret;
 }
+
+// Component init (lib/tls/component.toml): the core HTTP server reaches TLS
+// through these operations.
+static const LlmTlsOps g_tls_ops = {
+    .config_init = llm_tls_config_init,
+    .ctx_init = llm_tls_ctx_init,
+    .handshake_until = llm_tls_handshake_until,
+    .read = llm_tls_read,
+    .write = llm_tls_write,
+};
+
+void llm_tls_component_init(void) {
+    llm_rt_set_builtin_drop(RT_TYPE_TLS_CONFIG, "tls.config", llm_drop_tls_config);
+    llm_rt_set_builtin_drop(RT_TYPE_TLS_CTX, "tls.ctx", llm_drop_tls_ctx);
+    llm_tls_register(&g_tls_ops);
+}

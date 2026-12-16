@@ -40,6 +40,12 @@ static LlmRtTypeEntry g_types[RT_TYPE_MAX];
 static unsigned int g_next_type = RT_TYPE_FIRST_DYNAMIC;
 static pthread_mutex_t g_types_lock = PTHREAD_MUTEX_INITIALIZER;
 
+void llm_rt_set_builtin_drop(unsigned int type, const char* name, llm_rt_drop_fn fn) {
+    if (type == 0 || type >= RT_TYPE_FIRST_DYNAMIC) return;
+    if (!g_types[type].name) g_types[type].name = strdup(name);
+    g_types[type].drop_fn = fn;
+}
+
 unsigned int llm_rt_register_type(const char* name, llm_rt_drop_fn drop_fn) {
     pthread_mutex_lock(&g_types_lock);
     // Re-registering the same name returns the existing id, so a component
@@ -142,22 +148,12 @@ void llm_drop(long s) {
                 }
                 break;
             }
-            case RT_TYPE_TLS_CONFIG: {
-                if (llm_drop_tls_config) {
-                    llm_drop_tls_config(s);
-                }
-                break;
-            }
-            case RT_TYPE_TLS_CTX: {
-                if (llm_drop_tls_ctx) {
-                    llm_drop_tls_ctx(s);
-                }
-                break;
-            }
+            case RT_TYPE_TLS_CONFIG:
+            case RT_TYPE_TLS_CTX:
             case RT_TYPE_CRYPTO_KEY: {
-                if (llm_drop_crypto_key) {
-                    llm_drop_crypto_key(s);
-                }
+                // Owned by the tls / crypto components (llm_rt_set_builtin_drop).
+                unsigned int t = header->type;
+                if (g_types[t].drop_fn) g_types[t].drop_fn(s);
                 break;
             }
             case RT_TYPE_DB: {

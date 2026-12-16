@@ -1,0 +1,6 @@
+# Server-side TLS for the core HTTP server (mbedtls). Linked by
+# I http https_serve.
+name = "tls"
+sources = ["tls.c"]
+ldflags = ["-lmbedtls", "-lmbedx509", "-lmbedcrypto"]
+init = "llm_tls_component_init"

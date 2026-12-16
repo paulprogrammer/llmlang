@@ -165,7 +165,7 @@ long llm_db_connect(long driver_name_ptr, long conn_str_ptr) {
     
     DatabaseDriver* driver = db_find_driver(driver_name);
     if (!driver) {
-        llm_set_error(501, "db: no driver '%s' (postgresql needs I pg enabled)", driver_name);
+        llm_set_error(501, "db: no driver '%s' (link it: I sqlite enabled, I pg enabled or I duckdb enabled)", driver_name);
         return 0;
     }
     

@@ -69,6 +69,7 @@ fn run_components_command(args: &[String]) -> ! {
         i += 1;
     }
     let mut modules = Vec::new();
+    let mut implied: Vec<String> = Vec::new();
     for f in &files {
         let src = fs::read_to_string(f).unwrap_or_else(|e| {
             eprintln!("E999: Could not read {}: {}", f, e);
@@ -79,9 +80,25 @@ fn run_components_command(args: &[String]) -> ! {
                 modules.push(m);
             }
         }
+        for m in llmlang::components::implied_components(&src) {
+            if !modules.contains(&m) {
+                modules.push(m.clone());
+            }
+            if !implied.contains(&m) {
+                implied.push(m);
+            }
+        }
     }
     match llmlang::components::resolve(&modules, &import_paths) {
         Ok(plan) => {
+            // Implied components back builtin functions: without them the
+            // program would link and then fail at runtime.
+            for m in &implied {
+                if !plan.iter().any(|c| &c.name == m) {
+                    eprintln!("E019: component '{}' (needed by this program's imports) not found in import paths; pass -I <llmlang>/lib", m);
+                    process::exit(1);
+                }
+            }
             print!("{}", llmlang::components::render_plan(&plan));
             process::exit(0);
         }

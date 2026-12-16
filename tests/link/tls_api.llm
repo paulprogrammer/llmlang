@@ -1,0 +1,8 @@
+// An HTTPS listener: links tls (mbedtls), nothing else.
+I http https_serve
+
+: main
+    L listener @4 https_serve "0" env "CERT_PEM" env "KEY_PEM" 0
+    ? = $ listener 0
+        1
+        0

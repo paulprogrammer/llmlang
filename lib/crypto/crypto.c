@@ -241,3 +241,8 @@ void llm_drop_crypto_key(long s) {
     // If we transition to caching parsed mbedtls_pk_contexts inside RT_TYPE_CRYPTO_KEY,
     // we would call mbedtls_pk_free() here.
 }
+
+// Component init (lib/crypto/component.toml).
+void llm_crypto_component_init(void) {
+    llm_rt_set_builtin_drop(RT_TYPE_CRYPTO_KEY, "crypto.key", llm_drop_crypto_key);
+}

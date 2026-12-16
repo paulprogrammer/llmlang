@@ -4,4 +4,4 @@
 name = "store_gcs"
 rust = true
 init = "store_gcs_register"
-depends = ["store", "jose"]
+depends = ["store", "jose", "fetch"]

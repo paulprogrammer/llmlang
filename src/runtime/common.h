@@ -292,7 +292,7 @@ long llm_otel_get_context();
 long llm_emit_async(long type, long arg1, long arg2, long arg3);
 void llm_emit_wait_all();
 
-__attribute__((weak)) long llm_http_client(long method, long url, long body);
+long llm_http_client(long method, long url, long body); // core trampoline to the fetch component
 __attribute__((weak)) long llm_http_server(long op, long arg);
 __attribute__((weak)) long llm_https_server(long port, long cert, long key, long legacy);
 __attribute__((weak)) long llm_http_server_accept(HttpServer* server);
@@ -307,9 +307,6 @@ __attribute__((weak)) long llm_file_open(long path, long mode);
 __attribute__((weak)) long file_open(long path, long mode);
 __attribute__((weak)) long file_close(long handle);
 __attribute__((weak)) void llm_drop_socket(long s);
-__attribute__((weak)) void llm_drop_tls_config(long s);
-__attribute__((weak)) void llm_drop_tls_ctx(long s);
-__attribute__((weak)) void llm_drop_crypto_key(long s);
 __attribute__((weak)) void llm_drop_db(long s);
 
 __attribute__((weak)) long db_connect(long driver_name_ptr, long conn_str_ptr);
@@ -324,22 +321,31 @@ __attribute__((weak)) long llm_db_query(long conn_ptr, long sql_ptr, long fields
 __attribute__((weak)) long llm_db_exec(long conn_ptr, long sql_ptr, long params_soa);
 __attribute__((weak)) long llm_db_error(long conn_ptr);
 
-__attribute__((weak)) long crypto_sign(long key_ptr, long data_ptr);
-__attribute__((weak)) long crypto_verify(long key_ptr, long sig_ptr, long data_ptr);
-__attribute__((weak)) long crypto_encrypt(long key_ptr, long data_ptr);
-__attribute__((weak)) long crypto_decrypt(long key_ptr, long enc_ptr);
-__attribute__((weak)) long cms_unwrap(long env_ptr, long key_ptr);
 
 __attribute__((weak)) long http_serve(long port_ptr);
 __attribute__((weak)) long http_https_serve(long port_ptr, long cert_ptr, long key_ptr, long legacy);
 __attribute__((weak)) long http_accept(long server_ptr);
 __attribute__((weak)) long http_respond(long req_ptr, long data_ptr);
 
-void* llm_tls_config_init(const char* cert_str, const char* key_str, int enable_legacy);
-void* llm_tls_ctx_init(void* config_ptr, int* fd_ptr);
-int llm_tls_handshake(void* ctx);
-ssize_t llm_tls_read(void* ctx, unsigned char* buf, size_t len);
-ssize_t llm_tls_write(void* ctx, const unsigned char* buf, size_t len);
+// --- Opt-in component hooks ----------------------------------------------
+// libcurl (fetch), mbedtls (tls, crypto) and libsqlite3 (sqlite) live in
+// components linked only when a program uses them (see lib/<name>). The core
+// reaches them through these hooks, which the components set from their
+// init functions; a hook left NULL means the component is not linked.
+typedef struct {
+    void* (*config_init)(const char* cert_pem, const char* key_pem, int enable_legacy);
+    void* (*ctx_init)(void* config, int* fd_ptr);
+    int (*handshake_until)(void* ctx, int fd, long deadline_ns);
+    ssize_t (*read)(void* ctx, unsigned char* buf, size_t len);
+    ssize_t (*write)(void* ctx, const unsigned char* buf, size_t len);
+} LlmTlsOps;
+extern const LlmTlsOps* llm_tls_ops;
+void llm_tls_register(const LlmTlsOps* ops);
+// Outbound HTTP (the `http` expression, otel export): set by fetch.
+extern long (*llm_http_client_hook)(long method_ptr, long url_ptr, long body_ptr);
+// Drop function for a fixed builtin type id (RT_TYPE_TLS_CONFIG,
+// RT_TYPE_TLS_CTX, RT_TYPE_CRYPTO_KEY) owned by a component.
+void llm_rt_set_builtin_drop(unsigned int type, const char* name, llm_rt_drop_fn fn);
 
 __attribute__((weak)) long llm_opencl_map(long input_col_ptr, long output_col_ptr, long count, const char* kernel_src);
 

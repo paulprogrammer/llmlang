@@ -197,6 +197,16 @@ for f in tests/lang/leak/*.llm; do
     fi
 done
 
+# Opt-in components: each program links only the libraries it uses.
+if out=$(tests/link/run_link_tests.sh 2>&1); then
+    echo -e "${GREEN}[PASS]${NC} link closure ($(echo "$out" | grep -c '^ok') checks; $(echo "$out" | sed -n 's/^info pg_only shared-library closure: //p'))"
+    PASSED=$((PASSED + 1))
+else
+    echo -e "${RED}[FAIL]${NC} link closure"
+    echo "$out" | grep FAIL
+    FAILED=$((FAILED + 1))
+fi
+
 # llm-mcp without the code generator: build it with --no-default-features
 # (no inkwell, no LLVM) and run tests through it via the compiler.
 if cargo build --release --quiet --bin llm-mcp --no-default-features --target-dir target/mcp-only > target/mcp-only.log 2>&1 \

@@ -151,7 +151,12 @@ for c_file in "$RT_DIR"/*.c; do
     fi
 done
 
-# Package runtime objects into a static archive
+# Package runtime objects into a static archive, rebuilt from scratch so a
+# source moved out of the runtime (into a component) leaves no stale member.
+for obj_file in "$RT_OBJ_DIR"/*.o; do
+    [ -f "$RT_DIR/$(basename "$obj_file" .o).c" ] || rm -f "$obj_file"
+done
+rm -f "$RT_OBJ_DIR/libllm_rt.a"
 ar rcs "$RT_OBJ_DIR/libllm_rt.a" "$RT_OBJ_DIR"/*.o
 
 # Compile OpenCL dynamic library plugin if present
@@ -187,7 +192,9 @@ for arg in "${processed_args[@]}"; do
     fi
 done
 if [ ${#scan_files[@]} -gt 0 ]; then
-    plan="$("$LLMLANG_BIN" components "${scan_files[@]}" "${import_args[@]}")" || exit 1
+    # This checkout's lib/ comes last: it holds the components behind builtin
+    # modules (fetch, tls, crypto, sqlite), needed with or without -I lib.
+    plan="$("$LLMLANG_BIN" components "${scan_files[@]}" "${import_args[@]}" -I "$(dirname "$0")/lib")" || exit 1
     cur_name=""; cur_whole=0; cur_srcs=(); cur_cflags=(); cur_pkgs=()
     while read -r kind a b c; do
         case "$kind" in
@@ -278,13 +285,13 @@ fi
 if [ "$(uname -s)" = "Darwin" ]; then
     force_load=()
     for a in "${comp_whole[@]}"; do force_load+=("-Wl,-force_load,$a"); done
-    clang "${final_args[@]}" "${force_load[@]}" "${comp_link[@]}" "${rust_link[@]}" -Wl,-force_load,"$RT_OBJ_DIR/libllm_rt.a" -lpthread -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lsqlite3 "${comp_ldflags[@]}" $EXTRA_LDFLAGS $LLM_EXTRA_LDFLAGS
+    clang "${final_args[@]}" "${force_load[@]}" "${comp_link[@]}" "${rust_link[@]}" -Wl,-force_load,"$RT_OBJ_DIR/libllm_rt.a" -lpthread "${comp_ldflags[@]}" $EXTRA_LDFLAGS $LLM_EXTRA_LDFLAGS
 else
     whole=()
     if [ ${#comp_whole[@]} -gt 0 ]; then
         whole=(-Wl,--whole-archive "${comp_whole[@]}" -Wl,--no-whole-archive)
     fi
-    clang -pie "${final_args[@]}" "${whole[@]}" "${comp_link[@]}" "${rust_link[@]}" -Wl,--gc-sections -Wl,--whole-archive -L"$RT_OBJ_DIR" -lllm_rt -Wl,--no-whole-archive -Wl,--as-needed -lpthread -ldl -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lsqlite3 "${comp_ldflags[@]}" $LLM_EXTRA_LDFLAGS -Wl,--no-as-needed
+    clang -pie "${final_args[@]}" "${whole[@]}" "${comp_link[@]}" "${rust_link[@]}" -Wl,--gc-sections -Wl,--whole-archive -L"$RT_OBJ_DIR" -lllm_rt -Wl,--no-whole-archive -Wl,--as-needed -lpthread -ldl "${comp_ldflags[@]}" $LLM_EXTRA_LDFLAGS -Wl,--no-as-needed
 fi
 LINK_RET=$?
 

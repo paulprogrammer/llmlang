@@ -1,0 +1,16 @@
+// The driver name comes from the environment, so no component is implied.
+// Without I sqlite enabled, connecting fails with 501 and a message naming
+// the import; exits 0 when that is what happened.
+I db connect
+I err code
+I err msg
+
+: main
+    L db @2 connect env "DB_DRIVER" ":memory:"
+    ? = $ db 0
+        ? = @0 code 501
+            ? lt sf @0 msg "I sqlite enabled" 0
+                3
+                0
+            2
+        1

@@ -20,7 +20,23 @@
 #include <poll.h>
 #include "picohttpparser.h"
 
-int llm_tls_handshake_until(void* ctx, int fd, long deadline_ns);
+const LlmTlsOps* llm_tls_ops = NULL;
+long (*llm_http_client_hook)(long method_ptr, long url_ptr, long body_ptr) = NULL;
+
+void llm_tls_register(const LlmTlsOps* ops) {
+    llm_tls_ops = ops;
+}
+
+// Target of the `http method url body` expression. The compiler calls it
+// directly; the fetch component (linked whenever the source uses `http`)
+// provides the implementation.
+long llm_http_client(long method_ptr, long url_ptr, long body_ptr) {
+    if (!llm_http_client_hook) {
+        llm_set_error(501, "http: outbound HTTP needs the fetch component");
+        return 0;
+    }
+    return llm_http_client_hook(method_ptr, url_ptr, body_ptr);
+}
 
 struct HttpConn {
     int fd;
@@ -101,7 +117,7 @@ static long conn_fill(HttpConn* c, long deadline) {
     for (;;) {
         ssize_t n;
         if (c->tls_ctx) {
-            n = llm_tls_read(c->tls_ctx, (unsigned char*)c->buf + c->len, c->cap - c->len);
+            n = llm_tls_ops->read(c->tls_ctx, (unsigned char*)c->buf + c->len, c->cap - c->len);
         } else {
             n = read(c->fd, c->buf + c->len, c->cap - c->len);
         }
@@ -124,7 +140,7 @@ static int conn_write_all(HttpConn* c, const void* data, size_t len) {
     while (len > 0) {
         ssize_t n;
         if (c->tls_ctx) {
-            n = llm_tls_write(c->tls_ctx, p, len);
+            n = llm_tls_ops->write(c->tls_ctx, p, len);
         } else {
             n = send(c->fd, p, len, MSG_NOSIGNAL);
         }
@@ -652,10 +668,16 @@ static long listen_server(const char* port_str) {
 }
 
 long llm_https_server(long port_ptr, long cert_ptr, long key_ptr, long legacy) {
+    if (!llm_tls_ops) {
+        // Unreachable through `I http https_serve`, which links tls.
+        fprintf(stderr, "http: HTTPS needs the tls component (I http https_serve links it)\n");
+        llm_set_error(501, "http: HTTPS needs the tls component");
+        return 0;
+    }
     long server_ptr = listen_server((char*)port_ptr);
     if (!server_ptr) return 0;
     HttpServer* server = (HttpServer*)server_ptr;
-    server->tls_config = llm_tls_config_init((char*)cert_ptr, (char*)key_ptr, (int)legacy);
+    server->tls_config = llm_tls_ops->config_init((char*)cert_ptr, (char*)key_ptr, (int)legacy);
     if (!server->tls_config) {
         close(server->fd);
         server->fd = -1;
@@ -677,9 +699,9 @@ static int accept_conn(HttpServer* server, long deadline) {
 
 static int conn_start_tls(HttpConn* c) {
     if (!c->server->tls_config) return 1;
-    c->tls_ctx = llm_tls_ctx_init(c->server->tls_config, &c->fd);
+    c->tls_ctx = llm_tls_ops->ctx_init(c->server->tls_config, &c->fd);
     if (!c->tls_ctx) return 0;
-    return llm_tls_handshake_until(c->tls_ctx, c->fd, llm_monotonic_ns() + MS(c->server->header_timeout_ms)) == 0;
+    return llm_tls_ops->handshake_until(c->tls_ctx, c->fd, llm_monotonic_ns() + MS(c->server->header_timeout_ms)) == 0;
 }
 
 // `( server`: serial accept, one request per connection (Connection: close).
@@ -1094,7 +1116,20 @@ static void* emission_flusher_thread(void* arg) {
         if (task) {
             if (task->type == 1 || task->type == 3) {
                 // HTTP (Discarded or OTEL HTTP)
-                long res = llm_http_client(task->arg1, task->arg2, task->arg3);
+                long res;
+                if (llm_http_client_hook) {
+                    res = llm_http_client(task->arg1, task->arg2, task->arg3);
+                } else {
+                    // fetch is not linked: keep the span on stdout instead
+                    // of dropping it.
+                    static int warned;
+                    if (!warned) {
+                        warned = 1;
+                        fprintf(stderr, "otel: HTTP export needs the fetch component (I otel or oe links it); printing spans\n");
+                    }
+                    fprintf(stdout, "%s\n", (char*)task->arg3);
+                    res = 0;
+                }
                 llm_drop(res); 
                 
                 llm_drop(task->arg1);

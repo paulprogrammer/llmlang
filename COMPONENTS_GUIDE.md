@@ -21,6 +21,21 @@ A component is a directory `lib/<id>/` with a `component.toml` manifest and a `<
 
 Some components exist only to register a plugin. Import their `enabled` symbol to link them: `I pg enabled`, `I store_gcs enabled`.
 
+### Builtin modules backed by components
+
+The core runtime links only libc (and libdl, libpthread where separate). libcurl, mbedtls and libsqlite3 live in four components that `llm-clang` adds when a program's code uses them, without an import of the component itself:
+
+| Component | Library | Linked when the source has |
+|---|---|---|
+| `fetch` | libcurl | `I http get`, `I http post`, `I http fetch`, the `http method url body` expression, `oe`, `I otel`; and as a dependency of `jose` and `store_gcs` |
+| `tls` | mbedtls | `I http https_serve` |
+| `crypto` | mbedtls (crypto, x509) | `I crypto ...`, `I cms ...` |
+| `sqlite` | libsqlite3 | the literal `"sqlite"` (as in `connect "sqlite" path`), or `I sqlite enabled` |
+
+The core reaches them through hooks the components set at startup. A program that selects the SQLite driver from a runtime value (`connect env "DB_DRIVER" ...`) must import `I sqlite enabled`; otherwise `connect` fails with 501 and a message naming that import. Otel spans with no `fetch` linked are printed to stdout with a one-time warning. `llm-clang` always searches this checkout's `lib/` for these four, and the build plan fails with E019 if one cannot be found.
+
+Effect on a server that uses only PostgreSQL (`tests/integration/pg/ap_ledger.llm`, Fedora 44): direct dependencies drop to libpq and libc, and the shared-library closure from 40 libraries (24.1 MB) to 21 (14.8 MB). What remains is libpq's own closure (OpenSSL, plus Kerberos and LDAP in Fedora's build). `tests/link/run_link_tests.sh`, run by `llm-test`, checks these closures for each component.
+
 Build requirements: OpenSSL 3 development files for `jose` and `store_gcs`; libpq development files for `pg` (`libpq-dev` on Debian and Ubuntu; on macOS `brew install libpq` and add its `lib/pkgconfig` to `PKG_CONFIG_PATH`).
 
 ## 2. Errors

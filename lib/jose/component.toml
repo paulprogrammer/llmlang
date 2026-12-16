@@ -1,5 +1,7 @@
 # JWT verification for Google IAP (ES256) and OIDC issuers (RS256/ES256),
-# plus RS256 signing for service-account assertions. Rust: josekit on the
-# system OpenSSL 3 (FIPS-capable via the OpenSSL FIPS provider).
+# plus RS256 signing for service-account assertions. Rust, directly on the
+# system OpenSSL 3 (FIPS-capable via the OpenSSL FIPS provider). JWKS
+# fetches go through llm_fetch.
 name = "jose"
 rust = true
+depends = ["fetch"]

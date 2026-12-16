@@ -1,0 +1,25 @@
+// A small SQLite ledger: names the "sqlite" driver, so the sqlite component
+// is linked without an import. Exits 0 when the balance is right.
+I db connect
+I db query
+I db exec
+
+# EntryIn account cents
+# BalanceRow balance
+# EmptyArgs unused_field
+
+: main
+    L db @2 connect "sqlite" ":memory:"
+    L ddl @3 exec $ db "CREATE TABLE entries (account TEXT, cents INTEGER)" N EmptyArgs 1
+    L a N EntryIn 1
+    . S $ a account 0 "1200-receivables"
+    . S $ a cents 0 612345
+    L n1 @3 exec $ db "INSERT INTO entries VALUES (?, ?)" $ a
+    L b N EntryIn 1
+    . S $ b account 0 "1200-receivables"
+    . S $ b cents 0 - 0 12345
+    L n2 @3 exec $ db "INSERT INTO entries VALUES (?, ?)" $ b
+    L rows @4 query $ db "SELECT sum(cents) FROM entries" "BalanceRow" N EmptyArgs 1
+    ? = G $ rows balance 0 600000
+        0
+        1

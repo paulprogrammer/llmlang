@@ -345,7 +345,8 @@ static long fetch_text(const char* method, const char* url, const char* body) {
     return out;
 }
 
-long llm_http_client(long method_ptr, long url_ptr, long body_ptr) {
+// The `http method url body` expression (through the core trampoline).
+static long fetch_http_client(long method_ptr, long url_ptr, long body_ptr) {
     const char* method = LLM_MAYBE_PTR(method_ptr) ? (const char*)method_ptr : "GET";
     const char* url = LLM_MAYBE_PTR(url_ptr) ? (const char*)url_ptr : NULL;
     const char* body = LLM_MAYBE_PTR(body_ptr) ? (const char*)body_ptr : NULL;
@@ -400,4 +401,10 @@ long http_fetch(long method_ptr, long url_ptr, long headers_ptr, long body_ptr) 
     snprintf(out, blen + 16, "%ld\n%s", res.status, (const char*)res.body->data);
     llm_fetch_free(&res);
     return (long)out;
+}
+
+// Component init (lib/fetch/component.toml): the core's otel export sends
+// through this hook.
+void llm_fetch_component_init(void) {
+    llm_http_client_hook = fetch_http_client;
 }

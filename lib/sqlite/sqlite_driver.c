@@ -199,7 +199,11 @@ static DatabaseDriver sqlite_driver = {
     .next = NULL
 };
 
-__attribute__((constructor))
-static void register_sqlite() {
+// Component init (lib/sqlite/component.toml).
+void sqlite_component_register(void) {
     db_register_driver(&sqlite_driver);
+}
+
+long sqlite_enabled(void) {
+    return 1;
 }
