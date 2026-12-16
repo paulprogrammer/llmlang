@@ -239,8 +239,14 @@ class PayablesTests(unittest.TestCase):
         self.assertEqual(self.gcs.objects, {})
 
     def test_oversized_upload_rejected_before_any_work(self):
-        status, _, _ = self.submit("INV-2026-6001", pdf(5 * 1024 * 1024))
-        self.assertEqual(status, 413)
+        body, headers = form("INV-2026-6001", document=pdf(5 * 1024 * 1024))
+        headers["x-goog-iap-jwt-assertion"] = self.token(CLERK)
+        head = (f"POST /payables/invoices HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                + "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+                + "\r\n").encode()
+        out = self.srv.raw(head + body[:65536])
+        self.assertTrue(out.startswith(b"HTTP/1.1 413 "), out[:200])
         self.assertEqual(PG.psql("SELECT count(*) FROM submissions"), "0")
         self.assertEqual(self.gcs.objects, {})
         leftovers = [f for f in os.listdir(self.spool) if f.startswith("up-")]

@@ -249,7 +249,7 @@ class StoreContract:
                     "a\\b", "x" * 1100]:
             status, _, body = self.srv.get("/raw-key", "PUT", b"probe", {"X-Key": bad})
             self.assertEqual(status, 400, f"key {bad!r} accepted: {body!r}")
-        self.assertEqual(self.srv.get("/raw-key", "PUT", b"p", {"X-Key": "ok/key with spaces+unicode-é.txt"})[0], 201)
+        self.assertEqual(self.srv.get("/raw-key", "PUT", b"p", {"X-Key": "ok/key with spaces+unicode-é.txt".encode()})[0], 201)
 
 
 class FileStoreTests(StoreContract, unittest.TestCase):
