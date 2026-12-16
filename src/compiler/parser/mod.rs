@@ -21,7 +21,7 @@ impl SignatureResolver for FsSignatureResolver {
             return Ok(": connect 2\n: connect_binding 2\n: query 4\n: exec 3\n: insert 3\n: get 4\n: error 1\n: null 0\n: is_null 1\n".to_string());
         }
         if module == "json" {
-            return Ok(": parse 1\n: stringify 1\n: get_int 2\n: get_float 2\n: get_str 2\n: get_obj 2\n: get_arr 2\n: arr_len 1\n: arr_get 2\n".to_string());
+            return Ok(": parse 1\n: stringify 1\n: get_int 2\n: get_float 2\n: get_str 2\n: get_obj 2 owned\n: get_arr 2 owned\n: arr_len 1\n: arr_get 2 owned\n".to_string());
         }
         if module == "file" {
             return Ok(": open 2\n: close 1\n".to_string());

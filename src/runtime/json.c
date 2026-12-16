@@ -5,25 +5,47 @@
 #include <limits.h>
 #include <math.h> // isfinite (a macro; no libm)
 
-// JSON handles come in two forms: a root is a managed RT_TYPE_JSON cell that
-// owns a cJSON tree (returned by parse), and a child is a raw cJSON* borrowed
-// from inside a tree (returned by get_obj/get_arr). They are told apart by
-// the managed header. The previous thread-local side table silently stopped
-// registering after 256 live roots and was wrong across threads (maturity #5).
+// Every JSON value a program holds is a managed RT_TYPE_JSON handle. A root
+// (from parse) owns its cJSON tree; a child (from get_obj, get_arr, arr_get)
+// points into a tree and holds a reference to the root, which keeps the tree
+// alive until the child is dropped too. Children used to be raw cJSON*
+// pointers, told apart from roots by reading memory before them: an invalid
+// read, and a crash when the node began a page.
+typedef struct {
+    cJSON* node;
+    long root; // 0 for a root; otherwise the root handle (one reference)
+} LlmJson;
+
 void llm_drop_json(long s) {
-    void** cell = (void**)s;
-    if (*cell) {
-        cJSON_Delete(*cell);
-        *cell = NULL;
+    LlmJson* j = (LlmJson*)s;
+    if (j->root) {
+        llm_drop(j->root);
+    } else if (j->node) {
+        cJSON_Delete(j->node);
     }
+    j->node = NULL;
+    j->root = 0;
+}
+
+static long json_handle(cJSON* node, long root) {
+    LlmJson* j = llm_rt_alloc(sizeof(LlmJson), RT_TYPE_JSON);
+    if (!j) return 0;
+    j->node = node;
+    j->root = root;
+    return (long)j;
+}
+
+// A child handle for `item` inside the tree `parent` belongs to.
+static long json_child(long parent, cJSON* item) {
+    if (!item) return 0;
+    LlmJson* p = (LlmJson*)parent;
+    long root = p->root ? p->root : parent;
+    return json_handle(item, llm_dup(root));
 }
 
 static cJSON* get_node(long handle) {
-    if (!LLM_MAYBE_PTR(handle)) return NULL;
-    if (llm_rt_is_type(handle, RT_TYPE_JSON)) {
-        return *(cJSON**)handle;
-    }
-    return (cJSON*)handle;
+    if (!LLM_MAYBE_PTR(handle) || !llm_rt_is_type(handle, RT_TYPE_JSON)) return NULL;
+    return ((LlmJson*)handle)->node;
 }
 
 // Field lists from the compiler: "name" (untyped) or "name:type" with type
@@ -380,10 +402,9 @@ long json_parse(long str_ptr) {
     if (!json_str) return 0;
     cJSON* root = cJSON_Parse(json_str);
     if (!root) return 0;
-    cJSON** cell = llm_rt_alloc(sizeof(cJSON*), RT_TYPE_JSON);
-    *cell = root;
-
-    return (long)cell;
+    long h = json_handle(root, 0);
+    if (!h) cJSON_Delete(root);
+    return h;
 }
 
 long json_stringify(long handle) {
@@ -424,7 +445,7 @@ long json_get_obj(long handle, long key_ptr) {
     if (!node || !key_ptr) return 0;
     cJSON* item = cJSON_GetObjectItemCaseSensitive(node, (char*)key_ptr);
     if (cJSON_IsObject(item)) {
-        return (long)item;
+        return json_child(handle, item);
     }
     return 0;
 }
@@ -434,7 +455,7 @@ long json_get_arr(long handle, long key_ptr) {
     if (!node || !key_ptr) return 0;
     cJSON* item = cJSON_GetObjectItemCaseSensitive(node, (char*)key_ptr);
     if (cJSON_IsArray(item)) {
-        return (long)item;
+        return json_child(handle, item);
     }
     return 0;
 }
@@ -448,6 +469,5 @@ long json_arr_len(long handle) {
 long json_arr_get(long handle, long index) {
     cJSON* node = get_node(handle);
     if (!node || !cJSON_IsArray(node)) return 0;
-    cJSON* item = cJSON_GetArrayItem(node, (int)index);
-    return (long)item;
+    return json_child(handle, cJSON_GetArrayItem(node, (int)index));
 }
