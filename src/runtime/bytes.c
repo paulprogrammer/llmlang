@@ -181,6 +181,30 @@ long bytes_concat(long a, long b) {
     return (long)out;
 }
 
+// bytes find hay needle / rfind hay needle: offset of the first (last)
+// occurrence of needle (a string or Bytes) in hay, or -1. Works on binary
+// data with embedded NULs, unlike sf on a converted string.
+long bytes_find(long hay, long needle) {
+    const unsigned char *h, *n;
+    size_t hn, nn;
+    if (!llm_bytes_view(hay, &h, &hn) || !llm_bytes_view(needle, &n, &nn)) return -1;
+    if (nn == 0) return 0;
+    if (nn > hn) return -1;
+    const unsigned char* p = memmem(h, hn, n, nn);
+    return p ? (long)(p - h) : -1;
+}
+
+long bytes_rfind(long hay, long needle) {
+    const unsigned char *h, *n;
+    size_t hn, nn;
+    if (!llm_bytes_view(hay, &h, &hn) || !llm_bytes_view(needle, &n, &nn)) return -1;
+    if (nn > hn) return -1;
+    if (nn == 0) return (long)hn;
+    for (size_t i = hn - nn + 1; i-- > 0;)
+        if (h[i] == n[0] && memcmp(h + i, n, nn) == 0) return (long)i;
+    return -1;
+}
+
 // Constant-time comparison: safe for MACs and tokens.
 long bytes_eq(long a, long b) {
     const unsigned char *da, *db;

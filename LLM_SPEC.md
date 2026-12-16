@@ -89,6 +89,7 @@ Always prefer columnar access. Instead of an array of objects, use a single inst
 *   **Result Pattern:** Return `0` (null) for soft failures (common in `ju` JSON unpack).
 *   **Last Error:** Runtime and component calls that fail set a per-task error. `I err code` (HTTP-style: 400, 401, 404, 409, 413, 503...), `I err msg`, `I err clear`.
 *   **Integer Parsing:** `I num int` parses decimal text strictly; bad input returns `0` with error 400, success clears the error (`? @0 code` right after).
+*   **Bytes:** `I bytes ...`: `from_str to_str len at slice concat eq find rfind b64url b64 from_b64url from_b64 hex from_hex read_file write_file`. `find`/`rfind hay needle` return an offset or -1 and work on binary data; `sf` stops at the first NUL.
 *   **Identifiers:** must not start with `N G S M X L I` (single-letter tokens): `InvoiceRow` fails with E002.
 
 ## 8. Canonical Patterns

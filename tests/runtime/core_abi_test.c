@@ -14,6 +14,8 @@ long bytes_at(long b, long idx);
 long bytes_slice(long b, long off, long len);
 long bytes_concat(long a, long b);
 long bytes_eq(long a, long b);
+long bytes_find(long hay, long needle);
+long bytes_rfind(long hay, long needle);
 long bytes_b64url(long b);
 long bytes_b64(long b);
 long bytes_from_b64url(long s);
@@ -138,6 +140,24 @@ static void test_bytes_binary_roundtrip(void) {
     llm_drop(hex); llm_drop(back); llm_drop(ok); llm_drop(s);
 }
 
+static void test_bytes_find(void) {
+    // A PDF tail: binary stream bytes (with NULs) before the trailer, and an
+    // incremental update, so "startxref" appears twice.
+    unsigned char pdf[] = "\x00\xff\x00stream\x00startxref\n100\n%%EOF\n\x00\x01startxref\n2048\n%%EOF\n";
+    long b = (long)llm_bytes_from(pdf, sizeof(pdf) - 1);
+    CHECK(bytes_find(b, (long)"startxref") == 10, "find skips past NUL bytes (got %ld)", bytes_find(b, (long)"startxref"));
+    CHECK(bytes_rfind(b, (long)"startxref") == 32, "rfind finds the last trailer (got %ld)", bytes_rfind(b, (long)"startxref"));
+    long nul = (long)llm_bytes_from((const unsigned char*)"\x00\x01", 2);
+    CHECK(bytes_find(b, nul) == 30, "binary needle (got %ld)", bytes_find(b, nul));
+    CHECK(bytes_find(b, (long)"trailer") == -1 && bytes_rfind(b, (long)"trailer") == -1, "absent is -1");
+    long tiny = bytes_from_str((long)"ab");
+    CHECK(bytes_find(tiny, (long)"abc") == -1 && bytes_rfind(tiny, (long)"abc") == -1, "needle longer than hay");
+    CHECK(bytes_find(tiny, (long)"") == 0 && bytes_rfind(tiny, (long)"") == 2, "empty needle");
+    CHECK(bytes_rfind(tiny, (long)"a") == 0 && bytes_rfind(tiny, (long)"b") == 1, "rfind at the edges");
+    CHECK(bytes_find(0, (long)"a") == -1 && bytes_find(b, 0) == -1, "null arguments");
+    llm_drop(b); llm_drop(nul); llm_drop(tiny);
+}
+
 static void test_bytes_strict_decoding(void) {
     // RFC 4648 test vectors.
     const char* plain[] = {"", "f", "fo", "foo", "foob", "fooba", "foobar"};
@@ -196,6 +216,7 @@ int main(void) {
     RUN(test_managed_pointer_detection);
     RUN(test_type_registry);
     RUN(test_bytes_binary_roundtrip);
+    RUN(test_bytes_find);
     RUN(test_bytes_strict_decoding);
     RUN(test_bytes_slicing_and_concat);
     RUN(test_bytes_files);

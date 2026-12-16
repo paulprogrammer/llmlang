@@ -41,7 +41,7 @@ impl SignatureResolver for FsSignatureResolver {
             // caller must drop (see core-component-abi).
             return Ok("@ffi\n\
 : from_str 1 owned\n: to_str 1 owned\n: len 1\n: at 2\n: slice 3 owned\n\
-: concat 2 owned\n: eq 2\n: b64url 1 owned\n: b64 1 owned\n: from_b64url 1 owned\n\
+: concat 2 owned\n: eq 2\n: find 2\n: rfind 2\n: b64url 1 owned\n: b64 1 owned\n: from_b64url 1 owned\n\
 : from_b64 1 owned\n: hex 1 owned\n: from_hex 1 owned\n: read_file 2 owned\n: write_file 2\n".to_string());
         }
         use std::path::Path;
