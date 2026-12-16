@@ -1,0 +1,15 @@
+// expect: E027
+// rows arrives as a parameter, so its shape (and the column list) is
+// unknown where the INSERT is generated.
+I db connect
+I db insert
+
+# Payment ref cents
+
+: save db rows
+    @3 insert $ db "payments" $ rows
+
+: main
+    L db @2 connect "sqlite" ":memory:"
+    L p N Payment 1
+    @2 save $ db $ p

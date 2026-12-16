@@ -784,6 +784,7 @@ fn test_verification_use_after_move() {
         fn_shapes: std::collections::HashMap::new(),
         shape_types: std::collections::HashMap::new(),
         stack_kinds: vec![],
+        db_helpers: Default::default(),
     };
     let result = llmlang::compiler::analysis::verify::verify_expr(&ast, &mut verify_ctx);
     assert_eq!(result, Err("E004".to_string()));
@@ -802,6 +803,7 @@ fn test_verification_double_move() {
         fn_shapes: std::collections::HashMap::new(),
         shape_types: std::collections::HashMap::new(),
         stack_kinds: vec![],
+        db_helpers: Default::default(),
     };
     let result = llmlang::compiler::analysis::verify::verify_expr(&ast, &mut verify_ctx);
     assert_eq!(result, Err("E005".to_string()));
@@ -820,6 +822,7 @@ fn test_verification_if_stack_mismatch() {
         fn_shapes: std::collections::HashMap::new(),
         shape_types: std::collections::HashMap::new(),
         stack_kinds: vec![],
+        db_helpers: Default::default(),
     };
     let result = llmlang::compiler::analysis::verify::verify_expr(&ast, &mut verify_ctx);
     assert_eq!(result, Err("E009".to_string()));

@@ -334,7 +334,27 @@ impl<'ctx> CodeGen<'ctx> {
                         let is_db_call = (name == "query" || name == "exec")
                             && self.imports.borrow().get(name).map(|m| m == "db").unwrap_or(false);
                         let params_idx = if name == "query" { 3 } else { 2 };
-                        let final_arg = if is_db_call && i == 1 && args.len() == params_idx + 1 {
+                        let db_helper = self.imports.borrow().get(name).map(|m| m == "db").unwrap_or(false)
+                            && ((name == "insert" && args.len() == 3) || (name == "get" && args.len() == 4));
+                        let final_arg = if db_helper && (i == 1 || (i == 2 && name == "get")) {
+                            // SPEC-db-helpers.md: generate the statement from the
+                            // table and the row/key shape (checked by the verifier).
+                            let shapes = self.shapes.borrow();
+                            let fields_of = |e: &Expr| self.infer_shape(e, stack).and_then(|s| shapes.get(&s).cloned()).unwrap_or_default();
+                            match (name.as_str(), i, &args[1], &args[2]) {
+                                ("insert", 1, Expr::String(table), rows) => {
+                                    Expr::String(crate::compiler::analysis::db_helpers::insert_sql(table, &fields_of(rows)))
+                                }
+                                ("get", 1, Expr::String(table), Expr::String(out)) => {
+                                    let out_fields = shapes.get(out).cloned().unwrap_or_default();
+                                    Expr::String(crate::compiler::analysis::db_helpers::get_sql(table, &out_fields, &fields_of(&args[3])))
+                                }
+                                ("get", 2, _, Expr::String(out)) => {
+                                    Expr::String(shapes.get(out).cloned().unwrap_or_default().join(","))
+                                }
+                                _ => arg.clone(),
+                            }
+                        } else if is_db_call && i == 1 && args.len() == params_idx + 1 {
                             // :name placeholders become ?N by params field position.
                             match arg {
                                 Expr::String(sql) => {
@@ -787,6 +807,32 @@ impl<'ctx> CodeGen<'ctx> {
                 self.maybe_drop_val(a3, a3_val, stack);
                 
                 self.context.i64_type().const_zero().into()
+            }
+            Expr::Join(left, right, key, out) => {
+                let shapes = self.shapes.borrow().clone();
+                let fields_of = |e: &Expr| self.infer_shape(e, stack).and_then(|s| shapes.get(&s).cloned()).expect("E027");
+                let plan = crate::compiler::analysis::db_helpers::join_plan(
+                    &fields_of(left), &fields_of(right), key, shapes.get(out).expect("E027"),
+                ).expect("E027");
+                let l_val = self.gen_expr(left, stack, expand_map);
+                let r_val = self.gen_expr(right, stack, expand_map);
+                let plan_val = self.gen_string_constant(&plan.encode());
+                let plan_int = self.as_int(plan_val);
+                let i64t = self.context.i64_type();
+                let fn_type = i64t.fn_type(&[i64t.into(), i64t.into(), i64t.into(), i64t.into(), i64t.into()], false);
+                let func = self.get_or_add_external_fn("llm_shape_join", fn_type);
+                let l_int = self.as_int(l_val);
+                let r_int = self.as_int(r_val);
+                let call = self.builder.build_call(func, &[
+                    l_int.into(), r_int.into(),
+                    i64t.const_int(plan.left_key as u64, false).into(),
+                    i64t.const_int(plan.right_key as u64, false).into(),
+                    plan_int.into(),
+                ], "joined").unwrap();
+                let res = self.get_call_res(call);
+                self.maybe_drop_val(left, l_val, stack);
+                self.maybe_drop_val(right, r_val, stack);
+                res
             }
             Expr::Unpack(e, shape_name) => {
                 let json_val = self.gen_expr(e, stack, expand_map);

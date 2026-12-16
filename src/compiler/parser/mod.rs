@@ -18,7 +18,7 @@ impl SignatureResolver for FsSignatureResolver {
 : ctx 2\n: set_ctx 3\n: guard_reset 0\n: guard_deny 1\n".to_string());
         }
         if module == "db" {
-            return Ok(": connect 2\n: connect_binding 2\n: query 4\n: exec 3\n: error 1\n: null 0\n: is_null 1\n".to_string());
+            return Ok(": connect 2\n: connect_binding 2\n: query 4\n: exec 3\n: insert 3\n: get 4\n: error 1\n: null 0\n: is_null 1\n".to_string());
         }
         if module == "json" {
             return Ok(": parse 1\n: stringify 1\n: get_int 2\n: get_float 2\n: get_str 2\n: get_obj 2\n: get_arr 2\n: arr_len 1\n: arr_get 2\n".to_string());
@@ -154,6 +154,8 @@ pub struct Parser {
     pub ffi_modules: std::collections::HashSet<String>,
     /// `M "guard"` sites, for the desugaring pass (guards.rs).
     pub guard_sites: Vec<guards::GuardSite>,
+    /// Imported function name -> module (E028 on a second module).
+    imported_fns: std::collections::HashMap<String, String>,
 }
 
 /// One parsed `.llmi` signature file.
@@ -179,6 +181,7 @@ impl Parser {
             owned_imports: Vec::new(),
             ffi_modules: std::collections::HashSet::new(),
             guard_sites: Vec::new(),
+            imported_fns: std::collections::HashMap::new(),
         })
     }
 
@@ -497,6 +500,13 @@ impl Parser {
                     let mangled_name = format!("{}_{}", module, name);
                     Expr::Shape(mangled_name, fields.clone(), false, types.clone())
                 } else if let Some((_, arity, owned)) = sig.funcs.iter().find(|(name, _, _)| name == &symbol) {
+                    if let Some(prev) = self.imported_fns.get(&symbol) {
+                        if prev != &module {
+                            eprintln!("note: '{}' is imported from both '{}' and '{}'; a call cannot tell them apart. Keep one import and use the other module's longer form (db query for db get, http fetch for http get)", symbol, prev, module);
+                            return Err(self.error("E028"));
+                        }
+                    }
+                    self.imported_fns.insert(symbol.clone(), module.clone());
                     if *owned {
                         self.owned_imports.push((module.clone(), symbol.clone()));
                     }
@@ -552,6 +562,26 @@ impl Parser {
                 let d = self.parse_expr()?;
                 let i = self.parse_expr()?;
                 Expr::Split(Box::new(s), Box::new(d), Box::new(i))
+            }
+            Token::Join => {
+                self.consume()?;
+                let left = self.parse_expr()?;
+                let right = self.parse_expr()?;
+                let key = match self.consume()? {
+                    Token::String(k) => k,
+                    _ => {
+                        eprintln!("note: jn takes the key as a string literal: jn $ left $ right \"key\" \"Out\" (or \"lkey=rkey\")");
+                        return Err(self.error("E027"));
+                    }
+                };
+                let out = match self.consume()? {
+                    Token::String(o) => self.resolve_shape_name(o),
+                    _ => {
+                        eprintln!("note: jn takes the output shape as a string literal: jn $ left $ right \"key\" \"Out\"");
+                        return Err(self.error("E027"));
+                    }
+                };
+                Expr::Join(Box::new(left), Box::new(right), key, out)
             }
             Token::Pack(arity) => {
                 let arity = *arity;

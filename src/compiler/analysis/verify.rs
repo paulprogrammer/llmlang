@@ -14,6 +14,8 @@ pub struct VerificationContext {
     pub shape_types: HashMap<String, Vec<Option<FieldType>>>,
     /// Kind of each bound value when known (parallel to `stack`).
     pub stack_kinds: Vec<Option<FieldType>>,
+    /// `insert` / `get` when imported from db (SPEC-db-helpers.md).
+    pub db_helpers: std::collections::HashSet<String>,
 }
 
 /// The declared type of `field` on the shape of `instance`, when both are known.
@@ -83,7 +85,7 @@ const TEXTUAL: [FieldType; 2] = [FieldType::Str, FieldType::Bytes];
 fn infer_shape(expr: &Expr, stack_shapes: &[Option<String>], fns: &HashMap<String, String>) -> Option<String> {
     match expr {
         Expr::New(name, _) => Some(name.clone()),
-        Expr::Unpack(_, name) => Some(name.clone()),
+        Expr::Unpack(_, name) | Expr::Join(_, _, _, name) => Some(name.clone()),
         Expr::Map(e, _, _) => infer_shape(e, stack_shapes, fns),
         Expr::Filter(e, _) => infer_shape(e, stack_shapes, fns),
         Expr::DeBruijn(idx) => {
@@ -96,7 +98,7 @@ fn infer_shape(expr: &Expr, stack_shapes: &[Option<String>], fns: &HashMap<Strin
         Expr::Move(inner) | Expr::Borrow(inner) | Expr::MutBorrow(inner) => infer_shape(inner, stack_shapes, fns),
         // `db query conn sql "Shape" params` returns rows of that shape.
         Expr::Apply(f, args) => match (&**f, args.get(2)) {
-            (Expr::Identifier(name), Some(Expr::String(shape))) if name == "query" => Some(shape.clone()),
+            (Expr::Identifier(name), Some(Expr::String(shape))) if name == "query" || (name == "get" && args.len() == 4) => Some(shape.clone()),
             (Expr::Identifier(name), _) => fns.get(name).cloned(),
             _ => None,
         },
@@ -111,6 +113,7 @@ pub fn verify_module(exprs: &[Expr], filename: &str) -> Result<(), CompileError>
     let mut shapes = HashMap::new();
     let mut shape_types = HashMap::new();
     let mut functions = HashMap::new();
+    let mut db_helpers = std::collections::HashSet::new();
 
     // First pass: register shapes, functions, and imports
     for expr in exprs {
@@ -123,8 +126,11 @@ pub fn verify_module(exprs: &[Expr], filename: &str) -> Result<(), CompileError>
                 shapes.insert(name.clone(), fields.clone());
                 shape_types.insert(name.clone(), types.clone());
             }
-            Expr::Import(_, symbol, arity) => {
+            Expr::Import(module, symbol, arity) => {
                 functions.insert(symbol.clone(), *arity);
+                if module == "db" && (symbol == "insert" || symbol == "get") {
+                    db_helpers.insert(symbol.clone());
+                }
             }
             Expr::Define(name, params, _, _) => {
                 functions.insert(name.clone(), params.len());
@@ -162,6 +168,7 @@ pub fn verify_module(exprs: &[Expr], filename: &str) -> Result<(), CompileError>
                 fn_shapes: fn_shapes.clone(),
                 shape_types: shape_types.clone(),
                 stack_kinds: vec![None; params.len()],
+                db_helpers: db_helpers.clone(),
             };
 
             verify_expr(body, &mut context).map_err(|err_code| {
@@ -170,6 +177,36 @@ pub fn verify_module(exprs: &[Expr], filename: &str) -> Result<(), CompileError>
         }
     }
 
+    Ok(())
+}
+
+/// `db insert conn "table" rows` and `db get conn "table" "Shape" key`
+/// (SPEC-db-helpers.md): the table must be a literal identifier and the row
+/// or key shape must be known, because the SQL is generated from it.
+fn verify_db_helper(name: &str, args: &[Expr], context: &VerificationContext) -> Result<(), String> {
+    use crate::compiler::analysis::db_helpers::valid_table;
+    let fail = |msg: String| {
+        eprintln!("note: {}", msg);
+        Err("E027".to_string())
+    };
+    match args.get(1) {
+        Some(Expr::String(t)) if valid_table(t) => {}
+        Some(Expr::String(t)) => return fail(format!("db {}: '{}' is not a table name (letters, digits and _, optionally schema.table); use db query/exec for anything else", name, t)),
+        _ => return fail(format!("db {} takes the table as a string literal; for a computed table use db query/exec", name)),
+    }
+    let (value, what) = if name == "insert" { (args.get(2), "rows") } else { (args.get(3), "key") };
+    let shape = value.and_then(|v| infer_shape(v, &context.stack_shapes, &context.fn_shapes));
+    match shape.as_ref().and_then(|s| context.shapes.get(s)) {
+        Some(fields) if !fields.is_empty() => {}
+        _ => return fail(format!("db {}: cannot tell the shape of the {}; bind it from N, ju, db query, db get, jn or a function returning one", name, what)),
+    }
+    if name == "get" {
+        match args.get(2) {
+            Some(Expr::String(s)) if context.shapes.contains_key(s) => {}
+            Some(Expr::String(s)) => return fail(format!("db get: result shape '{}' is not declared", s)),
+            _ => return fail("db get takes the result shape as a string literal".to_string()),
+        }
+    }
     Ok(())
 }
 
@@ -393,6 +430,29 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
             }
             Ok(())
         }
+        Expr::Join(left, right, key, out) => {
+            verify_expr(left, context)?;
+            verify_expr(right, context)?;
+            let side = |e: &Expr, which: &str, ctx: &VerificationContext| -> Result<Vec<String>, String> {
+                infer_shape(e, &ctx.stack_shapes, &ctx.fn_shapes)
+                    .and_then(|s| ctx.shapes.get(&s).cloned())
+                    .ok_or_else(|| {
+                        eprintln!("note: jn cannot tell the shape of the {} input; bind it from N, ju, db query, db get, jn or a function returning one", which);
+                        "E027".to_string()
+                    })
+            };
+            let lf = side(left, "left", context)?;
+            let rf = side(right, "right", context)?;
+            let of = context.shapes.get(out).cloned().ok_or_else(|| {
+                eprintln!("note: jn output shape '{}' is not declared", out);
+                "E027".to_string()
+            })?;
+            crate::compiler::analysis::db_helpers::join_plan(&lf, &rf, key, &of).map_err(|e| {
+                eprintln!("note: {}", e);
+                "E027".to_string()
+            })?;
+            Ok(())
+        }
         Expr::Map(e, field, func_expr) => {
             verify_expr(e, context)?;
             let inferred = infer_shape(e, &context.stack_shapes, &context.fn_shapes);
@@ -434,6 +494,11 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
             Ok(())
         }
         Expr::Apply(func_expr, args) => {
+            if let Expr::Identifier(name) = &**func_expr {
+                if context.db_helpers.contains(name) {
+                    verify_db_helper(name, args, context)?;
+                }
+            }
             // `db query conn sql "Shape" params` / `db exec conn sql params`:
             // :name placeholders must name fields of the params shape.
             if let (Expr::Identifier(name), Some(Expr::String(sql))) = (&**func_expr, args.get(1)) {
@@ -486,6 +551,7 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
                 fn_shapes: context.fn_shapes.clone(),
                 shape_types: context.shape_types.clone(),
                 stack_kinds: captures_kinds.clone(),
+                db_helpers: context.db_helpers.clone(),
             };
             verify_expr(try_expr, &mut try_context)?;
 
@@ -498,6 +564,7 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
                 fn_shapes: context.fn_shapes.clone(),
                 shape_types: context.shape_types.clone(),
                 stack_kinds: captures_kinds,
+                db_helpers: context.db_helpers.clone(),
             };
             verify_expr(fallback_expr, &mut fallback_context)?;
             Ok(())

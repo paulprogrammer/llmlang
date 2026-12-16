@@ -1,0 +1,14 @@
+// expect: E027
+// The left input is a parameter: its shape is unknown.
+# Vendor id name
+# Bill vendor_id cents
+# BillVendor name
+
+: label bills
+    L v N Vendor 1
+    jn $ bills $ v "vendor_id=id" "BillVendor"
+
+: main
+    L b N Bill 1
+    L j @1 label $ b
+    0

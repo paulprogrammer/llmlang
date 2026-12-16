@@ -85,6 +85,14 @@
 * Read `ctx` before replying: `L who @2 ctx $ req "email"` then `@4 reply > req ...`.
 * **Errors:** E026 (see DIAGNOSTICS.md). Full design: SPEC-guards.md.
 
+## 3d. Row Helpers and Joins
+* **Insert:** `@3 insert $ db "table" $ rows` (`I db insert`) inserts every row; columns are the shape's field names. Returns rows inserted, or -1 with the error set ("row N: ..."). Not atomic: wrap in `pg begin`/`commit` (or `exec "BEGIN"`/`"COMMIT"`).
+* **Get:** `@4 get $ db "table" "Out" $ key` (`I db get`) selects `Out`'s fields where every field of the key's shape equals its value (ANDed). Same result as `db query`.
+* **Join:** `jn $ left $ right "key" "Out"` (or `"lkey=rkey"`): in-memory inner equi-join, one `Out` row per matching pair; fields filled by name, left first. Text keys compare by content; 0/NULL never matches. Left order, then right order.
+* The row, key and join inputs need a known shape (from `N`, `ju`, `db query`/`get`, `jn` or a function result), never a parameter. Table names are literal identifiers.
+* **Escape hatch:** ordering, ranges, `OR`/`IN`, aggregates, outer joins, upserts, `RETURNING`: use `db query`/`db exec` with `:name` parameters.
+* **Errors:** E027, E028 (see DIAGNOSTICS.md). Full design: SPEC-db-helpers.md.
+
 ## 4. Examples (Dense)
 - Add: `+ 10 20`
 - Let: `L x 10 + $ x 5`

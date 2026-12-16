@@ -1,0 +1,245 @@
+// db insert / db get / jn (SPEC-db-helpers.md) on SQLite: purchase-order
+// receiving. Lines are batch-inserted from a shape, fetched by one- and
+// two-field keys, and the dock's received quantities (a JSON payload) are
+// joined against the ordered lines. Failure paths: a duplicate line mid
+// batch reports the failing row, and BEGIN/ROLLBACK makes the batch atomic.
+// Exit 0 on success; each failed check has its own code.
+I db connect
+I db exec
+I db insert
+I db get
+I err code
+I err msg
+
+# Ddl unused
+# PoLine po:str line_no:int sku:str qty:int unit_cents:int
+# ByPo po:str
+# ByPoLine po:str line_no:int
+# Ordered sku:str qty:int unit_cents:int
+# OneLine sku:str qty:int
+# Received sku:str qty_received:int
+# Tally sku:str qty_received:int qty:int unit_cents:int
+# Vendor id:int name:str
+# Bill vendor_id:int cents:int ref:str
+# BillVendor ref:str name:str cents:int
+# Pick sku:str
+
+: same s want
+    ? = sl $ s sl $ want
+        ? = sf $ s $ want 0
+            1
+            0
+        0
+
+: schema db
+    L z N Ddl 1
+    . S $ z unused 0 0
+    @3 exec $ db "CREATE TABLE po_lines (po TEXT NOT NULL, line_no INTEGER NOT NULL, sku TEXT NOT NULL, qty INTEGER NOT NULL CHECK (qty > 0), unit_cents INTEGER NOT NULL, PRIMARY KEY (po, line_no))" $ z
+
+: order_lines
+    L l N PoLine 3
+    . S $ l po 0 "PO-24017"
+    . S $ l line_no 0 1
+    . S $ l sku 0 "WID-100"
+    . S $ l qty 0 40
+    . S $ l unit_cents 0 1250
+    . S $ l po 1 "PO-24017"
+    . S $ l line_no 1 2
+    . S $ l sku 1 "GAD-900"
+    . S $ l qty 1 6
+    . S $ l unit_cents 1 89900
+    . S $ l po 2 "PO-24017"
+    . S $ l line_no 2 3
+    . S $ l sku 2 "BRK-7"
+    . S $ l qty 2 200
+    . S $ l unit_cents 2 35
+    > l
+
+// Batch insert, then fetch by PO and by (PO, line).
+: inserts_and_gets db
+    L n @3 insert $ db "po_lines" @0 order_lines
+    L k N ByPo 1
+    . S $ k po 0 "PO-24017"
+    L rows @4 get $ db "po_lines" "Ordered" $ k
+    L k2 N ByPoLine 1
+    . S $ k2 po 0 "PO-24017"
+    . S $ k2 line_no 0 2
+    L one @4 get $ db "po_lines" "OneLine" $ k2
+    L k3 N ByPo 1
+    . S $ k3 po 0 "PO-99999"
+    L none @4 get $ db "po_lines" "Ordered" $ k3
+    ? = $ n 3
+        ? = sl $ rows 3
+            ? @2 same G $ rows sku 1 "GAD-900"
+                ? = G $ rows unit_cents 1 89900
+                    ? = sl $ one 1
+                        ? = G $ one qty 0 6
+                            ? = sl $ none 0
+                                0
+                                17
+                            16
+                        15
+                    14
+                13
+            12
+        11
+
+// Dock receipt (JSON) joined to the ordered lines by SKU. An unknown SKU
+// and an unreceived line both drop out (inner join); output follows the
+// receipt's order.
+: receiving db
+    L k N ByPo 1
+    . S $ k po 0 "PO-24017"
+    L ordered @4 get $ db "po_lines" "Ordered" $ k
+    L recv ju "{\"sku\":[\"BRK-7\",\"ZZZ-1\",\"WID-100\"],\"qty_received\":[150,3,40]}" "Received"
+    L m jn $ recv $ ordered "sku" "Tally"
+    ? = sl $ m 2
+        ? @2 same G $ m sku 0 "BRK-7"
+            ? = G $ m qty_received 0 150
+                ? = G $ m qty 0 200
+                    ? = G $ m unit_cents 0 35
+                        ? @2 same G $ m sku 1 "WID-100"
+                            ? = G $ m qty 1 40
+                                0
+                                27
+                            26
+                        25
+                    24
+                23
+            22
+        21
+
+// Integer keys with differently named fields ("vendor_id=id"); several
+// bills for one vendor keep their order; vendor 0 (unset) never matches.
+: vendor_join
+    L v N Vendor 2
+    . S $ v id 0 7
+    . S $ v name 0 "Acme Industrial"
+    . S $ v id 1 9
+    . S $ v name 1 "Brightline"
+    L b N Bill 4
+    . S $ b vendor_id 0 9
+    . S $ b cents 0 41000
+    . S $ b ref 0 "B-1"
+    . S $ b vendor_id 1 7
+    . S $ b cents 1 1250
+    . S $ b ref 1 "B-2"
+    . S $ b vendor_id 2 0
+    . S $ b cents 2 5
+    . S $ b ref 2 "B-3"
+    . S $ b vendor_id 3 9
+    . S $ b cents 3 77
+    . S $ b ref 3 "B-4"
+    L j jn > b > v "vendor_id=id" "BillVendor"
+    ? = sl $ j 3
+        ? @2 same G $ j ref 0 "B-1"
+            ? @2 same G $ j name 0 "Brightline"
+                ? @2 same G $ j name 1 "Acme Industrial"
+                    ? @2 same G $ j ref 2 "B-4"
+                        ? = G $ j cents 2 77
+                            0
+                            36
+                        35
+                    34
+                33
+            32
+        31
+
+// Text keys compare by content, not by pointer: keys built at runtime
+// match literals.
+: content_keys
+    L wid sc "WID-" "100"
+    L a N Pick 1
+    . S $ a sku 0 $ wid
+    L b N Pick 2
+    . S $ b sku 0 "GAD-900"
+    . S $ b sku 1 "WID-100"
+    L j jn $ a $ b "sku" "Pick"
+    ? = sl $ j 1
+        ? @2 same G $ j sku 0 "WID-100"
+            0
+            42
+        41
+
+// Line 2 of this batch duplicates (PO-24017, 1): rows before it stay, the
+// call reports the failing row with the driver's 409.
+: duplicate_mid_batch db
+    L l N PoLine 3
+    . S $ l po 0 "PO-24018"
+    . S $ l line_no 0 1
+    . S $ l sku 0 "WID-100"
+    . S $ l qty 0 10
+    . S $ l unit_cents 0 1250
+    . S $ l po 1 "PO-24017"
+    . S $ l line_no 1 1
+    . S $ l sku 1 "WID-100"
+    . S $ l qty 1 1
+    . S $ l unit_cents 1 1250
+    . S $ l po 2 "PO-24018"
+    . S $ l line_no 2 2
+    . S $ l sku 2 "GAD-900"
+    . S $ l qty 2 1
+    . S $ l unit_cents 2 89900
+    L n @3 insert $ db "po_lines" $ l
+    L c @0 code
+    L m @0 msg
+    L k N ByPo 1
+    . S $ k po 0 "PO-24018"
+    L kept @4 get $ db "po_lines" "Ordered" $ k
+    ? lt $ n 0
+        ? = $ c 409
+            ? lt sf $ m "row 1" 0
+                56
+                ? = sl $ kept 1
+                    0
+                    54
+            53
+        52
+
+// The same failure inside BEGIN/ROLLBACK leaves nothing behind. The CHECK
+// (qty > 0) rejects row 1.
+: atomic_batch db
+    L z N Ddl 1
+    . S $ z unused 0 0
+    L l N PoLine 2
+    . S $ l po 0 "PO-24019"
+    . S $ l line_no 0 1
+    . S $ l sku 0 "BRK-7"
+    . S $ l qty 0 50
+    . S $ l unit_cents 0 35
+    . S $ l po 1 "PO-24019"
+    . S $ l line_no 1 2
+    . S $ l sku 1 "BRK-7"
+    . S $ l qty 1 0
+    . S $ l unit_cents 1 35
+    . @3 exec $ db "BEGIN" $ z
+    L n @3 insert $ db "po_lines" $ l
+    . @3 exec $ db "ROLLBACK" $ z
+    L k N ByPo 1
+    . S $ k po 0 "PO-24019"
+    L left @4 get $ db "po_lines" "Ordered" $ k
+    ? lt $ n 0
+        ? = sl $ left 0
+            0
+            62
+        61
+
+: main
+    L db @2 connect "sqlite" ":memory:"
+    . @1 schema $ db
+    L a @1 inserts_and_gets $ db
+    ? = $ a 0
+        L b @1 receiving $ db
+        ? = $ b 0
+            L c @0 vendor_join
+            ? = $ c 0
+                L d @0 content_keys
+                ? = $ d 0
+                    L e @1 duplicate_mid_batch $ db
+                    ? = $ e 0
+                        @1 atomic_batch $ db
+                        $ e
+                    $ d
+                $ c
+            $ b
+        $ a

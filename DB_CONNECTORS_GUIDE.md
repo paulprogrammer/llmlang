@@ -126,6 +126,19 @@ L rows @4 query $ db "SELECT number FROM bills WHERE vendor = :vendor AND cents 
 ### B3. Typed Rows and JSON
 Typed row shapes (`# BillRow number:str cents:money approved:bool`) make `jp` write JSON strings, exact decimals and booleans, and `ju` validate input (400 naming the field). See LLM_SPEC.md §3b. A typed numeric field that receives text from the driver (pg `numeric`, a `CAST(... AS VARCHAR)`) is parsed by `jp` for its declared type.
 
+### B4. Row Helpers (`insert`, `get`) and `jn`
+For the two most repetitive statements the compiler writes the SQL from the shape:
+```llm
+I db insert
+I db get
+# Remittance vendor_id:int number:str paid_cents:int ref:str
+# RemitKey vendor_id:int ref:str
+# RemitView number:str paid_cents:int
+L n @3 insert $ tx "remittances" $ rows          // INSERT INTO remittances (vendor_id, number, paid_cents, ref) VALUES (?1..?4), once per row
+L got @4 get $ db "remittances" "RemitView" $ k  // SELECT number, paid_cents FROM remittances WHERE vendor_id = ?1 AND ref = ?2
+```
+`insert` returns the rows inserted or -1 at the first failing row ("row N" in `I err msg`); pass a `pg begin` handle to make the batch atomic. `jn $ lines $ bills "number" "Remittance"` joins rows that do not share a database (a JSON payload against query results). Everything else (ordering, ranges, aggregates, joins inside one database, upserts) stays raw SQL through `query`/`exec`. Details and the assumptions behind them: SPEC-db-helpers.md.
+
 ### C. Error Checking (`error`)
 * **Syntax**: `L err_msg @1 db error $ conn`
 * **Behavior**: Obtains the last driver-specific error. Returns an owned, garbage-collected string (returns empty string `""` if no error occurred).

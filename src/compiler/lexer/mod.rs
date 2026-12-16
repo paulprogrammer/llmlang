@@ -38,6 +38,7 @@ pub enum Token {
     Str,       // str
     Split,     // sp
     Pack(usize), // jp (Pack/Unpack)
+    Join, // jn left right "key" "Out"
     Map,       // map
     Filter,    // flt
     Money,     // %
@@ -198,6 +199,7 @@ impl Lexer {
             "fo" => Token::FileOpen,
             "jp" => Token::Pack(1),
             "ju" => Token::Pack(2),
+            "jn" => Token::Join,
             "oe" => Token::OtelEmit(4),
             "sl" => Token::Len,
             "sc" => Token::Cat,

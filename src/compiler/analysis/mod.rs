@@ -1,3 +1,4 @@
+pub mod db_helpers;
 pub mod sql_params;
 pub mod verify;
 
@@ -16,7 +17,7 @@ use crate::compiler::ast::{Expr};
 impl Expr {
     pub fn returns_ptr_with_stack(&self, stack_ptrs: &[bool], fn_returns_ptr: &HashMap<String, bool>) -> bool {
         match self {
-            Expr::String(_) | Expr::New(_, _) | Expr::Unpack(_, _) | Expr::Map(_, _, _) | Expr::Filter(_, _) => true,
+            Expr::String(_) | Expr::New(_, _) | Expr::Unpack(_, _) | Expr::Join(_, _, _, _) | Expr::Map(_, _, _) | Expr::Filter(_, _) => true,
             Expr::Cat(_, _) | Expr::Sub(_, _, _) | Expr::Read(_) | Expr::Str(_) | Expr::Split(_, _, _) | Expr::Pack(_) | Expr::OtelEmit(_, _, _, _) | Expr::Env(_) | Expr::MoneyStr(_) | Expr::TimeZone | Expr::FileOpen(_, _) => true,
             Expr::Metadata(_, _, t) => t.returns_ptr_with_stack(stack_ptrs, fn_returns_ptr),
             Expr::HttpClient(_, _, _) => true,
@@ -96,6 +97,7 @@ impl Expr {
             Expr::TimeGet(t, i) => t.is_pure() && i.is_pure(),
             Expr::TimeSet(y, m, d, h, mn, s) => y.is_pure() && m.is_pure() && d.is_pure() && h.is_pure() && mn.is_pure() && s.is_pure(),
             Expr::Pack(e) => e.is_pure(),
+            Expr::Join(_, _, _, _) => false,
             Expr::Metadata(_, _, t) => t.is_pure(),
             Expr::OtelEmit(_, _, _, _) => false,
             Expr::Unpack(e, _) => e.is_pure(),
@@ -142,6 +144,7 @@ impl Expr {
             Expr::Metadata(tag, val, t) => tag.complexity() + val.complexity() + t.complexity(),
             Expr::OtelEmit(t, a1, a2, a3) => 10 + t.complexity() + a1.complexity() + a2.complexity() + a3.complexity(),
             Expr::Unpack(e, _) => 10 + e.complexity(),
+            Expr::Join(l, r, _, _) => 20 + l.complexity() + r.complexity(),
             Expr::Map(e, _, f) => 20 + e.complexity() + f.complexity(),
             Expr::Filter(e, f) => 20 + e.complexity() + f.complexity(),
             Expr::MoneyOp(_, l, r) => 5 + l.complexity() + r.complexity(),
@@ -175,7 +178,7 @@ impl Expr {
                 // with a string; count it as a use, or pruning drops the
                 // shape and every G on the result fails with E007.
                 if let (Expr::Identifier(name), Some(Expr::String(shape))) = (&**func_expr, args.get(2)) {
-                    if name == "query" {
+                    if name == "query" || (name == "get" && args.len() == 4) {
                         calls.push(shape.clone());
                     }
                 }
@@ -200,6 +203,11 @@ impl Expr {
             Expr::Unpack(expr, shape) => {
                 calls.push(shape.clone());
                 expr.collect_calls(calls);
+            }
+            Expr::Join(l, r, _, out) => {
+                calls.push(out.clone());
+                l.collect_calls(calls);
+                r.collect_calls(calls);
             }
             Expr::New(shape, count) => {
                 calls.push(shape.clone());
@@ -291,6 +299,7 @@ impl Expr {
             Expr::Pack(e) => { s.push_str("jp"); e.collect_fingerprint(s); }
             Expr::OtelEmit(t, a1, a2, a3) => { s.push_str("oe"); t.collect_fingerprint(s); a1.collect_fingerprint(s); a2.collect_fingerprint(s); a3.collect_fingerprint(s); }
             Expr::Unpack(e, shape) => { s.push_str("ju"); s.push_str(shape); e.collect_fingerprint(s); }
+            Expr::Join(l, r, key, out) => { s.push_str("jn"); s.push_str(key); s.push_str(out); l.collect_fingerprint(s); r.collect_fingerprint(s); }
             Expr::Map(e, _, f) => { s.push_str("map"); e.collect_fingerprint(s); f.collect_fingerprint(s); }
             Expr::Filter(e, f) => { s.push_str("flt"); e.collect_fingerprint(s); f.collect_fingerprint(s); }
             Expr::Shape(_, fields, _, types) => {
@@ -386,7 +395,7 @@ pub fn function_result_shapes(exprs: &[Expr]) -> HashMap<String, String> {
 /// bindings in scope (innermost last).
 pub fn result_shape(expr: &Expr, stack: &mut Vec<Option<String>>, fns: &HashMap<String, String>) -> Option<String> {
     match expr {
-        Expr::New(name, _) | Expr::Unpack(_, name) => Some(name.clone()),
+        Expr::New(name, _) | Expr::Unpack(_, name) | Expr::Join(_, _, _, name) => Some(name.clone()),
         Expr::Map(e, _, _) | Expr::Filter(e, _) | Expr::Move(e) | Expr::Borrow(e) | Expr::MutBorrow(e) => {
             result_shape(e, stack, fns)
         }
@@ -399,7 +408,7 @@ pub fn result_shape(expr: &Expr, stack: &mut Vec<Option<String>>, fns: &HashMap<
             }
         }
         Expr::Apply(f, args) => match &**f {
-            Expr::Identifier(n) if n == "query" => match args.get(2) {
+            Expr::Identifier(n) if n == "query" || (n == "get" && args.len() == 4) => match args.get(2) {
                 Some(Expr::String(s)) => Some(s.clone()),
                 _ => None,
             },

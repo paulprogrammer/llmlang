@@ -28,6 +28,8 @@ This document maps the token-efficient diagnostic codes emitted by the compiler 
 - **E022**: Field type error: an unknown type in a shape declaration (`cents:decimal`), or a `name:type` annotation outside one (`L total:int 5`).
 - **E023**: A shape declares the same field twice.
 - **E025**: Named query parameter error: `:name` is not a field of the params shape, the SQL mixes `:name` with `?`, or the params value's shape is unknown and the named fields sit at different positions in the shapes that have them.
+- **E027**: Row helper or join error: `db insert` / `db get` with a table that is not a literal identifier (`name` or `schema.name`), a row or key value whose shape is unknown (for example a function parameter), or an undeclared result shape; `jn` with a non-literal key or output shape, an input whose shape is unknown, a key field missing on one side, or an output field on neither input. See SPEC-db-helpers.md.
+- **E028**: The same name imported from two modules (`I http get` and `I db get`); keep one and use the other module's longer form.
 - **E026**: Guard error: `M "guard"` not on a function definition, on a function with no parameters, with a malformed spec (`"name"` or `"name:arg"`), naming a function that does not exist, or with the wrong arity (1 for `"name"`, 2 for `"name:arg"`). See SPEC-guards.md.
 - **E024**: Type mismatch on a typed shape field: a value of a known, incompatible kind stored with `S` (text into `money`, a number into `str`, a float into `int`), or a typed value used where its kind cannot work (arithmetic on `str`, `sc`/`ss`/`sf` on numbers, `str` on text). Values of unknown kind (parameters, function results, untyped fields) are not checked.
 

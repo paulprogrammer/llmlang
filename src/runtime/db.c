@@ -380,3 +380,49 @@ long db_error(long conn_ptr) {
     return llm_db_error(conn_ptr);
 }
 
+
+// db insert conn "table" rows (SPEC-db-helpers.md). The compiler passes the
+// generated statement ("INSERT INTO t (a, b) VALUES (?1, ?2)") in place of
+// the table name. Executes it once per row through a one-row view of the
+// instance (no cells are copied or re-owned). Returns rows inserted, or -1
+// with the error set and "row N" in the message at the first failure.
+long db_insert(long conn_ptr, long sql_ptr, long rows_soa) {
+    LlmDbConn* conn = (LlmDbConn*)conn_ptr;
+    const char* sql = (const char*)sql_ptr;
+    if (!conn || conn->type != 4 || !sql) {
+        if (!llm_error_code()) llm_set_error(400, "db insert: no connection (db connect failed or was not called)");
+        return -1;
+    }
+    if (!LLM_MAYBE_PTR(rows_soa)) {
+        llm_set_error(400, "db insert: no rows");
+        return -1;
+    }
+    int nfields = 0;
+    for (const char* p = sql; *p; p++) if (*p == '?') nfields++;
+    long* inst = (long*)rows_soa;
+    long count = inst[0];
+    long* view = malloc((size_t)(nfields + 1) * sizeof(long));
+    view[0] = 1;
+    long done = 0;
+    for (long r = 0; r < count; r++) {
+        for (int c = 0; c < nfields; c++) view[c + 1] = (long)((long*)inst[c + 1] + r);
+        long n = conn->driver->exec(conn->conn, sql, (long)view);
+        if (n < 0) {
+            record_error(conn);
+            int code = llm_error_code() ? (int)llm_error_code() : 500;
+            llm_set_error(code, "db insert: row %ld: %s", r, conn->last_error ? conn->last_error : "failed");
+            free(view);
+            return -1;
+        }
+        done++;
+    }
+    free(view);
+    llm_clear_error();
+    return done;
+}
+
+// db get conn "table" "Shape" key: the compiler passes the generated SELECT
+// and the result shape's field list, so this is db query.
+long db_get(long conn_ptr, long sql_ptr, long fields_csv_ptr, long key_soa) {
+    return llm_db_query(conn_ptr, sql_ptr, fields_csv_ptr, key_soa);
+}

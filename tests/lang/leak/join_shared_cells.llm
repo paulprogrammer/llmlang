@@ -1,0 +1,28 @@
+// jn output shares text cells with its inputs (SPEC-db-helpers.md 2.3).
+// Both inputs here own their text (a ju payload and a db result set) and
+// are moved into jn, so they are freed before the output is read. Run under
+// valgrind by llm-test: no invalid reads and an empty heap at exit.
+I db connect
+I db query
+
+# Unused0 val
+# Quote sku unit_cents
+# Want sku:str qty:int
+# Order sku qty unit_cents
+
+: prices db
+    L z N Unused0 1
+    . S $ z val 0 0
+    @4 query $ db "SELECT 'WID-100', 1250 UNION ALL SELECT 'GAD-900', 89900 UNION ALL SELECT 'BRK-7', 35" "Quote" $ z
+
+: main
+    L db @2 connect "sqlite" ":memory:"
+    L want ju "{\"sku\":[\"GAD-900\",\"BRK-7\",\"GAD-900\"],\"qty\":[1,400,2]}" "Want"
+    L lines jn > want @1 prices $ db "sku" "Order"
+    ? = sl $ lines 3
+        ? = sl G $ lines sku 2 7
+            ? = G $ lines unit_cents 1 35
+                0
+                3
+            2
+        1

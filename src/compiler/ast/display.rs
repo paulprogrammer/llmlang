@@ -134,6 +134,7 @@ impl<'a> fmt::Display for PrettyExpr<'a> {
             Expr::Metadata(tag, val, t) => write!(f, "M {} {} {}", PrettyExpr::new(tag, self.depth), PrettyExpr::new(val, self.depth), PrettyExpr::new(t, self.depth)),
             Expr::OtelEmit(t, a1, a2, a3) => write!(f, "oe {} {} {} {}", PrettyExpr::new(t, self.depth), PrettyExpr::new(a1, self.depth), PrettyExpr::new(a2, self.depth), PrettyExpr::new(a3, self.depth)),
             Expr::Unpack(expr, shape) => write!(f, "ju {} \"{}\"", PrettyExpr::new(expr, self.depth), shape),
+            Expr::Join(l, r, key, out) => write!(f, "jn {} {} \"{}\" \"{}\"", PrettyExpr::new(l, self.depth), PrettyExpr::new(r, self.depth), key, out),
             Expr::Map(inst, field, func) => write!(f, "map {} \"{}\" {}", PrettyExpr::new(inst, self.depth), field, PrettyExpr::new(func, self.depth)),
             Expr::Filter(inst, func) => write!(f, "flt {} {}", PrettyExpr::new(inst, self.depth), PrettyExpr::new(func, self.depth)),
             Expr::MoneyOp(tok, a, b) => write!(f, "% {} {} {}", format_token(tok), PrettyExpr::new(a, self.depth), PrettyExpr::new(b, self.depth)),

@@ -41,6 +41,11 @@ CREATE TABLE audit (id bigserial PRIMARY KEY,
                     actor text NOT NULL CHECK (actor <> ''),
                     action text NOT NULL,
                     at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE remittances (vendor_id int NOT NULL REFERENCES vendors(id),
+                          number text NOT NULL REFERENCES invoices(number),
+                          paid_cents bigint NOT NULL CHECK (paid_cents > 0),
+                          ref text NOT NULL,
+                          PRIMARY KEY (number, ref));
 """
 
 
@@ -146,7 +151,7 @@ class LedgerBase(unittest.TestCase):
         cls.srv.stop()
 
     def setUp(self):
-        PG.psql("TRUNCATE audit, invoices, budgets, vendors RESTART IDENTITY CASCADE;"
+        PG.psql("TRUNCATE remittances, audit, invoices, budgets, vendors RESTART IDENTITY CASCADE;"
                 "INSERT INTO vendors VALUES (42, 'Acme Industrial Supply'), (77, 'Globex Freight');"
                 "INSERT INTO budgets VALUES (42, 1000000);")
 
@@ -343,6 +348,76 @@ class NamedParamsJsonTests(LedgerBase):
     def test_bad_threshold_is_rejected(self):
         status, _, body = self.req("/vendors/42/large/lots")
         self.assertEqual(status, 400, body)
+
+
+class RowHelperTests(LedgerBase):
+    """db insert, db get and jn (SPEC-db-helpers.md) on Postgres: remittance
+    advice joined to the vendor's invoices and inserted in one transaction."""
+
+    def setUp(self):
+        super().setUp()
+        for n, v, c in (("INV-3001", 42, 120000), ("INV-3002", 42, 45050), ("INV-3003", 77, 990000)):
+            self.assertEqual(self.invoice(n, vendor=v, cents=c)[0], 201)
+
+    def remit(self, vendor, lines):
+        body = json.dumps({"number": [l[0] for l in lines], "paid_cents": [l[1] for l in lines],
+                           "ref": [l[2] for l in lines]}).encode()
+        return self.req(f"/vendors/{vendor}/remittances", "POST", body, {"Content-Type": "application/json"})
+
+    def remitted(self, vendor, ref):
+        status, _, body = self.req(f"/vendors/{vendor}/remittances/{ref}")
+        self.assertEqual(status, 200, body)
+        return json.loads(body)
+
+    def test_batch_is_joined_inserted_and_fetched(self):
+        status, _, body = self.remit(42, [("INV-3002", 45050, "WIRE-881"), ("INV-3001", 60000, "WIRE-881")])
+        self.assertEqual(status, 201, body)
+        # Joined rows in the advice's order, typed JSON, vendor_id from the invoice side.
+        self.assertEqual(json.loads(body), {"vendor_id": [42, 42], "number": ["INV-3002", "INV-3001"],
+                                            "paid_cents": [45050, 60000], "ref": ["WIRE-881", "WIRE-881"]})
+        self.assertEqual(PG.psql("SELECT count(*), sum(paid_cents) FROM remittances WHERE ref = 'WIRE-881'"), "2|105050")
+        got = self.remitted(42, "WIRE-881")
+        self.assertEqual(sorted(zip(got["number"], got["paid_cents"])), [("INV-3001", 60000), ("INV-3002", 45050)])
+
+    def test_two_field_key_separates_vendor_and_ref(self):
+        self.assertEqual(self.remit(42, [("INV-3001", 1000, "ACH-1")])[0], 201)
+        self.assertEqual(self.remit(77, [("INV-3003", 2000, "ACH-1")])[0], 201)
+        self.assertEqual(self.remitted(42, "ACH-1"), {"number": ["INV-3001"], "paid_cents": [1000]})
+        self.assertEqual(self.remitted(77, "ACH-1"), {"number": ["INV-3003"], "paid_cents": [2000]})
+        self.assertEqual(self.remitted(42, "ACH-404"), {"number": [], "paid_cents": []})
+
+    def test_line_for_another_vendors_invoice_is_rejected(self):
+        # INV-3003 belongs to vendor 77: the inner join drops it, nothing is written.
+        status, _, body = self.remit(42, [("INV-3001", 1000, "WIRE-9"), ("INV-3003", 5000, "WIRE-9")])
+        self.assertEqual((status, body), (422, b"1 line(s) do not match an invoice of this vendor"))
+        self.assertEqual(PG.psql("SELECT count(*) FROM remittances"), "0")
+
+    def test_unknown_invoice_is_rejected(self):
+        status, _, body = self.remit(42, [("INV-9999", 1000, "WIRE-10")])
+        self.assertEqual((status, body), (422, b"1 line(s) do not match an invoice of this vendor"))
+
+    def test_check_violation_rolls_back_the_whole_batch(self):
+        status, _, body = self.remit(42, [("INV-3001", 1000, "WIRE-11"), ("INV-3002", 0, "WIRE-11")])
+        self.assertEqual(status, 409, body)
+        self.assertIn(b"row 1", body)
+        self.assertIn(b"paid_cents", body)
+        self.assertEqual(PG.psql("SELECT count(*) FROM remittances"), "0")
+
+    def test_duplicate_submission_is_409_and_keeps_the_first(self):
+        lines = [("INV-3001", 1000, "WIRE-12"), ("INV-3002", 2000, "WIRE-12")]
+        self.assertEqual(self.remit(42, lines)[0], 201)
+        status, _, body = self.remit(42, lines)
+        self.assertEqual(status, 409, body)
+        self.assertIn(b"row 0", body)
+        self.assertEqual(PG.psql("SELECT count(*) FROM remittances"), "2")
+
+    def test_malformed_advice_is_400(self):
+        status, _, body = self.req("/vendors/42/remittances", "POST",
+                                   b'{"number":["INV-3001"],"paid_cents":["lots"],"ref":["X"]}')
+        self.assertEqual(status, 400, body)
+        self.assertIn(b"paid_cents", body)
+        status, _, _ = self.req("/vendors/acme/remittances", "POST", b"{}")
+        self.assertEqual(status, 400)
 
 
 class PoolConcurrencyTests(LedgerBase):

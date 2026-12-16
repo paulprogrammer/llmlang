@@ -109,6 +109,10 @@ impl<'ctx> CodeGen<'ctx> {
                 fn_shapes: self.fn_result_shapes.borrow().clone(),
                 shape_types: self.shape_types.borrow().clone(),
                 stack_kinds: vec![None; params.len()],
+                db_helpers: self.imports.borrow().iter()
+                    .filter(|(n, m)| m.as_str() == "db" && (n.as_str() == "insert" || n.as_str() == "get"))
+                    .map(|(n, _)| n.clone())
+                    .collect(),
             };
             if let Err(err_code) = crate::compiler::analysis::verify::verify_expr(body, &mut verify_ctx) {
                 return Err(CompileError::new(&err_code, &self.input_path, 1));
@@ -509,6 +513,12 @@ impl<'ctx> CodeGen<'ctx> {
             Expr::Unpack(expr, _) => {
                 self.mark_as_ptr(expr, stack_ptrs, param_ptrs);
                 self.infer_constraints(expr, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
+            }
+            Expr::Join(l, r, _, _) => {
+                self.mark_as_ptr(l, stack_ptrs, param_ptrs);
+                self.mark_as_ptr(r, stack_ptrs, param_ptrs);
+                self.infer_constraints(l, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
+                self.infer_constraints(r, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
             }
             Expr::Pack(expr) => {
                 self.mark_as_ptr(expr, stack_ptrs, param_ptrs);

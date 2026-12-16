@@ -1,0 +1,13 @@
+// expect: E027
+// Only name or schema.name; anything else is SQL, not a table.
+I db connect
+I db get
+
+# ByVendor vendor_id
+# Bill number cents
+
+: main
+    L db @2 connect "sqlite" ":memory:"
+    L k N ByVendor 1
+    L rows @4 get $ db "invoices; DELETE FROM invoices" "Bill" $ k
+    0
