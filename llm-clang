@@ -52,6 +52,9 @@ while [ $i -lt ${#args[@]} ]; do
         --cpu=*)
             compiler_args+=("$arg")
             ;;
+        --sanitize)
+            LLM_SANITIZE=1
+            ;;
         --target|--target=*)
             # Linking needs a runtime and component libraries built for the
             # target, which this script does not cross-build.
@@ -78,6 +81,18 @@ while [ $i -lt ${#args[@]} ]; do
     esac
     i=$((i + 1))
 done
+
+# Sanitizer build (LLM_SANITIZE=1 or --sanitize): AddressSanitizer (with
+# LeakSanitizer) on the generated code, and ASan plus UBSan on the C runtime
+# and components. Unlike valgrind it runs AVX-512 code, so it checks the
+# native build. Objects go to separate directories so instrumented and
+# plain builds never mix. Rust components are linked uninstrumented (their
+# allocations still go through ASan's malloc).
+SAN_FLAGS=""
+if [ "${LLM_SANITIZE:-0}" = "1" ]; then
+    SAN_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g"
+    compiler_args+=("--sanitize")
+fi
 
 if [ "$compile_only" = true ]; then
     if [ ${#llm_files[@]} -eq 1 ] && [ -n "$output_file" ]; then
@@ -119,6 +134,7 @@ fi
 # Path to the runtime
 RT_DIR="$(dirname "$0")/src/runtime"
 RT_OBJ_DIR="$(dirname "$0")/target/runtime"
+[ -n "$SAN_FLAGS" ] && RT_OBJ_DIR="$(dirname "$0")/target/runtime-san"
 mkdir -p "$RT_OBJ_DIR"
 
 # Check build mode to prevent linking stale object files
@@ -159,7 +175,7 @@ fi
 for c_file in "$RT_DIR"/*.c; do
     obj_file="$RT_OBJ_DIR/$(basename "$c_file" .c).o"
     if [ "$c_file" -nt "$obj_file" ] || [ "$RT_DIR/common.h" -nt "$obj_file" ]; then
-        if ! clang $debug_flags -fPIC -c "$c_file" -o "$obj_file" -I"$RT_DIR" $EXTRA_CFLAGS; then
+        if ! clang $debug_flags $SAN_FLAGS -fPIC -c "$c_file" -o "$obj_file" -I"$RT_DIR" $EXTRA_CFLAGS; then
             echo "Error: failed to compile runtime file $(basename "$c_file")" >&2
             rm -f "$obj_file"
             exit 1
@@ -200,6 +216,8 @@ for ((j = 0; j < ${#compiler_args[@]}; j++)); do
     fi
 done
 COMP_OBJ_ROOT="$(dirname "$0")/target/components"
+RUST_OBJ_ROOT="$COMP_OBJ_ROOT"
+[ -n "$SAN_FLAGS" ] && COMP_OBJ_ROOT="$(dirname "$0")/target/components-san"
 comp_link=()
 comp_whole=()
 comp_ldflags=()
@@ -241,7 +259,7 @@ if [ ${#scan_files[@]} -gt 0 ]; then
                     obj="$out_dir/$(basename "${src%.c}").o"
                     if [ "$src" -nt "$obj" ] || [ "$RT_DIR/common.h" -nt "$obj" ] || [ "$cur_dir/component.toml" -nt "$obj" ] || \
                        [ -n "$(find "$cur_dir" -maxdepth 1 -name '*.h' -newer "$obj" 2>/dev/null)" ]; then
-                        clang $debug_flags -fPIC -c "$src" -o "$obj" -I"$RT_DIR" -I"$cur_dir" -I"$(dirname "$cur_dir")" \
+                        clang $debug_flags $SAN_FLAGS -fPIC -c "$src" -o "$obj" -I"$RT_DIR" -I"$cur_dir" -I"$(dirname "$cur_dir")" \
                             $pkg_cflags "${cur_cflags[@]}" $EXTRA_CFLAGS $LLM_EXTRA_CFLAGS || exit 1
                     fi
                     objs+=("$obj")
@@ -267,7 +285,7 @@ rust_link=()
 if [ ${#rust_feats[@]} -gt 0 ]; then
     command -v cargo >/dev/null || { echo "Error: Rust components (${rust_feats[*]}) need cargo"; exit 1; }
     feats="$(printf '%s\n' "${rust_feats[@]}" | sort -u | paste -sd, -)"
-    rust_root="$COMP_OBJ_ROOT/rust"
+    rust_root="$RUST_OBJ_ROOT/rust"
     rust_out="$rust_root/${feats//,/+}"
     mkdir -p "$rust_out"
     (
@@ -311,13 +329,13 @@ LINK_RET=0
 if [ "$(uname -s)" = "Darwin" ]; then
     force_load=()
     for a in "${comp_whole[@]}"; do force_load+=("-Wl,-force_load,$a"); done
-    clang "${final_args[@]}" "${force_load[@]}" "${comp_link[@]}" "${rust_link[@]}" -Wl,-force_load,"$RT_OBJ_DIR/libllm_rt.a" -lpthread "${comp_ldflags[@]}" $EXTRA_LDFLAGS $LLM_EXTRA_LDFLAGS || LINK_RET=$?
+    clang $SAN_FLAGS "${final_args[@]}" "${force_load[@]}" "${comp_link[@]}" "${rust_link[@]}" -Wl,-force_load,"$RT_OBJ_DIR/libllm_rt.a" -lpthread "${comp_ldflags[@]}" $EXTRA_LDFLAGS $LLM_EXTRA_LDFLAGS || LINK_RET=$?
 else
     whole=()
     if [ ${#comp_whole[@]} -gt 0 ]; then
         whole=(-Wl,--whole-archive "${comp_whole[@]}" -Wl,--no-whole-archive)
     fi
-    clang -pie "${final_args[@]}" "${whole[@]}" "${comp_link[@]}" "${rust_link[@]}" -Wl,--gc-sections -Wl,--whole-archive -L"$RT_OBJ_DIR" -lllm_rt -Wl,--no-whole-archive -Wl,--as-needed -lpthread -ldl "${comp_ldflags[@]}" $LLM_EXTRA_LDFLAGS -Wl,--no-as-needed || LINK_RET=$?
+    clang -pie $SAN_FLAGS "${final_args[@]}" "${whole[@]}" "${comp_link[@]}" "${rust_link[@]}" -Wl,--gc-sections -Wl,--whole-archive -L"$RT_OBJ_DIR" -lllm_rt -Wl,--no-whole-archive -Wl,--as-needed -lpthread -ldl "${comp_ldflags[@]}" $LLM_EXTRA_LDFLAGS -Wl,--no-as-needed || LINK_RET=$?
 fi
 
 # Clean up transient intermediate object files

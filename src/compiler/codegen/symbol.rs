@@ -240,12 +240,28 @@ impl<'ctx> CodeGen<'ctx> {
         self.module.set_triple(&sel.triple);
         self.module.set_data_layout(&target_machine.get_target_data().get_data_layout());
 
+        // AddressSanitizer: functions opt in with sanitize_address, and the
+        // asan pass runs after the optimizer, as clang places it. Frame
+        // pointers keep the reports' stack traces readable.
+        if self.config.sanitize {
+            let asan = inkwell::attributes::Attribute::get_named_enum_kind_id("sanitize_address");
+            let mut f = self.module.get_first_function();
+            while let Some(func) = f {
+                if func.count_basic_blocks() > 0 {
+                    func.add_attribute(inkwell::attributes::AttributeLoc::Function, self.context.create_enum_attribute(asan, 0));
+                    func.add_attribute(inkwell::attributes::AttributeLoc::Function, self.context.create_string_attribute("frame-pointer", "all"));
+                }
+                f = func.get_next_function();
+            }
+        }
+
         // Run LLVM vectorization passes via PassBuilderOptions
         let options = PassBuilderOptions::create();
         options.set_loop_vectorization(true);
         options.set_loop_slp_vectorization(true);
+        let pipeline = if self.config.sanitize { "default<O3>,asan" } else { "default<O3>" };
         self.module
-            .run_passes("default<O3>", &target_machine, options)
+            .run_passes(pipeline, &target_machine, options)
             .map_err(|e| e.to_string())?;
 
         target_machine

@@ -40,6 +40,8 @@ OPTIONS:
                         default for host builds), or an LLVM CPU name such as
                         x86-64-v2, x86-64-v3 or neoverse-n1. Name one when the
                         binary runs on other machines. Also read from LLM_CPU.
+    --sanitize          Instrument the generated code with AddressSanitizer
+                        (link with llm-clang under LLM_SANITIZE=1).
     -h, --help          Print help information
     -V, --version       Print version information
 ", env!("CARGO_PKG_VERSION"));
@@ -342,6 +344,9 @@ fn main() {
             }
             arg if arg.starts_with("--cpu=") => {
                 config.cpu = Some(arg["--cpu=".len()..].to_string());
+            }
+            "--sanitize" => {
+                config.sanitize = true;
             }
             "--emit-ir" | "-S" => {
                 emit_ir = true;

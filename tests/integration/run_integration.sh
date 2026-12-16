@@ -7,6 +7,9 @@
 # LLM_TEST_OPENSSL_CONF  OpenSSL config for the test run (servers and
 #                        drivers); builds never see it. Used by
 #                        run_fips_check.sh.
+# LLM_SANITIZE=1         build the servers with ASan + UBSan (llm-clang) and
+#                        fail a suite whose servers wrote any sanitizer
+#                        report, including at shutdown (LeakSanitizer).
 set -u
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
@@ -19,6 +22,18 @@ wanted() {
 run_suite() {
     local name="$1" src="$2" bin_var="$3" driver="$4"
     local bin="target/integration/$name"
+    local san_env=() san_dir=""
+    if [ "${LLM_SANITIZE:-0}" = "1" ]; then
+        bin="target/integration/san-$name"
+        san_dir="target/integration/san-reports/$name"
+        rm -rf "$san_dir"
+        mkdir -p "$san_dir"
+        # Reports go to files: server stderr is captured by the drivers.
+        local leaks=0
+        [ "$(uname -s)" = "Linux" ] && leaks=1 # LeakSanitizer is Linux-only
+        san_env=("ASAN_OPTIONS=detect_leaks=$leaks:log_path=$ROOT/$san_dir/asan"
+                 "UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1:log_path=$ROOT/$san_dir/ubsan")
+    fi
     wanted "$name" || return
     if ! ./llm-clang "$src" -I lib -o "$bin" > "target/integration/$name.build.log" 2>&1; then
         echo "[FAIL] $name (build failed, see target/integration/$name.build.log)"
@@ -26,8 +41,13 @@ run_suite() {
     fi
     local conf=()
     [ -n "${LLM_TEST_OPENSSL_CONF:-}" ] && conf=("OPENSSL_CONF=$LLM_TEST_OPENSSL_CONF")
-    if env "${conf[@]}" "$bin_var=$bin" timeout 600 python3 -W ignore "$driver" > "target/integration/$name.log" 2>&1; then
+    if env "${conf[@]}" "${san_env[@]}" "$bin_var=$bin" timeout 600 python3 -W ignore "$driver" > "target/integration/$name.log" 2>&1; then
         local n
+        if [ -n "$san_dir" ] && [ -n "$(ls -A "$san_dir")" ]; then
+            echo "[FAIL] $name (sanitizer reports in $san_dir)"
+            grep -hE "ERROR: |runtime error:|SUMMARY:" "$san_dir"/* | head -6
+            return
+        fi
         n=$(grep -Eo "^Ran [0-9]+ tests" "target/integration/$name.log" | grep -Eo "[0-9]+")
         if [ "$n" = "0" ] && grep -q "skipped" "target/integration/$name.log"; then
             echo "[SKIP] $name ($(grep -Eo "SkipTest: .*|skipped '[^']*'" "target/integration/$name.log" | head -1))"

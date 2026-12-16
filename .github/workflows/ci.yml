@@ -40,8 +40,9 @@ jobs:
     - name: Install dependencies
       # libssl-dev: jose and store_gcs (openssl crate); libpq-dev: pg.
       # podman ships with the runner image; the pg and e2e suites pull
-      # postgres:17-alpine and run it with TLS.
-      run: sudo apt-get update && sudo apt-get install -y libclang-common-22-dev libpolly-22-dev libcurl4-openssl-dev libmbedtls-dev libssl-dev libpq-dev libsqlite3-dev pkg-config valgrind
+      # postgres:17-alpine and run it with TLS. libclang-rt-22-dev: the
+      # ASan/UBSan runtimes for llm-test's sanitizer stage.
+      run: sudo apt-get update && sudo apt-get install -y libclang-common-22-dev libclang-rt-22-dev libpolly-22-dev libcurl4-openssl-dev libmbedtls-dev libssl-dev libpq-dev libsqlite3-dev pkg-config valgrind
 
     - name: Fetch libduckdb
       # Not packaged by distributions: pinned release, checksum-verified.

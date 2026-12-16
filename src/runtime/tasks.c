@@ -107,6 +107,30 @@ __asm__(
 #endif
 
 // ---------------------------------------------------------------------------
+// AddressSanitizer: every switch between the scheduler stack and a task stack
+// is announced, or ASan takes frames on the task stack for an overflow of the
+// scheduler's (llm-clang LLM_SANITIZE=1). No-ops in a normal build.
+// ---------------------------------------------------------------------------
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define LLM_ASAN 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) && !defined(LLM_ASAN)
+#define LLM_ASAN 1
+#endif
+#ifdef LLM_ASAN
+void __asan_unpoison_memory_region(void const volatile* addr, size_t size);
+void __sanitizer_start_switch_fiber(void** fake_stack_save, const void* bottom, size_t size);
+void __sanitizer_finish_switch_fiber(void* fake_stack_save, const void** bottom_old, size_t* size_old);
+#define SAN_START(save, bottom, size) __sanitizer_start_switch_fiber((save), (bottom), (size))
+#define SAN_FINISH(save, bottom_old, size_old) __sanitizer_finish_switch_fiber((save), (bottom_old), (size_old))
+#else
+#define SAN_START(save, bottom, size) ((void)0)
+#define SAN_FINISH(save, bottom_old, size_old) ((void)0)
+#endif
+
+// ---------------------------------------------------------------------------
 // Data structures
 // ---------------------------------------------------------------------------
 enum { T_READY = 1, T_RUNNING, T_PARKED, T_DONE };
@@ -144,6 +168,7 @@ struct LlmTask {
     char* panic_msg;
     LlmError last_error;
     LlmOtelFrame otel_stack[LLM_OTEL_STACK_DEPTH];
+    void* san_fake;    // ASan fake-stack handle while switched out
 };
 
 typedef struct {
@@ -183,6 +208,10 @@ struct LlmCarrier {
     // Stack cache, so short-lived connection tasks do not mmap per request.
     void* stack_cache[32];
     int nstack_cache;
+    // Scheduler stack bounds, learned on the first switch into a task (ASan).
+    const void* sched_stack_bottom;
+    size_t sched_stack_size;
+    void* sched_san_fake;
 };
 
 static LlmCarrier* g_carriers = NULL;
@@ -344,7 +373,15 @@ static void timer_prune_top(LlmCarrier* c) {
 // ---------------------------------------------------------------------------
 static void* stack_alloc(LlmCarrier* c, size_t* map_size) {
     *map_size = g_stack_size + g_page;
-    if (c && c->nstack_cache > 0) return c->stack_cache[--c->nstack_cache];
+    if (c && c->nstack_cache > 0) {
+        void* m = c->stack_cache[--c->nstack_cache];
+#ifdef LLM_ASAN
+        // The previous task never unwound: its frames' redzones are still
+        // poisoned in the shadow and would read as overflows in the next.
+        __asan_unpoison_memory_region((char*)m + g_page, *map_size - g_page);
+#endif
+        return m;
+    }
     int flags = MAP_PRIVATE | MAP_ANON;
 #ifdef MAP_NORESERVE
     flags |= MAP_NORESERVE;
@@ -375,8 +412,19 @@ static void stack_free(LlmCarrier* c, void* m, size_t map_size) {
 // ---------------------------------------------------------------------------
 static void task_finish(void) __attribute__((noreturn));
 
+static inline void san_to_scheduler(LlmCarrier* c, LlmTask* t, int dying) {
+    (void)c; (void)t; (void)dying;
+    SAN_START(dying ? NULL : &t->san_fake, c->sched_stack_bottom, c->sched_stack_size);
+}
+
+static inline void san_back_in_task(LlmCarrier* c, LlmTask* t) {
+    (void)c; (void)t;
+    SAN_FINISH(t->san_fake, &c->sched_stack_bottom, &c->sched_stack_size);
+}
+
 static void task_trampoline(void) {
     LlmTask* t = tl_carrier->current;
+    san_back_in_task(tl_carrier, t);
     // Root trap frame: an unhandled panic ends this task, not the process.
     llm_trap_frame_t frame;
     frame.next = NULL;
@@ -396,6 +444,7 @@ static void task_finish(void) {
     LlmCarrier* c = tl_carrier;
     LlmTask* t = c->current;
     t->state = T_DONE;
+    san_to_scheduler(c, t, 1);
     llm_ctx_swap(&t->sp, c->sched_sp);
     __builtin_unreachable();
 }
@@ -462,7 +511,9 @@ static void run_task(LlmCarrier* c, LlmTask* t) {
     LlmError saved_error = llm_last_error;
     llm_last_error = t->last_error;
 
+    SAN_START(&c->sched_san_fake, t->stack_map, t->stack_map_size);
     llm_ctx_swap(&c->sched_sp, t->sp);
+    SAN_FINISH(c->sched_san_fake, NULL, NULL);
 
     // Back on the scheduler stack: save the task's thread-locals.
     t->trap_stack = llm_trap_stack;
@@ -680,7 +731,9 @@ int llm_task_park(long deadline_ns) {
     if (deadline_ns > 0) timer_push(c, deadline_ns, t, t->park_token);
     t->state = T_PARKED;
     t->wake_reason = 0;
+    san_to_scheduler(c, t, 0);
     llm_ctx_swap(&t->sp, c->sched_sp);
+    san_back_in_task(c, t);
     // Resumed on the same carrier (tasks are pinned).
     return t->wake_reason;
 }
@@ -714,7 +767,9 @@ void llm_task_yield(void) {
         return;
     }
     LlmTask* t = c->current;
+    san_to_scheduler(c, t, 0);
     llm_ctx_swap(&t->sp, c->sched_sp); // state stays RUNNING -> re-enqueued
+    san_back_in_task(c, t);
 }
 
 void llm_task_sleep_ns(long ns) {

@@ -33,6 +33,11 @@ pub struct Config {
     /// builds and generic for cross builds.
     #[serde(default)]
     pub cpu: Option<String>,
+    /// Instrument generated code with AddressSanitizer (`--sanitize`; set
+    /// by llm-clang under LLM_SANITIZE=1, which also builds the runtime with
+    /// ASan and UBSan and links their runtimes).
+    #[serde(default)]
+    pub sanitize: bool,
 }
 
 impl Default for Config {
@@ -43,6 +48,7 @@ impl Default for Config {
             queue_size: 64,
             target: None,
             cpu: None,
+            sanitize: false,
         }
     }
 }

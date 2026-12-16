@@ -303,6 +303,67 @@ while IFS= read -r line; do
     esac
 done < <(tests/integration/run_integration.sh 2>&1)
 
+# 7. Sanitizers: every program, the leak tests and the integration suites
+# again, built with AddressSanitizer (+ LeakSanitizer) and UBSan for the
+# native CPU. valgrind cannot decode AVX-512, so the valgrind checks above
+# run x86-64-v2 code; this stage checks the code a native build actually
+# runs. A program passes when it exits 0 with no sanitizer report.
+# LLM_TEST_SANITIZE=0 skips the stage.
+san_probe="target/san_probe"
+if [ "${LLM_TEST_SANITIZE:-1}" = "0" ]; then
+    echo -e "${YELLOW:-}[SKIP]${NC} sanitizers (LLM_TEST_SANITIZE=0)"
+elif ! echo 'int main(void){return 0;}' | clang -x c -fsanitize=address,undefined - -o "$san_probe" >/dev/null 2>&1; then
+    echo -e "${YELLOW:-}[SKIP]${NC} sanitizers (clang cannot link -fsanitize=address,undefined here)"
+else
+    echo "7. Running sanitizer builds (ASan, LSan, UBSan; native CPU)..."
+    # LeakSanitizer is Linux-only; detect_leaks=1 is a fatal error on macOS.
+    san_leaks=0
+    [ "$(uname -s)" = "Linux" ] && san_leaks=1
+    export ASAN_OPTIONS="detect_leaks=$san_leaks:exitcode=86"
+    export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1"
+    SAN_LIB_OBJS=()
+    for lib in "${LIBS[@]}"; do
+        obj="${lib%.llm}.o"
+        if LLM_SANITIZE=1 ./llm-clang -c "$lib" "${OTHER_ARGS[@]}" -o "$obj" >/dev/null 2>&1; then
+            SAN_LIB_OBJS+=("$obj")
+        else
+            echo -e "${RED}[FAIL]${NC} san:$(basename "$lib") (library compilation failed)"
+            FAILED=$((FAILED + 1))
+        fi
+    done
+    for test_file in "${APPS[@]}" tests/lang/leak/*.llm; do
+        [ -f "$test_file" ] || continue
+        case "$test_file" in tests/lang/leak/*) label="leak/$(basename "$test_file")" ;; *) label="$(basename "$test_file")" ;; esac
+        bin_name="target/san_$(basename "${test_file%.llm}")"
+        if ! LLM_SANITIZE=1 ./llm-clang "$test_file" "${SAN_LIB_OBJS[@]}" "${OTHER_ARGS[@]}" -o "$bin_name" > "$bin_name.build.log" 2>&1; then
+            echo -e "${RED}[FAIL]${NC} san:$label (compilation failed, see $bin_name.build.log)"
+            FAILED=$((FAILED + 1))
+            continue
+        fi
+        san_rc=0
+        ./"$bin_name" > "$bin_name.out" 2> "$bin_name.err" < /dev/null || san_rc=$?
+        if [ $san_rc -eq 0 ] && ! grep -qE "ERROR: (Address|Leak)Sanitizer|runtime error:" "$bin_name.err"; then
+            echo -e "${GREEN}[PASS]${NC} san:$label"
+            PASSED=$((PASSED + 1))
+            rm -f "$bin_name" "$bin_name".*
+        else
+            echo -e "${RED}[FAIL]${NC} san:$label (exit $san_rc; see $bin_name.err)"
+            grep -m2 -E "ERROR: |runtime error:|SUMMARY:" "$bin_name.err" | sed 's/^/    /'
+            FAILED=$((FAILED + 1))
+        fi
+    done
+    unset ASAN_OPTIONS UBSAN_OPTIONS
+    while IFS= read -r line; do
+        case "$line" in
+            "[PASS]"*) echo -e "${GREEN}[PASS]${NC} san:${line#\[PASS\] }"; PASSED=$((PASSED + 1)) ;;
+            "[FAIL]"*) echo -e "${RED}[FAIL]${NC} san:${line#\[FAIL\] }"; FAILED=$((FAILED + 1)) ;;
+            "[SKIP]"*) echo -e "${YELLOW:-}[SKIP]${NC} san:${line#\[SKIP\] }" ;;
+            *) echo "$line" ;;
+        esac
+    done < <(LLM_SANITIZE=1 LLM_SUITES="${LLM_SAN_SUITES:-http_server,jose,multipart,store,guards,pg,e2e_payables,duckdb}" tests/integration/run_integration.sh 2>&1)
+fi
+rm -f "$san_probe"
+
 # Cleanup library objects and signatures
 rm -f tests/lang/*.o tests/lang/*.llmi
 
