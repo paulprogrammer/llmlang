@@ -2,19 +2,31 @@
 # Builds each integration server and runs its Python driver. Prints one
 # [PASS]/[FAIL] line per suite for llm-test. Suites needing external services
 # (Postgres) skip with [SKIP] when the service is unavailable.
+#
+# LLM_SUITES=jose,pg     run only the named suites.
+# LLM_TEST_OPENSSL_CONF  OpenSSL config for the test run (servers and
+#                        drivers); builds never see it. Used by
+#                        run_fips_check.sh.
 set -u
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 mkdir -p target/integration
 
+wanted() {
+    [ -z "${LLM_SUITES:-}" ] || [[ ",$LLM_SUITES," == *",$1,"* ]]
+}
+
 run_suite() {
     local name="$1" src="$2" bin_var="$3" driver="$4"
     local bin="target/integration/$name"
+    wanted "$name" || return
     if ! ./llm-clang "$src" -I lib -o "$bin" > "target/integration/$name.build.log" 2>&1; then
         echo "[FAIL] $name (build failed, see target/integration/$name.build.log)"
         return
     fi
-    if env "$bin_var=$bin" timeout 600 python3 -W ignore "$driver" > "target/integration/$name.log" 2>&1; then
+    local conf=()
+    [ -n "${LLM_TEST_OPENSSL_CONF:-}" ] && conf=("OPENSSL_CONF=$LLM_TEST_OPENSSL_CONF")
+    if env "${conf[@]}" "$bin_var=$bin" timeout 600 python3 -W ignore "$driver" > "target/integration/$name.log" 2>&1; then
         local n
         n=$(grep -Eo "^Ran [0-9]+ tests" "target/integration/$name.log" | grep -Eo "[0-9]+")
         if [ "$n" = "0" ] && grep -q "skipped" "target/integration/$name.log"; then
@@ -39,14 +51,17 @@ if pkg-config --exists libpq 2>/dev/null; then
     run_suite pg tests/integration/pg/ap_ledger.llm AP_LEDGER_BIN tests/integration/test_pg.py
     run_suite e2e_payables tests/integration/e2e/payables.llm PAYABLES_BIN tests/integration/test_e2e_payables.py
 else
-    echo "[SKIP] pg (libpq development files not found by pkg-config; install libpq-dev or set PKG_CONFIG_PATH)"
-    echo "[SKIP] e2e_payables (needs pg)"
+    wanted pg && echo "[SKIP] pg (libpq development files not found by pkg-config; install libpq-dev or set PKG_CONFIG_PATH)"
+    wanted e2e_payables && echo "[SKIP] e2e_payables (needs pg)"
 fi
 
 # Rust component unit tests (pure logic, linked against runtime stubs).
-if cargo test --release --quiet --manifest-path lib/Cargo.toml --workspace > target/integration/rust_units.log 2>&1; then
-    n=$(grep -Eo "[0-9]+ passed" target/integration/rust_units.log | awk '{s+=$1} END {print s}')
-    echo "[PASS] rust_component_units ($n tests)"
-else
-    echo "[FAIL] rust_component_units (see target/integration/rust_units.log)"
+# Never under LLM_TEST_OPENSSL_CONF: they generate deliberately weak keys.
+if wanted rust_component_units; then
+    if cargo test --release --quiet --manifest-path lib/Cargo.toml --workspace > target/integration/rust_units.log 2>&1; then
+        n=$(grep -Eo "[0-9]+ passed" target/integration/rust_units.log | awk '{s+=$1} END {print s}')
+        echo "[PASS] rust_component_units ($n tests)"
+    else
+        echo "[FAIL] rust_component_units (see target/integration/rust_units.log)"
+    fi
 fi

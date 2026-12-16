@@ -48,7 +48,10 @@ def openssl(*args, cwd):
 
 
 def make_ca(d, name):
+    # CA extensions are explicit: req -x509 otherwise takes them from the
+    # active openssl.cnf, and a FIPS-only config has no [req] section.
     openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", f"/CN={name}",
+            "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign",
             "-keyout", f"{name}.key", "-out", f"{name}.crt", cwd=d)
 
 

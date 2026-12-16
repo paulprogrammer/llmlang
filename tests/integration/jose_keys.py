@@ -19,8 +19,15 @@ def b64url_int(n, length=None):
     return b64url(raw)
 
 
+# These keys belong to simulated external parties (identity providers, a
+# service account issuer), which are outside the process under test. Under a
+# FIPS-only OPENSSL_CONF for the server, the fixtures must still be able to
+# mint deliberately weak keys (1024-bit RSA) for the negative tests.
+FIXTURE_ENV = {k: v for k, v in os.environ.items() if k != "OPENSSL_CONF"}
+
+
 def run(*args, data=None):
-    return subprocess.run(args, input=data, capture_output=True, check=True).stdout
+    return subprocess.run(args, input=data, capture_output=True, check=True, env=FIXTURE_ENV).stdout
 
 
 class Key:
