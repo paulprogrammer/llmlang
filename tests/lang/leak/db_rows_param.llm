@@ -1,0 +1,44 @@
+// Untyped helpers that hand rows straight to db exec and query (run under
+// valgrind by llm-test). The body never reads a field, so the parameter
+// used to be released as a string: an invalid read on every call and the
+// instance never freed. archive is typed, since insert needs the shape.
+// 200 vendor payments recorded, read back and archived.
+I db connect
+I db exec
+I db query
+I db insert
+
+# Pay vendor:str cents:money ref:str
+# ByRef ref:str
+# EmptyArgs unused
+
+: record db req
+    @3 exec $ db "INSERT INTO pay (vendor, cents, ref) VALUES (:vendor, :cents, :ref)" $ req
+
+: archive db rows:Pay
+    @3 insert $ db "pay_archive" $ rows
+
+: lookup db key
+    @4 query $ db "SELECT vendor, cents, ref FROM pay WHERE ref = ?" "Pay" $ key
+
+: round db i:int ok:int
+    ? lt $ i 200
+        L ref sc "PAY-" str + 7000 $ i
+        L req ju sc sc "{\"vendor\":[\"Acme Industrial\"],\"cents\":[\"12.50\"],\"ref\":[\"" $ ref "\"]}" "Pay"
+        L a @2 record $ db $ req
+        L k N ByRef 1
+        . S $ k ref 0 $ ref
+        L found @2 lookup $ db $ k
+        L b @2 archive $ db $ found
+        @3 round $ db + $ i 1 + $ ok * $ a $ b
+        $ ok
+
+: main
+    L db @2 connect "sqlite" ":memory:"
+    L z N EmptyArgs 1
+    . S $ z unused 0 0
+    . @3 exec $ db "CREATE TABLE pay (vendor TEXT, cents INTEGER, ref TEXT)" $ z
+    . @3 exec $ db "CREATE TABLE pay_archive (vendor TEXT, cents INTEGER, ref TEXT)" $ z
+    ? = @3 round $ db 0 0 200
+        0
+        1

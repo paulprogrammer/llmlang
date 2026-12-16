@@ -322,6 +322,14 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     pub fn analyze_module_types(&self, exprs: &[Expr]) {
+        // Imports are generated in source order, after this analysis; record
+        // which module each imported symbol comes from now, so the analysis
+        // can recognize calls into db and the like.
+        for expr in exprs {
+            if let Expr::Import(module, symbol, _) = expr {
+                self.imports.borrow_mut().insert(symbol.clone(), module.clone());
+            }
+        }
         *self.fn_result_shapes.borrow_mut() = crate::compiler::analysis::function_result_shapes(exprs);
         let mut fn_returns_ptr = self.fn_returns_ptr.borrow_mut();
         let mut fn_param_ptrs = self.fn_param_ptrs.borrow_mut();
@@ -538,6 +546,23 @@ impl<'ctx> CodeGen<'ctx> {
                 }
                 if let Expr::Identifier(ref callee_name) = **f {
                     let resolved = self.resolve_func_name(callee_name);
+                    // The parameter rows of db exec, query, insert and get are
+                    // shape instances: a parameter handed straight to one of
+                    // them is used as an instance even though the body never
+                    // reads a field (it was released as a string).
+                    let db_rows_arg = match self.imports.borrow().get(callee_name).map(String::as_str) {
+                        Some("db") => match callee_name.as_str() {
+                            "exec" | "insert" => Some(2),
+                            "query" | "get" => Some(3),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(i) = db_rows_arg {
+                        if let Some(arg) = args.get(i) {
+                            self.mark_as_inst(arg, stack_ptrs.len(), param_ptrs.len());
+                        }
+                    }
                     
                     if resolved == "verify" || resolved == "crypto_verify" {
                         if args.len() >= 3 {
