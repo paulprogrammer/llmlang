@@ -178,6 +178,7 @@ int llm_rt_is_type(long v, unsigned int type);
 // type once (typically from a constructor) and gets a type id for
 // llm_rt_alloc; llm_drop calls drop_fn before freeing the object.
 typedef void (*llm_rt_drop_fn)(long obj);
+// name is copied; registering an existing name returns its id.
 unsigned int llm_rt_register_type(const char* name, llm_rt_drop_fn drop_fn);
 const char* llm_rt_type_name(unsigned int type);
 

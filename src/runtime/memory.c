@@ -56,7 +56,8 @@ unsigned int llm_rt_register_type(const char* name, llm_rt_drop_fn drop_fn) {
         abort();
     }
     unsigned int t = g_next_type++;
-    g_types[t].name = name;
+    // Copied: callers (the Rust components) pass temporary strings.
+    g_types[t].name = strdup(name);
     g_types[t].drop_fn = drop_fn;
     pthread_mutex_unlock(&g_types_lock);
     return t;
