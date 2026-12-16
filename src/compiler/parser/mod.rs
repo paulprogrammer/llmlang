@@ -28,13 +28,27 @@ impl SignatureResolver for FsSignatureResolver {
         if module == "cms" {
             return Ok(": unwrap 2\n".to_string());
         }
+        if module == "bytes" {
+            // core-bytes. `owned` marks functions that return a value the
+            // caller must drop (see core-component-abi).
+            return Ok("@ffi\n\
+: from_str 1 owned\n: to_str 1 owned\n: len 1\n: at 2\n: slice 3 owned\n\
+: concat 2 owned\n: eq 2\n: b64url 1 owned\n: b64 1 owned\n: from_b64url 1 owned\n\
+: from_b64 1 owned\n: hex 1 owned\n: from_hex 1 owned\n: read_file 2 owned\n: write_file 2\n".to_string());
+        }
         use std::path::Path;
         let sig_filename = format!("{}.llmi", module);
         let mut found_path = None;
 
-        // 1. Try search paths specified via -I first
+        // 1. Try search paths specified via -I first. A component library
+        //    lives in its own directory: <path>/<module>/<module>.llmi.
         for path_str in import_paths {
             let p = Path::new(path_str).join(&sig_filename);
+            if p.exists() {
+                found_path = Some(p);
+                break;
+            }
+            let p = Path::new(path_str).join(module).join(&sig_filename);
             if p.exists() {
                 found_path = Some(p);
                 break;
@@ -67,6 +81,36 @@ impl SignatureResolver for FsSignatureResolver {
     }
 }
 
+/// Parses `.llmi` text. Function lines are `: name arity [owned]`; shape
+/// lines are `# Name field...`; a `@ffi` line marks a C component module.
+pub fn parse_signature(content: &str) -> Signature {
+    let mut funcs = Vec::new();
+    let mut shapes = Vec::new();
+    let mut ffi = false;
+    for line in content.lines() {
+        let line = line.trim();
+        if line == "@ffi" {
+            ffi = true;
+        } else if let Some(rest) = line.strip_prefix(':') {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() >= 2 {
+                if let Ok(arity) = parts[1].parse::<usize>() {
+                    let owned = parts[2..].iter().any(|p| *p == "owned");
+                    funcs.push((parts[0].to_string(), arity, owned));
+                }
+            }
+        } else if line.starts_with('#') {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 2 {
+                let name = parts[1].to_string();
+                let fields = parts[2..].iter().map(|s| s.to_string()).collect();
+                shapes.push((name, fields));
+            }
+        }
+    }
+    Signature { funcs, shapes, ffi }
+}
+
 pub struct Parser {
     lexer: Lexer,
     current_token: Token,
@@ -76,6 +120,19 @@ pub struct Parser {
     pub imported_shapes: Vec<(String, String)>,
     pub resolver: Box<dyn SignatureResolver>,
     pub generated_funcs: Vec<Expr>,
+    /// Imported functions whose `.llmi` entry is annotated `owned`: they
+    /// return a managed value the caller must drop.
+    pub owned_imports: Vec<(String, String)>,
+    /// Modules whose `.llmi` declares `@ffi`: C component libraries that
+    /// borrow their arguments (the caller keeps ownership and drops).
+    pub ffi_modules: std::collections::HashSet<String>,
+}
+
+/// One parsed `.llmi` signature file.
+pub struct Signature {
+    pub funcs: Vec<(String, usize, bool)>,
+    pub shapes: Vec<(String, Vec<String>)>,
+    pub ffi: bool,
 }
 
 impl Parser {
@@ -91,6 +148,8 @@ impl Parser {
             imported_shapes: Vec::new(),
             resolver: Box::new(FsSignatureResolver),
             generated_funcs: Vec::new(),
+            owned_imports: Vec::new(),
+            ffi_modules: std::collections::HashSet::new(),
         })
     }
 
@@ -130,30 +189,11 @@ impl Parser {
         name
     }
 
-    fn load_signature(&self, module: &str) -> Result<(Vec<(String, usize)>, Vec<(String, Vec<String>)>), CompileError> {
+    fn load_signature(&self, module: &str) -> Result<Signature, CompileError> {
         let content = self.resolver.resolve(module, &self.import_paths, &self.filename).map_err(|err_code| {
             self.error(&err_code)
         })?;
-        let mut funcs = Vec::new();
-        let mut shapes = Vec::new();
-        for line in content.lines() {
-            if line.starts_with(':') {
-                let parts: Vec<&str> = line[1..].trim().split_whitespace().collect();
-                if parts.len() >= 2 {
-                    if let Ok(arity) = parts[1].parse::<usize>() {
-                        funcs.push((parts[0].to_string(), arity));
-                    }
-                }
-            } else if line.starts_with('#') {
-                let parts: Vec<&str> = line.trim().split_whitespace().collect();
-                if parts.len() >= 2 {
-                    let name = parts[1].to_string();
-                    let fields = parts[2..].iter().map(|s| s.to_string()).collect();
-                    shapes.push((name, fields));
-                }
-            }
-        }
-        Ok((funcs, shapes))
+        Ok(parse_signature(&content))
     }
 
     fn error(&self, code: &str) -> CompileError {
@@ -365,14 +405,20 @@ impl Parser {
                     _ => return Err(self.error("E002")),
                 };
                 let symbol = if let Token::Identifier(s) = self.consume()? { s } else { return Err(self.error("E002")); };
-                let (funcs, shapes) = self.load_signature(&module)?;
-                
+                let sig = self.load_signature(&module)?;
+                if sig.ffi {
+                    self.ffi_modules.insert(module.clone());
+                }
+
                 // If the symbol is a shape, return it as a Shape expr so codegen registers it
-                if let Some((name, fields)) = shapes.iter().find(|(name, _)| name == &symbol) {
+                if let Some((name, fields)) = sig.shapes.iter().find(|(name, _)| name == &symbol) {
                     self.imported_shapes.push((name.clone(), module.clone()));
                     let mangled_name = format!("{}_{}", module, name);
                     Expr::Shape(mangled_name, fields.clone(), false)
-                } else if let Some((_, arity)) = funcs.iter().find(|(name, _)| name == &symbol) {
+                } else if let Some((_, arity, owned)) = sig.funcs.iter().find(|(name, _, _)| name == &symbol) {
+                    if *owned {
+                        self.owned_imports.push((module.clone(), symbol.clone()));
+                    }
                     Expr::Import(module, symbol, *arity)
                 } else {
                     return Err(self.error("E018"));

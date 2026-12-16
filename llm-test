@@ -182,7 +182,7 @@ fi
 RT_RACE_TEST="tests/runtime/refcount_race_test.c"
 if [ -f "$RT_RACE_TEST" ]; then
     bin_name="tests/runtime/refcount_race_test_bin"
-    if clang -O2 "$RT_RACE_TEST" src/runtime/memory.c -Isrc/runtime -lpthread -o "$bin_name" \
+    if clang -O2 -fPIE -pie "$RT_RACE_TEST" src/runtime/memory.c -Isrc/runtime -lpthread -o "$bin_name" \
         && ./"$bin_name" >/dev/null; then
         echo -e "${GREEN}[PASS]${NC} refcount_race_test.c"
         PASSED=$((PASSED + 1))
@@ -192,6 +192,16 @@ if [ -f "$RT_RACE_TEST" ]; then
     fi
     rm -f "$bin_name"
 fi
+
+# 5. Runtime C unit tests (core-tasks, core-bytes, type registry, fd
+# handles) and component C tests.
+while IFS= read -r line; do
+    case "$line" in
+        "[PASS]"*) echo -e "${GREEN}[PASS]${NC}${line#\[PASS\]}"; PASSED=$((PASSED + 1)) ;;
+        "[FAIL]"*) echo -e "${RED}[FAIL]${NC}${line#\[FAIL\]}"; FAILED=$((FAILED + 1)) ;;
+        *) echo "$line" ;;
+    esac
+done < <(tests/runtime/run_c_tests.sh 2>&1)
 
 # Cleanup library objects and signatures
 rm -f tests/lang/*.o tests/lang/*.llmi

@@ -227,7 +227,9 @@ impl<'ctx> CodeGen<'ctx> {
                 cpu_str,
                 features_str,
                 OptimizationLevel::Aggressive,
-                inkwell::targets::RelocMode::Default,
+                // PIC: binaries are linked as PIE so the runtime can tell file
+                // descriptors from heap pointers (core-fd-handles).
+                inkwell::targets::RelocMode::PIC,
                 inkwell::targets::CodeModel::Default,
             )
             .ok_or_else(|| "Could not create target machine".to_string())?;

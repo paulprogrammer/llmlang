@@ -49,6 +49,47 @@ fn print_version() {
     println!("  Optimization: monomorphization expansion enabled");
 }
 
+/// `llmlang components <file.llm>... [-I <path>]...`: prints the build plan
+/// for the component libraries the given sources import (see components.rs).
+fn run_components_command(args: &[String]) -> ! {
+    let mut files = Vec::new();
+    let mut import_paths = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "-I" {
+            i += 1;
+            if i < args.len() {
+                import_paths.push(args[i].clone());
+            }
+        } else {
+            files.push(args[i].clone());
+        }
+        i += 1;
+    }
+    let mut modules = Vec::new();
+    for f in &files {
+        let src = fs::read_to_string(f).unwrap_or_else(|e| {
+            eprintln!("E999: Could not read {}: {}", f, e);
+            process::exit(1);
+        });
+        for m in llmlang::components::imported_modules(&src) {
+            if !modules.contains(&m) {
+                modules.push(m);
+            }
+        }
+    }
+    match llmlang::components::resolve(&modules, &import_paths) {
+        Ok(plan) => {
+            print!("{}", llmlang::components::render_plan(&plan));
+            process::exit(0);
+        }
+        Err(e) => {
+            eprintln!("E019: {}", e);
+            process::exit(1);
+        }
+    }
+}
+
 fn run_test_command(args: &[String]) -> ! {
     let mut path: Option<String> = None;
     let mut test_data_dir: Option<String> = None;
@@ -188,6 +229,9 @@ fn main() {
     if args[1] == "test" {
         run_test_command(&args[2..]);
     }
+    if args[1] == "components" {
+        run_components_command(&args[2..]);
+    }
 
     let mut input_path = None;
     let mut output_path = None;
@@ -293,6 +337,8 @@ fn main() {
             process::exit(1);
         }
     };
+
+    codegen.register_component_imports(&parser.owned_imports, &parser.ffi_modules);
 
     // 1. Dead Function Elimination (DFE)
     let expressions = llmlang::compiler::analysis::prune_dead_code(expressions);

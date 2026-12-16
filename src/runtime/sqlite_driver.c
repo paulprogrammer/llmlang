@@ -9,9 +9,9 @@ typedef struct {
 } SqliteConn;
 
 static int is_string_cell(long val) {
-    if (val <= 1000) return 0;
+    if (!LLM_MAYBE_PTR(val)) return 0;
     LlmRtHeader* header = (LlmRtHeader*)(val - sizeof(LlmRtHeader));
-    return (header->type == RT_TYPE_STRING && (header->magic == 0x4C4C4D52 || header->magic == 0));
+    return (header->type == RT_TYPE_STRING && (header->magic == LLM_RT_MAGIC || header->magic == 0));
 }
 
 static void bind_stmt_params(sqlite3_stmt* stmt, long params_soa) {

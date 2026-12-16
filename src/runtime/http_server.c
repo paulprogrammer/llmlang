@@ -430,16 +430,19 @@ long http_respond(long req_ptr, long data_ptr) {
 __thread long current_trace_id = 0;
 __thread long current_span_id = 0;
 
-typedef struct {
-    long trace_id;
-    long span_id;
-} OtelContextState;
+typedef LlmOtelFrame OtelContextState;
 
-__thread OtelContextState context_stack[256];
-__thread int context_stack_depth = 0;
+// Each thread has a default span stack; a task brings its own and core-tasks
+// swaps llm_otel_stack/llm_otel_depth on every context switch so spans from
+// interleaved requests never mix.
+static __thread OtelContextState llm_otel_thread_stack[LLM_OTEL_STACK_DEPTH];
+__thread LlmOtelFrame* llm_otel_stack = NULL;
+__thread int llm_otel_depth = 0;
+#define context_stack (llm_otel_stack ? llm_otel_stack : (llm_otel_stack = llm_otel_thread_stack))
+#define context_stack_depth llm_otel_depth
 
 long llm_otel_enter_span() {
-    if (context_stack_depth < 256) {
+    if (context_stack_depth < LLM_OTEL_STACK_DEPTH) {
         context_stack[context_stack_depth].trace_id = current_trace_id;
         context_stack[context_stack_depth].span_id = current_span_id;
         context_stack_depth++;

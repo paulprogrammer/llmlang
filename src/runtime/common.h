@@ -27,8 +27,27 @@ typedef enum {
     RT_TYPE_FILE = 5,
     RT_TYPE_TLS_CONFIG = 6,
     RT_TYPE_TLS_CTX = 7,
-    RT_TYPE_CRYPTO_KEY = 8
+    RT_TYPE_CRYPTO_KEY = 8,
+    RT_TYPE_BYTES = 9,
+    // Types registered at runtime by components start here.
+    RT_TYPE_FIRST_DYNAMIC = 64,
+    RT_TYPE_MAX = 256
 } LlmRtType;
+
+#define LLM_RT_MAGIC 0x4C4C4D52u
+
+// Managed-pointer discrimination (core-fd-handles).
+//
+// llmlang values are untyped i64s: the same slot may hold an integer, a raw
+// file descriptor (`) 1 "text"`) or a pointer to a managed object. File
+// descriptors are C ints and therefore always below 2^31. Every binary is
+// linked as PIE (llm-clang enforces -pie), which places the heap, the stack
+// and all mapped data above 2^32 on the 64-bit Linux and macOS targets, and
+// llm_rt_selfcheck() aborts at startup if that ever stops being true. So a
+// value can only be a managed pointer if it is >= 2^32, and nothing below
+// that line is ever dereferenced.
+#define LLM_PTR_FLOOR (1UL << 32)
+#define LLM_MAYBE_PTR(v) ((unsigned long)(v) >= LLM_PTR_FLOOR)
 
 // Layout note: this header is also materialized by the compiler for string
 // constants (gen_string_constant in codegen/mod.rs emits {i32, i32, i32}),
@@ -65,14 +84,107 @@ typedef struct {
 } HttpRequest;
 
 void* llm_rt_alloc(size_t size, LlmRtType type);
+// Returns the header of a managed object, or NULL when v is not one.
+LlmRtHeader* llm_rt_header(long v);
+// True when v is a live managed object of the given type.
+int llm_rt_is_type(long v, unsigned int type);
+
+// Open type registry (core-component-abi). A component registers its handle
+// type once (typically from a constructor) and gets a type id for
+// llm_rt_alloc; llm_drop calls drop_fn before freeing the object.
+typedef void (*llm_rt_drop_fn)(long obj);
+unsigned int llm_rt_register_type(const char* name, llm_rt_drop_fn drop_fn);
+const char* llm_rt_type_name(unsigned int type);
+
+// Bytes (core-bytes): length-prefixed, binary-safe buffer. A Bytes value is a
+// pointer to this struct, allocated with RT_TYPE_BYTES. data is always
+// followed by one NUL byte so text payloads can be used as C strings.
+typedef struct {
+    size_t len;
+    unsigned char data[];
+} LlmBytes;
+LlmBytes* llm_bytes_new(size_t len);
+LlmBytes* llm_bytes_from(const void* data, size_t len);
+int llm_is_bytes(long v);
+
+// Tasks (core-tasks). Outside a task these degrade to plain blocking calls,
+// so components can use them unconditionally.
+typedef long (*llm_blocking_fn)(void* arg);
+long llm_rt_blocking(llm_blocking_fn fn, void* arg);
+#define LLM_WAIT_READ 1
+#define LLM_WAIT_WRITE 2
+// Waits until fd is ready. deadline_ns is an absolute CLOCK_MONOTONIC time,
+// or 0 for no deadline. Returns the ready mask, 0 on timeout, -1 on error.
+int llm_wait_fd(int fd, int events, long deadline_ns);
+long llm_monotonic_ns(void);
+int llm_in_task(void);
+
+// Lower-level task API used by core and components.
+typedef struct LlmTask LlmTask;
+typedef void (*llm_task_fn)(void* arg);
+// Spawns a task. Inside a task it lands on the current carrier; otherwise
+// carriers are chosen round-robin. Returns NULL if no stack could be mapped.
+LlmTask* llm_task_spawn(llm_task_fn fn, void* arg);
+LlmTask* llm_task_spawn_on(int carrier, llm_task_fn fn, void* arg);
+LlmTask* llm_task_current(void);
+int llm_task_carrier_count(void);
+int llm_task_carrier_index(void);
+void llm_task_yield(void);
+void llm_task_sleep_ns(long ns);
+// Park protocol: prepare returns a token; llm_task_wake(task, token) from
+// any thread resumes the task exactly once; park returns 1 when woken and 0
+// when the deadline (absolute monotonic ns, 0 = none) passed first.
+unsigned long llm_task_prepare_park(void);
+int llm_task_park(long deadline_ns);
+void llm_task_wake(LlmTask* t, unsigned long token);
+// Called when an unhandled panic ends a task. Components may chain it.
+typedef void (*llm_task_panic_hook)(LlmTask* t, const char* msg);
+void llm_task_set_panic_hook(llm_task_panic_hook hook);
+void* llm_task_get_data(LlmTask* t);
+void llm_task_set_data(LlmTask* t, void* data);
+// Number of live tasks (all carriers).
+long llm_task_live_count(void);
+
+#include <poll.h>
+// Waits for any of several fds (poll semantics: revents filled in).
+// Returns the number of ready fds, 0 on timeout, -1 on error.
+int llm_wait_fds(struct pollfd* fds, int n, long deadline_ns);
+
+// Wait queue usable from tasks and plain threads alike. The caller holds m.
+typedef struct LlmWaiter LlmWaiter;
+typedef struct {
+    LlmWaiter* head;
+    LlmWaiter* tail;
+} LlmWaitQueue;
+// Returns 1 when signaled, 0 on timeout. m is released while waiting and
+// re-acquired before returning.
+int llm_waitq_wait(LlmWaitQueue* q, pthread_mutex_t* m, long deadline_ns);
+// Wakes one waiter (FIFO). Returns 1 if a waiter was woken.
+int llm_waitq_signal(LlmWaitQueue* q);
+void llm_waitq_broadcast(LlmWaitQueue* q);
+
+// Shared helpers from bytes.c
+int llm_bytes_view(long v, const unsigned char** data, size_t* len);
+char* llm_b64_encode(const unsigned char* in, size_t len, int url);
+LlmBytes* llm_b64_decode(const char* in, size_t len, int url);
 char* llm_rt_strdup(const char* s);
-void register_json_root(void* cell);
-void unregister_json_root(void* cell);
 void llm_drop(long s);
 long llm_dup(long s);
 
 extern __thread long current_trace_id;
 extern __thread long current_span_id;
+
+#define LLM_OTEL_STACK_DEPTH 256
+typedef struct {
+    long trace_id;
+    long span_id;
+} LlmOtelFrame;
+extern __thread LlmOtelFrame* llm_otel_stack;
+extern __thread int llm_otel_depth;
+// Last panic message for the running thread or task (read back through
+// `env "LLM_PANIC_MSG"` in trap fallbacks). Replaces a process-wide setenv,
+// which races with getenv once requests run concurrently.
+extern __thread char* llm_panic_msg;
 
 long llm_otel_enter_span();
 void llm_otel_exit_span();

@@ -1,45 +1,22 @@
 #include "common.h"
 #include "cJSON.h"
 
-#define MAX_ACTIVE_ROOTS 256
-static __thread void* active_json_roots[MAX_ACTIVE_ROOTS];
-static __thread int active_json_roots_count = 0;
-
-void register_json_root(void* cell) {
-    if (active_json_roots_count < MAX_ACTIVE_ROOTS) {
-        active_json_roots[active_json_roots_count++] = cell;
-    }
-}
-
-void unregister_json_root(void* cell) {
-    for (int i = 0; i < active_json_roots_count; i++) {
-        if (active_json_roots[i] == cell) {
-            active_json_roots[i] = active_json_roots[--active_json_roots_count];
-            return;
-        }
-    }
-}
-
+// JSON handles come in two forms: a root is a managed RT_TYPE_JSON cell that
+// owns a cJSON tree (returned by parse), and a child is a raw cJSON* borrowed
+// from inside a tree (returned by get_obj/get_arr). They are told apart by
+// the managed header. The previous thread-local side table silently stopped
+// registering after 256 live roots and was wrong across threads (maturity #5).
 void llm_drop_json(long s) {
     void** cell = (void**)s;
-    unregister_json_root(cell);
     if (*cell) {
         cJSON_Delete(*cell);
+        *cell = NULL;
     }
-}
-
-static int is_json_root(long handle) {
-    for (int i = 0; i < active_json_roots_count; i++) {
-        if ((long)active_json_roots[i] == handle) {
-            return 1;
-        }
-    }
-    return 0;
 }
 
 static cJSON* get_node(long handle) {
-    if (handle <= 1000) return NULL;
-    if (is_json_root(handle)) {
+    if (!LLM_MAYBE_PTR(handle)) return NULL;
+    if (llm_rt_is_type(handle, RT_TYPE_JSON)) {
         return *(cJSON**)handle;
     }
     return (cJSON*)handle;
@@ -137,7 +114,7 @@ long json_parse(long str_ptr) {
     if (!root) return 0;
     cJSON** cell = llm_rt_alloc(sizeof(cJSON*), RT_TYPE_JSON);
     *cell = root;
-    register_json_root(cell);
+
     return (long)cell;
 }
 

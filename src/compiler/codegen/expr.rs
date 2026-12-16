@@ -370,6 +370,7 @@ impl<'ctx> CodeGen<'ctx> {
                         
                         let is_ffi = if let Some(module) = self.imports.borrow().get(name) {
                             module == "crypto" || module == "cms" || module == "file" || module == "http" || module == "json" || module == "db"
+                                || module == "bytes" || self.ffi_modules.borrow().contains(module)
                         } else {
                             false
                         };
@@ -385,6 +386,12 @@ impl<'ctx> CodeGen<'ctx> {
                                     let call = self.builder.build_call(dup_fn, &[val.into()], "dup_val").unwrap();
                                     final_val = self.get_call_res(call);
                                 }
+                            }
+                            // A function name passed as an argument evaluates to a
+                            // pointer; FFI parameters are i64 (e.g. the request
+                            // dispatcher handed to http serve_rt).
+                            if final_val.is_pointer_value() {
+                                final_val = self.builder.build_ptr_to_int(final_val.into_pointer_value(), self.context.i64_type(), "fn_ptr_arg").unwrap().into();
                             }
                             call_args.push(final_val.into());
                         }

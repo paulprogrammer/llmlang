@@ -8,6 +8,7 @@ pub mod compiler {
 }
 
 pub mod testing;
+pub mod components;
 
 use serde::{Deserialize, Serialize};
 
