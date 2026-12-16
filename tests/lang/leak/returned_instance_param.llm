@@ -1,0 +1,41 @@
+// A function that fills an instance it was given and hands it back (run
+// under valgrind by llm-test). The instance stays the caller's: the result
+// is the same instance, not a new reference. The callee used to take a
+// reference with llm_dup and the caller released the result, both reading
+// memory before the block; bound with L, the instance was freed twice.
+// Daily ledger: 31 day totals filled, then the month summed, 50 times.
+# DayBook cents:money
+
+: fill_days rows i:int n:int
+    ? lt $ i $ n
+        . S $ rows cents $ i * + $ i 1 1000
+        @3 fill_days $ rows + $ i 1 $ n
+        $ rows
+
+: fill_typed rows:DayBook i:int n:int
+    ? lt $ i $ n
+        . S $ rows cents $ i 500
+        @3 fill_typed $ rows + $ i 1 $ n
+        $ rows
+
+: month_total rows:DayBook i:int n:int acc:int
+    ? lt $ i $ n
+        @4 month_total $ rows + $ i 1 $ n + $ acc G $ rows cents $ i
+        $ acc
+
+: round k:int ok:int
+    ? lt $ k 50
+        L month N DayBook 31
+        L filled @3 fill_days $ month 0 31
+        L again @3 fill_typed $ filled 31 31
+        L total @4 month_total $ month 0 31 0
+        L hit ? = $ total 496000
+            1
+            0
+        @2 round + $ k 1 + $ ok $ hit
+        $ ok
+
+: main
+    ? = @2 round 0 0 50
+        0
+        1

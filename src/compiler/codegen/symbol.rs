@@ -149,8 +149,13 @@ impl<'ctx> CodeGen<'ctx> {
         self.builder.position_at_end(basic_block);
         let mut stack = Vec::new();
         let param_ptrs = self.fn_param_ptrs.borrow().get(name).cloned().unwrap_or_else(|| vec![false; arg_count]);
+        let insts_in = self.fn_param_insts.borrow().get(name).cloned().unwrap_or_default();
         for i in 0..arg_count {
-            let is_ptr = param_ptrs.get(i).copied().unwrap_or(false);
+            // An instance parameter is borrowed and has no reference count:
+            // returning it or yielding it from an if hands back the caller's
+            // own instance, never a new reference (llm_dup on it read before
+            // the block, and the caller then dropped the result).
+            let is_ptr = param_ptrs.get(i).copied().unwrap_or(false) && !insts_in.get(i).copied().unwrap_or(false);
             stack.push(StackItem {
                 value: function.get_nth_param(i as u32).unwrap(),
                 state: VariableState::Available,
@@ -216,7 +221,7 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     pub fn emit_to_file(&self, path: &str) -> Result<(), String> {
-        let sel = crate::compiler::targets::select(self.config.target.as_deref())?;
+        let sel = crate::compiler::targets::select(self.config.target.as_deref(), self.config.cpu.as_deref())?;
         let target_machine = sel.target
             .create_target_machine(
                 &sel.triple,
@@ -451,8 +456,14 @@ impl<'ctx> CodeGen<'ctx> {
                         changed = true;
                     }
                     
-                    // Determine if the body returns a pointer
-                    let returns_ptr = body.returns_ptr_with_stack(&fn_param_ptrs.get(name).unwrap(), &fn_returns_ptr);
+                    // Determine if the body returns a pointer. Instance
+                    // parameters are borrowed, so returning one (fill the
+                    // instance, hand it back) is not an owned result.
+                    let insts_now = self.fn_param_insts.borrow().get(name).cloned().unwrap_or_default();
+                    let ret_stack: Vec<bool> = fn_param_ptrs.get(name).unwrap().iter().enumerate()
+                        .map(|(i, &p)| p && !insts_now.get(i).copied().unwrap_or(false))
+                        .collect();
+                    let returns_ptr = body.returns_ptr_with_stack(&ret_stack, &fn_returns_ptr);
                     if returns_ptr {
                         if fn_returns_ptr.get(name) != Some(&true) {
                             fn_returns_ptr.insert(name.clone(), true);
