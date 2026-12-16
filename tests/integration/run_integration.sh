@@ -37,8 +37,10 @@ run_suite store tests/integration/store/invoice_archive.llm INVOICE_APP_BIN test
 # run; the suite skips itself when no container runtime is available.
 if pkg-config --exists libpq 2>/dev/null; then
     run_suite pg tests/integration/pg/ap_ledger.llm AP_LEDGER_BIN tests/integration/test_pg.py
+    run_suite e2e_payables tests/integration/e2e/payables.llm PAYABLES_BIN tests/integration/test_e2e_payables.py
 else
     echo "[SKIP] pg (libpq development files not found by pkg-config; install libpq-dev or set PKG_CONFIG_PATH)"
+    echo "[SKIP] e2e_payables (needs pg)"
 fi
 
 # Rust component unit tests (pure logic, linked against runtime stubs).
