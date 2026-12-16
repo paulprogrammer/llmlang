@@ -15,6 +15,8 @@
 llm_now() {
     if [ -n "${EPOCHREALTIME:-}" ]; then
         echo "${EPOCHREALTIME/,/.}"
+    elif command -v perl >/dev/null 2>&1; then
+        perl -MTime::HiRes=time -e 'printf "%.3f\n", time'
     else
         date +%s
     fi

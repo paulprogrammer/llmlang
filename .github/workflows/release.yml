@@ -90,7 +90,12 @@ jobs:
 
     - name: Build release binaries (Host)
       if: matrix.os != 'alpine'
-      run: cargo build --release --verbose
+      run: |
+        if [ "${{ matrix.os }}" = "macos" ]; then
+          cargo build --release --verbose --no-default-features --features target-aarch64
+        else
+          cargo build --release --verbose
+        fi
 
     - name: Build release binaries (Alpine)
       if: matrix.os == 'alpine'
@@ -104,7 +109,12 @@ jobs:
 
     - name: Run tests (Rust) (Host)
       if: matrix.os != 'alpine'
-      run: cargo test --release --verbose
+      run: |
+        if [ "${{ matrix.os }}" = "macos" ]; then
+          cargo test --release --verbose --no-default-features --features target-aarch64
+        else
+          cargo test --release --verbose
+        fi
 
     - name: Run tests (Self-hosted) (Host)
       if: matrix.os != 'alpine'

@@ -107,10 +107,10 @@ jobs:
       run: lib/duckdb/fetch_libduckdb.sh
 
     - name: Build
-      run: cargo build --verbose
+      run: cargo build --verbose --no-default-features --features target-aarch64
 
     - name: Run Rust tests
-      run: cargo test --verbose
+      run: cargo test --verbose --no-default-features --features target-aarch64
 
     - name: Run self-hosted lang tests
       run: ./llm-test

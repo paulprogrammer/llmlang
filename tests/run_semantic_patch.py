@@ -13,7 +13,7 @@ with open("tests/lang/patch_test.llm", "w") as f:
     f.write(dummy_code.strip() + "\n")
 
 # Start MCP Server
-proc = subprocess.Popen(["cargo", "run", "--bin", "llm-mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+proc = subprocess.Popen(["cargo", "run", "--bin", "llm-mcp", "--no-default-features"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 
 
 def rpc(request):

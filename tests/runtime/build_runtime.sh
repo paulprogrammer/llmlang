@@ -13,7 +13,15 @@ if [ "$(cat "$OUT/obj/.flags" 2>/dev/null)" != "$FLAGS" ]; then
     echo "$FLAGS" > "$OUT/obj/.flags"
 fi
 newest_h="$(ls -t "$ROOT"/src/runtime/*.h | head -1)"
-for c in "$ROOT"/src/runtime/*.c "$ROOT"/src/runtime/*.S; do
+case "$(uname -m)" in
+    x86_64|amd64) CTX_ASM="$ROOT/src/runtime/ctx_x86_64.S" ;;
+    aarch64|arm64) CTX_ASM="$ROOT/src/runtime/ctx_aarch64.S" ;;
+    riscv64) CTX_ASM="$ROOT/src/runtime/ctx_riscv64.S" ;;
+    *) CTX_ASM="" ;;
+esac
+rt_srcs=("$ROOT"/src/runtime/*.c)
+if [ -n "$CTX_ASM" ]; then rt_srcs+=("$CTX_ASM"); fi
+for c in "${rt_srcs[@]}"; do
     [ -f "$c" ] || continue
     base="$(basename "$c")"
     o="$OUT/obj/${base%.*}.o"
@@ -22,8 +30,8 @@ for c in "$ROOT"/src/runtime/*.c "$ROOT"/src/runtime/*.S; do
     fi
 done
 for o in "$OUT"/obj/*.o; do
-    stem="$ROOT/src/runtime/$(basename "$o" .o)"
-    [ -f "$stem.c" ] || [ -f "$stem.S" ] || rm -f "$o"
+    base="$(basename "$o" .o)"
+    [ -f "$ROOT/src/runtime/$base.c" ] || [ "$ROOT/src/runtime/$base.S" = "$CTX_ASM" ] || rm -f "$o"
 done
 rm -f "$OUT/libllm_rt_test.a"
 ar rcs "$OUT/libllm_rt_test.a" "$OUT"/obj/*.o
