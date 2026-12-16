@@ -1,0 +1,16 @@
+// A JSON-free health/echo API: core runtime only. Its binary must load no
+// libcurl, libsqlite3, mbedtls or OpenSSL.
+I http reply
+
+: h_health req
+    @4 reply > req 200 "" "ok"
+
+: h_fallback req
+    @4 reply > req 404 "" "no such route"
+
+: main
+    .
+        rt env "APP_PORT" 1
+            "GET" "/health" h_health
+            h_fallback
+        0

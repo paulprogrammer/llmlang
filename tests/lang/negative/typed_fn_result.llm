@@ -1,0 +1,18 @@
+// expect: E024
+// Rows from a helper's db query keep their shape, and with it the field
+// types: pdf_key is text, so adding to it is an error.
+I db connect
+I db query
+
+# KeyRow pdf_key:str
+# OneParam val
+
+: lookup db
+    L p N OneParam 1
+    . S $ p val 0 0
+    @4 query $ db "SELECT 'bills/INV-7731.pdf'" "KeyRow" $ p
+
+: main
+    L db @2 connect "sqlite" ":memory:"
+    L rows @1 lookup $ db
+    + G $ rows pdf_key 0 1

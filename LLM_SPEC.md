@@ -13,7 +13,7 @@
   * `=` , `<`, `gt`, `lt` : Binary Comparison (`<` or `lt` for less-than, `gt` for greater-than).
   * `&`, `|`, `xor` : Bitwise operations.
   * `:` : Define. `: name args body`
-  * `#` : Shape (SoA). `# Name f1 f2 ...`
+  * `#` : Shape (SoA). `# Name f1 f2 ...`; fields may be typed: `# Bill vendor:str cents:money memo` (§3a).
   * `?` : Branch. `? cond t f`
   * `` ` `` : Expand (Template). `` ` name ``
   * `N` : New (SoA). `N Shape count`
@@ -47,7 +47,7 @@
   * `env` : Environment. `env key` (Returns string).
   * `http` : HTTP client. `http method url body` (Returns response payload).
   * `srv` : HTTP server. `srv op_code arg` (Manage HTTP socket connection).
-  * `M` : Metadata. `M tag value target` (Attaches key-value metadata to a definition).
+  * `M` : Metadata. `M tag value target` (Attaches key-value metadata to a definition). Tags: `"test"`, `"otel"`, `"guard"` (§3c); others are kept as annotations.
   * `oe` : OtelEmit. `oe type arg1 arg2 arg3` (Push telemetry payload to async MPSC queue).
   * `.` : Sequence. `. expr1 expr2` (Returns expr2).
   * `"` : String Literal. `"text"`
@@ -63,6 +63,37 @@
 ## 3. Data Layout (SoA)
 * **Principle:** Struct of Arrays for SIMD-readiness.
 * **Metadata:** Index 0 = Count. Index 1..n = Column Pointers.
+
+## 3a. Typed Shape Fields
+* **Syntax:** `field:type`, no spaces. Types: `int`, `money` (fixed-point, 4 decimals), `f64`, `bool`, `str`, `bytes`. Untyped fields stay legal and accept anything; typed and untyped fields mix in one shape.
+* **Layout:** unchanged. Every column is still 64 bits; the type is checked at compile time.
+* **Checked (E024):** `S` of a value whose kind is known and incompatible; arithmetic on `str`/`bytes`; `sc`, `ss`, `sp`, `sf`, `sr` on numbers; `str`/`% str` on text. Kinds come from literals, operators (`sc`→str, `+`→int, `%+`→money, `=`→bool), typed fields read with `G`, and `L` bindings of those. Parameters and function results are unknown and pass.
+* **Compatible kinds:** `int` with `money` and `bool`. `f64` only with `f64`; `str` and `bytes` are distinct.
+* **Errors:** unknown type or annotation outside a shape E022; duplicate field E023.
+* **Interfaces:** `.llmi` shape lines take the same syntax: `# Row id:int label:str`.
+* Example: `# Bill number:str cents:money qty:int` then `S $ b cents 0 "12.50"` fails with E024.
+
+## 3b. Typed JSON and Named Parameters
+* **`jp` on typed fields:** `str` → JSON string (0 → null), `money` → exact decimal number (`612345` → `61.2345`, at least 2 places), `int` → exact integer, `bool` → true/false, `f64` → number, `bytes` → base64 string. Untyped fields are numbers, except strings an instance owns (from `ju` or a query), which stay JSON strings. Layout stays columnar: `{"field":[v0,v1,...]}`.
+* **`ju` on typed fields** validates: a value of the wrong JSON type returns 0 with error 400 naming the field (`ju: field 'cents' must be money, got a string`). `money` accepts a number or a decimal string (`"1250.00"`, at most 4 places); `bytes` accepts base64 or base64url; null reads as 0 for every type. Untyped fields are lenient: numbers as integers, `true`/`false` as 1/0, strings as strings owned by the instance, null as 0.
+* **f64 fields** store IEEE bits: `G` yields a float, `S` of an integer converts it.
+* **Named parameters:** in a literal SQL string passed to `db query`/`db exec`, `:name` binds the params field `name` (repeatable, any order). Checked at compile time (E025). Details: DB_CONNECTORS_GUIDE.md §5 B2.
+* **Batch:** `db exec` binds row 0 of its params instance; one statement per row.
+
+## 3c. Route Guards and Request Context
+* **Guard:** `M "guard" "name" : h req ...` runs `name req` before `h`; `M "guard" "name:arg"` runs `name req "arg"`. Stack several (`M "guard" "a" M "guard" "b" : h ...`); they run in order and the first denial wins. A guarded function is guarded for every caller, not only the router.
+* **Guard function:** borrows `req`, never replies, returns nonzero to allow and 0 to deny. To deny with a status, set the error first: `@2 fail 403 "requires approver"` (`I err fail`, returns 0) or let a component set it (`jose verify_iap` → 401). No error → `403 forbidden`. Each guard starts with a clear error.
+* **Context:** `@3 set_ctx $ req "key" value` (`I http set_ctx`, returns 1; the request keeps its own reference) and `@2 ctx $ req "key"` (`I http ctx`, borrowed, 0 when unset). Typical guard tail: `@3 set_ctx $ req "email" $ email` (allows and records).
+* Read `ctx` before replying: `L who @2 ctx $ req "email"` then `@4 reply > req ...`.
+* **Errors:** E026 (see DIAGNOSTICS.md). Full design: SPEC-guards.md.
+
+## 3d. Row Helpers and Joins
+* **Insert:** `@3 insert $ db "table" $ rows` (`I db insert`) inserts every row; columns are the shape's field names. Returns rows inserted, or -1 with the error set ("row N: ..."). Not atomic: wrap in `pg begin`/`commit` (or `exec "BEGIN"`/`"COMMIT"`).
+* **Get:** `@4 get $ db "table" "Out" $ key` (`I db get`) selects `Out`'s fields where every field of the key's shape equals its value (ANDed). Same result as `db query`.
+* **Join:** `jn $ left $ right "key" "Out"` (or `"lkey=rkey"`): in-memory inner equi-join, one `Out` row per matching pair; fields filled by name, left first. Text keys compare by content; 0/NULL never matches. Left order, then right order.
+* The row, key and join inputs need a known shape (from `N`, `ju`, `db query`/`get`, `jn` or a function result), never a parameter. Table names are literal identifiers.
+* **Escape hatch:** ordering, ranges, `OR`/`IN`, aggregates, outer joins, upserts, `RETURNING`: use `db query`/`db exec` with `:name` parameters.
+* **Errors:** E027, E028 (see DIAGNOSTICS.md). Full design: SPEC-db-helpers.md.
 
 ## 4. Examples (Dense)
 - Add: `+ 10 20`
@@ -89,6 +120,10 @@ Always prefer columnar access. Instead of an array of objects, use a single inst
 *   **Fatal:** Use `! "msg"` for unrecoverable errors.
 *   **Recoverable:** Wrap risky code in trap (`^`).
 *   **Result Pattern:** Return `0` (null) for soft failures (common in `ju` JSON unpack).
+*   **Last Error:** Runtime and component calls that fail set a per-task error. `I err code` (HTTP-style: 400, 401, 404, 409, 413, 503...), `I err msg`, `I err clear`.
+*   **Integer Parsing:** `I num int` parses decimal text strictly; bad input returns `0` with error 400, success clears the error (`? @0 code` right after).
+*   **Bytes:** `I bytes ...`: `from_str to_str len at slice concat eq find rfind b64url b64 from_b64url from_b64 hex from_hex read_file write_file`. `find`/`rfind hay needle` return an offset or -1 and work on binary data; `sf` stops at the first NUL.
+*   **Identifiers:** must not start with `N G S M X L I` (single-letter tokens): `InvoiceRow` fails with E002.
 
 ## 8. Canonical Patterns
 **Recursive Loop:**

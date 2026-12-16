@@ -1,0 +1,10 @@
+// expect: E024
+// The kind follows a let binding: a vendor name copied into an amount.
+# Bill vendor:str cents:money
+
+: main
+    L b N Bill 1
+    . S $ b vendor 0 "Acme"
+    L v G $ b vendor 0
+    . S $ b cents 0 $ v
+    0

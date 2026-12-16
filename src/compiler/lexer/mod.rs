@@ -38,6 +38,7 @@ pub enum Token {
     Str,       // str
     Split,     // sp
     Pack(usize), // jp (Pack/Unpack)
+    Join, // jn left right "key" "Out"
     Map,       // map
     Filter,    // flt
     Money,     // %
@@ -56,6 +57,7 @@ pub enum Token {
     Router,     // rt
     HttpHeader, // hdr
     Identifier(String),
+    TypedName(String, String), // field:type, no spaces (shape declarations only)
     Integer(i64),
     Float(f64),
     EOF,
@@ -177,6 +179,17 @@ impl Lexer {
             id_str.push(self.input[self.pos]);
             self.pos += 1;
         }
+        // `cents:money`: a type annotation, written without spaces. `: name`
+        // (a definition) always has whitespace before it.
+        if self.pos + 1 < self.input.len() && self.input[self.pos] == ':' && self.input[self.pos + 1].is_ascii_alphabetic() {
+            self.pos += 1;
+            let mut ty = String::new();
+            while self.pos < self.input.len() && (self.input[self.pos].is_alphanumeric() || self.input[self.pos] == '_') {
+                ty.push(self.input[self.pos]);
+                self.pos += 1;
+            }
+            return Token::TypedName(id_str, ty);
+        }
         match id_str.as_str() {
             "map" => Token::Map,
             "flt" => Token::Filter,
@@ -188,6 +201,7 @@ impl Lexer {
             "fo" => Token::FileOpen,
             "jp" => Token::Pack(1),
             "ju" => Token::Pack(2),
+            "jn" => Token::Join,
             "oe" => Token::OtelEmit(4),
             "sl" => Token::Len,
             "sc" => Token::Cat,

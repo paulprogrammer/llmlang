@@ -1,3 +1,4 @@
+#![cfg(feature = "codegen")]
 use llmlang::compiler::lexer::{Lexer, Token};
 use llmlang::compiler::parser::{Parser};
 use llmlang::compiler::ast::{Expr};
@@ -76,10 +77,73 @@ fn test_positive_debruijn() {
 }
 
 #[test]
+fn test_typed_shape_fields_parse_and_round_trip() {
+    use llmlang::compiler::ast::FieldType;
+    let src = "# Bill number:str vendor:str cents:money qty:int paid:bool fx:f64 scan:bytes memo";
+    let expr = parse_expr(src);
+    match &expr {
+        Expr::Shape(name, fields, exported, types) => {
+            assert_eq!(name, "Bill");
+            assert_eq!(fields, &vec!["number", "vendor", "cents", "qty", "paid", "fx", "scan", "memo"]);
+            assert!(!exported);
+            assert_eq!(
+                types,
+                &vec![
+                    Some(FieldType::Str), Some(FieldType::Str), Some(FieldType::Money), Some(FieldType::Int),
+                    Some(FieldType::Bool), Some(FieldType::F64), Some(FieldType::Bytes), None,
+                ]
+            );
+        }
+        other => panic!("expected a shape, got {:?}", other),
+    }
+    // The pretty printer writes the annotations back (semantic patching
+    // re-parses its output).
+    assert_eq!(format!("{}", llmlang::compiler::ast::display::PrettyExpr::new(&expr, 0)), src);
+    // Untyped shapes are unchanged.
+    match parse_expr("# Point x y") {
+        Expr::Shape(_, fields, _, types) => {
+            assert_eq!(fields.len(), 2);
+            assert_eq!(types, vec![None, None]);
+        }
+        other => panic!("expected a shape, got {:?}", other),
+    }
+}
+
+#[test]
+fn test_typed_shape_definition_still_follows() {
+    // `y` then a newline and `: main`: the colon is a definition, not a type.
+    let module = parse_module("# Point x y\n: main\n    0\n");
+    assert!(matches!(&module[0], Expr::Shape(_, f, _, t) if f.len() == 2 && t.iter().all(|x| x.is_none())));
+    assert!(matches!(&module[1], Expr::Define(n, _, _, _) if n == "main"));
+}
+
+#[test]
+fn test_typed_shape_interface_signature() {
+    use llmlang::compiler::ast::FieldType;
+    let sig = llmlang::compiler::parser::parse_signature("@ffi\n# Row id:int label:str note\n# Bad x:decimal\n: enabled 0\n");
+    assert_eq!(sig.shapes[0].0, "Row");
+    assert_eq!(sig.shapes[0].1, vec!["id", "label", "note"]);
+    assert_eq!(sig.shapes[0].2, vec![Some(FieldType::Int), Some(FieldType::Str), None]);
+    // Interfaces are trusted: an unknown type leaves the field untyped.
+    assert_eq!(sig.shapes[1].2, vec![None]);
+}
+
+#[test]
+fn test_field_type_compatibility() {
+    use llmlang::compiler::ast::FieldType::*;
+    assert!(Money.accepts(Int) && Int.accepts(Money));
+    assert!(Bool.accepts(Int) && Int.accepts(Bool));
+    assert!(!Str.accepts(Int) && !Int.accepts(Str));
+    assert!(!Int.accepts(F64) && !F64.accepts(Int));
+    assert!(!Bytes.accepts(Str) && !Str.accepts(Bytes));
+    assert!(!Money.accepts(Str));
+}
+
+#[test]
 fn test_positive_soa_shape() {
     let context = Context::create();
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    codegen.gen_shape("Point", &["x".to_string(), "y".to_string()], false);
+    codegen.gen_shape("Point", &["x".to_string(), "y".to_string()], &[], false);
     let body = Expr::Get(
         Box::new(Expr::New("Point".to_string(), Box::new(Expr::Integer(10)))),
         "x".to_string(),
@@ -142,7 +206,7 @@ fn test_positive_expansion() {
     let input = "X : poly obj ` G $ ` obj x 0";
     let ast = parse_expr(input);
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    codegen.gen_shape("Point", &["x".to_string()], false);
+    codegen.gen_shape("Point", &["x".to_string()], &[], false);
     if let Expr::Define(name, params, body, exported) = ast { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
     let call_input = "@ poly N Point 1";
     let call_ast = parse_expr(call_input);
@@ -160,7 +224,7 @@ fn test_positive_export_sig() {
     let exprs = parser.parse_module().unwrap();
     for expr in exprs {
         match expr {
-            Expr::Shape(n, f, exported) => codegen.gen_shape(&n, &f, exported),
+            Expr::Shape(n, f, exported, t) => codegen.gen_shape(&n, &f, &t, exported),
             Expr::Define(n, p, b, exported) => { codegen.gen_function(&n, p, &b, exported, None).unwrap(); },
             _ => {}
         }
@@ -396,7 +460,7 @@ fn test_positive_env() {
 fn test_positive_json() {
     let context = Context::create();
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    codegen.gen_shape("User", &["id".to_string(), "age".to_string()], false);
+    codegen.gen_shape("User", &["id".to_string(), "age".to_string()], &[], false);
     let input = "X : main L u N User 1 . jp $ ^0 ju \"{}\" \"User\"";
     let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
     if let Expr::Define(name, params, body, exported) = parser.parse_module().unwrap()[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
@@ -449,7 +513,7 @@ fn test_integration_nested_traps() {
 fn test_integration_json_filter() {
     let context = Context::create();
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    codegen.gen_shape("User", &["id".to_string(), "active".to_string()], false);
+    codegen.gen_shape("User", &["id".to_string(), "active".to_string()], &[], false);
     let input = "X : is_active id active $ active\nX : main L u ju \"[]\" \"User\" flt > u is_active";
     let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
     let exprs = parser.parse_module().unwrap();
@@ -645,8 +709,8 @@ fn test_negative_shape_field_mismatch() {
     
     for expr in exprs {
         match expr {
-            Expr::Shape(name, fields, exported) => {
-                codegen.gen_shape(&name, &fields, exported);
+            Expr::Shape(name, fields, exported, types) => {
+                codegen.gen_shape(&name, &fields, &types, exported);
             }
             Expr::Define(name, params, body, exported) => {
                 let result = catch_unwind(AssertUnwindSafe(|| {
@@ -717,6 +781,10 @@ fn test_verification_use_after_move() {
         stack: vec![],
         stack_shapes: vec![],
         expand_map: std::collections::HashMap::new(),
+        fn_shapes: std::collections::HashMap::new(),
+        shape_types: std::collections::HashMap::new(),
+        stack_kinds: vec![],
+        db_helpers: Default::default(),
     };
     let result = llmlang::compiler::analysis::verify::verify_expr(&ast, &mut verify_ctx);
     assert_eq!(result, Err("E004".to_string()));
@@ -732,6 +800,10 @@ fn test_verification_double_move() {
         stack: vec![],
         stack_shapes: vec![],
         expand_map: std::collections::HashMap::new(),
+        fn_shapes: std::collections::HashMap::new(),
+        shape_types: std::collections::HashMap::new(),
+        stack_kinds: vec![],
+        db_helpers: Default::default(),
     };
     let result = llmlang::compiler::analysis::verify::verify_expr(&ast, &mut verify_ctx);
     assert_eq!(result, Err("E005".to_string()));
@@ -747,6 +819,10 @@ fn test_verification_if_stack_mismatch() {
         stack: vec![],
         stack_shapes: vec![],
         expand_map: std::collections::HashMap::new(),
+        fn_shapes: std::collections::HashMap::new(),
+        shape_types: std::collections::HashMap::new(),
+        stack_kinds: vec![],
+        db_helpers: Default::default(),
     };
     let result = llmlang::compiler::analysis::verify::verify_expr(&ast, &mut verify_ctx);
     assert_eq!(result, Err("E009".to_string()));
@@ -775,8 +851,8 @@ fn test_negative_self_hosted() {
                     let codegen = CodeGen::new(&context, &path_str, llmlang::Config::default());
                     for expr in expressions {
                         match expr {
-                            Expr::Shape(name, fields, exported) => {
-                                codegen.gen_shape(&name, &fields, exported);
+                            Expr::Shape(name, fields, exported, types) => {
+                                codegen.gen_shape(&name, &fields, &types, exported);
                             }
                             Expr::Define(name, params, body, exported) => {
                                 if codegen.gen_function(&name, params, &body, exported, None).is_err() {

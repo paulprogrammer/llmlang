@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Builds each integration server and runs its Python driver. Prints one
+# [PASS]/[FAIL] line per suite for llm-test. Suites needing external services
+# (Postgres) skip with [SKIP] when the service is unavailable.
+#
+# LLM_SUITES=jose,pg     run only the named suites.
+# LLM_TEST_OPENSSL_CONF  OpenSSL config for the test run (servers and
+#                        drivers); builds never see it. Used by
+#                        run_fips_check.sh.
+set -u
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+cd "$ROOT"
+mkdir -p target/integration
+
+wanted() {
+    [ -z "${LLM_SUITES:-}" ] || [[ ",$LLM_SUITES," == *",$1,"* ]]
+}
+
+run_suite() {
+    local name="$1" src="$2" bin_var="$3" driver="$4"
+    local bin="target/integration/$name"
+    wanted "$name" || return
+    if ! ./llm-clang "$src" -I lib -o "$bin" > "target/integration/$name.build.log" 2>&1; then
+        echo "[FAIL] $name (build failed, see target/integration/$name.build.log)"
+        return
+    fi
+    local conf=()
+    [ -n "${LLM_TEST_OPENSSL_CONF:-}" ] && conf=("OPENSSL_CONF=$LLM_TEST_OPENSSL_CONF")
+    if env "${conf[@]}" "$bin_var=$bin" timeout 600 python3 -W ignore "$driver" > "target/integration/$name.log" 2>&1; then
+        local n
+        n=$(grep -Eo "^Ran [0-9]+ tests" "target/integration/$name.log" | grep -Eo "[0-9]+")
+        if [ "$n" = "0" ] && grep -q "skipped" "target/integration/$name.log"; then
+            echo "[SKIP] $name ($(grep -Eo "SkipTest: .*|skipped '[^']*'" "target/integration/$name.log" | head -1))"
+            return
+        fi
+        echo "[PASS] $name ($n tests)"
+    else
+        echo "[FAIL] $name (see target/integration/$name.log)"
+        grep -E "^(FAIL|ERROR):" "target/integration/$name.log" | head -10
+    fi
+}
+
+run_suite http_server tests/integration/http/orders_api.llm ORDERS_API_BIN tests/integration/test_http_server.py
+run_suite jose tests/integration/jose/approvals_api.llm APPROVALS_API_BIN tests/integration/test_jose.py
+run_suite multipart tests/integration/multipart/vendor_onboarding.llm VENDOR_APP_BIN tests/integration/test_multipart.py
+run_suite store tests/integration/store/invoice_archive.llm INVOICE_APP_BIN tests/integration/test_store.py
+run_suite guards tests/integration/guards/expense_api.llm EXPENSE_API_BIN tests/integration/test_guards.py
+
+# pg needs libpq headers to build and podman/docker with postgres:17-alpine to
+# run; the suite skips itself when no container runtime is available.
+if pkg-config --exists libpq 2>/dev/null; then
+    run_suite pg tests/integration/pg/ap_ledger.llm AP_LEDGER_BIN tests/integration/test_pg.py
+    run_suite e2e_payables tests/integration/e2e/payables.llm PAYABLES_BIN tests/integration/test_e2e_payables.py
+else
+    wanted pg && echo "[SKIP] pg (libpq development files not found by pkg-config; install libpq-dev or set PKG_CONFIG_PATH)"
+    wanted e2e_payables && echo "[SKIP] e2e_payables (needs pg)"
+fi
+
+# duckdb needs libduckdb, which distributions do not package: run
+# lib/duckdb/fetch_libduckdb.sh once (CI does). Its pkg-config directory is
+# picked up automatically.
+DUCK_PC="$ROOT/target/deps/libduckdb-2.0.1/lib/pkgconfig"
+if ! pkg-config --exists duckdb 2>/dev/null && [ -f "$DUCK_PC/duckdb.pc" ]; then
+    export PKG_CONFIG_PATH="$DUCK_PC${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+fi
+if pkg-config --exists duckdb 2>/dev/null; then
+    run_suite duckdb tests/integration/duckdb/spend_analytics.llm SPEND_APP_BIN tests/integration/test_duckdb.py
+else
+    wanted duckdb && echo "[SKIP] duckdb (libduckdb not found; run lib/duckdb/fetch_libduckdb.sh)"
+fi
+
+# Rust component unit tests (pure logic, linked against runtime stubs).
+# Never under LLM_TEST_OPENSSL_CONF: they generate deliberately weak keys.
+if wanted rust_component_units; then
+    if cargo test --release --quiet --manifest-path lib/Cargo.toml --workspace > target/integration/rust_units.log 2>&1; then
+        n=$(grep -Eo "[0-9]+ passed" target/integration/rust_units.log | awk '{s+=$1} END {print s}')
+        echo "[PASS] rust_component_units ($n tests)"
+    else
+        echo "[FAIL] rust_component_units (see target/integration/rust_units.log)"
+    fi
+fi

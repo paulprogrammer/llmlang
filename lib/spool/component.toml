@@ -1,0 +1,4 @@
+# Managed temp files for uploads (LLM_SPOOL_DIR). Dropping a handle deletes
+# its file unless a consumer (store put_file) moved it out.
+name = "spool"
+sources = ["spool.c"]

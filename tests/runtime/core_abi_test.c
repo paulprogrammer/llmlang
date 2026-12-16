@@ -1,0 +1,278 @@
+// core-fd-handles, core-component-abi (type registry) and core-bytes tests.
+#include "common.h"
+#include "test_util.h"
+#include "db.h"
+#include <fcntl.h>
+#include <sys/resource.h>
+
+long llm_write(long handle, long s);
+long llm_read(long handle);
+
+long bytes_from_str(long s);
+long bytes_to_str(long b);
+long bytes_len(long b);
+long bytes_at(long b, long idx);
+long bytes_slice(long b, long off, long len);
+long bytes_concat(long a, long b);
+long bytes_eq(long a, long b);
+long bytes_find(long hay, long needle);
+long bytes_rfind(long hay, long needle);
+long bytes_b64url(long b);
+long bytes_b64(long b);
+long bytes_from_b64url(long s);
+long bytes_from_b64(long s);
+long bytes_hex(long b);
+long bytes_from_hex(long s);
+long bytes_read_file(long path, long max_len);
+long bytes_write_file(long path, long b);
+
+// --- core-fd-handles ---------------------------------------------------------
+
+static void test_high_fd_is_not_a_pointer(void) {
+    // A busy server easily has descriptors above 1000; the old runtime
+    // dereferenced them as object headers.
+    struct rlimit rl;
+    getrlimit(RLIMIT_NOFILE, &rl);
+    if (rl.rlim_cur < 2048 && rl.rlim_max >= 2048) {
+        rl.rlim_cur = 2048;
+        setrlimit(RLIMIT_NOFILE, &rl);
+    }
+    char path[] = "/tmp/llm_fd_testXXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0, "mkstemp");
+    int high = 1500;
+    CHECK(dup2(fd, high) == high, "dup2 to fd 1500 (rlimit %ld)", (long)rl.rlim_cur);
+    long n = llm_write(high, (long)"audit: payment captured\n");
+    CHECK(n == 24, "write via raw fd 1500 returned %ld", n);
+    close(high);
+    close(fd);
+    FILE* f = fopen(path, "r");
+    char buf[64] = {0};
+    CHECK(f && fgets(buf, sizeof(buf), f), "read back");
+    CHECK_STR(buf, "audit: payment captured\n", "fd 1500 content");
+    if (f) fclose(f);
+    unlink(path);
+
+    // llm_drop / llm_dup on integers must be no-ops, never dereferences.
+    // The floor derives from the RLIMIT_NOFILE hard limit, so probe relative
+    // to it: anything below must be an integer, never dereferenced.
+    CHECK(llm_ptr_floor >= 65536, "floor %lu covers every possible fd", llm_ptr_floor);
+    llm_drop(1500);
+    llm_drop(65536);
+    llm_drop((long)llm_ptr_floor - 1);
+    CHECK(llm_dup(1500) == 1500, "dup on integer is identity");
+    CHECK(llm_rt_header(4096) == NULL, "integer below floor has no header");
+}
+
+static void test_managed_pointer_detection(void) {
+    char* s = llm_rt_strdup("customer-17");
+    CHECK(LLM_MAYBE_PTR(s), "heap pointers are above the floor");
+    CHECK(llm_rt_is_type((long)s, RT_TYPE_STRING), "string recognized");
+    CHECK(!llm_rt_is_type((long)s, RT_TYPE_BYTES), "string is not bytes");
+    llm_drop((long)s);
+}
+
+// --- core-component-abi: type registry ---------------------------------------
+
+static int g_closed = 0;
+typedef struct { int fd; } FakeConn;
+
+static void fake_conn_drop(long obj) {
+    FakeConn* c = (FakeConn*)obj;
+    g_closed++;
+    c->fd = -1;
+}
+
+static void test_type_registry(void) {
+    unsigned t = llm_rt_register_type("test.fake_conn", fake_conn_drop);
+    CHECK(t >= RT_TYPE_FIRST_DYNAMIC, "dynamic id %u", t);
+    CHECK(llm_rt_register_type("test.fake_conn", fake_conn_drop) == t, "re-registration is stable");
+    unsigned t2 = llm_rt_register_type("test.other", NULL);
+    CHECK(t2 != t, "distinct names get distinct ids");
+    CHECK_STR(llm_rt_type_name(t), "test.fake_conn", "type name lookup");
+    CHECK_STR(llm_rt_type_name(RT_TYPE_BYTES), "bytes", "builtin name");
+
+    FakeConn* c = llm_rt_alloc(sizeof(FakeConn), t);
+    c->fd = 9;
+    llm_dup((long)c); // a second owner (e.g. a pool and a request)
+    llm_drop((long)c);
+    CHECK(g_closed == 0, "drop with an outstanding reference does not destroy");
+    llm_drop((long)c);
+    CHECK(g_closed == 1, "last drop calls the component destructor once (calls %d)", g_closed);
+
+    // A type with no destructor is simply freed.
+    void* o = llm_rt_alloc(16, t2);
+    llm_drop((long)o);
+    CHECK(g_closed == 1, "no destructor, no call");
+}
+
+// --- core-bytes ---------------------------------------------------------------
+
+static void test_bytes_binary_roundtrip(void) {
+    // A DER-encoded ECDSA signature prefix plus embedded NULs: exactly what
+    // NUL-terminated strings used to truncate.
+    unsigned char raw[] = {0x30, 0x45, 0x02, 0x21, 0x00, 0xff, 0x00, 0x7f, 0x80, 0x00};
+    LlmBytes* b = llm_bytes_from(raw, sizeof(raw));
+    CHECK(bytes_len((long)b) == 10, "len counts past NUL bytes");
+    CHECK(bytes_at((long)b, 4) == 0 && bytes_at((long)b, 5) == 0xff, "byte access");
+    CHECK(bytes_at((long)b, 10) == -1 && bytes_at((long)b, -1) == -1, "out of range access is -1");
+
+    long enc = bytes_b64url((long)b);
+    CHECK_STR(enc, "MEUCIQD_AH-AAA", "base64url without padding");
+    long dec = bytes_from_b64url(enc);
+    CHECK(dec && bytes_eq(dec, (long)b), "base64url roundtrip");
+
+    long std = bytes_b64((long)b);
+    CHECK_STR(std, "MEUCIQD/AH+AAA==", "standard base64 with padding");
+    long dec2 = bytes_from_b64(std);
+    CHECK(dec2 && bytes_eq(dec2, (long)b), "standard base64 roundtrip");
+
+    long hex = bytes_hex((long)b);
+    CHECK_STR(hex, "3045022100ff007f8000", "hex encoding");
+    long back = bytes_from_hex(hex);
+    CHECK(back && bytes_eq(back, (long)b), "hex roundtrip");
+
+    CHECK(bytes_to_str((long)b) == 0, "bytes with NUL cannot become a string");
+    long ok = bytes_from_str((long)"Net 30 terms");
+    long s = bytes_to_str(ok);
+    CHECK_STR(s, "Net 30 terms", "text bytes to string");
+
+    llm_drop((long)b); llm_drop(enc); llm_drop(dec); llm_drop(std); llm_drop(dec2);
+    llm_drop(hex); llm_drop(back); llm_drop(ok); llm_drop(s);
+}
+
+static void test_bytes_find(void) {
+    // A PDF tail: binary stream bytes (with NULs) before the trailer, and an
+    // incremental update, so "startxref" appears twice.
+    unsigned char pdf[] = "\x00\xff\x00stream\x00startxref\n100\n%%EOF\n\x00\x01startxref\n2048\n%%EOF\n";
+    long b = (long)llm_bytes_from(pdf, sizeof(pdf) - 1);
+    CHECK(bytes_find(b, (long)"startxref") == 10, "find skips past NUL bytes (got %ld)", bytes_find(b, (long)"startxref"));
+    CHECK(bytes_rfind(b, (long)"startxref") == 32, "rfind finds the last trailer (got %ld)", bytes_rfind(b, (long)"startxref"));
+    long nul = (long)llm_bytes_from((const unsigned char*)"\x00\x01", 2);
+    CHECK(bytes_find(b, nul) == 30, "binary needle (got %ld)", bytes_find(b, nul));
+    CHECK(bytes_find(b, (long)"trailer") == -1 && bytes_rfind(b, (long)"trailer") == -1, "absent is -1");
+    long tiny = bytes_from_str((long)"ab");
+    CHECK(bytes_find(tiny, (long)"abc") == -1 && bytes_rfind(tiny, (long)"abc") == -1, "needle longer than hay");
+    CHECK(bytes_find(tiny, (long)"") == 0 && bytes_rfind(tiny, (long)"") == 2, "empty needle");
+    CHECK(bytes_rfind(tiny, (long)"a") == 0 && bytes_rfind(tiny, (long)"b") == 1, "rfind at the edges");
+    CHECK(bytes_find(0, (long)"a") == -1 && bytes_find(b, 0) == -1, "null arguments");
+    llm_drop(b); llm_drop(nul); llm_drop(tiny);
+}
+
+static long refs(long v) {
+    LlmRtHeader* h = llm_rt_header(v);
+    return h ? (long)atomic_load(&h->ref_cnt) : -1;
+}
+
+// A result set owns the cells its driver allocated, and only those: they
+// are dropped once with the instance, even after the program overwrote the
+// cell with S; integer cells (here an invoice total of 612345 cents, above
+// a typical pointer floor) are never dereferenced.
+static void test_result_set_cell_ownership(void) {
+    long vendor = (long)llm_rt_strdup("Acme Paper");
+    long memo = (long)llm_rt_strdup("PO-7731");
+    llm_dup(vendor);
+    llm_dup(memo); // the test's own references
+    DbRows r;
+    db_rows_init(&r, 3);
+    long row1[3] = {vendor, 612345, memo};
+    unsigned char own1[3] = {1, 0, 1};
+    db_rows_add(&r, row1, own1);
+    long row2[3] = {llm_db_null(), 99000000000L, llm_db_null()};
+    unsigned char own2[3] = {1, 0, 1};
+    db_rows_add(&r, row2, own2);
+    long* inst = (long*)db_rows_finish(&r);
+    CHECK(inst[0] == 2 && ((long*)inst[2])[0] == 612345, "rows are columnar");
+    CHECK(refs(vendor) == 2 && refs(memo) == 2, "finish takes no extra references");
+    ((long*)inst[3])[0] = (long)"overwritten by S"; // program replaced the memo cell
+    llm_drop_soa(inst, 3);
+    CHECK(refs(vendor) == 1 && refs(memo) == 1, "drop_soa released each adopted cell once (%ld, %ld)", refs(vendor),
+          refs(memo));
+    CHECK(llm_db_is_null(llm_db_null()), "the NULL sentinel survives being dropped");
+
+    // abort drops the marked cells and skips the integer ones.
+    DbRows a;
+    db_rows_init(&a, 2);
+    long row3[2] = {vendor, 612345};
+    unsigned char own3[2] = {1, 0};
+    llm_dup(vendor);
+    db_rows_add(&a, row3, own3);
+    db_rows_abort(&a);
+    CHECK(refs(vendor) == 1, "abort released the text cell only");
+
+    // Shapes built by the program (N) adopt nothing: drop_soa frees columns only.
+    long* plain = calloc(2, sizeof(long));
+    plain[0] = 1;
+    plain[1] = (long)calloc(1, sizeof(long));
+    ((long*)plain[1])[0] = vendor;
+    llm_drop_soa(plain, 1);
+    CHECK(refs(vendor) == 1, "unadopted cells are untouched");
+    llm_drop(vendor);
+    llm_drop(memo);
+}
+
+static void test_bytes_strict_decoding(void) {
+    // RFC 4648 test vectors.
+    const char* plain[] = {"", "f", "fo", "foo", "foob", "fooba", "foobar"};
+    const char* b64[] = {"", "Zg==", "Zm8=", "Zm9v", "Zm9vYg==", "Zm9vYmE=", "Zm9vYmFy"};
+    for (int i = 0; i < 7; i++) {
+        long b = bytes_from_str((long)plain[i]);
+        long e = bytes_b64(b);
+        CHECK_STR(e, b64[i], "RFC 4648 vector");
+        llm_drop(b);
+        llm_drop(e);
+    }
+    // Negative cases: a JWT segment must not decode leniently.
+    CHECK(bytes_from_b64url((long)"ab$c") == 0, "invalid character rejected");
+    CHECK(bytes_from_b64url((long)"abcde") == 0, "impossible length rejected");
+    CHECK(bytes_from_b64url((long)"Zh") == 0, "non-canonical trailing bits rejected");
+    CHECK(bytes_from_b64url((long)"Zm9v+A") == 0, "standard alphabet rejected by url decoder");
+    CHECK(bytes_from_b64((long)"Zm9v-A") == 0, "url alphabet rejected by standard decoder");
+    CHECK(bytes_from_hex((long)"abc") == 0, "odd hex length rejected");
+    CHECK(bytes_from_hex((long)"zz") == 0, "invalid hex rejected");
+}
+
+static void test_bytes_slicing_and_concat(void) {
+    long invoice = bytes_from_str((long)"INV-2026-000123|USD|1999.00");
+    long id = bytes_slice(invoice, 0, 15);
+    long id_s = bytes_to_str(id);
+    CHECK_STR(id_s, "INV-2026-000123", "slice");
+    CHECK(bytes_slice(invoice, 20, 100) == 0, "slice past end rejected");
+    CHECK(bytes_slice(invoice, -1, 2) == 0, "negative offset rejected");
+    CHECK(bytes_slice(invoice, 27, 0) != 0, "empty slice at end allowed");
+    long both = bytes_concat(id, (long)"-PAID");
+    long both_s = bytes_to_str(both);
+    CHECK_STR(both_s, "INV-2026-000123-PAID", "concat bytes with string");
+    CHECK(bytes_eq(id, (long)"INV-2026-000123"), "eq against string");
+    CHECK(!bytes_eq(id, (long)"INV-2026-000124"), "eq detects difference");
+    CHECK(!bytes_eq(id, (long)"INV-2026-00012"), "eq detects length difference");
+    llm_drop(invoice); llm_drop(id); llm_drop(id_s); llm_drop(both); llm_drop(both_s);
+}
+
+static void test_bytes_files(void) {
+    unsigned char png_header[] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 0x0d};
+    LlmBytes* b = llm_bytes_from(png_header, sizeof(png_header));
+    const char* path = "/tmp/llm_bytes_receipt.png";
+    CHECK(bytes_write_file((long)path, (long)b) == 12, "write binary file");
+    long r = bytes_read_file((long)path, 0);
+    CHECK(r && bytes_eq(r, (long)b), "read back identical bytes");
+    CHECK(bytes_read_file((long)path, 4) == 0, "file larger than max_len refused");
+    CHECK(bytes_read_file((long)"/tmp/does-not-exist-llm", 0) == 0, "missing file returns 0");
+    CHECK(bytes_read_file((long)"/tmp", 0) == 0, "directory refused");
+    unlink(path);
+    llm_drop((long)b);
+    llm_drop(r);
+}
+
+int main(void) {
+    RUN(test_high_fd_is_not_a_pointer);
+    RUN(test_managed_pointer_detection);
+    RUN(test_type_registry);
+    RUN(test_bytes_binary_roundtrip);
+    RUN(test_bytes_find);
+    RUN(test_result_set_cell_ownership);
+    RUN(test_bytes_strict_decoding);
+    RUN(test_bytes_slicing_and_concat);
+    RUN(test_bytes_files);
+    TEST_EXIT();
+}

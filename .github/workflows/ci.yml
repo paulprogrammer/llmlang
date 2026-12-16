@@ -30,7 +30,14 @@ jobs:
         echo "/usr/lib/llvm-22/bin" >> $GITHUB_PATH
 
     - name: Install dependencies
-      run: sudo apt-get update && sudo apt-get install -y libclang-common-22-dev libpolly-22-dev libcurl4-openssl-dev libmbedtls-dev
+      # libssl-dev: jose and store_gcs (openssl crate); libpq-dev: pg.
+      # podman ships with the runner image; the pg and e2e suites pull
+      # postgres:17-alpine and run it with TLS.
+      run: sudo apt-get update && sudo apt-get install -y libclang-common-22-dev libpolly-22-dev libcurl4-openssl-dev libmbedtls-dev libssl-dev libpq-dev libsqlite3-dev pkg-config valgrind
+
+    - name: Fetch libduckdb
+      # Not packaged by distributions: pinned release, checksum-verified.
+      run: lib/duckdb/fetch_libduckdb.sh
 
     - name: Build
       run: cargo build --verbose
@@ -55,9 +62,17 @@ jobs:
 
     - name: Install LLVM (macOS)
       run: |
-        brew install llvm mbedtls@3
+        brew install llvm mbedtls@3 openssl@3 libpq pkg-config
         echo "LLVM_SYS_221_PREFIX=$(brew --prefix llvm)" >> $GITHUB_ENV
         echo "$(brew --prefix llvm)/bin" >> $GITHUB_PATH
+        # openssl@3 and libpq are keg-only. No container runtime here, so
+        # the pg and e2e suites build but skip their database tests.
+        echo "PKG_CONFIG_PATH=$(brew --prefix libpq)/lib/pkgconfig:$(brew --prefix openssl@3)/lib/pkgconfig" >> $GITHUB_ENV
+        echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> $GITHUB_ENV
+
+    - name: Fetch libduckdb
+      # Not packaged by distributions: pinned release, checksum-verified.
+      run: lib/duckdb/fetch_libduckdb.sh
 
     - name: Build
       run: cargo build --verbose

@@ -1,0 +1,174 @@
+// Accounts-payable intake, end to end: the server under test for
+// test_e2e_payables.py. Every request is authenticated by Google IAP
+// (jose); clerks upload invoice PDFs as multipart forms (multipart, spool);
+// documents go to object storage (store, store_gcs); the ledger lives in
+// PostgreSQL (pg), where a CHECK enforces segregation of duties.
+//
+// Submission order is deliberate: BEGIN, INSERT the row, upload, COMMIT.
+// A duplicate invoice number fails at the INSERT, before it can overwrite
+// the original PDF; a storage failure drops the transaction, so the ledger
+// never references a document that does not exist.
+I http reply
+I http ctx
+I http set_ctx
+I jose verify_iap
+I jose claim
+I multipart parse
+I multipart field
+I multipart file
+I store open
+I store put_file
+I store get_bytes
+I store delete
+I store signed_url
+I store_gcs enabled
+I pg begin
+I pg commit
+I db connect
+I db query
+I db exec
+I err code
+I err msg
+I num int
+
+# FilingIn number vendor cents key who
+# ApproveIn approver number
+# AuditIn number actor
+# ByNumber number
+# KeyRow key
+
+: deny req
+    L c @0 code
+    L m @0 msg
+    @4 reply > req $ c "Content-Type: text/plain" $ m
+
+// Guard for every route (M "guard" "iap"): verifies the IAP assertion and
+// stores the caller's email in the request context. A missing or invalid
+// assertion denies with jose's error (401) before any handler code runs.
+: iap req
+    L claims @2 verify_iap hdr $ req "x-goog-iap-jwt-assertion" env "IAP_AUDIENCE"
+    ? = $ claims 0
+        0
+        L email @2 claim $ claims "email"
+        ? = $ email 0
+            0
+            @3 set_ctx $ req "email" $ email
+
+M "guard" "iap"
+: h_submit req
+    L who @2 ctx $ req "email"
+    L form @1 parse $ req
+    ? = $ form 0
+        @1 deny > req
+        L pdf @2 file $ form "pdf"
+        ? = $ pdf 0
+            @4 reply > req 400 "" "missing pdf part"
+            L no @2 field $ form "invoice_number"
+            L cents @1 int @2 field $ form "amount_cents"
+            ? @0 code
+                @1 deny > req
+                L vendor @1 int @2 field $ form "vendor_id"
+                ? @0 code
+                    @1 deny > req
+                    L key sc "invoices/" sc $ no ".pdf"
+                    L db @2 connect "postgresql" env "PG_URL"
+                    L tx @1 begin $ db
+                    ? = $ tx 0
+                        @1 deny > req
+                        L p N FilingIn 1
+                        . S $ p number 0 $ no
+                        . S $ p vendor 0 $ vendor
+                        . S $ p cents 0 $ cents
+                        . S $ p key 0 $ key
+                        . S $ p who 0 $ who
+                        L n @3 exec $ tx "INSERT INTO submissions (number, vendor_id, amount_cents, pdf_key, submitted_by) VALUES (?, ?, ?, ?, ?)" $ p
+                        ? lt $ n 0
+                            @1 deny > req
+                            L st @1 open env "STORE_URL"
+                            L ok @4 put_file $ st $ key $ pdf "application/pdf"
+                            ? = $ ok 0
+                                @1 deny > req
+                                ? @1 commit $ tx
+                                    @4 reply > req 201 "" $ key
+                                    . @2 delete $ st $ key
+                                        @1 deny > req
+
+// Approval draws down the vendor budget and writes the audit trail in one
+// transaction. The approver comes from IAP, never from the request body.
+M "guard" "iap"
+: h_approve req no
+    L who @2 ctx $ req "email"
+    L db @2 connect "postgresql" env "PG_URL"
+    L tx @1 begin $ db
+    ? = $ tx 0
+        @1 deny > req
+        L a N ApproveIn 1
+        . S $ a approver 0 $ who
+        . S $ a number 0 $ no
+        L n1 @3 exec $ tx "UPDATE submissions SET approved = true, approved_by = ? WHERE number = ? AND NOT approved" $ a
+        ? lt $ n1 0
+            @1 deny > req
+            ? = $ n1 0
+                @4 reply > req 409 "" "invoice not found or already approved"
+                L b N ByNumber 1
+                . S $ b number 0 $ no
+                L n2 @3 exec $ tx "UPDATE budgets SET remaining_cents = remaining_cents - s.amount_cents FROM submissions s WHERE s.number = ? AND budgets.vendor_id = s.vendor_id" $ b
+                ? lt $ n2 0
+                    @1 deny > req
+                    ? = $ n2 0
+                        @4 reply > req 409 "" "vendor has no budget"
+                        L au N AuditIn 1
+                        . S $ au number 0 $ no
+                        . S $ au actor 0 $ who
+                        L n3 @3 exec $ tx "INSERT INTO submission_audit (number, actor, action) VALUES (?, ?, 'approve')" $ au
+                        ? lt $ n3 0
+                            @1 deny > req
+                            ? @1 commit $ tx
+                                @4 reply > req 200 "" "approved"
+                                @1 deny > req
+
+: pdf_key_of no
+    L db @2 connect "postgresql" env "PG_URL"
+    L p N ByNumber 1
+    . S $ p number 0 $ no
+    @4 query $ db "SELECT pdf_key FROM submissions WHERE number = ?" "KeyRow" $ p
+
+M "guard" "iap"
+: h_pdf req no
+    L rows @1 pdf_key_of $ no
+    ? = $ rows 0
+        @1 deny > req
+        ? = sl $ rows 0
+            @4 reply > req 404 "" "no such invoice"
+            L st @1 open env "STORE_URL"
+            L data @3 get_bytes $ st G $ rows key 0 0
+            ? = $ data 0
+                @1 deny > req
+                @4 reply > req 200 "Content-Type: application/pdf" $ data
+
+// A 15-minute V4 signed URL, for handing the document to an auditor.
+M "guard" "iap"
+: h_link req no
+    L rows @1 pdf_key_of $ no
+    ? = $ rows 0
+        @1 deny > req
+        ? = sl $ rows 0
+            @4 reply > req 404 "" "no such invoice"
+            L st @1 open env "STORE_URL"
+            L url @4 signed_url $ st G $ rows key 0 "GET" 900
+            ? = $ url 0
+                @1 deny > req
+                @4 reply > req 200 "" $ url
+
+: h_fallback req
+    @4 reply > req 404 "" "no such route"
+
+: main
+    .
+        rt env "APP_PORT" 4
+            "POST" "/payables/invoices" h_submit
+            "POST" "/payables/invoices/:no/approve" h_approve
+            "GET" "/payables/invoices/:no/pdf" h_pdf
+            "GET" "/payables/invoices/:no/link" h_link
+            h_fallback
+        0

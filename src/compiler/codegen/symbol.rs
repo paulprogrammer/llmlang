@@ -2,7 +2,7 @@ use crate::compiler::ast::{Expr, Param};
 use crate::compiler::codegen::{CodeGen, StackItem, VariableState};
 use crate::compiler::error::CompileError;
 use inkwell::values::FunctionValue;
-use inkwell::targets::{Target, TargetMachine, InitializationConfig, FileType};
+use inkwell::targets::FileType;
 use inkwell::OptimizationLevel;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -106,6 +106,13 @@ impl<'ctx> CodeGen<'ctx> {
                 stack: verify_stack,
                 stack_shapes: verify_shapes,
                 expand_map: verify_expand,
+                fn_shapes: self.fn_result_shapes.borrow().clone(),
+                shape_types: self.shape_types.borrow().clone(),
+                stack_kinds: vec![None; params.len()],
+                db_helpers: self.imports.borrow().iter()
+                    .filter(|(n, m)| m.as_str() == "db" && (n.as_str() == "insert" || n.as_str() == "get"))
+                    .map(|(n, _)| n.clone())
+                    .collect(),
             };
             if let Err(err_code) = crate::compiler::analysis::verify::verify_expr(body, &mut verify_ctx) {
                 return Err(CompileError::new(&err_code, &self.input_path, 1));
@@ -218,25 +225,24 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     pub fn emit_to_file(&self, path: &str) -> Result<(), String> {
-        Target::initialize_all(&InitializationConfig::default());
-        let target_triple = TargetMachine::get_default_triple();
-        let target = Target::from_triple(&target_triple).map_err(|e| e.to_string())?;
-        
-        let host_cpu = TargetMachine::get_host_cpu_name();
-        let host_features = TargetMachine::get_host_cpu_features();
-        let cpu_str = host_cpu.to_str().unwrap_or("generic");
-        let features_str = host_features.to_str().unwrap_or("");
-
-        let target_machine = target
+        let sel = crate::compiler::targets::select(self.config.target.as_deref())?;
+        let target_machine = sel.target
             .create_target_machine(
-                &target_triple,
-                cpu_str,
-                features_str,
+                &sel.triple,
+                &sel.cpu,
+                &sel.features,
                 OptimizationLevel::Aggressive,
-                inkwell::targets::RelocMode::Default,
+                // PIC: binaries are linked as PIE so the runtime can tell file
+                // descriptors from heap pointers (core-fd-handles).
+                inkwell::targets::RelocMode::PIC,
                 inkwell::targets::CodeModel::Default,
             )
             .ok_or_else(|| "Could not create target machine".to_string())?;
+
+        // The module carries the chosen target, so data layout and ABI
+        // lowering match it (cross builds included).
+        self.module.set_triple(&sel.triple);
+        self.module.set_data_layout(&target_machine.get_target_data().get_data_layout());
 
         // Run LLVM vectorization passes via PassBuilderOptions
         let options = PassBuilderOptions::create();
@@ -302,6 +308,7 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     pub fn analyze_module_types(&self, exprs: &[Expr]) {
+        *self.fn_result_shapes.borrow_mut() = crate::compiler::analysis::function_result_shapes(exprs);
         let mut fn_returns_ptr = self.fn_returns_ptr.borrow_mut();
         let mut fn_param_ptrs = self.fn_param_ptrs.borrow_mut();
         
@@ -549,6 +556,12 @@ impl<'ctx> CodeGen<'ctx> {
             Expr::Unpack(expr, _) => {
                 self.mark_as_ptr(expr, stack_ptrs, param_ptrs);
                 self.infer_constraints(expr, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
+            }
+            Expr::Join(l, r, _, _) => {
+                self.mark_as_ptr(l, stack_ptrs, param_ptrs);
+                self.mark_as_ptr(r, stack_ptrs, param_ptrs);
+                self.infer_constraints(l, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
+                self.infer_constraints(r, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
             }
             Expr::Pack(expr) => {
                 self.mark_as_inst(expr, stack_ptrs.len(), param_ptrs.len());

@@ -1,0 +1,8 @@
+# Outbound HTTP over libcurl (multi interface on the task reactor):
+# I http get / post / fetch, llm_fetch for Rust components (jose,
+# store_gcs) and the core's otel export. Linked when a program imports one
+# of those http functions, uses oe / I otel, or depends on it.
+name = "fetch"
+sources = ["http_fetch.c"]
+ldflags = ["-lcurl"]
+init = "llm_fetch_component_init"

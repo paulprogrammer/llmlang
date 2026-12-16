@@ -1,0 +1,8 @@
+// expect: E028
+// get from http and get from db in one module: a call cannot tell them
+// apart.
+I http get
+I db get
+
+: main
+    0

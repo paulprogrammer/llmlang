@@ -1,0 +1,52 @@
+// Query result cells are owned by the result set and dropped with it. A
+// cell passed to a user function that drops its parameter gets a reference
+// of its own, so reading the same cell twice is safe. Run under valgrind
+// by llm-test: no invalid frees and an empty heap at exit.
+I db connect
+I db query
+I db exec
+I db null
+I db is_null
+
+# VendorIn id name note
+# VendorOut id name note
+# EmptyArgs unused_field
+
+// Drops its pointer parameter on return.
+: label s
+    sc "vendor: " $ s
+
+: open
+    @2 connect "sqlite" ":memory:"
+
+: main
+    L db @0 open
+    L ddl @3 exec $ db "CREATE TABLE vendors (id INTEGER, name TEXT, note TEXT)" N EmptyArgs 1
+    L p N VendorIn 1
+    . S $ p id 0 612345
+    . S $ p name 0 "Acme Paper"
+    . S $ p note 0 @0 null
+    L ins @3 exec $ db "INSERT INTO vendors VALUES (?, ?, ?)" $ p
+    L rows @4 query $ db "SELECT id, name, note FROM vendors" "VendorOut" N EmptyArgs 1
+    // The same cell passed twice to a function that drops its parameter.
+    L first @1 label G $ rows name 0
+    L second @1 label G $ rows name 0
+    // Owned ifs with a borrowed branch: each binding is dropped at scope
+    // end, which must not free a cell the result set still owns.
+    L name G $ rows name 0
+    L shown ? @1 is_null $ name "<null>" $ name
+    L note G $ rows note 0
+    L shown_note ? @1 is_null $ note "<null>" $ note
+    ? = sl $ first 18
+        ? = sl $ second 18
+            ? = G $ rows id 0 612345
+                ? @1 is_null G $ rows note 0
+                    ? = sl $ shown 10
+                        ? = sl $ shown_note 6
+                            0
+                            6
+                        5
+                    4
+                3
+            2
+        1

@@ -1,0 +1,41 @@
+// Ownership across user-defined function calls. Run under valgrind by
+// llm-test: the heap must be empty at exit.
+I bytes from_str
+I bytes len
+I bytes concat
+I bytes slice
+
+// Parameter used only by an FFI call: borrowed by the caller.
+: size_of b
+    @1 len $ b
+
+// Parameter used only by an FFI call: moved in by the caller.
+: consume_size b
+    @1 len $ b
+
+// A carry buffer moved into each recursive step, as in a streaming scan:
+// keep the last 4 bytes of (carry + chunk) for the next round.
+: fold carry n
+    ? = $ n 0
+        @1 len $ carry
+        L chunk @1 from_str "INV-2026-0001,"
+        L window @2 concat $ carry $ chunk
+        L wl @1 len $ window
+        L rest @3 slice $ window - $ wl 4 4
+        @2 fold > rest - $ n 1
+
+// String parameter used by a string builtin (already inferred as a pointer).
+: label s
+    sc "invoice " $ s
+
+: main
+    L b @1 from_str "remittance batch 2026-12"
+    L n1 @1 size_of $ b
+    L n2 @1 consume_size @1 from_str "net 30"
+    L n3 @2 fold @1 from_str "" 50
+    L l @1 label "INV-7"
+    ? = + + $ n1 $ n2 $ n3 34
+        ? = sl $ l 13
+            0
+            2
+        1

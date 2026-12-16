@@ -12,13 +12,7 @@ pub mod symbol;
 pub mod shape;
 pub mod parallel;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum VariableState {
-    Available,
-    Moved,
-    Borrowed,
-    MutBorrowed,
-}
+pub use crate::compiler::analysis::VariableState;
 
 pub struct StackItem<'ctx> {
     pub value: BasicValueEnum<'ctx>,
@@ -57,13 +51,19 @@ pub struct CodeGen<'ctx> {
     pub module: Module<'ctx>,
     pub builder: Builder<'ctx>,
     pub shapes: std::cell::RefCell<HashMap<String, Vec<String>>>,
+    /// Declared field types per shape, parallel to `shapes`.
+    pub shape_types: std::cell::RefCell<HashMap<String, Vec<Option<crate::compiler::ast::FieldType>>>>,
     pub warnings: std::cell::RefCell<Vec<String>>,
     pub templates: std::cell::RefCell<HashMap<String, (Vec<Param>, Expr)>>,
+    /// Result shape of each user function (analysis::function_result_shapes).
+    pub fn_result_shapes: std::cell::RefCell<HashMap<String, String>>,
     pub config: Config,
     pub input_path: String,
     pub has_exports: std::cell::Cell<bool>,
     pub exports: std::cell::RefCell<Vec<String>>,
     pub imports: std::cell::RefCell<HashMap<String, String>>,
+    /// Modules declared `@ffi` in their `.llmi` (C component libraries).
+    pub ffi_modules: std::cell::RefCell<std::collections::HashSet<String>>,
     pub fn_returns_ptr: std::cell::RefCell<HashMap<String, bool>>,
     pub fn_param_ptrs: std::cell::RefCell<HashMap<String, Vec<bool>>>,
     /// (callee, parameter index) pairs where some call site passes a pointer.
@@ -80,6 +80,18 @@ pub struct CodeGen<'ctx> {
 }
 
 impl<'ctx> CodeGen<'ctx> {
+    /// Registers what the parser learned from `.llmi` annotations: which
+    /// imported functions return owned values and which modules are C
+    /// component libraries.
+    pub fn register_component_imports(&self, owned: &[(String, String)], ffi_modules: &std::collections::HashSet<String>) {
+        let mut returns = self.fn_returns_ptr.borrow_mut();
+        for (module, symbol) in owned {
+            returns.insert(symbol.clone(), true);
+            returns.insert(format!("{}_{}", module, symbol), true);
+        }
+        self.ffi_modules.borrow_mut().extend(ffi_modules.iter().cloned());
+    }
+
     pub fn has_sufficient_stack(&self) -> bool {
         if self.stack_bottom == 0 {
             return true;
@@ -131,13 +143,16 @@ impl<'ctx> CodeGen<'ctx> {
             module, 
             builder,
             shapes: std::cell::RefCell::new(HashMap::new()),
+            shape_types: std::cell::RefCell::new(HashMap::new()),
             warnings: std::cell::RefCell::new(Vec::new()),
             templates: std::cell::RefCell::new(HashMap::new()),
+            fn_result_shapes: std::cell::RefCell::new(HashMap::new()),
             config,
             input_path: module_name.to_string(),
             has_exports: std::cell::Cell::new(false),
             exports: std::cell::RefCell::new(Vec::new()),
             imports: std::cell::RefCell::new(HashMap::new()),
+            ffi_modules: std::cell::RefCell::new(std::collections::HashSet::new()),
             fn_returns_ptr: std::cell::RefCell::new(fn_returns_ptr),
             fn_param_ptrs: std::cell::RefCell::new(HashMap::new()),
             call_site_ptrs: std::cell::RefCell::new(Vec::new()),

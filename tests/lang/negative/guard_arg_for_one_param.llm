@@ -1,0 +1,13 @@
+// expect: E026
+// svc takes only the request; "svc:admin" would pass an extra argument.
+I http reply
+
+: svc req
+    1
+
+M "guard" "svc:admin"
+: h_report req
+    @4 reply > req 200 "" "ok"
+
+: main
+    0

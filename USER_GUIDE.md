@@ -42,6 +42,17 @@ echo $?
 | `--parallel <n>` | Complexity threshold for auto-parallelism. | `50` |
 | `--threads <n>` | Number of worker threads in the pool. | `8` |
 | `--queue <n>` | Work-stealing queue size. | `64` |
+| `--target <triple>` | Emit the object for another 64-bit target, e.g. `aarch64-unknown-linux-gnu` (`llmlang` only; `llm-clang` links for the host). | host |
+
+**Code generation backends.** LLVM is linked into `llmlang` statically, and each backend adds its whole code generator to the binary, so backends are Cargo features: `target-x86` and `target-aarch64` by default, `target-riscv` on request (`cargo build --release --features target-riscv`). `llmlang --version` lists the backends a build contains; asking for a target whose backend is missing fails with E021 and names the feature to enable. Only 64-bit targets are accepted (the runtime assumes 64-bit integers and pointers); WebAssembly is not offered because the runtime needs threads and sockets.
+
+| Backends | `llmlang` size (stripped, LLVM 22) |
+|---|---|
+| all 20 LLVM backends (previous build) | 121.3 MB |
+| x86 + aarch64 (default) | 54.7 MB |
+| x86 + aarch64 + riscv | 65.8 MB |
+
+Linking a cross-compiled object needs the C runtime and components built for the target with a cross toolchain (`clang --target=<triple> --sysroot=<dir>`); `llm-clang` does not do this.
 
 ### Configuration File (`llmlang.json`)
 

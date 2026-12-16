@@ -1,0 +1,53 @@
+// Expense approvals service: the server under test for test_jose.py.
+// /me sits behind Google IAP (ES256 assertion header); /partner/orders takes
+// OIDC bearer tokens from a partner identity provider (RS256/ES256);
+// /assertion mints a service-account assertion with sign_rs256.
+I http reply
+I jose verify_iap
+I jose verify
+I jose sign_rs256
+I jose claim
+I err code
+I err msg
+I bytes read_file
+
+: deny req
+    L c @0 code
+    L m @0 msg
+    @4 reply > req $ c "Content-Type: text/plain" $ m
+
+: h_me req
+    L tok hdr $ req "x-goog-iap-jwt-assertion"
+    L claims @2 verify_iap $ tok env "IAP_AUDIENCE"
+    ? = $ claims 0
+        @1 deny > req
+        L email @2 claim $ claims "email"
+        @4 reply > req 200 "Content-Type: application/json" sc "{\"approver\":\"" sc $ email "\"}"
+
+: h_partner_orders req
+    L auth hdr $ req "Authorization"
+    L tok sp $ auth " " 1
+    L claims @3 verify $ tok env "PARTNER_ISSUER" "orders-api"
+    ? = $ claims 0
+        @1 deny > req
+        L sub @2 claim $ claims "sub"
+        @4 reply > req 200 "Content-Type: application/json" sc "{\"partner\":\"" sc $ sub "\",\"orders\":[]}"
+
+: h_assertion req
+    L pem @2 read_file env "SA_KEY_FILE" 65536
+    L tok @3 sign_rs256 "{\"iss\":\"uploader@acme-prod.iam.gserviceaccount.com\",\"scope\":\"https://www.googleapis.com/auth/devstorage.read_write\",\"aud\":\"https://oauth2.googleapis.com/token\",\"iat\":1765800000,\"exp\":1765803600}" $ pem "sa-key-1"
+    ? = $ tok 0
+        @1 deny > req
+        @4 reply > req 200 "Content-Type: application/jwt" $ tok
+
+: h_fallback req
+    @4 reply > req 404 "" "no such route"
+
+: main
+    .
+        rt env "APP_PORT" 3
+            "GET" "/me" h_me
+            "GET" "/partner/orders" h_partner_orders
+            "GET" "/assertion" h_assertion
+            h_fallback
+        0

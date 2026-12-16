@@ -1,0 +1,8 @@
+// expect: E023
+// The same field declared twice (a typo for vendor_id): G would read one,
+// S would write the other.
+# Bill number:str vendor:str cents:money vendor:int
+
+: main
+    L b N Bill 1
+    0

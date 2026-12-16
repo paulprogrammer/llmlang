@@ -1,0 +1,8 @@
+// expect: E024
+// A fractional quantity into an int field: the float's bits would be stored.
+# OrderLine sku:str qty:int
+
+: main
+    L l N OrderLine 1
+    . S $ l qty 0 2.5
+    0

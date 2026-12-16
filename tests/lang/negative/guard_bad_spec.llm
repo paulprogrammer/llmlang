@@ -1,0 +1,13 @@
+// expect: E026
+// The guard name must be an identifier.
+I http reply
+
+: svc req
+    1
+
+M "guard" "svc check"
+: h_report req
+    @4 reply > req 200 "" "ok"
+
+: main
+    0

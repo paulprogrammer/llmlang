@@ -1,0 +1,11 @@
+// expect: E027
+// due_date is on neither input.
+# Vendor id name
+# Bill vendor_id cents
+# BillDue name cents due_date
+
+: main
+    L v N Vendor 1
+    L b N Bill 1
+    L j jn $ b $ v "vendor_id=id" "BillDue"
+    0

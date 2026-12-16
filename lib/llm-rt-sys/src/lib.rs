@@ -1,0 +1,440 @@
+//! Bindings from Rust components to the llmlang C runtime (`src/runtime`).
+//!
+//! llmlang values are untyped 64-bit words: integers, or pointers to runtime
+//! objects that start 12 bytes after an `LlmRtHeader`. Payloads are therefore
+//! only 4-byte aligned; every read of a runtime struct here goes through
+//! `read_unaligned`.
+//!
+//! Rules for component code (see COMPONENTS_CAPABILITY_MAP.md):
+//! - wrap every `extern "C"` export in [`guard`], so panics never unwind into C;
+//! - never hold a lock across a call that can park the task ([`fetch`],
+//!   [`sleep_ms`], body reads): tasks on one carrier share its thread;
+//! - no `thread_local!` for per-request state (it is per carrier).
+
+use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr, CString};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+pub mod raw {
+    use super::*;
+
+    #[repr(C)]
+    pub struct LlmFetch {
+        pub method: *const c_char,
+        pub url: *const c_char,
+        pub headers: *const *const c_char,
+        pub nheaders: c_int,
+        pub body: *const u8,
+        pub body_len: usize,
+        pub upload_fd: c_int,
+        pub upload_offset: c_long,
+        pub upload_len: c_long,
+        pub timeout_ms: c_long,
+        pub max_response: usize,
+    }
+
+    #[repr(C)]
+    pub struct LlmFetchResult {
+        pub status: c_long,
+        pub body: *mut c_void, // LlmBytes*
+        pub headers: *mut c_char,
+        pub error: [c_char; 256],
+    }
+
+    pub type DropFn = extern "C" fn(obj: c_long);
+
+    extern "C" {
+        pub fn llm_rt_alloc(size: usize, ty: c_uint) -> *mut c_void;
+        pub fn llm_rt_register_type(name: *const c_char, drop_fn: Option<DropFn>) -> c_uint;
+        pub fn llm_rt_is_type(v: c_long, ty: c_uint) -> c_int;
+        pub fn llm_rt_strdup(s: *const c_char) -> *mut c_char;
+        pub fn llm_drop(v: c_long);
+        pub fn llm_dup(v: c_long) -> c_long;
+        pub fn llm_bytes_from(data: *const c_void, len: usize) -> *mut c_void;
+        pub fn llm_bytes_view(v: c_long, data: *mut *const u8, len: *mut usize) -> c_int;
+        pub fn llm_set_error(code: c_int, fmt: *const c_char, ...);
+        pub fn llm_clear_error();
+        pub fn llm_fetch(req: *const LlmFetch, res: *mut LlmFetchResult) -> c_int;
+        pub fn llm_fetch_header(res: *const LlmFetchResult, name: *const c_char) -> *mut c_char;
+        pub fn llm_fetch_free(res: *mut LlmFetchResult);
+        pub fn llm_task_sleep_ns(ns: c_long);
+        pub fn llm_monotonic_ns() -> c_long;
+        pub fn llm_in_task() -> c_int;
+        pub fn llm_rt_blocking(f: extern "C" fn(*mut c_void) -> c_long, arg: *mut c_void) -> c_long;
+        pub fn llm_is_http_request(v: c_long) -> c_int;
+        pub fn llm_http_req_body_read(req: c_long, buf: *mut u8, cap: usize) -> c_long;
+        pub fn llm_http_req_header(req: c_long, name: *const c_char) -> *const c_char;
+        pub fn llm_http_req_max_body(req: c_long) -> c_long;
+        pub fn free(p: *mut c_void);
+    }
+}
+
+/// RT_TYPE_STRING and RT_TYPE_BYTES from common.h.
+pub const RT_TYPE_STRING: c_uint = 0;
+pub const RT_TYPE_BYTES: c_uint = 9;
+
+// ---------------------------------------------------------------- values
+
+/// Borrows the bytes of a string or Bytes argument. `None` for integers.
+///
+/// # Safety
+/// `v` must be a live llmlang value for the duration of the borrow, which
+/// holds for the arguments of an `@ffi` call (the caller keeps them alive).
+pub unsafe fn arg_bytes<'a>(v: i64) -> Option<&'a [u8]> {
+    let mut data: *const u8 = std::ptr::null();
+    let mut len: usize = 0;
+    if raw::llm_bytes_view(v as c_long, &mut data, &mut len) == 0 || data.is_null() {
+        return None;
+    }
+    Some(std::slice::from_raw_parts(data, len))
+}
+
+/// Borrows a string argument as UTF-8 (lossy conversion is not done: invalid
+/// UTF-8 yields `None`).
+///
+/// # Safety
+/// As for [`arg_bytes`].
+pub unsafe fn arg_str<'a>(v: i64) -> Option<&'a str> {
+    arg_bytes(v).and_then(|b| std::str::from_utf8(b).ok())
+}
+
+/// A new runtime string the caller owns. Interior NULs are not representable
+/// in llmlang strings; they truncate.
+pub fn new_string(s: &str) -> i64 {
+    let bytes = s.as_bytes();
+    let cut = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let c = CString::new(&bytes[..cut]).expect("no interior NUL after truncation");
+    unsafe { raw::llm_rt_strdup(c.as_ptr()) as i64 }
+}
+
+/// A new runtime Bytes value the caller owns.
+pub fn new_bytes(data: &[u8]) -> i64 {
+    unsafe { raw::llm_bytes_from(data.as_ptr() as *const c_void, data.len()) as i64 }
+}
+
+pub fn drop_value(v: i64) {
+    unsafe { raw::llm_drop(v as c_long) }
+}
+
+// ---------------------------------------------------------------- errors
+
+/// Sets the per-task last error read by `I err code` / `I err msg`.
+pub fn set_error(code: i32, msg: &str) {
+    let c = CString::new(msg.replace('\0', " ")).unwrap();
+    unsafe { raw::llm_set_error(code as c_int, b"%s\0".as_ptr() as *const c_char, c.as_ptr()) }
+}
+
+pub fn clear_error() {
+    unsafe { raw::llm_clear_error() }
+}
+
+/// Runs an export body, converting a panic into `on_panic` plus a 500 last
+/// error. Panics must never unwind into C frames.
+pub fn guard<F: FnOnce() -> i64>(export: &str, on_panic: i64, f: F) -> i64 {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(v) => v,
+        Err(e) => {
+            let what = e
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| e.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            eprintln!("llmlang component: panic in {}: {}", export, what);
+            set_error(500, &format!("internal error in {}", export));
+            on_panic
+        }
+    }
+}
+
+// ---------------------------------------------------------------- tasks
+
+pub fn sleep_ms(ms: u64) {
+    unsafe { raw::llm_task_sleep_ns((ms.min(3_600_000) * 1_000_000) as c_long) }
+}
+
+pub fn monotonic_ms() -> u64 {
+    unsafe { (raw::llm_monotonic_ns() / 1_000_000) as u64 }
+}
+
+/// Runs `f` on the blocking pool (disk I/O); inside a task the task parks.
+pub fn blocking<F: FnOnce() -> R, R>(f: F) -> R {
+    struct Slot<F, R> {
+        f: Option<F>,
+        r: Option<R>,
+    }
+    extern "C" fn tramp<F: FnOnce() -> R, R>(p: *mut c_void) -> c_long {
+        let slot = unsafe { &mut *(p as *mut Slot<F, R>) };
+        let f = slot.f.take().unwrap();
+        // A panic must not unwind through the C pool thread.
+        match catch_unwind(AssertUnwindSafe(f)) {
+            Ok(r) => {
+                slot.r = Some(r);
+                0
+            }
+            Err(_) => -1,
+        }
+    }
+    let mut slot = Slot { f: Some(f), r: None };
+    let rc = unsafe { raw::llm_rt_blocking(tramp::<F, R>, &mut slot as *mut _ as *mut c_void) };
+    if rc != 0 {
+        panic!("blocking operation panicked");
+    }
+    slot.r.unwrap()
+}
+
+// ---------------------------------------------------------------- handles
+
+/// A component handle type: an llmlang value that owns a boxed Rust `T`
+/// and frees it from `llm_drop` through the type registry.
+pub struct HandleType {
+    pub id: c_uint,
+}
+
+impl HandleType {
+    /// Registers (or looks up) the type. Re-registration by name returns
+    /// the same id, so this is safe to call from a `OnceLock`.
+    pub fn register(name: &str, drop_fn: raw::DropFn) -> HandleType {
+        let c = CString::new(name).unwrap();
+        HandleType { id: unsafe { raw::llm_rt_register_type(c.as_ptr(), Some(drop_fn)) } }
+    }
+
+    pub fn wrap<T>(&self, value: T) -> i64 {
+        let ptr = Box::into_raw(Box::new(value));
+        unsafe {
+            let obj = raw::llm_rt_alloc(std::mem::size_of::<*mut T>(), self.id) as *mut *mut T;
+            if obj.is_null() {
+                drop(Box::from_raw(ptr));
+                return 0;
+            }
+            obj.write_unaligned(ptr);
+            obj as i64
+        }
+    }
+
+    /// Borrows the value behind a handle of this type.
+    ///
+    /// # Safety
+    /// The handle must stay alive while the reference is used, and `T` must
+    /// be the type it was wrapped with.
+    pub unsafe fn get<'a, T>(&self, v: i64) -> Option<&'a mut T> {
+        if raw::llm_rt_is_type(v as c_long, self.id) == 0 {
+            return None;
+        }
+        let ptr = (v as *const *mut T).read_unaligned();
+        ptr.as_mut()
+    }
+
+    /// For drop functions: takes the boxed value back out of the object.
+    ///
+    /// # Safety
+    /// Call once, from the registered drop function, with `T` as wrapped.
+    pub unsafe fn take<T>(obj: c_long) -> Option<Box<T>> {
+        let slot = obj as *mut *mut T;
+        let ptr = slot.read_unaligned();
+        if ptr.is_null() {
+            return None;
+        }
+        slot.write_unaligned(std::ptr::null_mut());
+        Some(Box::from_raw(ptr))
+    }
+}
+
+// ---------------------------------------------------------------- HTTP client
+
+pub struct FetchRequest<'a> {
+    pub method: &'a str,
+    pub url: &'a str,
+    pub headers: Vec<String>,
+    pub body: Option<&'a [u8]>,
+    /// Stream the body from this file range instead (spooled uploads).
+    pub upload: Option<(i32, i64, i64)>,
+    pub timeout_ms: i64,
+    pub max_response: usize,
+}
+
+impl<'a> FetchRequest<'a> {
+    pub fn new(method: &'a str, url: &'a str) -> Self {
+        FetchRequest { method, url, headers: Vec::new(), body: None, upload: None, timeout_ms: 30_000, max_response: 0 }
+    }
+    pub fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push(format!("{}: {}", name, value));
+        self
+    }
+    pub fn body(mut self, b: &'a [u8]) -> Self {
+        self.body = Some(b);
+        self
+    }
+}
+
+#[derive(Debug)]
+pub struct FetchResponse {
+    pub status: i64,
+    pub body: Vec<u8>,
+    headers: String,
+}
+
+impl FetchResponse {
+    /// Case-insensitive lookup; the last occurrence wins.
+    pub fn header(&self, name: &str) -> Option<String> {
+        let mut found = None;
+        for line in self.headers.split("\r\n") {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case(name) {
+                    found = Some(v.trim().to_string());
+                }
+            }
+        }
+        found
+    }
+}
+
+/// Performs an HTTP request through the runtime's task-aware client
+/// (`llm_fetch`): the calling task parks while the transfer runs on the
+/// carrier's reactor. `Err` is a transport failure (no HTTP status).
+pub fn fetch(rq: &FetchRequest) -> Result<FetchResponse, String> {
+    let method = CString::new(rq.method).map_err(|_| "bad method")?;
+    let url = CString::new(rq.url).map_err(|_| "URL contains NUL")?;
+    let hdrs: Vec<CString> = rq
+        .headers
+        .iter()
+        .map(|h| CString::new(h.as_str()).map_err(|_| "header contains NUL".to_string()))
+        .collect::<Result<_, _>>()?;
+    if rq.headers.iter().any(|h| h.contains('\r') || h.contains('\n')) {
+        return Err("header contains CR/LF".to_string());
+    }
+    let hptrs: Vec<*const c_char> = hdrs.iter().map(|h| h.as_ptr()).collect();
+    let (fd, off, len) = rq.upload.unwrap_or((-1, 0, 0));
+    let req = raw::LlmFetch {
+        method: method.as_ptr(),
+        url: url.as_ptr(),
+        headers: if hptrs.is_empty() { std::ptr::null() } else { hptrs.as_ptr() },
+        nheaders: hptrs.len() as c_int,
+        body: rq.body.map(|b| b.as_ptr()).unwrap_or(std::ptr::null()),
+        body_len: rq.body.map(|b| b.len()).unwrap_or(0),
+        upload_fd: fd,
+        upload_offset: off as c_long,
+        upload_len: len as c_long,
+        timeout_ms: rq.timeout_ms as c_long,
+        max_response: rq.max_response,
+    };
+    let mut res = raw::LlmFetchResult { status: 0, body: std::ptr::null_mut(), headers: std::ptr::null_mut(), error: [0; 256] };
+    let rc = unsafe { raw::llm_fetch(&req, &mut res) };
+    if rc != 0 {
+        let msg = unsafe { CStr::from_ptr(res.error.as_ptr()) }.to_string_lossy().into_owned();
+        return Err(if msg.is_empty() { "transport failure".to_string() } else { msg });
+    }
+    let body = unsafe { arg_bytes(res.body as i64) }.map(|b| b.to_vec()).unwrap_or_default();
+    let headers = if res.headers.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(res.headers) }.to_string_lossy().into_owned()
+    };
+    unsafe { raw::llm_fetch_free(&mut res) };
+    Ok(FetchResponse { status: res.status as i64, body, headers })
+}
+
+// ---------------------------------------------------------------- HTTP server requests
+
+/// Pull-style reader over a request body (`llm_http_req_body_read`).
+pub struct BodyReader {
+    req: i64,
+}
+
+impl BodyReader {
+    /// `None` when `v` is not an HTTP request.
+    pub fn new(v: i64) -> Option<BodyReader> {
+        if unsafe { raw::llm_is_http_request(v as c_long) } == 0 {
+            return None;
+        }
+        Some(BodyReader { req: v })
+    }
+
+    /// Ok(0) at the end of the body; Err(status) when the transport failed
+    /// (400 malformed, 408 timeout, 413 too large).
+    pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, i32> {
+        let n = unsafe { raw::llm_http_req_body_read(self.req as c_long, buf.as_mut_ptr(), buf.len()) };
+        if n < 0 {
+            // body_error is the first int after the fields read by C; ask C.
+            return Err(request_body_error(self.req));
+        }
+        Ok(n as usize)
+    }
+
+    pub fn header(&self, name: &str) -> Option<String> {
+        let c = CString::new(name).ok()?;
+        let p = unsafe { raw::llm_http_req_header(self.req as c_long, c.as_ptr()) };
+        if p.is_null() {
+            return None;
+        }
+        Some(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
+    }
+
+    pub fn max_body(&self) -> i64 {
+        unsafe { raw::llm_http_req_max_body(self.req as c_long) as i64 }
+    }
+}
+
+extern "C" {
+    fn http_body_error(req: c_long) -> c_long;
+}
+
+fn request_body_error(req: i64) -> i32 {
+    let code = unsafe { http_body_error(req as c_long) } as i32;
+    if code == 0 {
+        400
+    } else {
+        code
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn fetch_struct_layout_matches_common_h() {
+        // common.h LlmFetch on LP64: 8 pointer/long/size_t fields plus two
+        // ints that pad to 8 each.
+        assert_eq!(std::mem::size_of::<super::raw::LlmFetch>(), 88);
+        assert_eq!(std::mem::size_of::<super::raw::LlmFetchResult>(), 24 + 256);
+    }
+}
+
+/// Link-only stand-ins for unit tests (feature `stubs`). Any call panics:
+/// tests must exercise pure logic and never reach the runtime.
+#[cfg(feature = "stubs")]
+pub mod stubs {
+    use std::ffi::{c_char, c_int, c_long, c_uint, c_void};
+    macro_rules! stub {
+        ($($name:ident ( $($a:ident : $t:ty),* ) -> $r:ty;)*) => {
+            $(#[no_mangle] pub extern "C" fn $name($(_: $t),*) -> $r { panic!(concat!("C runtime stub called: ", stringify!($name))) })*
+        };
+    }
+    stub! {
+        llm_rt_alloc(a: usize, b: c_uint) -> *mut c_void;
+        llm_rt_register_type(a: *const c_char, b: Option<super::raw::DropFn>) -> c_uint;
+        llm_rt_is_type(a: c_long, b: c_uint) -> c_int;
+        llm_rt_strdup(a: *const c_char) -> *mut c_char;
+        llm_drop(a: c_long) -> ();
+        llm_dup(a: c_long) -> c_long;
+        llm_bytes_from(a: *const c_void, b: usize) -> *mut c_void;
+        llm_bytes_view(a: c_long, b: *mut *const u8, c: *mut usize) -> c_int;
+        llm_set_error(a: c_int, b: *const c_char, c: *const c_char) -> ();
+        llm_clear_error() -> ();
+        llm_fetch(a: *const super::raw::LlmFetch, b: *mut super::raw::LlmFetchResult) -> c_int;
+        llm_fetch_header(a: *const super::raw::LlmFetchResult, b: *const c_char) -> *mut c_char;
+        llm_fetch_free(a: *mut super::raw::LlmFetchResult) -> ();
+        llm_task_sleep_ns(a: c_long) -> ();
+        llm_monotonic_ns() -> c_long;
+        llm_in_task() -> c_int;
+        llm_rt_blocking(a: extern "C" fn(*mut c_void) -> c_long, b: *mut c_void) -> c_long;
+        llm_is_http_request(a: c_long) -> c_int;
+        llm_http_req_body_read(a: c_long, b: *mut u8, c: usize) -> c_long;
+        llm_http_req_header(a: c_long, b: *const c_char) -> *const c_char;
+        llm_http_req_max_body(a: c_long) -> c_long;
+        http_body_error(a: c_long) -> c_long;
+        llm_spool_create() -> c_long;
+        llm_spool_write(a: c_long, b: *const u8, c: usize) -> c_int;
+        llm_spool_fd(a: c_long) -> c_int;
+        llm_spool_size(a: c_long) -> c_long;
+        llm_spool_is(a: c_long) -> c_int;
+        llm_crc32c(a: u32, b: *const u8, c: usize) -> u32;
+    }
+}

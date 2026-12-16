@@ -162,6 +162,21 @@ for test_file in "${APPS[@]}"; do
     rm -f "$bin_name"
 done
 
+# Negative tests: files in tests/lang/negative whose first line is
+# "// expect: CODE" must fail to compile with that diagnostic code.
+for f in tests/lang/negative/*.llm; do
+    expect=$(head -1 "$f" | sed -n 's|^// expect: \([A-Z][0-9]*\)$|\1|p')
+    [ -z "$expect" ] && continue
+    out=$(./llm-clang "$f" -I lib -c -o target/negative_probe.o 2>&1)
+    if [ $? -ne 0 ] && echo "$out" | grep -q "^$expect "; then
+        echo -e "${GREEN}[PASS]${NC} negative/$(basename "$f") ($expect)"
+        PASSED=$((PASSED + 1))
+    else
+        echo -e "${RED}[FAIL]${NC} negative/$(basename "$f") (expected $expect, got: $(echo "$out" | tail -1))"
+        FAILED=$((FAILED + 1))
+    fi
+done
+
 # Leak regressions: tests/lang/leak programs must exit 0 with an empty heap
 # under valgrind (skipped when valgrind is not installed).
 for f in tests/lang/leak/*.llm; do
@@ -181,6 +196,28 @@ for f in tests/lang/leak/*.llm; do
         FAILED=$((FAILED + 1))
     fi
 done
+
+# Opt-in components: each program links only the libraries it uses.
+if out=$(tests/link/run_link_tests.sh 2>&1); then
+    echo -e "${GREEN}[PASS]${NC} link closure ($(echo "$out" | grep -c '^ok') checks; $(echo "$out" | sed -n 's/^info pg_only shared-library closure: //p'))"
+    PASSED=$((PASSED + 1))
+else
+    echo -e "${RED}[FAIL]${NC} link closure"
+    echo "$out" | grep FAIL
+    FAILED=$((FAILED + 1))
+fi
+
+# llm-mcp without the code generator: build it with --no-default-features
+# (no inkwell, no LLVM) and run tests through it via the compiler.
+if cargo build --release --quiet --bin llm-mcp --no-default-features --target-dir target/mcp-only > target/mcp-only.log 2>&1 \
+    && out=$(python3 tests/run_mcp_symbol_tests.py target/mcp-only/release/llm-mcp target/release/llmlang 2>&1); then
+    echo -e "${GREEN}[PASS]${NC} llm-mcp without codegen ($(echo "$out" | grep -c '^ok') checks, $(stat -c %s target/mcp-only/release/llm-mcp 2>/dev/null || stat -f %z target/mcp-only/release/llm-mcp) bytes)"
+    PASSED=$((PASSED + 1))
+else
+    echo -e "${RED}[FAIL]${NC} llm-mcp without codegen (see target/mcp-only.log)"
+    echo "${out:-}" | grep FAIL
+    FAILED=$((FAILED + 1))
+fi
 
 # 3. Raw-fd stdin regression test: needs piped input, so it is excluded
 # from the plain loop above and run here with three lines on stdin.
@@ -202,7 +239,7 @@ fi
 RT_RACE_TEST="tests/runtime/refcount_race_test.c"
 if [ -f "$RT_RACE_TEST" ]; then
     bin_name="tests/runtime/refcount_race_test_bin"
-    if clang -O2 "$RT_RACE_TEST" src/runtime/memory.c -Isrc/runtime -lpthread -o "$bin_name" \
+    if clang -O2 -fPIE -pie "$RT_RACE_TEST" src/runtime/memory.c -Isrc/runtime -lpthread -o "$bin_name" \
         && ./"$bin_name" >/dev/null; then
         echo -e "${GREEN}[PASS]${NC} refcount_race_test.c"
         PASSED=$((PASSED + 1))
@@ -212,6 +249,25 @@ if [ -f "$RT_RACE_TEST" ]; then
     fi
     rm -f "$bin_name"
 fi
+
+# 5. Runtime C unit tests (core-tasks, core-bytes, type registry, fd
+# handles) and component C tests.
+while IFS= read -r line; do
+    case "$line" in
+        "[PASS]"*) echo -e "${GREEN}[PASS]${NC}${line#\[PASS\]}"; PASSED=$((PASSED + 1)) ;;
+        "[FAIL]"*) echo -e "${RED}[FAIL]${NC}${line#\[FAIL\]}"; FAILED=$((FAILED + 1)) ;;
+        *) echo "$line" ;;
+    esac
+done < <(tests/runtime/run_c_tests.sh 2>&1)
+
+echo "6. Running integration suites..."
+while IFS= read -r line; do
+    case "$line" in
+        "[PASS]"*) echo -e "${GREEN}[PASS]${NC}${line#\[PASS\]}"; PASSED=$((PASSED + 1)) ;;
+        "[FAIL]"*) echo -e "${RED}[FAIL]${NC}${line#\[FAIL\]}"; FAILED=$((FAILED + 1)) ;;
+        *) echo "$line" ;;
+    esac
+done < <(tests/integration/run_integration.sh 2>&1)
 
 # Cleanup library objects and signatures
 rm -f tests/lang/*.o tests/lang/*.llmi

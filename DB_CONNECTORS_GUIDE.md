@@ -31,7 +31,11 @@ I db error 1
    - The variable storing the connection (e.g., `L conn ...`) is a **linear resource**.
    - **No Explicit Close Needed**: The compiler generates an automatic drop (`llm_drop`) for the connection variable when it exits its lexical scope. This automatically invokes the driver's underlying close operation and frees associated structures.
 
-2. **Garbage Collection (GC) Compatibility**:
+2. **Result Sets Own Their Cells**:
+   - The text, Bytes and NULL cells a `query` returns belong to the result set and are freed with it, when its binding leaves scope.
+   - `G` reads a cell without copying it. Read it as often as needed, and pass it to functions freely (a function that drops its parameter receives its own reference), but do not keep a cell value past the result set's scope: return the value from the function that holds the rows only after copying it (for example with `sc "" G ...`).
+
+3. **Garbage Collection (GC) Compatibility**:
    - All string outputs returned by queries or errors are registered with the runtime's reference-counted garbage collector.
    - String literals inside the compiler possess a magic header value of `0` to prevent GC from freeing static memory. The SQLite driver handles both GC-allocated and static compiler literal strings during parameter binding.
 
@@ -58,7 +62,8 @@ X # DummyParams val
 
 ### A. Direct Connection (`connect`)
 * **Syntax**: `L conn @2 db connect <driver: string> <connection_string: string>`
-* **Supported Drivers**: `"sqlite"`, `"redis"`, `"mongodb"`
+* **Supported Drivers**: `"sqlite"`, `"redis"`, `"mongodb"`; `"postgresql"` and `"duckdb"` through their components (sections 8 and 8a)
+* **Linking the SQLite driver**: writing the literal `"sqlite"` in the program links it. When the driver name comes from configuration (`connect env "DB_DRIVER" ...`), add `I sqlite enabled`; without it, `connect` fails with 501.
 * **Example**:
   ```llm
   L conn @2 db connect "sqlite" "sqlite://prod.db"
@@ -106,6 +111,34 @@ X # DummyParams val
   L affected @3 db exec $ conn "DELETE FROM users" $ dummy
   ```
 
+### B2. Named Parameters (`:name`)
+`?` binds params fields by position. In a literal SQL string, `:name` binds the params field of that name instead; a name may repeat and the order is free:
+```llm
+# BillFilter min_cents vendor
+L rows @4 query $ db "SELECT number FROM bills WHERE vendor = :vendor AND cents >= :min_cents OR payee = :vendor" "BillRow" $ f
+```
+* The compiler rewrites `:name` to `?N` (N = the field's position) and checks every name against the params shape: a typo, or mixing `:name` with `?` in one statement, fails with **E025**.
+* Fields the SQL never names are fine (sent as NULL where the driver needs a value).
+* Inside a helper, a params parameter has no known shape. `:name` still resolves when every shape holding those fields puts them at the same positions; otherwise E025 lists the shapes. Keep request and row shapes in one field order, or build the params with `N` in the function that runs the query.
+* Not placeholders: `::` casts, `[1:2]` slices, anything in quotes, comments or dollar quotes. Non-literal SQL (built with `sc` or read from config) is not rewritten; use `?` there.
+* Drivers: SQLite takes `?N` natively, pg sends `$N`, DuckDB renumbers densely before preparing.
+
+### B3. Typed Rows and JSON
+Typed row shapes (`# BillRow number:str cents:money approved:bool`) make `jp` write JSON strings, exact decimals and booleans, and `ju` validate input (400 naming the field). See LLM_SPEC.md §3b. A typed numeric field that receives text from the driver (pg `numeric`, a `CAST(... AS VARCHAR)`) is parsed by `jp` for its declared type.
+
+### B4. Row Helpers (`insert`, `get`) and `jn`
+For the two most repetitive statements the compiler writes the SQL from the shape:
+```llm
+I db insert
+I db get
+# Remittance vendor_id:int number:str paid_cents:int ref:str
+# RemitKey vendor_id:int ref:str
+# RemitView number:str paid_cents:int
+L n @3 insert $ tx "remittances" $ rows          // INSERT INTO remittances (vendor_id, number, paid_cents, ref) VALUES (?1..?4), once per row
+L got @4 get $ db "remittances" "RemitView" $ k  // SELECT number, paid_cents FROM remittances WHERE vendor_id = ?1 AND ref = ?2
+```
+`insert` returns the rows inserted or -1 at the first failing row ("row N" in `I err msg`); pass a `pg begin` handle to make the batch atomic. `jn $ lines $ bills "number" "Remittance"` joins rows that do not share a database (a JSON payload against query results). Everything else (ordering, ranges, aggregates, joins inside one database, upserts) stays raw SQL through `query`/`exec`. Details and the assumptions behind them: SPEC-db-helpers.md.
+
 ### C. Error Checking (`error`)
 * **Syntax**: `L err_msg @1 db error $ conn`
 * **Behavior**: Obtains the last driver-specific error. Returns an owned, garbage-collected string (returns empty string `""` if no error occurred).
@@ -131,7 +164,77 @@ X # DummyParams val
 
 ---
 
-## 7. Complete Reference Example
+## 7. Driver v2: Cell Types, NULL and Errors
+
+Drivers follow one set of conventions (SQLite, PostgreSQL and DuckDB implement them):
+
+| SQL value | llmlang cell |
+|---|---|
+| Integer, boolean | `i64` (booleans as `1` / `0`) |
+| Text, `REAL`, `NUMERIC`, timestamps, UUID, JSON | String in the database's own text form. `NUMERIC(14,2)` `6123.45` stays `"6123.45"`; no binary float rounding. |
+| `BLOB` / `bytea` | Bytes |
+| `NULL` | The NULL sentinel: test with `@1 is_null $ v`; it also reads as `""` |
+
+Parameters may be integers, strings, Bytes (bound as binary) or `@0 null`. Integers of any size bind as integers, including values above the runtime's pointer floor.
+
+```llm
+I db null
+I db is_null
+I err code
+
+. S $ p note 0 ? = sl $ note 0 @0 null $ note   // empty input -> SQL NULL
+L n @3 exec $ db "INSERT ..." $ p
+? lt $ n 0
+    @0 code        // 409 constraint, 503 busy/unavailable, 400 bad SQL, 500 other
+    ...
+```
+
+Failed `query` and `exec` calls also set the per-task last error (`I err code`, `I err msg`), which carries an HTTP-style code. `I db error` still returns the connection's last message.
+
+## 8. PostgreSQL
+
+Import `I pg enabled` to link the driver, then connect with a URL:
+
+```llm
+L db @2 connect "postgresql" "postgresql://ap:secret@db.internal:5432/ledger?sslmode=verify-full&sslrootcert=/etc/ssl/db-ca.pem"
+```
+
+* **Placeholders:** `?` works as in SQLite and is rewritten to `$1, $2, ...` outside string literals, quoted identifiers, comments and dollar quotes. SQL that already uses `$n` is passed through unchanged; use that form when a query needs a jsonb `?` operator.
+* **Pooling:** `connect` is cheap and lazy. Connections come from a process-wide pool per URL, and `PG_POOL_SIZE` (default 10) is the database concurrency limit. Configuration errors (bad URL, wrong password, untrusted certificate) surface on the first `query` or `exec`.
+* **Transactions:** autocommit by default. For several statements that must succeed together, take a transaction handle and use it in place of the connection:
+
+```llm
+L tx @1 begin $ db
+? = $ tx 0
+    @1 deny > req
+    L n1 @3 exec $ tx "UPDATE ..." $ a
+    ? lt $ n1 0
+        @1 deny > req                    // tx dropped here: rolled back
+        ? @1 commit $ tx
+            @4 reply > req 200 "" "ok"
+            @1 deny > req
+```
+
+`BEGIN`, `COMMIT` and `ROLLBACK` sent through `exec` on a pooled connection are rejected. Service Bindings with `type: postgresql` resolve through `connect_binding "postgresql" name`; credentials are percent-encoded into the URL.
+
+The full set of `PG_*` settings and error mappings is in [COMPONENTS_GUIDE.md](./COMPONENTS_GUIDE.md#7-pg-postgresql-c-over-libpq).
+
+## 8a. DuckDB
+
+Import `I duckdb enabled` to link the driver, then connect with a file path (or `:memory:`) and optional DuckDB settings:
+
+```llm
+L db @2 connect "duckdb" "/srv/analytics/ap.duckdb?threads=4&memory_limit=2GB"
+```
+
+* **Use it for analytics,** not as the system of record: DuckDB allows one writing process per file, and a second process opening the same file gets 503. Read-only replicas open with `?access_mode=READ_ONLY`.
+* **Placeholders** are `?`, as in SQLite. Files are queried in place (`read_csv(?, ...)`, `read_parquet(?)`), with the path bound as a parameter.
+* **Cells:** DECIMAL, DOUBLE, DATE, TIMESTAMP, UUID and nested types arrive as DuckDB's own text form (`sum(amount)` over `DECIMAL(14,2)` is `"1250.29"`).
+* **Transactions:** `BEGIN TRANSACTION` / `COMMIT` through `exec` on the same handle. A handle dropped mid-transaction rolls back.
+
+Settings and error mappings are in [COMPONENTS_GUIDE.md](./COMPONENTS_GUIDE.md#8-duckdb-analytics-c-over-the-duckdb-c-api).
+
+## 9. Complete Reference Example
 
 The following code demonstrates establishing an SQLite connection, inserting records using a parameter shape, performing a query, and reading results.
 

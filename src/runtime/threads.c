@@ -4,13 +4,12 @@
 extern const long llm_max_threads;
 extern const long llm_queue_size;
 
+typedef struct llm_task_handle llm_task_handle_t;
+
 typedef struct {
     void* (*fn)(void*);
     void* arg;
-    void** result_ptr;
-    pthread_mutex_t* task_mutex;
-    pthread_cond_t* task_cond;
-    int* done;
+    llm_task_handle_t* handle;
 } llm_work_item_t;
 
 typedef struct {
@@ -24,6 +23,28 @@ typedef struct {
 
 static llm_pool_t* pool = NULL;
 
+struct llm_task_handle {
+    void* result;
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    int done;
+    // A coroutine joining from inside a task parks instead of blocking its
+    // carrier thread (core-tasks); the completing worker wakes it.
+    LlmTask* waiter;
+    unsigned long waiter_token;
+};
+
+static void llm_complete(llm_task_handle_t* h, void* result) {
+    pthread_mutex_lock(&h->mutex);
+    h->result = result;
+    h->done = 1;
+    LlmTask* waiter = h->waiter;
+    unsigned long token = h->waiter_token;
+    pthread_cond_signal(&h->cond);
+    pthread_mutex_unlock(&h->mutex);
+    if (waiter) llm_task_wake(waiter, token);
+}
+
 static void llm_do_work() {
     pthread_mutex_lock(&pool->mutex);
     if (pool->count == 0) {
@@ -36,12 +57,7 @@ static void llm_do_work() {
     pthread_mutex_unlock(&pool->mutex);
 
     void* result = work.fn(work.arg);
-
-    pthread_mutex_lock(work.task_mutex);
-    *work.result_ptr = result;
-    *work.done = 1;
-    pthread_cond_signal(work.task_cond);
-    pthread_mutex_unlock(work.task_mutex);
+    llm_complete(work.handle, result);
 }
 
 void* llm_worker(void* arg) {
@@ -73,13 +89,6 @@ void llm_init_pool() {
     }
 }
 
-typedef struct {
-    void* result;
-    pthread_mutex_t mutex;
-    pthread_cond_t cond;
-    int done;
-} llm_task_handle_t;
-
 long llm_fork(long fn_ptr, long arg_ptr) {
     if (!pool) llm_init_pool();
 
@@ -92,10 +101,7 @@ long llm_fork(long fn_ptr, long arg_ptr) {
         llm_work_item_t* work = &pool->queue[pool->tail];
         work->fn = (void* (*)(void*))fn_ptr;
         work->arg = (void*)arg_ptr;
-        work->result_ptr = &handle->result;
-        work->task_mutex = &handle->mutex;
-        work->task_cond = &handle->cond;
-        work->done = &handle->done;
+        work->handle = handle;
         pool->tail = (pool->tail + 1) % llm_queue_size;
         pool->count++;
         pthread_cond_signal(&pool->cond);
@@ -110,6 +116,25 @@ long llm_fork(long fn_ptr, long arg_ptr) {
 
 long llm_join(long handle_ptr) {
     llm_task_handle_t* handle = (llm_task_handle_t*)handle_ptr;
+
+    if (llm_in_task()) {
+        // Never help the pool from a coroutine: a helper could pick up a
+        // long-running item and stall every task on this carrier.
+        pthread_mutex_lock(&handle->mutex);
+        if (!handle->done) {
+            handle->waiter = llm_task_current();
+            handle->waiter_token = llm_task_prepare_park();
+            pthread_mutex_unlock(&handle->mutex);
+            while (!llm_task_park(0)) {}
+            pthread_mutex_lock(&handle->mutex);
+        }
+        void* res = handle->result;
+        pthread_mutex_unlock(&handle->mutex);
+        pthread_mutex_destroy(&handle->mutex);
+        pthread_cond_destroy(&handle->cond);
+        free(handle);
+        return (long)res;
+    }
     
     while (1) {
         pthread_mutex_lock(&handle->mutex);

@@ -1,0 +1,9 @@
+// expect: E024
+// A numeric vendor id stored in a text field: later sc/sl would treat the
+// number as a pointer.
+# Bill number:str vendor:str
+
+: main
+    L b N Bill 1
+    . S $ b vendor 0 1042
+    0

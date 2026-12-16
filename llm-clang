@@ -45,6 +45,12 @@ while [ $i -lt ${#args[@]} ]; do
             i=$((i + 1))
             compiler_args+=("${args[$i]}")
             ;;
+        --target|--target=*)
+            # Linking needs a runtime and component libraries built for the
+            # target, which this script does not cross-build.
+            echo "llm-clang: --target is not supported here (it links for the host). Emit an object with: llmlang <file.llm> --target <triple> -o <file.o>" >&2
+            exit 2
+            ;;
         -c)
             compile_only=true
             ;;
@@ -145,7 +151,12 @@ for c_file in "$RT_DIR"/*.c; do
     fi
 done
 
-# Package runtime objects into a static archive
+# Package runtime objects into a static archive, rebuilt from scratch so a
+# source moved out of the runtime (into a component) leaves no stale member.
+for obj_file in "$RT_OBJ_DIR"/*.o; do
+    [ -f "$RT_DIR/$(basename "$obj_file" .o).c" ] || rm -f "$obj_file"
+done
+rm -f "$RT_OBJ_DIR/libllm_rt.a"
 ar rcs "$RT_OBJ_DIR/libllm_rt.a" "$RT_OBJ_DIR"/*.o
 
 # Compile OpenCL dynamic library plugin if present
@@ -156,11 +167,131 @@ if [ -f "$RT_DIR/driver_src/opencl_driver.c" ]; then
     cp -f "$RT_OBJ_DIR/libllm_opencl.so" .
 fi
 
-# Call clang to link the object files including the runtime static archive
+# Component libraries (core-component-abi): build and link only what the
+# program imports. `llmlang components` resolves lib/<name>/component.toml
+# manifests (transitively) and prints a build plan.
+import_args=()
+for ((j = 0; j < ${#compiler_args[@]}; j++)); do
+    if [ "${compiler_args[$j]}" = "-I" ]; then
+        import_args+=("-I" "${compiler_args[$((j + 1))]}")
+    fi
+done
+COMP_OBJ_ROOT="$(dirname "$0")/target/components"
+comp_link=()
+comp_whole=()
+comp_ldflags=()
+rust_feats=()
+rust_manifest=""
+init_syms=()
+# A library object built from a .llm source (lib/jwt.o from lib/jwt.llm)
+# carries that source's component imports into the link.
+scan_files=("${llm_files[@]}")
+for arg in "${processed_args[@]}"; do
+    if [[ "$arg" == *.o ]] && [ -f "${arg%.o}.llm" ]; then
+        scan_files+=("${arg%.o}.llm")
+    fi
+done
+if [ ${#scan_files[@]} -gt 0 ]; then
+    # This checkout's lib/ comes last: it holds the components behind builtin
+    # modules (fetch, tls, crypto, sqlite), needed with or without -I lib.
+    plan="$("$LLMLANG_BIN" components "${scan_files[@]}" "${import_args[@]}" -I "$(dirname "$0")/lib")" || exit 1
+    cur_name=""; cur_whole=0; cur_srcs=(); cur_cflags=(); cur_pkgs=()
+    while read -r kind a b c; do
+        case "$kind" in
+            COMPONENT) cur_name="$a"; cur_dir="$b"; cur_whole="$c"; cur_srcs=(); cur_cflags=(); cur_pkgs=() ;;
+            SOURCE) cur_srcs+=("$a") ;;
+            PKG) cur_pkgs+=("$a") ;;
+            CFLAG) cur_cflags+=("$a") ;;
+            LDFLAG) comp_ldflags+=("$a") ;;
+            RUST) rust_feats+=("$a"); rust_manifest="$b" ;;
+            INIT) init_syms+=("$a") ;;
+            END)
+                out_dir="$COMP_OBJ_ROOT/$cur_name"
+                mkdir -p "$out_dir"
+                pkg_cflags=""
+                if [ ${#cur_pkgs[@]} -gt 0 ]; then
+                    pkg_cflags="$(pkg-config --define-prefix --cflags "${cur_pkgs[@]}")" || { echo "Error: pkg-config failed for component $cur_name (${cur_pkgs[*]})"; exit 1; }
+                    comp_ldflags+=($(pkg-config --define-prefix --libs "${cur_pkgs[@]}"))
+                fi
+                objs=()
+                for src in "${cur_srcs[@]}"; do
+                    obj="$out_dir/$(basename "${src%.c}").o"
+                    if [ "$src" -nt "$obj" ] || [ "$RT_DIR/common.h" -nt "$obj" ] || [ "$cur_dir/component.toml" -nt "$obj" ] || \
+                       [ -n "$(find "$cur_dir" -maxdepth 1 -name '*.h' -newer "$obj" 2>/dev/null)" ]; then
+                        clang $debug_flags -fPIC -c "$src" -o "$obj" -I"$RT_DIR" -I"$cur_dir" -I"$(dirname "$cur_dir")" \
+                            $pkg_cflags "${cur_cflags[@]}" $EXTRA_CFLAGS $LLM_EXTRA_CFLAGS || exit 1
+                    fi
+                    objs+=("$obj")
+                done
+                if [ ${#objs[@]} -gt 0 ]; then
+                    rm -f "$out_dir/lib$cur_name.a"
+                    ar rcs "$out_dir/lib$cur_name.a" "${objs[@]}"
+                    if [ "$cur_whole" = "1" ]; then
+                        comp_whole+=("$out_dir/lib$cur_name.a")
+                    else
+                        comp_link+=("$out_dir/lib$cur_name.a")
+                    fi
+                fi
+                ;;
+        esac
+    done <<< "$plan"
+fi
+
+# Rust components: one staticlib for all of them (one copy of std). Builds of
+# different feature sets share a cargo target dir; the lock serializes cargo
+# and the copy of the archive into a per-feature-set directory.
+rust_link=()
+if [ ${#rust_feats[@]} -gt 0 ]; then
+    command -v cargo >/dev/null || { echo "Error: Rust components (${rust_feats[*]}) need cargo"; exit 1; }
+    feats="$(printf '%s\n' "${rust_feats[@]}" | sort -u | paste -sd, -)"
+    rust_root="$COMP_OBJ_ROOT/rust"
+    rust_out="$rust_root/${feats//,/+}"
+    mkdir -p "$rust_out"
+    (
+        flock 9
+        log="$rust_out/cargo.log"
+        if ! cargo rustc --release --quiet --lib --manifest-path "$rust_manifest" --no-default-features \
+                --features "$feats" --target-dir "$rust_root/target" -- --print native-static-libs > "$log" 2>&1; then
+            cat "$log"; exit 1
+        fi
+        native="$(sed -n 's/.*native-static-libs: //p' "$log" | tail -1)"
+        if [ -n "$native" ]; then echo "$native" > "$rust_out/native-libs"; fi
+        cp "$rust_root/target/release/libllm_components.a" "$rust_out/libllm_components.a"
+    ) 9> "$rust_root.lock" || { echo "Error: building Rust components (${feats}) failed"; exit 1; }
+    native_libs="-lssl -lcrypto -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc"
+    [ -f "$rust_out/native-libs" ] && native_libs="$(cat "$rust_out/native-libs")"
+    rust_link=("$rust_out/libllm_components.a")
+    comp_ldflags+=($native_libs)
+fi
+
+# Component registration: a generated constructor calls each component's
+# init symbol (store backends), so no archive needs whole-archive linking.
+if [ ${#init_syms[@]} -gt 0 ]; then
+    init_c="$COMP_OBJ_ROOT/init_$(printf '%s_' "${init_syms[@]}" | md5sum | cut -c1-12).c"
+    {
+        echo "// Generated by llm-clang: component registration."
+        for sym in "${init_syms[@]}"; do echo "extern void $sym(void);"; done
+        echo "__attribute__((constructor(200))) static void llm_components_init(void) {"
+        for sym in "${init_syms[@]}"; do echo "    $sym();"; done
+        echo "}"
+    } > "$init_c"
+    clang -fPIC -c "$init_c" -o "${init_c%.c}.o" || exit 1
+    comp_link=("${init_c%.c}.o" "${comp_link[@]}")
+fi
+
+# Call clang to link the object files including the runtime static archive.
+# -pie: the runtime tells file descriptors from heap pointers by address
+# (core-fd-handles), which requires a position-independent executable.
 if [ "$(uname -s)" = "Darwin" ]; then
-    clang "${final_args[@]}" -Wl,-force_load,"$RT_OBJ_DIR/libllm_rt.a" -lpthread -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lsqlite3 $EXTRA_LDFLAGS
+    force_load=()
+    for a in "${comp_whole[@]}"; do force_load+=("-Wl,-force_load,$a"); done
+    clang "${final_args[@]}" "${force_load[@]}" "${comp_link[@]}" "${rust_link[@]}" -Wl,-force_load,"$RT_OBJ_DIR/libllm_rt.a" -lpthread "${comp_ldflags[@]}" $EXTRA_LDFLAGS $LLM_EXTRA_LDFLAGS
 else
-    clang "${final_args[@]}" -Wl,--whole-archive -L"$RT_OBJ_DIR" -lllm_rt -Wl,--no-whole-archive -Wl,--as-needed -lpthread -ldl -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lsqlite3 -Wl,--no-as-needed
+    whole=()
+    if [ ${#comp_whole[@]} -gt 0 ]; then
+        whole=(-Wl,--whole-archive "${comp_whole[@]}" -Wl,--no-whole-archive)
+    fi
+    clang -pie "${final_args[@]}" "${whole[@]}" "${comp_link[@]}" "${rust_link[@]}" -Wl,--gc-sections -Wl,--whole-archive -L"$RT_OBJ_DIR" -lllm_rt -Wl,--no-whole-archive -Wl,--as-needed -lpthread -ldl "${comp_ldflags[@]}" $LLM_EXTRA_LDFLAGS -Wl,--no-as-needed
 fi
 LINK_RET=$?
 

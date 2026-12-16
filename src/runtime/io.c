@@ -25,9 +25,9 @@ static long read_line_from_fd(int fd) {
 }
 
 long llm_read(long handle) {
-    if (handle > 1000) {
+    if (LLM_MAYBE_PTR(handle)) {
         LlmRtHeader* header = (LlmRtHeader*)(handle - sizeof(LlmRtHeader));
-        if (header->magic == 0x4C4C4D52 && header->type == RT_TYPE_SOCKET) {
+        if (header->magic == LLM_RT_MAGIC && header->type == RT_TYPE_SOCKET) {
             int* sub_type = (int*)handle;
             if (*sub_type == 1) { // HttpServer
                 if (llm_http_server_accept) {
@@ -36,7 +36,7 @@ long llm_read(long handle) {
                 return 0;
             }
         }
-        if (header->magic == 0x4C4C4D52 && header->type == RT_TYPE_FILE) {
+        if (header->magic == LLM_RT_MAGIC && header->type == RT_TYPE_FILE) {
             LlmFile* lf = (LlmFile*)handle;
             char stack_buf[4096];
             if (!fgets(stack_buf, sizeof(stack_buf), lf->fp)) {
@@ -50,9 +50,9 @@ long llm_read(long handle) {
 }
 
 long llm_write(long handle, long s) {
-    if (handle > 1000) {
+    if (LLM_MAYBE_PTR(handle)) {
         LlmRtHeader* header = (LlmRtHeader*)(handle - sizeof(LlmRtHeader));
-        if (header->magic == 0x4C4C4D52 && header->type == RT_TYPE_SOCKET) {
+        if (header->magic == LLM_RT_MAGIC && header->type == RT_TYPE_SOCKET) {
             int* sub_type = (int*)handle;
             if (*sub_type == 2) { // HttpRequest
                 if (llm_http_server_respond) {
@@ -61,7 +61,7 @@ long llm_write(long handle, long s) {
                 return 0;
             }
         }
-        if (header->magic == 0x4C4C4D52 && header->type == RT_TYPE_FILE) {
+        if (header->magic == LLM_RT_MAGIC && header->type == RT_TYPE_FILE) {
             LlmFile* lf = (LlmFile*)handle;
             char* src = (char*)s;
             if (!src) return 0;
@@ -78,17 +78,24 @@ long llm_write(long handle, long s) {
 long llm_getenv(long k) {
     char* key = (char*)k;
     if (!key) return (long)llm_rt_strdup("");
+    if (strcmp(key, "LLM_PANIC_MSG") == 0 && llm_panic_msg) {
+        return (long)llm_rt_strdup(llm_panic_msg);
+    }
     char* val = getenv(key);
     if (!val) return (long)llm_rt_strdup("");
     return (long)llm_rt_strdup(val);
 }
 
 __thread llm_trap_frame_t* llm_trap_stack = NULL;
+__thread char* llm_panic_msg = NULL;
 
 void llm_panic(long msg) {
-    char* s = (char*)msg;
-    // Record the message so trap fallbacks can recover it via `env "LLM_PANIC_MSG"`.
-    setenv("LLM_PANIC_MSG", s ? s : "Unknown error", 1);
+    char* s = LLM_MAYBE_PTR(msg) ? (char*)msg : NULL;
+    // Record the message so trap fallbacks can recover it via
+    // `env "LLM_PANIC_MSG"`. Per thread (and per task, swapped by
+    // core-tasks): setenv is not safe once requests run concurrently.
+    free(llm_panic_msg);
+    llm_panic_msg = strdup(s ? s : "Unknown error");
     if (llm_trap_stack) {
         longjmp(llm_trap_stack->buf, 1);
     }

@@ -1,0 +1,24 @@
+[package]
+name = "llm-components"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Umbrella staticlib: every Rust component a program imports, in one archive"
+
+[lib]
+name = "llm_components"
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+# One feature per Rust component, named like the component directory.
+[features]
+default = []
+jose = ["dep:llm-jose"]
+multipart = ["dep:llm-multipart"]
+store_gcs = ["dep:llm-store-gcs"]
+
+[dependencies]
+llm-jose = { path = "../jose", optional = true }
+llm-multipart = { path = "../multipart", optional = true }
+llm-store-gcs = { path = "../store_gcs", optional = true }

@@ -1,0 +1,13 @@
+// expect: E020
+// G on a parameter whose shape is unknown, where the field sits at
+// different positions in two live shapes: must not compile.
+# Remittance vendor amount
+# Credit amount vendor
+
+: amount_of v
+    G $ v amount 0
+
+: main
+    L r N Remittance 1
+    L c N Credit 1
+    @1 amount_of $ r

@@ -13,3 +13,7 @@ benchmarks/**/heavy_compute
 benchmarks/**/*.llmi
 *.so
 a.out
+
+# Rust component workspace build output and Python test caches
+/lib/target/
+__pycache__/

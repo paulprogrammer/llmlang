@@ -1,0 +1,273 @@
+// Accounts-payable ledger on PostgreSQL: the server under test for
+// test_pg.py. Schema is created by the test (see SCHEMA there).
+I http reply
+I http body
+I pg enabled
+I pg begin
+I pg commit
+I pg stats
+I db connect
+I db query
+I db exec
+I db null
+I db is_null
+I err code
+I err msg
+I num int
+I db insert
+I db get
+I bytes to_str
+
+# VendorRow id name
+# BillIn number vendor cents note
+# BillRow number vendor cents total note approved
+# ByNumber number
+# ApproveIn approver number
+# AuditIn number actor
+# PdfIn scan number
+# PdfRow scan
+# DelayIn ms
+# DelayRow slept
+# TotalsRow invoices cents
+# ByVendor vendor
+// Named parameters: the SQL uses :vendor_id and :min_cents but not :note,
+// so $1 is never referenced (sent as typed NULL). Rows come back typed for jp.
+# BigFilter note min_cents vendor_id
+# BigRow number:str amount_cents:int approved:bool note:str
+// Remittance advice (SPEC-db-helpers.md): lines from the vendor's JSON,
+// joined to the vendor's invoices, inserted in one transaction.
+# RemitLine number:str paid_cents:int ref:str
+# VendorKey vendor_id:int
+# OpenBill number:str vendor_id:int amount_cents:int
+# Remittance vendor_id:int number:str paid_cents:int ref:str
+# RemitKey vendor_id:int ref:str
+# RemitView number:str paid_cents:int
+
+: deny req
+    L c @0 code
+    L m @0 msg
+    @4 reply > req $ c "Content-Type: text/plain" $ m
+
+: db_open
+    @2 connect "postgresql" env "PG_URL"
+
+: h_vendor req id
+    L db @0 db_open
+    L p N VendorRow 1
+    . S $ p id 0 @1 int $ id
+    . S $ p name 0 hdr $ req "X-Name"
+    L n @3 exec $ db "INSERT INTO vendors (id, name) VALUES (?, ?)" $ p
+    ? lt $ n 0
+        @1 deny > req
+        @4 reply > req 201 "" "vendor created"
+
+// An empty X-Note is stored as SQL NULL.
+: h_invoice req
+    L db @0 db_open
+    L note hdr $ req "X-Note"
+    L cents @1 int hdr $ req "X-Cents"
+    ? @0 code
+        @1 deny > req
+        L p N BillIn 1
+        . S $ p number 0 hdr $ req "X-Invoice"
+        . S $ p vendor 0 @1 int hdr $ req "X-Vendor"
+        . S $ p cents 0 $ cents
+        . S $ p note 0 ? = sl $ note 0 @0 null $ note
+        L n @3 exec $ db "INSERT INTO invoices (number, vendor_id, amount_cents, note) VALUES (?, ?, ?, ?)" $ p
+        ? lt $ n 0
+            @1 deny > req
+            @4 reply > req 201 "" "invoice recorded"
+
+: h_get_invoice req no
+    L db @0 db_open
+    L p N ByNumber 1
+    . S $ p number 0 $ no
+    L rows @4 query $ db "SELECT number, vendor_id, amount_cents, total, note, approved FROM invoices WHERE number = ?" "BillRow" $ p
+    ? = $ rows 0
+        @1 deny > req
+        ? = sl $ rows 0
+            @4 reply > req 404 "" "no such invoice"
+            L note G $ rows note 0
+            L shown ? @1 is_null $ note "<null>" $ note
+            L line sc G $ rows number 0 sc "|" sc str G $ rows vendor 0 sc "|" sc str G $ rows cents 0 sc "|" sc G $ rows total 0 sc "|" sc $ shown sc "|" str G $ rows approved 0
+            @4 reply > req 200 "" $ line
+
+// Approval: mark the invoice approved, draw down the vendor's budget (a
+// CHECK keeps it non-negative) and write an audit row, atomically. Any
+// failure returns early; dropping tx rolls the whole thing back.
+: h_approve req no
+    L db @0 db_open
+    L tx @1 begin $ db
+    ? = $ tx 0
+        @1 deny > req
+        L a N ApproveIn 1
+        . S $ a approver 0 hdr $ req "X-Approver"
+        . S $ a number 0 $ no
+        L n1 @3 exec $ tx "UPDATE invoices SET approved = true, approved_by = ? WHERE number = ? AND NOT approved" $ a
+        ? lt $ n1 0
+            @1 deny > req
+            ? = $ n1 0
+                @4 reply > req 409 "" "invoice not found or already approved"
+                L b N ByNumber 1
+                . S $ b number 0 $ no
+                L n2 @3 exec $ tx "UPDATE budgets SET remaining_cents = remaining_cents - i.amount_cents FROM invoices i WHERE i.number = ? AND budgets.vendor_id = i.vendor_id" $ b
+                ? lt $ n2 0
+                    @1 deny > req
+                    ? = $ n2 0
+                        @4 reply > req 409 "" "vendor has no budget"
+                        L au N AuditIn 1
+                        . S $ au number 0 $ no
+                        . S $ au actor 0 hdr $ req "X-Approver"
+                        L n3 @3 exec $ tx "INSERT INTO audit (invoice_number, actor, action) VALUES (?, ?, 'approve')" $ au
+                        ? lt $ n3 0
+                            @1 deny > req
+                            ? @1 commit $ tx
+                                @4 reply > req 200 "" "approved"
+                                @1 deny > req
+
+: h_put_scan req no
+    L db @0 db_open
+    L data @1 body $ req
+    L p N PdfIn 1
+    . S $ p scan 0 $ data
+    . S $ p number 0 $ no
+    L n @3 exec $ db "UPDATE invoices SET scan = ? WHERE number = ?" $ p
+    ? lt $ n 0
+        @1 deny > req
+        ? = $ n 0
+            @4 reply > req 404 "" "no such invoice"
+            @4 reply > req 204 "" ""
+
+: h_get_scan req no
+    L db @0 db_open
+    L p N ByNumber 1
+    . S $ p number 0 $ no
+    L rows @4 query $ db "SELECT scan FROM invoices WHERE number = ? AND scan IS NOT NULL" "PdfRow" $ p
+    ? = $ rows 0
+        @1 deny > req
+        ? = sl $ rows 0
+            @4 reply > req 404 "" "no scan on file"
+            @4 reply > req 200 "Content-Type: application/pdf" G $ rows scan 0
+
+: h_totals req vendor
+    L db @0 db_open
+    L p N ByVendor 1
+    . S $ p vendor 0 @1 int $ vendor
+    L rows @4 query $ db "SELECT count(*), coalesce(sum(amount_cents), 0)::bigint FROM invoices WHERE vendor_id = ?" "TotalsRow" $ p
+    ? = $ rows 0
+        @1 deny > req
+        @4 reply > req 200 "" sc str G $ rows invoices 0 sc " " str G $ rows cents 0
+
+: large_for req vendor min
+    L db @0 db_open
+    L p N BigFilter 1
+    . S $ p vendor_id 0 @1 int $ vendor
+    . S $ p min_cents 0 $ min
+    L rows @4 query $ db "SELECT number, amount_cents, approved, note FROM invoices WHERE vendor_id = :vendor_id AND amount_cents >= :min_cents ORDER BY number" "BigRow" $ p
+    ? = $ rows 0
+        ? @0 code
+            @1 deny > req
+            @4 reply > req 200 "Content-Type: application/json" "{}"
+        @4 reply > req 200 "Content-Type: application/json" jp $ rows
+
+// Invoices of a vendor at or above an amount, as typed JSON.
+: h_large req vendor min
+    L m @1 int $ min
+    ? @0 code
+        @1 deny > req
+        @3 large_for > req $ vendor $ m
+
+// Simulates a slow report query; used for pool and timeout behavior.
+: h_slow req ms
+    L db @0 db_open
+    L p N DelayIn 1
+    . S $ p ms 0 @1 int $ ms
+    L rows @4 query $ db "SELECT pg_sleep(?::int / 1000.0)::text" "DelayRow" $ p
+    ? = $ rows 0
+        @1 deny > req
+        @4 reply > req 200 "" "slept"
+
+// Arbitrary SQL from a header: probes error mapping and transaction guard.
+: h_raw req
+    L db @0 db_open
+    L n @3 exec $ db hdr $ req "X-SQL" 0
+    ? lt $ n 0
+        @1 deny > req
+        @4 reply > req 200 "" str $ n
+
+: h_stats req
+    L db @0 db_open
+    @4 reply > req 200 "Content-Type: application/json" @1 stats $ db
+
+// POST /vendors/:vendor/remittances, body {"number":[..],"paid_cents":[..],
+// "ref":[..]}. Every line must name an invoice of this vendor (422 if not);
+// the batch is all-or-nothing (a CHECK or duplicate failure rolls it back).
+// Rows passed as a parameter have no known shape, so the JSON is decoded
+// here, next to the jn that needs its fields.
+: remit_for req vendor text
+    L lines ju $ text "RemitLine"
+    ? = $ lines 0
+        @1 deny > req
+        L db @0 db_open
+        L vk N VendorKey 1
+        . S $ vk vendor_id 0 $ vendor
+        L bills @4 get $ db "invoices" "OpenBill" $ vk
+        ? = $ bills 0
+            @1 deny > req
+            L matched jn $ lines $ bills "number" "Remittance"
+            ? = sl $ matched sl $ lines
+                L tx @1 begin $ db
+                ? = $ tx 0
+                    @1 deny > req
+                    L n @3 insert $ tx "remittances" $ matched
+                    ? lt $ n 0
+                        @1 deny > req
+                        ? @1 commit $ tx
+                            @4 reply > req 201 "Content-Type: application/json" jp $ matched
+                            @1 deny > req
+                @4 reply > req 422 "" sc str - sl $ lines sl $ matched " line(s) do not match an invoice of this vendor"
+
+: h_remit req vendor
+    L v @1 int $ vendor
+    ? @0 code
+        @1 deny > req
+        L raw @1 body $ req
+        L text @1 to_str $ raw
+        @3 remit_for > req $ v $ text
+
+// GET /vendors/:vendor/remittances/:ref: a two-field key lookup.
+: h_remitted req vendor ref
+    L db @0 db_open
+    L k N RemitKey 1
+    . S $ k vendor_id 0 @1 int $ vendor
+    . S $ k ref 0 $ ref
+    L rows @4 get $ db "remittances" "RemitView" $ k
+    ? = $ rows 0
+        @1 deny > req
+        @4 reply > req 200 "Content-Type: application/json" jp $ rows
+
+: h_ping req
+    @4 reply > req 200 "" "pong"
+
+: h_fallback req
+    @4 reply > req 404 "" "no such route"
+
+: main
+    .
+        rt env "APP_PORT" 14
+            "PUT" "/vendors/:id" h_vendor
+            "POST" "/invoices" h_invoice
+            "GET" "/invoices/:no" h_get_invoice
+            "POST" "/invoices/:no/approve" h_approve
+            "PUT" "/invoices/:no/scan" h_put_scan
+            "GET" "/invoices/:no/scan" h_get_scan
+            "GET" "/vendors/:vendor/totals" h_totals
+            "GET" "/vendors/:vendor/large/:min" h_large
+            "POST" "/vendors/:vendor/remittances" h_remit
+            "GET" "/vendors/:vendor/remittances/:ref" h_remitted
+            "GET" "/slow/:ms" h_slow
+            "POST" "/raw" h_raw
+            "GET" "/pool" h_stats
+            "GET" "/ping" h_ping
+            h_fallback
+        0

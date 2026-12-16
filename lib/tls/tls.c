@@ -138,6 +138,22 @@ int llm_tls_handshake(void* ctx) {
     return 0;
 }
 
+// Nonblocking handshake for core-http-server: waits on the socket through
+// the task reactor instead of sleeping. Returns 0 on success, -1 on failure
+// or deadline.
+int llm_tls_handshake_until(void* ctx, int fd, long deadline_ns) {
+    mbedtls_ssl_context* ssl = (mbedtls_ssl_context*)ctx;
+    for (;;) {
+        int ret = mbedtls_ssl_handshake(ssl);
+        if (ret == 0) return 0;
+        int ev;
+        if (ret == MBEDTLS_ERR_SSL_WANT_READ) ev = LLM_WAIT_READ;
+        else if (ret == MBEDTLS_ERR_SSL_WANT_WRITE) ev = LLM_WAIT_WRITE;
+        else return -1;
+        if (llm_wait_fd(fd, ev, deadline_ns) <= 0) return -1;
+    }
+}
+
 ssize_t llm_tls_read(void* ctx, unsigned char* buf, size_t len) {
     mbedtls_ssl_context* ssl = (mbedtls_ssl_context*)ctx;
     int ret = mbedtls_ssl_read(ssl, buf, len);
@@ -145,7 +161,17 @@ ssize_t llm_tls_read(void* ctx, unsigned char* buf, size_t len) {
         errno = EAGAIN;
         return -1;
     }
-    if (ret < 0) return -1;
+    if (ret == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return 0;
+#ifdef MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET
+    if (ret == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
+        errno = EAGAIN;
+        return -1;
+    }
+#endif
+    if (ret < 0) {
+        errno = ECONNRESET;
+        return -1;
+    }
     return ret;
 }
 
@@ -156,6 +182,25 @@ ssize_t llm_tls_write(void* ctx, const unsigned char* buf, size_t len) {
         errno = EAGAIN;
         return -1;
     }
-    if (ret < 0) return -1;
+    if (ret < 0) {
+        errno = ECONNRESET;
+        return -1;
+    }
     return ret;
+}
+
+// Component init (lib/tls/component.toml): the core HTTP server reaches TLS
+// through these operations.
+static const LlmTlsOps g_tls_ops = {
+    .config_init = llm_tls_config_init,
+    .ctx_init = llm_tls_ctx_init,
+    .handshake_until = llm_tls_handshake_until,
+    .read = llm_tls_read,
+    .write = llm_tls_write,
+};
+
+void llm_tls_component_init(void) {
+    llm_rt_set_builtin_drop(RT_TYPE_TLS_CONFIG, "tls.config", llm_drop_tls_config);
+    llm_rt_set_builtin_drop(RT_TYPE_TLS_CTX, "tls.ctx", llm_drop_tls_ctx);
+    llm_tls_register(&g_tls_ops);
 }

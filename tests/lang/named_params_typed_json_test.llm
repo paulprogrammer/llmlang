@@ -1,0 +1,68 @@
+// Payments intake: a typed JSON request is unpacked with ju, written with
+// named parameters (in a different order than the shape, one used twice),
+// read back into a typed row shape and packed with jp. Bad payloads fail
+// with 400 naming the field. Exits 0 when every check holds; the exit code
+// names the first failed check otherwise.
+I db connect
+I db exec
+I db query
+I err code
+I err msg
+
+# PayReq vendor:str cents:money ref:str urgent:bool
+// Rows use the request's field order, so :name in helpers (whose params
+// have no known shape) resolves the same against either shape.
+# PayRow vendor:str cents:money ref:str urgent:bool
+# VendorFilter min_cents:money vendor:str
+# EmptyArgs unused
+
+// 1 when `s` is exactly `want`.
+: same s want
+    ? = sl $ s sl $ want
+        ? = sf $ s $ want 0
+            1
+            0
+        0
+
+: setup db
+    @3 exec $ db "CREATE TABLE payments (ref TEXT PRIMARY KEY, vendor TEXT, payee TEXT, cents INTEGER, urgent INTEGER)" N EmptyArgs 1
+
+// payee repeats :vendor; the SQL lists fields in its own order.
+: record db req
+    @3 exec $ db "INSERT INTO payments (urgent, cents, ref, vendor, payee) VALUES (:urgent, :cents, :ref, :vendor, :vendor)" $ req
+
+: for_vendor db filter
+    @4 query $ db "SELECT vendor, cents, ref, urgent FROM payments WHERE vendor = :vendor AND payee = :vendor AND cents >= :min_cents ORDER BY ref" "PayRow" $ filter
+
+: main
+    L db @2 connect "sqlite" ":memory:"
+    L t @1 setup $ db
+    // One payment per request (db exec binds row 0 of its params).
+    L req1 ju "{\"vendor\":[\"Acme Industrial\"],\"cents\":[\"1250.00\"],\"ref\":[\"PAY-1001\"],\"urgent\":[true]}" "PayReq"
+    L req2 ju "{\"vendor\":[\"Acme Industrial\"],\"cents\":[99.5],\"ref\":[\"PAY-1002\"],\"urgent\":[false]}" "PayReq"
+    L req3 ju "{\"vendor\":[\"Brightline\"],\"cents\":[410],\"ref\":[\"PAY-1003\"],\"urgent\":[true]}" "PayReq"
+    L n + + @2 record $ db $ req1 @2 record $ db $ req2 @2 record $ db $ req3
+    L f N VendorFilter 1
+    . S $ f vendor 0 "Acme Industrial"
+    . S $ f min_cents 0 1000000
+    L rows @2 for_vendor $ db $ f
+    L out jp $ rows
+    // A string where money is expected, and a number where text is expected.
+    L bad1 ju "{\"vendor\":[\"Acme\"],\"cents\":[\"twelve\"],\"ref\":[\"PAY-9\"],\"urgent\":[false]}" "PayReq"
+    L bad1_code @0 code
+    L bad1_msg @0 msg
+    L bad2 ju "{\"vendor\":[4471],\"cents\":[5],\"ref\":[\"PAY-9\"],\"urgent\":[false]}" "PayReq"
+    L bad2_msg @0 msg
+    ? = $ n 3
+        ? @2 same $ out "{\"vendor\":[\"Acme Industrial\"],\"cents\":[1250.00],\"ref\":[\"PAY-1001\"],\"urgent\":[true]}"
+            ? = $ bad1 0
+                ? = $ bad1_code 400
+                    ? lt sf $ bad1_msg "'cents' must be money" 0
+                        6
+                        ? lt sf $ bad2_msg "'vendor' must be str, got a number" 0
+                            7
+                            0
+                    5
+                4
+            3
+        2

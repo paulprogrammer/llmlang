@@ -1,6 +1,8 @@
 use crate::compiler::lexer::{Token, Lexer};
-use crate::compiler::ast::{Expr, Param};
+use crate::compiler::ast::{Expr, FieldType, Param};
 use crate::compiler::error::CompileError;
+
+pub mod guards;
 
 pub trait SignatureResolver {
     fn resolve(&self, module: &str, import_paths: &[String], filename: &str) -> Result<String, String>;
@@ -11,10 +13,12 @@ pub struct FsSignatureResolver;
 impl SignatureResolver for FsSignatureResolver {
     fn resolve(&self, module: &str, import_paths: &[String], filename: &str) -> Result<String, String> {
         if module == "http" {
-            return Ok(": get 1\n: post 2\n: serve 1\n: https_serve 4\n: accept 1\n: respond 2\n: decode 1\n: get_header 2\n".to_string());
+            return Ok(": get 1\n: post 2\n: serve 1\n: https_serve 4\n: accept 1\n: respond 2\n: decode 1\n: get_header 2\n\
+: serve_rt 2\n: set_limit 3\n: reply 4\n: body 1 owned\n: read_body 2 owned\n: body_error 1\n: fetch 4 owned\n\
+: ctx 2\n: set_ctx 3\n: guard_reset 0\n: guard_deny 1\n".to_string());
         }
         if module == "db" {
-            return Ok(": connect 2\n: connect_binding 2\n: query 4\n: exec 3\n: error 1\n".to_string());
+            return Ok(": connect 2\n: connect_binding 2\n: query 4\n: exec 3\n: insert 3\n: get 4\n: error 1\n: null 0\n: is_null 1\n".to_string());
         }
         if module == "json" {
             return Ok(": parse 1\n: stringify 1\n: get_int 2\n: get_float 2\n: get_str 2\n: get_obj 2\n: get_arr 2\n: arr_len 1\n: arr_get 2\n".to_string());
@@ -28,13 +32,34 @@ impl SignatureResolver for FsSignatureResolver {
         if module == "cms" {
             return Ok(": unwrap 2\n".to_string());
         }
+        if module == "num" {
+            return Ok("@ffi\n: int 1\n".to_string());
+        }
+        if module == "err" {
+            // Per-task last error set by components (see errors.c).
+            return Ok("@ffi\n: code 0\n: msg 0 owned\n: clear 0\n: fail 2\n".to_string());
+        }
+        if module == "bytes" {
+            // core-bytes. `owned` marks functions that return a value the
+            // caller must drop (see core-component-abi).
+            return Ok("@ffi\n\
+: from_str 1 owned\n: to_str 1 owned\n: len 1\n: at 2\n: slice 3 owned\n\
+: concat 2 owned\n: eq 2\n: find 2\n: rfind 2\n: b64url 1 owned\n: b64 1 owned\n: from_b64url 1 owned\n\
+: from_b64 1 owned\n: hex 1 owned\n: from_hex 1 owned\n: read_file 2 owned\n: write_file 2\n".to_string());
+        }
         use std::path::Path;
         let sig_filename = format!("{}.llmi", module);
         let mut found_path = None;
 
-        // 1. Try search paths specified via -I first
+        // 1. Try search paths specified via -I first. A component library
+        //    lives in its own directory: <path>/<module>/<module>.llmi.
         for path_str in import_paths {
             let p = Path::new(path_str).join(&sig_filename);
+            if p.exists() {
+                found_path = Some(p);
+                break;
+            }
+            let p = Path::new(path_str).join(module).join(&sig_filename);
             if p.exists() {
                 found_path = Some(p);
                 break;
@@ -67,6 +92,51 @@ impl SignatureResolver for FsSignatureResolver {
     }
 }
 
+/// Parses `.llmi` text. Function lines are `: name arity [owned]`; shape
+/// lines are `# Name field...`; a `@ffi` line marks a C component module.
+pub fn parse_signature(content: &str) -> Signature {
+    let mut funcs = Vec::new();
+    let mut shapes = Vec::new();
+    let mut ffi = false;
+    for line in content.lines() {
+        let line = line.trim();
+        if line == "@ffi" {
+            ffi = true;
+        } else if let Some(rest) = line.strip_prefix(':') {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() >= 2 {
+                if let Ok(arity) = parts[1].parse::<usize>() {
+                    let owned = parts[2..].iter().any(|p| *p == "owned");
+                    funcs.push((parts[0].to_string(), arity, owned));
+                }
+            }
+        } else if line.starts_with('#') {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 2 {
+                let name = parts[1].to_string();
+                // `field` or `field:type`; an unknown type leaves the field
+                // untyped (interfaces are trusted, not verified).
+                let mut fields = Vec::new();
+                let mut types = Vec::new();
+                for p in &parts[2..] {
+                    match p.split_once(':') {
+                        Some((f, t)) => {
+                            fields.push(f.to_string());
+                            types.push(FieldType::parse(t));
+                        }
+                        None => {
+                            fields.push(p.to_string());
+                            types.push(None);
+                        }
+                    }
+                }
+                shapes.push((name, fields, types));
+            }
+        }
+    }
+    Signature { funcs, shapes, ffi }
+}
+
 pub struct Parser {
     lexer: Lexer,
     current_token: Token,
@@ -76,8 +146,25 @@ pub struct Parser {
     pub imported_shapes: Vec<(String, String)>,
     pub resolver: Box<dyn SignatureResolver>,
     pub generated_funcs: Vec<Expr>,
+    /// Imported functions whose `.llmi` entry is annotated `owned`: they
+    /// return a managed value the caller must drop.
+    pub owned_imports: Vec<(String, String)>,
+    /// Modules whose `.llmi` declares `@ffi`: C component libraries that
+    /// borrow their arguments (the caller keeps ownership and drops).
+    pub ffi_modules: std::collections::HashSet<String>,
+    /// `M "guard"` sites, for the desugaring pass (guards.rs).
+    pub guard_sites: Vec<guards::GuardSite>,
+    /// Imported function name -> module (E028 on a second module).
+    imported_fns: std::collections::HashMap<String, String>,
     /// Function bodies being parsed; a `:` inside one is an error.
     body_depth: usize,
+}
+
+/// One parsed `.llmi` signature file.
+pub struct Signature {
+    pub funcs: Vec<(String, usize, bool)>,
+    pub shapes: Vec<(String, Vec<String>, Vec<Option<FieldType>>)>,
+    pub ffi: bool,
 }
 
 impl Parser {
@@ -94,6 +181,10 @@ impl Parser {
             resolver: Box::new(FsSignatureResolver),
             generated_funcs: Vec::new(),
             body_depth: 0,
+            owned_imports: Vec::new(),
+            ffi_modules: std::collections::HashSet::new(),
+            guard_sites: Vec::new(),
+            imported_fns: std::collections::HashMap::new(),
         })
     }
 
@@ -133,30 +224,11 @@ impl Parser {
         name
     }
 
-    fn load_signature(&self, module: &str) -> Result<(Vec<(String, usize)>, Vec<(String, Vec<String>)>), CompileError> {
+    fn load_signature(&self, module: &str) -> Result<Signature, CompileError> {
         let content = self.resolver.resolve(module, &self.import_paths, &self.filename).map_err(|err_code| {
             self.error(&err_code)
         })?;
-        let mut funcs = Vec::new();
-        let mut shapes = Vec::new();
-        for line in content.lines() {
-            if line.starts_with(':') {
-                let parts: Vec<&str> = line[1..].trim().split_whitespace().collect();
-                if parts.len() >= 2 {
-                    if let Ok(arity) = parts[1].parse::<usize>() {
-                        funcs.push((parts[0].to_string(), arity));
-                    }
-                }
-            } else if line.starts_with('#') {
-                let parts: Vec<&str> = line.trim().split_whitespace().collect();
-                if parts.len() >= 2 {
-                    let name = parts[1].to_string();
-                    let fields = parts[2..].iter().map(|s| s.to_string()).collect();
-                    shapes.push((name, fields));
-                }
-            }
-        }
-        Ok((funcs, shapes))
+        Ok(parse_signature(&content))
     }
 
     fn error(&self, code: &str) -> CompileError {
@@ -180,6 +252,10 @@ impl Parser {
                 let val = *f;
                 self.consume()?;
                 Expr::Float(val)
+            }
+            Token::TypedName(f, t) => {
+                eprintln!("note: '{}:{}': field types are only written in shape declarations (# Name {}:{})", f, t, f, t);
+                return Err(self.error("E022"));
             }
             Token::Identifier(s) => {
                 let val = s.clone();
@@ -227,6 +303,10 @@ impl Parser {
             }
             Token::Let => {
                 self.consume()?;
+                if let Token::TypedName(f, t) = &self.current_token {
+                    eprintln!("note: 'L {}:{}': field types are only written in shape declarations; bindings take the type of their value", f, t);
+                    return Err(self.error("E022"));
+                }
                 if let Token::Identifier(name) = self.consume()? {
                     let val = self.parse_expr()?;
                     self.add_variable(name.clone());
@@ -271,12 +351,29 @@ impl Parser {
             Token::Shape => {
                 self.consume()?;
                 let name = if let Token::Identifier(s) = self.consume()? { s } else { return Err(self.error("E002")); };
-                let mut fields = Vec::new();
-                while let Token::Identifier(f) = &self.current_token {
-                    fields.push(f.clone());
+                let mut fields: Vec<String> = Vec::new();
+                let mut types = Vec::new();
+                loop {
+                    let (field, ty) = match &self.current_token {
+                        Token::Identifier(f) => (f.clone(), None),
+                        Token::TypedName(f, t) => match FieldType::parse(t) {
+                            Some(ft) => (f.clone(), Some(ft)),
+                            None => {
+                                eprintln!("note: field '{}' of shape '{}' has unknown type '{}' (types: {})", f, name, t, FieldType::NAMES);
+                                return Err(self.error("E022"));
+                            }
+                        },
+                        _ => break,
+                    };
+                    if fields.contains(&field) {
+                        eprintln!("note: shape '{}' declares field '{}' twice", name, field);
+                        return Err(self.error("E023"));
+                    }
+                    fields.push(field);
+                    types.push(ty);
                     self.consume()?;
                 }
-                Expr::Shape(name, fields, false)
+                Expr::Shape(name, fields, false, types)
             }
             Token::New => {
                 self.consume()?;
@@ -321,6 +418,33 @@ impl Parser {
                 let val = self.parse_expr()?;
                 let target = self.parse_expr()?;
                 if let Expr::String(tag_str) = &tag {
+                    if tag_str == "guard" {
+                        let mut inner = &target;
+                        while let Expr::Metadata(_, _, t) = inner {
+                            inner = t;
+                        }
+                        let spec = match &val {
+                            Expr::String(v) => v.clone(),
+                            _ => String::new(),
+                        };
+                        match inner {
+                            Expr::Define(name, params, _, _) if !params.is_empty() => {
+                                if guards::parse_spec(&spec).is_none() {
+                                    eprintln!("note: M \"guard\" \"{}\": expected \"name\" or \"name:arg\" with an identifier name", spec);
+                                    return Err(self.error("E026"));
+                                }
+                                self.guard_sites.push(guards::GuardSite { handler: name.clone(), spec, line: self.lexer.line });
+                            }
+                            Expr::Define(name, _, _, _) => {
+                                eprintln!("note: guarded function '{}' takes no parameters; its first parameter must be the request", name);
+                                return Err(self.error("E026"));
+                            }
+                            _ => {
+                                eprintln!("note: M \"guard\" must be attached to a function definition (:)");
+                                return Err(self.error("E026"));
+                            }
+                        }
+                    }
                     if tag_str == "test" {
                         let mut inner = &target;
                         while let Expr::Metadata(_, _, t) = inner {
@@ -338,7 +462,7 @@ impl Parser {
                 let mut inner = self.parse_expr()?;
                 match &mut inner {
                     Expr::Define(_, _, _, exported) => *exported = true,
-                    Expr::Shape(_, _, exported) => *exported = true,
+                    Expr::Shape(_, _, exported, _) => *exported = true,
                     _ => return Err(self.error("E015")),
                 }
                 inner
@@ -377,14 +501,27 @@ impl Parser {
                     _ => return Err(self.error("E002")),
                 };
                 let symbol = if let Token::Identifier(s) = self.consume()? { s } else { return Err(self.error("E002")); };
-                let (funcs, shapes) = self.load_signature(&module)?;
-                
+                let sig = self.load_signature(&module)?;
+                if sig.ffi {
+                    self.ffi_modules.insert(module.clone());
+                }
+
                 // If the symbol is a shape, return it as a Shape expr so codegen registers it
-                if let Some((name, fields)) = shapes.iter().find(|(name, _)| name == &symbol) {
+                if let Some((name, fields, types)) = sig.shapes.iter().find(|(name, _, _)| name == &symbol) {
                     self.imported_shapes.push((name.clone(), module.clone()));
                     let mangled_name = format!("{}_{}", module, name);
-                    Expr::Shape(mangled_name, fields.clone(), false)
-                } else if let Some((_, arity)) = funcs.iter().find(|(name, _)| name == &symbol) {
+                    Expr::Shape(mangled_name, fields.clone(), false, types.clone())
+                } else if let Some((_, arity, owned)) = sig.funcs.iter().find(|(name, _, _)| name == &symbol) {
+                    if let Some(prev) = self.imported_fns.get(&symbol) {
+                        if prev != &module {
+                            eprintln!("note: '{}' is imported from both '{}' and '{}'; a call cannot tell them apart. Keep one import and use the other module's longer form (db query for db get, http fetch for http get)", symbol, prev, module);
+                            return Err(self.error("E028"));
+                        }
+                    }
+                    self.imported_fns.insert(symbol.clone(), module.clone());
+                    if *owned {
+                        self.owned_imports.push((module.clone(), symbol.clone()));
+                    }
                     Expr::Import(module, symbol, *arity)
                 } else {
                     return Err(self.error("E018"));
@@ -437,6 +574,26 @@ impl Parser {
                 let d = self.parse_expr()?;
                 let i = self.parse_expr()?;
                 Expr::Split(Box::new(s), Box::new(d), Box::new(i))
+            }
+            Token::Join => {
+                self.consume()?;
+                let left = self.parse_expr()?;
+                let right = self.parse_expr()?;
+                let key = match self.consume()? {
+                    Token::String(k) => k,
+                    _ => {
+                        eprintln!("note: jn takes the key as a string literal: jn $ left $ right \"key\" \"Out\" (or \"lkey=rkey\")");
+                        return Err(self.error("E027"));
+                    }
+                };
+                let out = match self.consume()? {
+                    Token::String(o) => self.resolve_shape_name(o),
+                    _ => {
+                        eprintln!("note: jn takes the output shape as a string literal: jn $ left $ right \"key\" \"Out\"");
+                        return Err(self.error("E027"));
+                    }
+                };
+                Expr::Join(Box::new(left), Box::new(right), key, out)
             }
             Token::Pack(arity) => {
                 let arity = *arity;
@@ -590,28 +747,22 @@ impl Parser {
         
         let fallback = self.parse_expr()?;
         
-        // Generate a unique name for the routing loop
+        // Generate a unique name for the per-request dispatcher. core-http-server
+        // calls it once per request, each on its own task: the dispatcher
+        // matches method and path and calls the handler, which consumes req.
         let loop_idx = self.generated_funcs.len() + 1;
-        let loop_name = format!("_rt_loop_{}", loop_idx);
-        
-        // Build the dispatch tree using nested conditions
-        let loop_identifier = Expr::Identifier(loop_name.clone());
-        let recurse_call = Expr::Apply(
-            Box::new(loop_identifier),
-            vec![Expr::Move(Box::new(Expr::DeBruijn(4)))]
-        );
-        
-        let mut dispatch_tree = Expr::Seq(
-            Box::new(Expr::Apply(Box::new(fallback), vec![Expr::Move(Box::new(Expr::DeBruijn(3)))])),
-            Box::new(recurse_call.clone())
-        );
-        
+        let loop_name = format!("_rt_dispatch_{}", loop_idx);
+
+        // Stack inside the dispatcher (De Bruijn): method 0, path 1,
+        // raw_path 2, req 3.
+        let mut dispatch_tree = Expr::Apply(Box::new(fallback), vec![Expr::Move(Box::new(Expr::DeBruijn(3)))]);
+
         for (method_expr, path_expr, handler_expr) in routes.into_iter().rev() {
             let method_pattern = match method_expr {
                 Expr::String(s) => format!("^{}$", s),
                 _ => return Err(self.error("E001")),
             };
-            
+
             // Analyze path template and extract dynamic parameter segment indices
             let (path_pattern, param_segment_indices) = match path_expr {
                 Expr::String(s) => {
@@ -637,7 +788,7 @@ impl Parser {
                 }
                 _ => return Err(self.error("E001")),
             };
-            
+
             let method_eq = Expr::Reg(
                 Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(0)))), // method is DeBruijn(0)
                 Box::new(Expr::String(method_pattern)),
@@ -651,7 +802,7 @@ impl Parser {
                 Box::new(method_eq),
                 Box::new(path_eq),
             );
-            
+
             // Build arguments list for handler: [> req, sp $ path "/" idx1, ...]
             let mut handler_args = vec![Expr::Move(Box::new(Expr::DeBruijn(3)))]; // req is DeBruijn(3)
             for idx in param_segment_indices {
@@ -662,19 +813,14 @@ impl Parser {
                 );
                 handler_args.push(extract_expr);
             }
-            
-            let true_branch = Expr::Seq(
-                Box::new(Expr::Apply(Box::new(handler_expr), handler_args)),
-                Box::new(recurse_call.clone())
-            );
-            
+
             dispatch_tree = Expr::If(
                 Box::new(cond),
-                Box::new(true_branch),
+                Box::new(Expr::Apply(Box::new(handler_expr), handler_args)),
                 Box::new(dispatch_tree),
             );
         }
-        
+
         let log_raw = Expr::Seq(
             Box::new(Expr::Write(Box::new(Expr::Integer(1)), Box::new(Expr::Cat(Box::new(Expr::String("raw_path: ".to_string())), Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(2)))))))),
             Box::new(Expr::Write(Box::new(Expr::Integer(1)), Box::new(Expr::String("\n".to_string()))))
@@ -688,62 +834,54 @@ impl Parser {
             Box::new(Expr::Write(Box::new(Expr::Integer(1)), Box::new(Expr::String("\n".to_string()))))
         );
         let debug_prints = Expr::Seq(Box::new(log_raw), Box::new(Expr::Seq(Box::new(log_path), Box::new(log_method))));
-        
         let dispatch_tree = Expr::Seq(Box::new(debug_prints), Box::new(dispatch_tree));
 
-        // Stack layout builders:
-        // L method srv 1 $ req (body has method at DeBruijn(0))
+        // L method srv 1 $ req (req is DeBruijn(2) before method is bound)
         let method_val = Expr::HttpServer(
             Box::new(Expr::Integer(1)),
-            Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(2)))), // req is DeBruijn(2) before method is bound
+            Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(2)))),
         );
         let method_let = Expr::Let("method".to_string(), Box::new(method_val), Box::new(dispatch_tree));
-        
-        // L path sp $ raw_path "?" 0 (body has path at DeBruijn(0))
+
+        // L path sp $ raw_path "?" 0
         let path_val = Expr::Split(
-            Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(0)))), // raw_path is DeBruijn(0) before path is bound
+            Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(0)))),
             Box::new(Expr::String("?".to_string())),
             Box::new(Expr::Integer(0)),
         );
         let path_let = Expr::Let("path".to_string(), Box::new(path_val), Box::new(method_let));
-        
-        // L raw_path srv 2 $ req (body has raw_path at DeBruijn(0))
+
+        // L raw_path srv 2 $ req (req is the parameter, DeBruijn(0))
         let raw_path_val = Expr::HttpServer(
             Box::new(Expr::Integer(2)),
-            Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(0)))), // req is DeBruijn(0) before raw_path is bound
+            Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(0)))),
         );
         let raw_path_let = Expr::Let("raw_path".to_string(), Box::new(raw_path_val), Box::new(path_let));
-        
-        // L req ( $ server (body has req at DeBruijn(0))
-        let req_val = Expr::Read(Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(0))))); // server is DeBruijn(0) before req is bound
-        let req_let = Expr::Let("req".to_string(), Box::new(req_val), Box::new(raw_path_let));
-        
-        let loop_param = Param { name: "server".to_string(), expand: false };
-        let loop_def = Expr::Define(
+
+        let dispatch_def = Expr::Define(
             loop_name.clone(),
-            vec![loop_param],
-            Box::new(req_let),
+            vec![Param { name: "req".to_string(), expand: false }],
+            Box::new(raw_path_let),
             false
         );
-        
-        self.generated_funcs.push(loop_def);
-        
+        self.generated_funcs.push(Expr::Import("http".to_string(), "serve_rt".to_string(), 2));
+        self.generated_funcs.push(dispatch_def);
+
+        // L s srv 0 port  @2 serve_rt > s _rt_dispatch_N
         let server_val = Expr::HttpServer(
             Box::new(Expr::Integer(0)),
             Box::new(port_expr)
         );
-        
         let start_app = Expr::Apply(
-            Box::new(Expr::Identifier(loop_name)),
-            vec![Expr::Move(Box::new(Expr::DeBruijn(0)))]
+            Box::new(Expr::Identifier("serve_rt".to_string())),
+            vec![Expr::Move(Box::new(Expr::DeBruijn(0))), Expr::Identifier(loop_name)]
         );
-        
         let entry_expr = Expr::Let(
             "s".to_string(),
             Box::new(server_val),
             Box::new(start_app)
         );
-        
+
         Ok(entry_expr)
     }
 
@@ -756,6 +894,7 @@ impl Parser {
             }
             expressions.push(expr);
         }
-        Ok(expressions)
+        let sites = std::mem::take(&mut self.guard_sites);
+        guards::desugar(expressions, &self.filename, &sites)
     }
 }

@@ -1,0 +1,6 @@
+# I crypto sign / verify / encrypt / decrypt and I cms unwrap (mbedtls).
+# Linked when a program imports crypto or cms.
+name = "crypto"
+sources = ["crypto.c", "crypto_cms.c"]
+ldflags = ["-lmbedx509", "-lmbedcrypto"]
+init = "llm_crypto_component_init"

@@ -1,0 +1,11 @@
+// expect: E026
+// A guarded function must take the request as its first parameter.
+: svc req
+    1
+
+M "guard" "svc"
+: h_ping
+    1
+
+: main
+    0

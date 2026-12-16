@@ -1,0 +1,13 @@
+// expect: E025
+// :name and ? in one statement: the ? would bind by position and silently
+// take whichever field sits there.
+I db connect
+I db exec
+
+# Payoff ref cents
+
+: main
+    L db @2 connect "sqlite" ":memory:"
+    L s N Payoff 1
+    . S $ s ref 0 "PAY-1001"
+    @3 exec $ db "UPDATE payments SET cents = ? WHERE ref = :ref" $ s

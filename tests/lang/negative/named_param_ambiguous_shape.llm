@@ -1,0 +1,18 @@
+// expect: E025
+// Inside a helper the params value has no known shape, and the request and
+// row shapes hold the same names at different positions: the rewrite would
+// be a guess.
+I db connect
+I db exec
+
+# PayReq vendor:str cents:money ref:str
+# PayRow ref:str vendor:str cents:money
+
+: record db req
+    @3 exec $ db "INSERT INTO payments (ref, vendor, cents) VALUES (:ref, :vendor, :cents)" $ req
+
+: main
+    L db @2 connect "sqlite" ":memory:"
+    L r N PayReq 1
+    L row N PayRow 1
+    @2 record $ db $ r

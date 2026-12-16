@@ -1,0 +1,8 @@
+// Signs a remittance advice: links crypto (mbedcrypto), not TLS or curl.
+I crypto sign
+
+: main
+    L s @2 sign env "SIGNING_KEY" "REMIT-2026-12-0042|612345"
+    ? = $ s 0
+        1
+        0

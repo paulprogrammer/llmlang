@@ -1,0 +1,19 @@
+// Regression: a shape named only by the string argument of db query must
+// survive dead-code pruning (was E007 "no shape has a field").
+I db connect
+I db query
+I db exec
+
+# AccountTotals invoices cents
+# OneParam val
+
+: main
+    L db @2 connect "sqlite" ":memory:"
+    L none N OneParam 1
+    . S $ none val 0 0
+    L rows @4 query $ db "SELECT 3, 612345" "AccountTotals" $ none
+    L n G $ rows invoices 0
+    L c G $ rows cents 0
+    ? = $ n 3
+        ? = $ c 612345 0 2
+        1

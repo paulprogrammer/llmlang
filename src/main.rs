@@ -34,6 +34,8 @@ OPTIONS:
     --parallel <NUM>    Set the complexity threshold for auto-parallelism (default: 50)
     --threads <NUM>     Set the number of worker threads (default: 8)
     --queue <NUM>       Set the thread pool queue size (default: 64)
+    --target <TRIPLE>   Emit code for another target (e.g. aarch64-unknown-linux-gnu;
+                        default: host). See --version for the built-in backends.
     -h, --help          Print help information
     -V, --version       Print version information
 ", env!("CARGO_PKG_VERSION"));
@@ -44,9 +46,67 @@ fn print_version() {
     println!("llmlang {}", env!("CARGO_PKG_VERSION"));
     println!("Build Options:");
     println!("  LLVM Version: {}.{}.{}", llvm_version.0, llvm_version.1, llvm_version.2);
-    println!("  Targets: all, webassembly");
+    println!("  Targets: {} (64-bit; select with --target <triple>)", llmlang::compiler::targets::built().join(", "));
     println!("  Ownership: linear state checking enabled");
     println!("  Optimization: monomorphization expansion enabled");
+}
+
+/// `llmlang components <file.llm>... [-I <path>]...`: prints the build plan
+/// for the component libraries the given sources import (see components.rs).
+fn run_components_command(args: &[String]) -> ! {
+    let mut files = Vec::new();
+    let mut import_paths = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "-I" {
+            i += 1;
+            if i < args.len() {
+                import_paths.push(args[i].clone());
+            }
+        } else {
+            files.push(args[i].clone());
+        }
+        i += 1;
+    }
+    let mut modules = Vec::new();
+    let mut implied: Vec<String> = Vec::new();
+    for f in &files {
+        let src = fs::read_to_string(f).unwrap_or_else(|e| {
+            eprintln!("E999: Could not read {}: {}", f, e);
+            process::exit(1);
+        });
+        for m in llmlang::components::imported_modules(&src) {
+            if !modules.contains(&m) {
+                modules.push(m);
+            }
+        }
+        for m in llmlang::components::implied_components(&src) {
+            if !modules.contains(&m) {
+                modules.push(m.clone());
+            }
+            if !implied.contains(&m) {
+                implied.push(m);
+            }
+        }
+    }
+    match llmlang::components::resolve(&modules, &import_paths) {
+        Ok(plan) => {
+            // Implied components back builtin functions: without them the
+            // program would link and then fail at runtime.
+            for m in &implied {
+                if !plan.iter().any(|c| &c.name == m) {
+                    eprintln!("E019: component '{}' (needed by this program's imports) not found in import paths; pass -I <llmlang>/lib", m);
+                    process::exit(1);
+                }
+            }
+            print!("{}", llmlang::components::render_plan(&plan));
+            process::exit(0);
+        }
+        Err(e) => {
+            eprintln!("E019: {}", e);
+            process::exit(1);
+        }
+    }
 }
 
 fn run_test_command(args: &[String]) -> ! {
@@ -188,6 +248,9 @@ fn main() {
     if args[1] == "test" {
         run_test_command(&args[2..]);
     }
+    if args[1] == "components" {
+        run_components_command(&args[2..]);
+    }
 
     let mut input_path = None;
     let mut output_path = None;
@@ -250,6 +313,19 @@ fn main() {
                     config.queue_size = args[i].parse().unwrap_or(64);
                 }
             }
+            "--target" => {
+                i += 1;
+                match args.get(i) {
+                    Some(t) if !t.starts_with('-') => config.target = Some(t.clone()),
+                    _ => {
+                        eprintln!("E021: --target requires a triple (e.g. aarch64-unknown-linux-gnu)");
+                        process::exit(1);
+                    }
+                }
+            }
+            arg if arg.starts_with("--target=") => {
+                config.target = Some(arg["--target=".len()..].to_string());
+            }
             "--emit-ir" | "-S" => {
                 emit_ir = true;
             }
@@ -265,6 +341,13 @@ fn main() {
             }
         }
         i += 1;
+    }
+
+    if config.target.is_some() {
+        if let Err(e) = llmlang::compiler::targets::select(config.target.as_deref()) {
+            eprintln!("{}", e);
+            process::exit(1);
+        }
     }
 
     let input_path_str = input_path.expect("E998: No input file specified");
@@ -294,6 +377,8 @@ fn main() {
         }
     };
 
+    codegen.register_component_imports(&parser.owned_imports, &parser.ffi_modules);
+
     // 1. Semantic Verification Pass, over every function: a function that
     //    nothing calls yet is still checked, so its errors surface now
     //    instead of when a caller is added.
@@ -309,8 +394,8 @@ fn main() {
 
     for expr in expressions {
         match expr {
-            Expr::Shape(name, fields, exported) => {
-                codegen.gen_shape(&name, &fields, exported);
+            Expr::Shape(name, fields, exported, types) => {
+                codegen.gen_shape(&name, &fields, &types, exported);
             }
             Expr::Define(name, params, body, exported) => {
                 if let Err(err) = codegen.gen_function(&name, params, &body, exported, None) {
@@ -318,22 +403,19 @@ fn main() {
                     process::exit(1);
                 }
             }
-            Expr::Metadata(tag, val, target) => {
-                if let Expr::String(tag_str) = &*tag {
-                    // M "test" definitions are isolated to the test harness
-                    // (llmlang test) and stripped from the production target.
-                    if tag_str == "test" {
-                        continue;
-                    }
-                    if tag_str == "otel" {
-                        if let Expr::String(span_name) = &*val {
-                            if let Expr::Define(name, params, body, exported) = &*target {
-                                if let Err(err) = codegen.gen_function(&name, params.clone(), &body, *exported, Some(span_name.clone())) {
-                                    eprintln!("{}", err);
-                                    process::exit(1);
-                                }
-                            }
-                        }
+            meta @ Expr::Metadata(..) => {
+                let (tags, inner) = meta.metadata_chain();
+                // M "test" definitions are isolated to the test harness
+                // (llmlang test) and stripped from the production target.
+                if tags.iter().any(|(t, _)| *t == "test") {
+                    continue;
+                }
+                // Any other tags (otel, doc...) annotate the function; it is
+                // generated either way.
+                if let Expr::Define(name, params, body, exported) = inner {
+                    if let Err(err) = codegen.gen_function(name, params.clone(), body, *exported, meta.otel_span()) {
+                        eprintln!("{}", err);
+                        process::exit(1);
                     }
                 }
             }
@@ -367,6 +449,9 @@ fn main() {
             println!("{}", ir);
         }
     } else if let Some(out) = output_path {
-        codegen.emit_to_file(out).expect("E997: Object emission failed");
+        if let Err(e) = codegen.emit_to_file(out) {
+            eprintln!("{}", e);
+            process::exit(1);
+        }
     }
 }

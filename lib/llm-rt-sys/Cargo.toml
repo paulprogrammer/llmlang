@@ -1,0 +1,15 @@
+[package]
+name = "llm-rt-sys"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Bindings from Rust components to the llmlang C runtime"
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+# Panicking stand-ins for the C runtime symbols, so component unit tests
+# link without libllm_rt. Enable only as a dev-dependency.
+stubs = []

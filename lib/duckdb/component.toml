@@ -1,0 +1,9 @@
+# DuckDB driver for `I db connect "duckdb" "path?option=value"`: in-process
+# analytics over the DuckDB C API, each statement on the blocking pool.
+# libduckdb is not packaged by Linux distributions: run
+# lib/duckdb/fetch_libduckdb.sh and add its pkgconfig directory to
+# PKG_CONFIG_PATH.
+name = "duckdb"
+sources = ["duckdb_driver.c"]
+pkg_config = ["duckdb"]
+init = "duckdb_component_register"

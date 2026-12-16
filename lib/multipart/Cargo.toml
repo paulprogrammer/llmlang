@@ -1,0 +1,18 @@
+[package]
+name = "llm-multipart"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "llmlang multipart component: streaming RFC 7578 form-data parser"
+
+[lib]
+name = "llm_multipart"
+path = "src/lib.rs"
+
+[dependencies]
+llm-rt-sys.workspace = true
+memchr.workspace = true
+
+[dev-dependencies]
+llm-rt-sys = { workspace = true, features = ["stubs"] }

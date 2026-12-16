@@ -1,0 +1,6 @@
+# SQLite driver for `I db connect "sqlite" path`. Linked by I sqlite enabled,
+# or when the source names the "sqlite" driver literally.
+name = "sqlite"
+sources = ["sqlite_driver.c"]
+ldflags = ["-lsqlite3"]
+init = "sqlite_component_register"

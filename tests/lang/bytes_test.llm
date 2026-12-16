@@ -1,0 +1,54 @@
+// core-bytes from llmlang: binary-safe buffers through the `bytes` module.
+// Scenario: an accounts-payable service stores scanned receipts and passes
+// binary signatures around as base64url, the way JWS and GCS APIs do.
+I bytes from_str
+I bytes to_str
+I bytes len
+I bytes at
+I bytes slice
+I bytes concat
+I bytes eq
+I bytes b64url
+I bytes from_b64url
+I bytes b64
+I bytes hex
+I bytes from_hex
+I bytes read_file
+I bytes write_file
+
+: check ok msg
+    ? $ ok 0 ! $ msg
+
+: main
+    // 1. Binary payload with embedded NULs survives write/read/encode.
+    //    89 50 4E 47 0D 0A 1A 0A 00 00 00 0D is a PNG signature + chunk length.
+    L png @1 from_hex "89504e470d0a1a0a0000000d"
+    . @2 check = @1 len $ png 12 "PNG header must be 12 bytes"
+    . @2 check = @2 at $ png 8 0 "byte 8 is a NUL"
+    . @2 check = @2 write_file "/tmp/llm_receipt_scan.png" $ png 12 "write receipt"
+    L back @2 read_file "/tmp/llm_receipt_scan.png" 1048576
+    . @2 check @2 eq $ back $ png "receipt round-trips byte for byte"
+    . @2 check = @2 read_file "/tmp/llm_receipt_scan.png" 4 0 "size cap rejects oversized file"
+    . @2 check = @1 to_str $ png 0 "binary with NUL is not a string"
+
+    // 2. base64url as used in JWS segments (no padding, url alphabet).
+    L enc @1 b64url $ png
+    . @2 check sr $ enc "^iVBORw0KGgoAAAAN$" "base64url of PNG header"
+    L dec @1 from_b64url $ enc
+    . @2 check @2 eq $ dec $ png "base64url round trip"
+    . @2 check = @1 from_b64url "iVBOR$w0K" 0 "invalid base64url rejected"
+    . @2 check sr @1 b64 "Net 30" "^TmV0IDMw$" "standard base64 of text"
+
+    // 3. Slicing an invoice record and reassembling it.
+    L rec @1 from_str "INV-2026-000123|USD|1999.00"
+    L id @3 slice $ rec 0 15
+    L id_s @1 to_str $ id
+    . @2 check sr $ id_s "^INV-2026-000123$" "slice invoice id"
+    . @2 check = @3 slice $ rec 20 100 0 "slice past end rejected"
+    L paid @2 concat $ id "-PAID"
+    L paid_s @1 to_str $ paid
+    . @2 check sr $ paid_s "^INV-2026-000123-PAID$" "concat"
+    . @2 check = @2 eq $ id "INV-2026-000124" 0 "eq detects different invoice"
+    . @2 check sr @1 hex @1 from_str "ok" "^6f6b$" "hex encoding"
+    . ) 1 "bytes_test: all checks passed\n"
+    0
