@@ -62,6 +62,7 @@ run_suite() {
     [ -n "$san_dir" ] && stage=san_suite
     if ! timed "${stage}_build" "$name" "$T_SUITE_BUILD" ./llm-clang "$src" -I lib -o "$bin" > "target/integration/$name.build.log" 2>&1; then
         echo "[FAIL] $name (build failed or timed out after ${T_SUITE_BUILD}s x ${LLM_TEST_TIME_SCALE:-1}, see target/integration/$name.build.log)"
+        grep -E "error:|Undefined symbols" "target/integration/$name.build.log" | head -6 || true
         return
     fi
     local conf=()

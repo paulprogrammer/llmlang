@@ -273,8 +273,13 @@ static int fstore_put(void* ctx, const char* key, long spool, const unsigned cha
 // yields a new inode and mtime; size guards against inode reuse within one
 // mtime tick.
 static void generation_of(const struct stat* st, char out[96]) {
+#ifdef __APPLE__
+    snprintf(out, 96, "%llu.%lld%09ld.%lld", (unsigned long long)st->st_ino, (long long)st->st_mtimespec.tv_sec,
+             (long)st->st_mtimespec.tv_nsec, (long long)st->st_size);
+#else
     snprintf(out, 96, "%llu.%lld%09ld.%lld", (unsigned long long)st->st_ino, (long long)st->st_mtim.tv_sec,
              (long)st->st_mtim.tv_nsec, (long long)st->st_size);
+#endif
 }
 
 static long fstore_get(void* ctx, const char* key, long offset, long len, long max, const char* generation) {
@@ -404,7 +409,11 @@ static void walk(const char* base, const char* rel, KeyList* out) {
     closedir(d);
 }
 
+#ifdef __APPLE__
+static int cmp_idx(void* keys, const void* a, const void* b) {
+#else
 static int cmp_idx(const void* a, const void* b, void* keys) {
+#endif
     char** k = keys;
     return strcmp(k[*(const size_t*)a], k[*(const size_t*)b]);
 }
@@ -415,7 +424,11 @@ static long fstore_list(void* ctx, const char* prefix, const char* token, long m
     walk(fs->base, "", &kl);
     size_t* idx = malloc((kl.n ? kl.n : 1) * sizeof(size_t));
     for (size_t i = 0; i < kl.n; i++) idx[i] = i;
+#ifdef __APPLE__
+    qsort_r(idx, kl.n, sizeof(size_t), kl.keys, cmp_idx);
+#else
     qsort_r(idx, kl.n, sizeof(size_t), cmp_idx, kl.keys);
+#endif
     size_t cap = 256, len = 0;
     char* json = malloc(cap);
     len += (size_t)snprintf(json, cap, "{\"items\":[");

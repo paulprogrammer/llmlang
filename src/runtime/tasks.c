@@ -468,13 +468,25 @@ static void drain_inbox(LlmCarrier* c) {
     }
 }
 
+static void block_async_signals(void) {
+    // Worker threads never take async process signals; the main thread does.
+    // Keep synchronous fault signals unblocked (blocking them is UB under POSIX
+    // and prevents guard-page faults from terminating the process on macOS).
+    sigset_t all;
+    sigfillset(&all);
+    sigdelset(&all, SIGSEGV);
+    sigdelset(&all, SIGBUS);
+    sigdelset(&all, SIGILL);
+    sigdelset(&all, SIGFPE);
+    sigdelset(&all, SIGABRT);
+    sigdelset(&all, SIGTRAP);
+    pthread_sigmask(SIG_BLOCK, &all, NULL);
+}
+
 static void* carrier_main(void* arg) {
     LlmCarrier* c = arg;
     tl_carrier = c;
-    // Carrier threads never take process signals; the main thread does.
-    sigset_t all;
-    sigfillset(&all);
-    pthread_sigmask(SIG_BLOCK, &all, NULL);
+    block_async_signals();
 #ifdef __linux__
     struct epoll_event events[128];
 #endif
@@ -849,9 +861,7 @@ static pthread_once_t g_blk_once = PTHREAD_ONCE_INIT;
 
 static void* blocking_worker(void* unused) {
     (void)unused;
-    sigset_t all;
-    sigfillset(&all);
-    pthread_sigmask(SIG_BLOCK, &all, NULL);
+    block_async_signals();
     for (;;) {
         pthread_mutex_lock(&g_blk_lock);
         while (!g_blk_head) pthread_cond_wait(&g_blk_cond, &g_blk_lock);
