@@ -1,10 +1,13 @@
 #!/bin/bash
 set -e
 
-# Setup mock Kubernetes Service Binding
-mkdir -p tests/bindings/db-primary
-echo "test.db" > tests/bindings/db-primary/database
-export SERVICE_BINDING_ROOT="$(pwd)/tests/bindings"
+# Mock Kubernetes Service Binding, in a directory of its own: the cleanup
+# used to rm -rf tests/bindings in the working tree, and an interrupted run
+# left it behind.
+BINDING_ROOT=$(mktemp -d)
+mkdir -p "$BINDING_ROOT/db-primary"
+echo "test.db" > "$BINDING_ROOT/db-primary/database"
+export SERVICE_BINDING_ROOT="$BINDING_ROOT"
 
 echo "Compiling HTTP Database test..."
 ./llm-clang tests/lang/http_db_test.llm -o tests/lang/http_db_test_bin
@@ -21,7 +24,7 @@ cleanup() {
         cat db_test_out.log
         echo "==================="
     fi
-    rm -rf tests/lang/http_db_test_bin db_test_out.log tests/bindings test.db
+    rm -rf tests/lang/http_db_test_bin tests/lang/http_db_test.llmi db_test_out.log "$BINDING_ROOT" test.db
 }
 trap cleanup EXIT
 

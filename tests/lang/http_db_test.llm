@@ -10,7 +10,7 @@ X # QueryParams min_age
 X # DummyParams val
 
 X # RedisResult key value
-X # MongoResult id
+X # DocResult id
 
 : h_db req
     L conn @2 connect "sqlite" "sqlite://test.db"
@@ -50,7 +50,7 @@ X # MongoResult id
     
     // Verify MongoDB mock
     L mongo_conn @2 connect "mongodb" "mongodb://127.0.0.1:27017"
-    L mongo_res @4 query $ mongo_conn "find users" "MongoResult" $ dummy
+    L mongo_res @4 query $ mongo_conn "find users" "DocResult" $ dummy
     L m_id G $ mongo_res id 0
     
     // Verify K8s Service Binding

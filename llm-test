@@ -213,6 +213,24 @@ for f in tests/lang/leak/*.llm; do
     fi
 done
 
+# HTTP server programs: they serve until stopped, so they are excluded from
+# the plain loop and driven by their scripts (curl against fixed ports
+# 8081-8085 and 8443). These used to be run by nobody, and http_db_test sat
+# broken (E002) unnoticed. x86-64-v2 because run_https_test.sh runs its
+# server under valgrind.
+for s in tests/run_http_server_test.sh tests/run_http_router_test.sh tests/run_http_dynamic_router_test.sh \
+         tests/run_http_headers_test.sh tests/run_http_db_test.sh tests/run_https_test.sh; do
+    name=$(basename "$s" .sh)
+    if out=$(LLM_CPU=x86-64-v2 timeout 300 bash "$s" 2>&1); then
+        echo -e "${GREEN}[PASS]${NC} ${name#run_}"
+        PASSED=$((PASSED + 1))
+    else
+        echo -e "${RED}[FAIL]${NC} ${name#run_}"
+        echo "$out" | grep -E "FAIL|Error|E[0-9]{3}" | head -5
+        FAILED=$((FAILED + 1))
+    fi
+done
+
 # Opt-in components: each program links only the libraries it uses.
 if out=$(tests/link/run_link_tests.sh 2>&1); then
     echo -e "${GREEN}[PASS]${NC} link closure ($(echo "$out" | grep -c '^ok') checks; $(echo "$out" | sed -n 's/^info pg_only shared-library closure: //p'))"
