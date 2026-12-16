@@ -110,12 +110,13 @@ int llm_rt_is_type(long v, unsigned int type) {
 }
 
 void* llm_rt_alloc(size_t size, LlmRtType type) {
-    LlmRtHeader* header = malloc(sizeof(LlmRtHeader) + size);
-    if (!header) return NULL;
+    char* base = malloc(LLM_RT_PREFIX + size);
+    if (!base) return NULL;
+    LlmRtHeader* header = (LlmRtHeader*)(base + LLM_RT_PREFIX - sizeof(LlmRtHeader));
     header->magic = LLM_RT_MAGIC;
     header->type = type;
     atomic_init(&header->ref_cnt, 1);
-    return (void*)((char*)header + sizeof(LlmRtHeader));
+    return base + LLM_RT_PREFIX;
 }
 
 char* llm_rt_strdup(const char* s) {
@@ -200,7 +201,7 @@ void llm_drop(long s) {
                 break;
             }
         }
-        free(header);
+        free((char*)header + sizeof(LlmRtHeader) - LLM_RT_PREFIX);
     }
 }
 

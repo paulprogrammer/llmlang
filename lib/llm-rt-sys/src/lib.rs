@@ -1,9 +1,10 @@
 //! Bindings from Rust components to the llmlang C runtime (`src/runtime`).
 //!
 //! llmlang values are untyped 64-bit words: integers, or pointers to runtime
-//! objects that start 12 bytes after an `LlmRtHeader`. Payloads are therefore
-//! only 4-byte aligned; every read of a runtime struct here goes through
-//! `read_unaligned`.
+//! objects that start 12 bytes after an `LlmRtHeader`. Heap payloads are
+//! 16-byte aligned (`LLM_RT_PREFIX` in common.h); string constants emitted
+//! by the compiler are not, so reads of a runtime value here still go
+//! through `read_unaligned`.
 //!
 //! Rules for component code (see COMPONENTS_CAPABILITY_MAP.md):
 //! - wrap every `extern "C"` export in [`guard`], so panics never unwind into C;

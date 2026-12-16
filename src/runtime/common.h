@@ -67,6 +67,15 @@ typedef struct {
     _Atomic unsigned int ref_cnt;
 } LlmRtHeader;
 
+// Heap objects reserve a 16-byte prefix and keep the header in its last 12
+// bytes, so the payload is 16-byte aligned (as malloc's) while the header
+// still sits exactly 12 bytes before it. With the header alone in front,
+// every payload was 4-byte aligned: runtime structs holding pointers and
+// 64-bit fields were misaligned (UBSan; atomics fault on aarch64).
+#define LLM_RT_PREFIX 16
+_Static_assert(sizeof(LlmRtHeader) == 12, "LlmRtHeader must stay 12 bytes (gen_string_constant)");
+_Static_assert(LLM_RT_PREFIX >= sizeof(LlmRtHeader) && LLM_RT_PREFIX % 16 == 0, "prefix must hold the header and keep 16-byte alignment");
+
 // Header type of a managed runtime value, or -1 for anything else (plain
 // integers, constants, foreign pointers). Reads memory safely, so an integer
 // above the pointer floor (a large amount) is never dereferenced.
