@@ -31,7 +31,11 @@ I db error 1
    - The variable storing the connection (e.g., `L conn ...`) is a **linear resource**.
    - **No Explicit Close Needed**: The compiler generates an automatic drop (`llm_drop`) for the connection variable when it exits its lexical scope. This automatically invokes the driver's underlying close operation and frees associated structures.
 
-2. **Garbage Collection (GC) Compatibility**:
+2. **Result Sets Own Their Cells**:
+   - The text, Bytes and NULL cells a `query` returns belong to the result set and are freed with it, when its binding leaves scope.
+   - `G` reads a cell without copying it. Read it as often as needed, and pass it to functions freely (a function that drops its parameter receives its own reference), but do not keep a cell value past the result set's scope: return the value from the function that holds the rows only after copying it (for example with `sc "" G ...`).
+
+3. **Garbage Collection (GC) Compatibility**:
    - All string outputs returned by queries or errors are registered with the runtime's reference-counted garbage collector.
    - String literals inside the compiler possess a magic header value of `0` to prevent GC from freeing static memory. The SQLite driver handles both GC-allocated and static compiler literal strings during parameter binding.
 
@@ -133,7 +137,7 @@ X # DummyParams val
 
 ## 7. Driver v2: Cell Types, NULL and Errors
 
-Drivers follow one set of conventions (SQLite and PostgreSQL implement them):
+Drivers follow one set of conventions (SQLite, PostgreSQL and DuckDB implement them):
 
 | SQL value | llmlang cell |
 |---|---|
@@ -185,6 +189,21 @@ L tx @1 begin $ db
 `BEGIN`, `COMMIT` and `ROLLBACK` sent through `exec` on a pooled connection are rejected. Service Bindings with `type: postgresql` resolve through `connect_binding "postgresql" name`; credentials are percent-encoded into the URL.
 
 The full set of `PG_*` settings and error mappings is in [COMPONENTS_GUIDE.md](./COMPONENTS_GUIDE.md#7-pg-postgresql-c-over-libpq).
+
+## 8a. DuckDB
+
+Import `I duckdb enabled` to link the driver, then connect with a file path (or `:memory:`) and optional DuckDB settings:
+
+```llm
+L db @2 connect "duckdb" "/srv/analytics/ap.duckdb?threads=4&memory_limit=2GB"
+```
+
+* **Use it for analytics,** not as the system of record: DuckDB allows one writing process per file, and a second process opening the same file gets 503. Read-only replicas open with `?access_mode=READ_ONLY`.
+* **Placeholders** are `?`, as in SQLite. Files are queried in place (`read_csv(?, ...)`, `read_parquet(?)`), with the path bound as a parameter.
+* **Cells:** DECIMAL, DOUBLE, DATE, TIMESTAMP, UUID and nested types arrive as DuckDB's own text form (`sum(amount)` over `DECIMAL(14,2)` is `"1250.29"`).
+* **Transactions:** `BEGIN TRANSACTION` / `COMMIT` through `exec` on the same handle. A handle dropped mid-transaction rolls back.
+
+Settings and error mappings are in [COMPONENTS_GUIDE.md](./COMPONENTS_GUIDE.md#8-duckdb-analytics-c-over-the-duckdb-c-api).
 
 ## 9. Complete Reference Example
 

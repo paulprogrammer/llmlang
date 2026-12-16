@@ -1,0 +1,220 @@
+// Accounts-payable spend analytics on DuckDB: the server under test for
+// test_duckdb.py. Payments arrive one at a time or as a bank CSV export;
+// finance reads vendor totals, top vendors and monthly spend.
+I http reply
+I http body
+I http decode
+I duckdb enabled
+I db connect
+I db query
+I db exec
+I db null
+I db is_null
+I err code
+I err msg
+I num int
+
+# PaymentIn id vendor amount paid_on memo
+# ByVendor vendor
+# VendorSpend supplier payments total last_paid
+# TopQ limit
+# PerMonth month payments total
+# PathQ path
+# ReceiptIn id image
+# ByIdQ id
+# ReceiptRow image
+# WorkQ rows
+# WorkRow checksum
+# PaymentRow id payee amount paid_on memo
+# EmptyQ unused
+
+: deny req
+    L c @0 code
+    L m @0 msg
+    @4 reply > req $ c "Content-Type: text/plain" $ m
+
+: db_open
+    @2 connect "duckdb" env "DUCK_URL"
+
+: run_ddl db sql
+    @3 exec $ db $ sql N EmptyQ 1
+
+: h_setup req
+    L db @0 db_open
+    L a @2 run_ddl $ db "CREATE TABLE IF NOT EXISTS payments (id INTEGER PRIMARY KEY, vendor VARCHAR NOT NULL, amount DECIMAL(14,2) NOT NULL CHECK (amount > 0), paid_on DATE NOT NULL, memo VARCHAR)"
+    ? lt $ a 0
+        @1 deny > req
+        L b @2 run_ddl $ db "CREATE TABLE IF NOT EXISTS receipts (id INTEGER PRIMARY KEY, image BLOB NOT NULL)"
+        ? lt $ b 0
+            @1 deny > req
+            @4 reply > req 201 "" "schema ready"
+
+// Amounts arrive as decimal text ("6123.45") and are stored as
+// DECIMAL(14,2); an empty X-Memo is stored as NULL.
+: h_payment req
+    L db @0 db_open
+    L id @1 int hdr $ req "X-Id"
+    ? @0 code
+        @1 deny > req
+        L memo hdr $ req "X-Memo"
+        L p N PaymentIn 1
+        . S $ p id 0 $ id
+        . S $ p vendor 0 hdr $ req "X-Vendor"
+        . S $ p amount 0 hdr $ req "X-Amount"
+        . S $ p paid_on 0 hdr $ req "X-Paid-On"
+        . S $ p memo 0 ? = sl $ memo 0 @0 null $ memo
+        L n @3 exec $ db "INSERT INTO payments VALUES (?, ?, ?, ?, ?)" $ p
+        ? lt $ n 0
+            @1 deny > req
+            @4 reply > req 201 "" "payment recorded"
+
+// A batch is all-or-nothing: two payments in one transaction.
+: h_batch req
+    L db @0 db_open
+    L b @3 exec $ db "BEGIN TRANSACTION" N EmptyQ 1
+    L p1 N PaymentIn 1
+    . S $ p1 id 0 @1 int hdr $ req "X-Id1"
+    . S $ p1 vendor 0 "Globex Freight"
+    . S $ p1 amount 0 "250.00"
+    . S $ p1 paid_on 0 "2026-12-01"
+    . S $ p1 memo 0 "batch"
+    L n1 @3 exec $ db "INSERT INTO payments VALUES (?, ?, ?, ?, ?)" $ p1
+    ? lt $ n1 0
+        @1 deny > req
+        L p2 N PaymentIn 1
+        . S $ p2 id 0 @1 int hdr $ req "X-Id2"
+        . S $ p2 vendor 0 "Globex Freight"
+        . S $ p2 amount 0 "125.50"
+        . S $ p2 paid_on 0 "2026-12-02"
+        . S $ p2 memo 0 "batch"
+        L n2 @3 exec $ db "INSERT INTO payments VALUES (?, ?, ?, ?, ?)" $ p2
+        ? lt $ n2 0
+            @1 deny > req
+            L c @3 exec $ db "COMMIT" N EmptyQ 1
+            ? lt $ c 0
+                @1 deny > req
+                @4 reply > req 201 "" "batch recorded"
+
+// Bulk load from a bank export (CSV with a header row).
+: h_import req
+    L db @0 db_open
+    L p N PathQ 1
+    . S $ p path 0 hdr $ req "X-Path"
+    L n @3 exec $ db "INSERT INTO payments SELECT id, vendor, amount, paid_on, memo FROM read_csv(?, header = true, columns = {'id': 'INTEGER', 'vendor': 'VARCHAR', 'amount': 'DECIMAL(14,2)', 'paid_on': 'DATE', 'memo': 'VARCHAR'})" $ p
+    ? lt $ n 0
+        @1 deny > req
+        @4 reply > req 201 "" sc "imported " str $ n
+
+// Result sets render as one "a|b|c" line per row (jp would print text
+// cells as numbers until typed jp lands).
+: spend_lines rows i n acc
+    ? lt $ i $ n
+        @4 spend_lines $ rows + $ i 1 $ n sc > acc sc G $ rows supplier $ i sc "|" sc str G $ rows payments $ i sc "|" sc G $ rows total $ i sc "|" sc G $ rows last_paid $ i "\n"
+        > acc
+
+: month_lines rows i n acc
+    ? lt $ i $ n
+        @4 month_lines $ rows + $ i 1 $ n sc > acc sc G $ rows month $ i sc "|" sc str G $ rows payments $ i sc "|" sc G $ rows total $ i "\n"
+        > acc
+
+// NULL memos render as <null>; an empty memo cannot be stored (it becomes NULL).
+: payment_lines rows i n acc
+    ? lt $ i $ n
+        @4 payment_lines $ rows + $ i 1 $ n sc > acc sc str G $ rows id $ i sc "|" sc G $ rows payee $ i sc "|" sc G $ rows amount $ i sc "|" sc G $ rows paid_on $ i sc "|" sc ? @1 is_null G $ rows memo $ i "<null>" G $ rows memo $ i "\n"
+        > acc
+
+: h_vendor req vendor
+    L db @0 db_open
+    L p N ByVendor 1
+    . S $ p vendor 0 @1 decode $ vendor
+    L rows @4 query $ db "SELECT vendor, count(*), sum(amount), max(paid_on) FROM payments WHERE vendor = ? GROUP BY vendor" "VendorSpend" $ p
+    ? = $ rows 0
+        @1 deny > req
+        ? = sl $ rows 0
+            @4 reply > req 404 "" "no payments for vendor"
+            @4 reply > req 200 "" @4 spend_lines $ rows 0 sl $ rows ""
+
+: h_top req n
+    L db @0 db_open
+    L limit @1 int $ n
+    ? @0 code
+        @1 deny > req
+        L p N TopQ 1
+        . S $ p limit 0 $ limit
+        L rows @4 query $ db "SELECT vendor, count(*), sum(amount), max(paid_on) FROM payments GROUP BY vendor ORDER BY sum(amount) DESC, vendor LIMIT ?" "VendorSpend" $ p
+        ? = $ rows 0
+            @1 deny > req
+            @4 reply > req 200 "" @4 spend_lines $ rows 0 sl $ rows ""
+
+: h_monthly req
+    L db @0 db_open
+    L rows @4 query $ db "SELECT strftime(paid_on, '%Y-%m'), count(*), sum(amount) FROM payments GROUP BY 1 ORDER BY 1" "PerMonth" N EmptyQ 1
+    ? = $ rows 0
+        @1 deny > req
+        @4 reply > req 200 "" @4 month_lines $ rows 0 sl $ rows ""
+
+: h_all req
+    L db @0 db_open
+    L rows @4 query $ db "SELECT id, vendor, amount, paid_on, memo FROM payments ORDER BY id" "PaymentRow" N EmptyQ 1
+    ? = $ rows 0
+        @1 deny > req
+        @4 reply > req 200 "" @4 payment_lines $ rows 0 sl $ rows ""
+
+: h_put_receipt req id
+    L db @0 db_open
+    L img @1 body $ req
+    ? = $ img 0
+        @4 reply > req 400 "" "unreadable body"
+        L p N ReceiptIn 1
+        . S $ p id 0 @1 int $ id
+        . S $ p image 0 $ img
+        L n @3 exec $ db "INSERT INTO receipts VALUES (?, ?)" $ p
+        ? lt $ n 0
+            @1 deny > req
+            @4 reply > req 201 "" "receipt stored"
+
+: h_get_receipt req id
+    L db @0 db_open
+    L p N ByIdQ 1
+    . S $ p id 0 @1 int $ id
+    L rows @4 query $ db "SELECT image FROM receipts WHERE id = ?" "ReceiptRow" $ p
+    ? = $ rows 0
+        @1 deny > req
+        ? = sl $ rows 0
+            @4 reply > req 404 "" "no receipt"
+            @4 reply > req 200 "Content-Type: image/png" G $ rows image 0
+
+// A deliberately heavy aggregation (reconciliation-sized), used for the
+// timeout and blocking-pool tests.
+: h_work req rows
+    L db @0 db_open
+    L p N WorkQ 1
+    . S $ p rows 0 @1 int $ rows
+    L out @4 query $ db "SELECT sum(i % 7) FROM range(?) t(i)" "WorkRow" $ p
+    ? = $ out 0
+        @1 deny > req
+        @4 reply > req 200 "" G $ out checksum 0
+
+: h_health req
+    @4 reply > req 200 "" "ok"
+
+: h_fallback req
+    @4 reply > req 404 "" "no such route"
+
+: main
+    .
+        rt env "APP_PORT" 12
+            "POST" "/setup" h_setup
+            "POST" "/payments" h_payment
+            "POST" "/batches" h_batch
+            "POST" "/imports" h_import
+            "GET" "/spend/vendor/:vendor" h_vendor
+            "GET" "/spend/top/:n" h_top
+            "GET" "/spend/monthly" h_monthly
+            "GET" "/payments" h_all
+            "PUT" "/receipts/:id" h_put_receipt
+            "GET" "/receipts/:id" h_get_receipt
+            "GET" "/work/:rows" h_work
+            "GET" "/health" h_health
+            h_fallback
+        0

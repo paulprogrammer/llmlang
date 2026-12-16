@@ -185,11 +185,39 @@ Outside a transaction, each statement runs alone on a leased connection. `BEGIN`
 
 Errors carry the SQLSTATE in the message (`pg: 23505: duplicate key value ...`). Class 23 maps to 409, serialization failures and deadlocks to 503 (retry), syntax and data errors to 400.
 
-## 8. Language Pitfalls Found While Building These
+## 8. `duckdb`: Analytics (C over the DuckDB C API)
+
+Used through the `db` module with the driver name `duckdb` (see [DB_CONNECTORS_GUIDE.md](./DB_CONNECTORS_GUIDE.md#8a-duckdb)):
+
+```llm
+I duckdb enabled
+L db @2 connect "duckdb" "/srv/analytics/ap.duckdb?threads=4"
+```
+
+DuckDB runs inside the process, so a query is CPU and disk work with no socket to wait on. Each statement runs on the blocking pool: a long aggregation parks only its own task, and the server keeps answering other requests. One database object is opened per connection string and shared by the process; each handle gets its own DuckDB connection, so transactions are per handle.
+
+Cells follow the driver v2 conventions. Types other than integers, text and BLOB are converted to text by DuckDB itself: the driver wraps the query as `SELECT #1, CAST(#2 AS VARCHAR), ... FROM (<sql>)`, so DECIMAL stays exact. Statements that cannot be wrapped (`INSERT ... RETURNING` a DECIMAL column) return 400 asking for an explicit `CAST(... AS VARCHAR)`.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `DUCKDB_STATEMENT_TIMEOUT_MS` | 30000 | Interrupts a running statement (0 disables); expiry returns 504. |
+| `DUCKDB_MAX_ROWS` | 100000 | Larger result sets return 413; aggregate or paginate instead. |
+
+| DuckDB error | Code |
+|---|---|
+| Constraint (primary key, `CHECK`, `NOT NULL`) | 409 |
+| Parser, binder, catalog, conversion, out of range, read-only database | 400 |
+| `read_csv`/`read_parquet` path with no files | 404 |
+| Write-write conflict, out of memory, I/O, database locked by another process | 503 |
+| Interrupted by the statement timeout | 504 |
+
+**Getting the library.** Linux distributions do not package libduckdb. `lib/duckdb/fetch_libduckdb.sh` downloads the pinned release (2.0.1) for Linux x86_64, Linux aarch64 or macOS, checks its SHA-256 and writes a `duckdb.pc` with an rpath into `target/deps/libduckdb-2.0.1`; the integration runner finds it there. For deployment, install `libduckdb.so` (about 90 MB) next to the binary or system-wide.
+
+## 9. Language Pitfalls Found While Building These
 
 These apply to all llmlang code, and most often surface when using components.
 
 - **Reserved initial letters.** `N`, `G`, `S`, `M`, `X`, `L` and `I` are single-character tokens, so an identifier starting with one of them (`InvoiceRow`, `MongoResult`, `SubmitIn`) fails with E002. Choose names that start with another letter.
 - **Parameters bind by shape field order.** A params shape `# BlobIn sku image` binds `sku` to the first placeholder. Declare fields in placeholder order.
-- **Query result cells are read once.** `G` returns the cell itself. Consume a string cell once (pass it, or bind it with `L`); reading the same cell into two bindings frees it twice.
+- **Query result cells live as long as the result set.** `G` returns the cell itself, owned by the result set. Read it any number of times, but copy it (`sc "" G ...`) before returning it from the function that holds the rows.
 - **Unknown shapes are an error.** When `G` or `S` cannot tell a value's shape and the field sits at different positions in different shapes, compilation fails with E020. Values from `N`, `ju`, `db query` and functions returning those are typed.

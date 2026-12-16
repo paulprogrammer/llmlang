@@ -55,6 +55,19 @@ else
     wanted e2e_payables && echo "[SKIP] e2e_payables (needs pg)"
 fi
 
+# duckdb needs libduckdb, which distributions do not package: run
+# lib/duckdb/fetch_libduckdb.sh once (CI does). Its pkg-config directory is
+# picked up automatically.
+DUCK_PC="$ROOT/target/deps/libduckdb-2.0.1/lib/pkgconfig"
+if ! pkg-config --exists duckdb 2>/dev/null && [ -f "$DUCK_PC/duckdb.pc" ]; then
+    export PKG_CONFIG_PATH="$DUCK_PC${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+fi
+if pkg-config --exists duckdb 2>/dev/null; then
+    run_suite duckdb tests/integration/duckdb/spend_analytics.llm SPEND_APP_BIN tests/integration/test_duckdb.py
+else
+    wanted duckdb && echo "[SKIP] duckdb (libduckdb not found; run lib/duckdb/fetch_libduckdb.sh)"
+fi
+
 # Rust component unit tests (pure logic, linked against runtime stubs).
 # Never under LLM_TEST_OPENSSL_CONF: they generate deliberately weak keys.
 if wanted rust_component_units; then
