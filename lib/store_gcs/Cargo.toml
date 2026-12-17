@@ -19,3 +19,6 @@ base64.workspace = true
 
 [dev-dependencies]
 llm-rt-sys = { workspace = true, features = ["stubs"] }
+llm-bytes.workspace = true
+llm-spool.workspace = true
+llm-store.workspace = true

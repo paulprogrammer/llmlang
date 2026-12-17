@@ -14,11 +14,19 @@ path = "src/lib.rs"
 # One feature per Rust component, named like the component directory.
 [features]
 default = []
+bytes = ["dep:llm-bytes"]
+join = ["dep:llm-join"]
+spool = ["dep:llm-spool"]
+store = ["dep:llm-store"]
 jose = ["dep:llm-jose"]
 multipart = ["dep:llm-multipart"]
 store_gcs = ["dep:llm-store-gcs"]
 
 [dependencies]
+llm-bytes = { path = "../bytes", optional = true }
+llm-join = { path = "../join", optional = true }
+llm-spool = { path = "../spool", optional = true }
+llm-store = { path = "../store", optional = true }
 llm-jose = { path = "../jose", optional = true }
 llm-multipart = { path = "../multipart", optional = true }
 llm-store-gcs = { path = "../store_gcs", optional = true }

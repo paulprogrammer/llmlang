@@ -12,7 +12,7 @@
 //!   [`sleep_ms`], body reads): tasks on one carrier share its thread;
 //! - no `thread_local!` for per-request state (it is per carrier).
 
-use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr, CString};
+use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 pub mod raw {
@@ -44,16 +44,20 @@ pub mod raw {
     pub type DropFn = extern "C" fn(obj: c_long);
 
     extern "C" {
+        pub static llm_ptr_floor: c_ulong;
         pub fn llm_rt_alloc(size: usize, ty: c_uint) -> *mut c_void;
         pub fn llm_rt_register_type(name: *const c_char, drop_fn: Option<DropFn>) -> c_uint;
         pub fn llm_rt_is_type(v: c_long, ty: c_uint) -> c_int;
         pub fn llm_rt_strdup(s: *const c_char) -> *mut c_char;
         pub fn llm_drop(v: c_long);
         pub fn llm_dup(v: c_long) -> c_long;
+        pub fn llm_bytes_new(len: usize) -> *mut c_void;
         pub fn llm_bytes_from(data: *const c_void, len: usize) -> *mut c_void;
+        pub fn llm_is_bytes(v: c_long) -> c_int;
         pub fn llm_bytes_view(v: c_long, data: *mut *const u8, len: *mut usize) -> c_int;
         pub fn llm_set_error(code: c_int, fmt: *const c_char, ...);
         pub fn llm_clear_error();
+        pub fn llm_error_code() -> c_int;
         pub fn llm_fetch(req: *const LlmFetch, res: *mut LlmFetchResult) -> c_int;
         pub fn llm_fetch_header(res: *const LlmFetchResult, name: *const c_char) -> *mut c_char;
         pub fn llm_fetch_free(res: *mut LlmFetchResult);
@@ -65,13 +69,28 @@ pub mod raw {
         pub fn llm_http_req_body_read(req: c_long, buf: *mut u8, cap: usize) -> c_long;
         pub fn llm_http_req_header(req: c_long, name: *const c_char) -> *const c_char;
         pub fn llm_http_req_max_body(req: c_long) -> c_long;
+        pub fn db_param_kind(v: c_long) -> c_int;
+        pub fn llm_soa_adopt_cells(inst: *mut c_void, vals: *const c_long, count: c_long);
         pub fn free(p: *mut c_void);
     }
 }
 
 /// RT_TYPE_STRING and RT_TYPE_BYTES from common.h.
-pub const RT_TYPE_STRING: c_uint = 0;
+pub const RT_TYPE_STRING: c_uint = 1;
 pub const RT_TYPE_BYTES: c_uint = 9;
+
+/// DB_PARAM_* constants from db.h.
+pub const DB_PARAM_INT: c_int = 0;
+pub const DB_PARAM_TEXT: c_int = 1;
+pub const DB_PARAM_BYTES: c_int = 2;
+pub const DB_PARAM_NULL: c_int = 3;
+
+/// True when `v` is above `llm_ptr_floor` and may be a pointer rather than a
+/// small integer or file descriptor (`LLM_MAYBE_PTR` in common.h).
+#[inline]
+pub fn maybe_ptr(v: i64) -> bool {
+    (v as c_ulong) >= unsafe { raw::llm_ptr_floor }
+}
 
 // ---------------------------------------------------------------- values
 
@@ -112,8 +131,16 @@ pub fn new_bytes(data: &[u8]) -> i64 {
     unsafe { raw::llm_bytes_from(data.as_ptr() as *const c_void, data.len()) as i64 }
 }
 
+pub fn dup_value(v: i64) -> i64 {
+    unsafe { raw::llm_dup(v as c_long) as i64 }
+}
+
 pub fn drop_value(v: i64) {
     unsafe { raw::llm_drop(v as c_long) }
+}
+
+pub fn error_code() -> i32 {
+    unsafe { raw::llm_error_code() as i32 }
 }
 
 // ---------------------------------------------------------------- errors
@@ -402,7 +429,9 @@ mod tests {
 /// tests must exercise pure logic and never reach the runtime.
 #[cfg(feature = "stubs")]
 pub mod stubs {
-    use std::ffi::{c_char, c_int, c_long, c_uint, c_void};
+    use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
+    #[no_mangle]
+    pub static llm_ptr_floor: c_ulong = 65536;
     macro_rules! stub {
         ($($name:ident ( $($a:ident : $t:ty),* ) -> $r:ty;)*) => {
             $(#[no_mangle] pub extern "C" fn $name($(_: $t),*) -> $r { panic!(concat!("C runtime stub called: ", stringify!($name))) })*
@@ -415,10 +444,9 @@ pub mod stubs {
         llm_rt_strdup(a: *const c_char) -> *mut c_char;
         llm_drop(a: c_long) -> ();
         llm_dup(a: c_long) -> c_long;
-        llm_bytes_from(a: *const c_void, b: usize) -> *mut c_void;
-        llm_bytes_view(a: c_long, b: *mut *const u8, c: *mut usize) -> c_int;
         llm_set_error(a: c_int, b: *const c_char, c: *const c_char) -> ();
         llm_clear_error() -> ();
+        llm_error_code() -> c_int;
         llm_fetch(a: *const super::raw::LlmFetch, b: *mut super::raw::LlmFetchResult) -> c_int;
         llm_fetch_header(a: *const super::raw::LlmFetchResult, b: *const c_char) -> *mut c_char;
         llm_fetch_free(a: *mut super::raw::LlmFetchResult) -> ();
@@ -431,11 +459,7 @@ pub mod stubs {
         llm_http_req_header(a: c_long, b: *const c_char) -> *const c_char;
         llm_http_req_max_body(a: c_long) -> c_long;
         http_body_error(a: c_long) -> c_long;
-        llm_spool_create() -> c_long;
-        llm_spool_write(a: c_long, b: *const u8, c: usize) -> c_int;
-        llm_spool_fd(a: c_long) -> c_int;
-        llm_spool_size(a: c_long) -> c_long;
-        llm_spool_is(a: c_long) -> c_int;
-        llm_crc32c(a: u32, b: *const u8, c: usize) -> u32;
+        db_param_kind(a: c_long) -> c_int;
+        llm_soa_adopt_cells(a: *mut c_void, b: *const c_long, c: c_long) -> ();
     }
 }

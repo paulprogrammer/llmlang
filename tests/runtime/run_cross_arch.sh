@@ -15,7 +15,7 @@ ARCHES=("$@")
 IMAGE="${LLM_CROSS_IMAGE:-docker.io/library/alpine:3.21}"
 
 INNER='set -e
-apk add --no-cache clang build-base curl-dev mbedtls-dev sqlite-dev linux-headers bash >/dev/null
+apk add --no-cache clang build-base cargo rust curl-dev mbedtls-dev sqlite-dev linux-headers bash >/dev/null
 cp -r /src /work && cd /work && rm -rf target/rt-test
 LLM_C_TESTS="ctx_test panic_unwind_test tasks_test" bash tests/runtime/run_c_tests.sh 2>&1 | grep -E "^\[(PASS|FAIL)\]|FAIL" || true
 if clang -DLLM_CTX_PORTABLE -c src/runtime/ctx.c -o /tmp/ctx.o -Isrc/runtime 2>/tmp/err; then

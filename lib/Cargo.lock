@@ -64,12 +64,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "llm-bytes"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "llm-rt-sys",
+ "memchr",
+]
+
+[[package]]
 name = "llm-components"
 version = "0.1.0"
 dependencies = [
+ "llm-bytes",
+ "llm-join",
  "llm-jose",
  "llm-multipart",
+ "llm-spool",
+ "llm-store",
  "llm-store-gcs",
+]
+
+[[package]]
+name = "llm-join"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "llm-bytes",
+ "llm-rt-sys",
 ]
 
 [[package]]
@@ -77,6 +99,7 @@ name = "llm-jose"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "llm-bytes",
  "llm-rt-sys",
  "openssl",
  "serde_json",
@@ -86,7 +109,9 @@ dependencies = [
 name = "llm-multipart"
 version = "0.1.0"
 dependencies = [
+ "llm-bytes",
  "llm-rt-sys",
+ "llm-spool",
  "memchr",
 ]
 
@@ -95,12 +120,35 @@ name = "llm-rt-sys"
 version = "0.1.0"
 
 [[package]]
+name = "llm-spool"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "llm-bytes",
+ "llm-rt-sys",
+]
+
+[[package]]
+name = "llm-store"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "llm-bytes",
+ "llm-rt-sys",
+ "llm-spool",
+ "serde_json",
+]
+
+[[package]]
 name = "llm-store-gcs"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "llm-bytes",
  "llm-jose",
  "llm-rt-sys",
+ "llm-spool",
+ "llm-store",
  "openssl",
  "serde_json",
 ]

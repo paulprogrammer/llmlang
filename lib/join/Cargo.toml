@@ -1,0 +1,19 @@
+[package]
+name = "llm-join"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "llmlang jn operator: in-memory inner equi-join over SoA shape instances"
+
+[lib]
+name = "llm_join"
+path = "src/lib.rs"
+
+[dependencies]
+llm-rt-sys.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+llm-rt-sys = { workspace = true, features = ["stubs"] }
+llm-bytes.workspace = true

@@ -16,12 +16,11 @@ Items discussed and agreed or proposed, not yet built. Ordered by priority withi
 
 ## Rust-first runtime
 
-New runtime code is Rust unless a C dependency forces otherwise. The C share grew to 8,482 lines against 10,387 of Rust; port in this order:
+New runtime code is Rust unless a C dependency forces otherwise. Remaining C runtime/component code to port in order (Phase 1 — `store`, `store_file`, `crc32c`, `spool`, `join`, `bytes` — ported into `lib/llm-components`):
 
-1. **No C dependency:** `store`, `store_file`, `spool`, `join`, `bytes` (about 1,800 lines) into `lib/llm-components`. Existing tests carry over unchanged.
-2. **Database and network glue:** `pg`, `duckdb`, `sqlite`, `fetch`, on the same C libraries through Rust bindings (FIPS-capable status unchanged).
-3. **Core, together with value tagging:** reference counting and memory, `json` (serde_json replaces cJSON), the database dispatcher, `http_server`, `tasks`.
-4. **Stays in C or is deleted:** the OpenCL loader (until the GPU component replaces it) and the unused Redis and Mongo stub drivers.
+1. **Database and network glue:** `pg`, `duckdb`, `sqlite`, `fetch`, on the same C libraries through Rust bindings (FIPS-capable status unchanged).
+2. **Core, together with value tagging:** reference counting and memory, `json` (serde_json replaces cJSON), the database dispatcher, `http_server`, `tasks`.
+3. **Stays in C or is deleted:** the OpenCL loader (until the GPU component replaces it) and the unused Redis and Mongo stub drivers.
 
 ## GPU compute
 

@@ -25,6 +25,13 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use llm_rt_sys as rt;
+
+#[cfg(test)]
+extern crate llm_bytes;
+#[cfg(test)]
+extern crate llm_spool;
+#[cfg(test)]
+extern crate llm_store;
 use serde_json::{json, Value};
 use std::ffi::{c_char, c_int, c_long, c_void, CStr};
 use std::sync::atomic::{AtomicBool, Ordering};

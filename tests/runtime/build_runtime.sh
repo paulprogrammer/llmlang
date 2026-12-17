@@ -35,3 +35,40 @@ for o in "$OUT"/obj/*.o; do
 done
 rm -f "$OUT/libllm_rt_test.a"
 ar rcs "$OUT/libllm_rt_test.a" "$OUT"/obj/*.o
+
+# Build the always-linked Rust runtime components (bytes, join) into the
+# shared component cache so C runtime tests link cleanly.
+RUST_ROOT="$ROOT/target/components/rust"
+RUST_OUT="$RUST_ROOT/bytes+join"
+RUST_MANIFEST="$ROOT/lib/llm-components/Cargo.toml"
+mkdir -p "$RUST_OUT"
+(
+    if command -v flock >/dev/null 2>&1; then
+        flock 9
+    else
+        lock_dir="$RUST_ROOT.lock.d"
+        while ! mkdir "$lock_dir" 2>/dev/null; do sleep 0.1; done
+        trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
+    fi
+    need_rust=0
+    if [ ! -f "$RUST_OUT/libllm_components.a" ] || [ ! -f "$RUST_OUT/native-libs" ]; then
+        need_rust=1
+    elif [ -n "$(find "$ROOT/lib" -name target -prune -o \( -name 'Cargo.toml' -o -name 'Cargo.lock' -o -name '*.rs' \) -newer "$RUST_OUT/libllm_components.a" -print 2>/dev/null)" ]; then
+        need_rust=1
+    fi
+    if [ "$need_rust" = "1" ]; then
+        if [ ! -f "$RUST_OUT/native-libs" ]; then
+            rm -f "$RUST_ROOT/target/release/libllm_components.a" "$RUST_ROOT/target/release/deps/libllm_components"*.a
+        fi
+        log="$RUST_OUT/cargo.log"
+        if ! CARGO_TERM_COLOR=never cargo rustc --color never --release --quiet --lib --manifest-path "$RUST_MANIFEST" --no-default-features \
+                --features "bytes,join" --target-dir "$RUST_ROOT/target" -- --print native-static-libs > "$log" 2>&1; then
+            cat "$log"; exit 1
+        fi
+        native="$(sed -n 's/.*native-static-libs: //p' "$log" | tail -1)"
+        if [ -n "$native" ]; then echo "$native" > "$RUST_OUT/native-libs"; fi
+        cp "$RUST_ROOT/target/release/libllm_components.a" "$RUST_OUT/libllm_components.a"
+    fi
+) 9> "$RUST_ROOT.lock"
+cp "$RUST_OUT/libllm_components.a" "$OUT/libllm_components.a"
+cp "$RUST_OUT/native-libs" "$OUT/native-libs"

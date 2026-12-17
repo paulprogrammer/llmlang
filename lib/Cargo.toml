@@ -3,7 +3,17 @@
 # every Rust component a program imports, selected by Cargo feature.
 [workspace]
 resolver = "2"
-members = ["llm-rt-sys", "llm-components", "jose", "multipart", "store_gcs"]
+members = [
+    "llm-rt-sys",
+    "llm-components",
+    "bytes",
+    "join",
+    "spool",
+    "store",
+    "jose",
+    "multipart",
+    "store_gcs",
+]
 
 [workspace.package]
 edition = "2021"
@@ -12,6 +22,11 @@ publish = false
 
 [workspace.dependencies]
 llm-rt-sys = { path = "llm-rt-sys" }
+llm-bytes = { path = "bytes" }
+llm-join = { path = "join" }
+llm-spool = { path = "spool" }
+llm-store = { path = "store" }
+libc = "0.2.191"
 openssl = "0.10.81"
 serde_json = "1.0.151"
 base64 = "0.22.1"

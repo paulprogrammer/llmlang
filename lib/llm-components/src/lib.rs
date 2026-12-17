@@ -3,6 +3,14 @@
 //! binary carries one copy of std no matter how many components it uses.
 //! The `pub use` lines keep each component's `#[no_mangle]` exports in the
 //! archive.
+#[cfg(feature = "bytes")]
+pub use llm_bytes;
+#[cfg(feature = "join")]
+pub use llm_join;
+#[cfg(feature = "spool")]
+pub use llm_spool;
+#[cfg(feature = "store")]
+pub use llm_store;
 #[cfg(feature = "jose")]
 pub use llm_jose;
 #[cfg(feature = "multipart")]

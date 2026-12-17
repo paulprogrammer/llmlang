@@ -26,6 +26,11 @@ use memchr::memmem;
 use std::ffi::c_long;
 use std::sync::OnceLock;
 
+#[cfg(test)]
+extern crate llm_bytes;
+#[cfg(test)]
+extern crate llm_spool;
+
 extern "C" {
     fn llm_spool_create() -> c_long;
     fn llm_spool_write(h: c_long, data: *const u8, len: usize) -> i32;

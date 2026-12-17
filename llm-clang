@@ -242,8 +242,8 @@ RUST_OBJ_ROOT="$COMP_OBJ_ROOT"
 comp_link=()
 comp_whole=()
 comp_ldflags=()
-rust_feats=()
-rust_manifest=""
+rust_feats=("bytes" "join")
+rust_manifest="$(dirname "$0")/lib/llm-components/Cargo.toml"
 init_syms=()
 # A library object built from a .llm source (lib/jwt.o from lib/jwt.llm)
 # carries that source's component imports into the link.
@@ -317,16 +317,32 @@ if [ ${#rust_feats[@]} -gt 0 ]; then
             while ! mkdir "$lock_dir" 2>/dev/null; do sleep 0.1; done
             trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
         fi
-        log="$rust_out/cargo.log"
-        if ! CARGO_TERM_COLOR=never cargo rustc --color never --release --quiet --lib --manifest-path "$rust_manifest" --no-default-features \
-                --features "$feats" --target-dir "$rust_root/target" -- --print native-static-libs > "$log" 2>&1; then
-            cat "$log"; exit 1
+        rust_lib_dir="$(dirname "$rust_manifest")/.."
+        need_rust=0
+        if [ ! -f "$rust_out/libllm_components.a" ] || [ ! -f "$rust_out/native-libs" ]; then
+            need_rust=1
+        elif [ -n "$(find "$rust_lib_dir" -name target -prune -o \( -name 'Cargo.toml' -o -name 'Cargo.lock' -o -name '*.rs' \) -newer "$rust_out/libllm_components.a" -print 2>/dev/null)" ]; then
+            need_rust=1
         fi
-        native="$(sed -n 's/.*native-static-libs: //p' "$log" | tail -1)"
-        if [ -n "$native" ]; then echo "$native" > "$rust_out/native-libs"; fi
-        cp "$rust_root/target/release/libllm_components.a" "$rust_out/libllm_components.a"
+        if [ "$need_rust" = "1" ]; then
+            if [ ! -f "$rust_out/native-libs" ]; then
+                rm -f "$rust_root/target/release/libllm_components.a" "$rust_root/target/release/deps/libllm_components"*.a
+            fi
+            log="$rust_out/cargo.log"
+            if ! CARGO_TERM_COLOR=never cargo rustc --color never --release --quiet --lib --manifest-path "$rust_manifest" --no-default-features \
+                    --features "$feats" --target-dir "$rust_root/target" -- --print native-static-libs > "$log" 2>&1; then
+                cat "$log"; exit 1
+            fi
+            native="$(sed -n 's/.*native-static-libs: //p' "$log" | tail -1)"
+            if [ -n "$native" ]; then echo "$native" > "$rust_out/native-libs"; fi
+            cp "$rust_root/target/release/libllm_components.a" "$rust_out/libllm_components.a"
+        fi
     ) 9> "$rust_root.lock" || { echo "Error: building Rust components (${feats}) failed"; exit 1; }
-    native_libs="-lssl -lcrypto -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc"
+    if [ "$(uname -s)" = "Darwin" ]; then
+        native_libs="-lSystem -lc -lm"
+    else
+        native_libs="-lgcc_s -lutil -lrt -lpthread -lm -ldl -lc"
+    fi
     [ -f "$rust_out/native-libs" ] && native_libs="$(cat "$rust_out/native-libs")"
     rust_link=("$rust_out/libllm_components.a")
     comp_ldflags+=($native_libs)
@@ -369,7 +385,7 @@ else
     if [ ${#comp_whole[@]} -gt 0 ]; then
         whole=(-Wl,--whole-archive "${comp_whole[@]}" -Wl,--no-whole-archive)
     fi
-    clang -pie $SAN_FLAGS "${final_args[@]}" "${whole[@]}" "${comp_link[@]}" "${rust_link[@]}" -Wl,--gc-sections -Wl,--whole-archive -L"$RT_OBJ_DIR" -lllm_rt -Wl,--no-whole-archive -Wl,--as-needed -lpthread -ldl "${comp_ldflags[@]}" $LLM_EXTRA_LDFLAGS -Wl,--no-as-needed || LINK_RET=$?
+    clang -pie $SAN_FLAGS "${final_args[@]}" "${whole[@]}" -Wl,--gc-sections -Wl,--whole-archive -L"$RT_OBJ_DIR" -lllm_rt -Wl,--no-whole-archive -Wl,--start-group "${comp_link[@]}" "${rust_link[@]}" -Wl,--end-group -Wl,--as-needed -lpthread -ldl "${comp_ldflags[@]}" $LLM_EXTRA_LDFLAGS -Wl,--no-as-needed || LINK_RET=$?
 fi
 
 # Clean up transient intermediate object files

@@ -19,6 +19,9 @@ else
     PIE_FLAGS="-fPIE -pie"
 fi
 
+RUST_NATIVE_LIBS=""
+[ -f "$OUT/native-libs" ] && RUST_NATIVE_LIBS="$(cat "$OUT/native-libs")"
+
 FAILED=0
 # LLM_C_TESTS limits the run to the named tests (space separated).
 for t in "$ROOT"/tests/runtime/*_test.c; do
@@ -27,7 +30,7 @@ for t in "$ROOT"/tests/runtime/*_test.c; do
     if [ -n "$LLM_C_TESTS" ] && [[ " $LLM_C_TESTS " != *" $name "* ]]; then continue; fi
     bin="$OUT/$name"
     if ! clang -g -O1 -fexceptions $PIE_FLAGS $LLM_EXTRA_CFLAGS "$t" -I"$ROOT/src/runtime" -I"$ROOT/tests/runtime" -o "$bin" \
-        "${WHOLE[@]}" -lpthread -ldl -lm $LLM_EXTRA_LDFLAGS; then
+        "${WHOLE[@]}" "$OUT/libllm_components.a" $RUST_NATIVE_LIBS -lpthread -ldl -lm $LLM_EXTRA_LDFLAGS; then
         echo "[FAIL] $name (build)"
         FAILED=$((FAILED + 1))
         continue

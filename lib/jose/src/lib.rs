@@ -22,6 +22,9 @@
 mod keys;
 mod legacy;
 
+#[cfg(test)]
+extern crate llm_bytes;
+
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use keys::JwkSet;
