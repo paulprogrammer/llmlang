@@ -429,6 +429,100 @@ impl<'ctx> CodeGen<'ctx> {
         ptr_int.into()
     }
 
+    /// Emits a module constructor registering every compiler string constant's
+    /// payload address with `llm_rt_register_static_strs`, so runtime value
+    /// classification (`db_param_kind`) identifies string literals without
+    /// memory probes or pointer-floor heuristics.
+    pub(crate) fn emit_static_str_registration(&self) {
+        if self.module.get_global("__llm_str_node").is_some() {
+            return;
+        }
+        let mut names: Vec<String> = self.string_constants.borrow().keys().cloned().collect();
+        if names.is_empty() {
+            return;
+        }
+        names.sort();
+
+        let i8_type = self.context.i8_type();
+        let i32_type = self.context.i32_type();
+        let i64_type = self.context.i64_type();
+        let ptr_type = self.context.ptr_type(inkwell::AddressSpace::default());
+        let header_off = i64_type.const_int(12, false);
+
+        let mut ptrs = Vec::with_capacity(names.len());
+        for name in &names {
+            if let Some(g) = self.module.get_global(name) {
+                let data_ptr = unsafe { g.as_pointer_value().const_gep(i8_type, &[header_off]) };
+                ptrs.push(data_ptr);
+            }
+        }
+        if ptrs.is_empty() {
+            return;
+        }
+
+        let arr_val = ptr_type.const_array(&ptrs);
+        let arr_global = self.module.add_global(arr_val.get_type(), None, "__llm_str_ptrs");
+        arr_global.set_initializer(&arr_val);
+        arr_global.set_constant(true);
+        arr_global.set_linkage(inkwell::module::Linkage::Private);
+
+        // Matches `StaticStrNode` in `lib/memory/src/lib.rs`:
+        // { next: *mut StaticStrNode, ptrs: *const c_long, len: usize, min_addr: usize, max_addr: usize }
+        let node_ty = self.context.struct_type(
+            &[
+                ptr_type.into(),
+                ptr_type.into(),
+                i64_type.into(),
+                i64_type.into(),
+                i64_type.into(),
+            ],
+            false,
+        );
+        let zero = i64_type.const_int(0, false);
+        let node_val = node_ty.const_named_struct(&[
+            ptr_type.const_null().into(),
+            arr_global.as_pointer_value().into(),
+            i64_type.const_int(ptrs.len() as u64, false).into(),
+            zero.into(),
+            zero.into(),
+        ]);
+        let node_global = self.module.add_global(node_ty, None, "__llm_str_node");
+        node_global.set_initializer(&node_val);
+        node_global.set_linkage(inkwell::module::Linkage::Private);
+
+        let reg_fn_ty = self.context.void_type().fn_type(&[ptr_type.into()], false);
+        let reg_fn = self.get_or_add_external_fn("llm_rt_register_static_strs", reg_fn_ty);
+
+        let ctor_ty = self.context.void_type().fn_type(&[], false);
+        let ctor_fn = self.module.add_function(
+            "__llm_register_strs",
+            ctor_ty,
+            Some(inkwell::module::Linkage::Internal),
+        );
+        let bb = self.context.append_basic_block(ctor_fn, "entry");
+        self.builder.position_at_end(bb);
+        self.builder
+            .build_call(reg_fn, &[node_global.as_pointer_value().into()], "")
+            .unwrap();
+        self.builder.build_return(None).unwrap();
+
+        let entry_ty = self.context.struct_type(
+            &[i32_type.into(), ptr_type.into(), ptr_type.into()],
+            false,
+        );
+        let entry = entry_ty.const_named_struct(&[
+            i32_type.const_int(102, false).into(),
+            ctor_fn.as_global_value().as_pointer_value().into(),
+            ptr_type.const_null().into(),
+        ]);
+        let ctors_arr = entry_ty.const_array(&[entry]);
+        let ctors_g = self
+            .module
+            .add_global(ctors_arr.get_type(), None, "llvm.global_ctors");
+        ctors_g.set_initializer(&ctors_arr);
+        ctors_g.set_linkage(inkwell::module::Linkage::Appending);
+    }
+
     fn emit_auto_drop(&self, val: BasicValueEnum<'ctx>, shape: Option<&str>, is_ptr: bool) {
         if !is_ptr { return; }
         if let Some(s) = shape {

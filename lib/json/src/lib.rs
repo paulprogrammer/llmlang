@@ -11,6 +11,8 @@ use llm_rt_sys::raw;
 
 #[cfg(test)]
 extern crate llm_db;
+#[cfg(test)]
+extern crate llm_memory;
 use serde_json::Value;
 use std::ffi::{c_char, c_int, c_long, c_void, CStr};
 use std::mem::size_of;

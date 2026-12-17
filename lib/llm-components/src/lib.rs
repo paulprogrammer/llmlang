@@ -11,6 +11,8 @@ pub use llm_join;
 pub use llm_json;
 #[cfg(feature = "db")]
 pub use llm_db;
+#[cfg(feature = "memory")]
+pub use llm_memory;
 #[cfg(feature = "spool")]
 pub use llm_spool;
 #[cfg(feature = "store")]

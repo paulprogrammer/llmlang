@@ -348,8 +348,15 @@ RT_RACE_TEST="tests/runtime/refcount_race_test.c"
 if [ -f "$RT_RACE_TEST" ]; then
     bin_name="tests/runtime/refcount_race_test_bin"
     pie_flags=""
-    if [ "$(uname -s)" != "Darwin" ]; then pie_flags="-fPIE -pie"; fi
-    if clang -O2 $pie_flags "$RT_RACE_TEST" src/runtime/memory.c -Isrc/runtime -lpthread -o "$bin_name" \
+    whole_flags=(-Wl,-force_load,"target/rt-test/libllm_rt_test.a")
+    if [ "$(uname -s)" != "Darwin" ]; then
+        pie_flags="-fPIE -pie"
+        whole_flags=(-Wl,--whole-archive "target/rt-test/libllm_rt_test.a" -Wl,--no-whole-archive)
+    fi
+    tests/runtime/build_runtime.sh >/dev/null
+    rust_native_libs=""
+    [ -f "target/rt-test/native-libs" ] && rust_native_libs="$(cat target/rt-test/native-libs)"
+    if clang -O2 $pie_flags "$RT_RACE_TEST" -Isrc/runtime "${whole_flags[@]}" target/rt-test/libllm_components.a $rust_native_libs -lpthread -ldl -lm -o "$bin_name" \
         && timed run "$RT_RACE_TEST" "$T_RACE" ./"$bin_name" >/dev/null; then
         echo -e "${GREEN}[PASS]${NC} refcount_race_test.c"
         PASSED=$((PASSED + 1))

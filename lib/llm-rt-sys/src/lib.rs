@@ -100,6 +100,9 @@ pub mod raw {
         pub fn llm_rt_alloc(size: usize, ty: c_uint) -> *mut c_void;
         pub fn llm_rt_register_type(name: *const c_char, drop_fn: Option<DropFn>) -> c_uint;
         pub fn llm_rt_is_type(v: c_long, ty: c_uint) -> c_int;
+        pub fn llm_rt_probe(v: c_long) -> c_int;
+        pub fn llm_rt_is_static_str(v: c_long) -> c_int;
+        pub fn llm_rt_register_immortal(ptr: *const c_void, ty: c_uint);
         pub fn llm_rt_strdup(s: *const c_char) -> *mut c_char;
         pub fn llm_drop(v: c_long);
         pub fn llm_dup(v: c_long) -> c_long;
@@ -502,9 +505,7 @@ mod tests {
 /// tests must exercise pure logic and never reach the runtime.
 #[cfg(feature = "stubs")]
 pub mod stubs {
-    use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
-    #[no_mangle]
-    pub static llm_ptr_floor: c_ulong = 65536;
+    use std::ffi::{c_char, c_int, c_long, c_void};
     #[no_mangle]
     pub static mut llm_http_client_hook: Option<super::raw::HttpClientHookFn> = None;
     macro_rules! stub {
@@ -513,12 +514,6 @@ pub mod stubs {
         };
     }
     stub! {
-        llm_rt_alloc(a: usize, b: c_uint) -> *mut c_void;
-        llm_rt_register_type(a: *const c_char, b: Option<super::raw::DropFn>) -> c_uint;
-        llm_rt_is_type(a: c_long, b: c_uint) -> c_int;
-        llm_rt_strdup(a: *const c_char) -> *mut c_char;
-        llm_drop(a: c_long) -> ();
-        llm_dup(a: c_long) -> c_long;
         llm_set_error(a: c_int, b: *const c_char, c: *const c_char) -> ();
         llm_clear_error() -> ();
         llm_error_code() -> c_int;
@@ -536,7 +531,5 @@ pub mod stubs {
         llm_http_req_header(a: c_long, b: *const c_char) -> *const c_char;
         llm_http_req_max_body(a: c_long) -> c_long;
         http_body_error(a: c_long) -> c_long;
-        llm_soa_adopt_cells(a: *mut c_void, b: *const c_long, c: c_long) -> ();
-        llm_soa_adopted_sorted(a: *mut c_long, b: *mut *mut c_long) -> c_long;
     }
 }

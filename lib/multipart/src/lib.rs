@@ -30,6 +30,8 @@ use std::sync::OnceLock;
 extern crate llm_bytes;
 #[cfg(test)]
 extern crate llm_spool;
+#[cfg(test)]
+extern crate llm_memory;
 
 extern "C" {
     fn llm_spool_create() -> c_long;

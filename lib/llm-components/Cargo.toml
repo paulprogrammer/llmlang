@@ -18,6 +18,7 @@ bytes = ["dep:llm-bytes"]
 join = ["dep:llm-join"]
 json = ["dep:llm-json"]
 db = ["dep:llm-db"]
+memory = ["dep:llm-memory"]
 spool = ["dep:llm-spool"]
 store = ["dep:llm-store"]
 sqlite = ["dep:llm-sqlite"]
@@ -33,6 +34,7 @@ llm-bytes = { path = "../bytes", optional = true }
 llm-join = { path = "../join", optional = true }
 llm-json = { path = "../json", optional = true }
 llm-db = { path = "../db", optional = true }
+llm-memory = { path = "../memory", optional = true }
 llm-spool = { path = "../spool", optional = true }
 llm-store = { path = "../store", optional = true }
 llm-sqlite = { path = "../sqlite", optional = true }

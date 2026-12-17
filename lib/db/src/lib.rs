@@ -4,11 +4,15 @@
 
 use llm_rt_sys as rt;
 use llm_rt_sys::raw::{self, DatabaseDriver, DbRows};
+
+#[cfg(test)]
+extern crate llm_memory;
 use std::ffi::{c_char, c_int, c_long, c_void, CStr, CString};
 use std::fs;
 use std::mem::size_of;
 use std::path::Path;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use std::sync::Once;
 
 const LLM_RT_MAGIC: u32 = 0x4C4C_4D52;
 const LLM_RT_IMMORTAL: u32 = 0xFFFF_FFFF;
@@ -49,6 +53,10 @@ static G_DRIVERS: AtomicPtr<DatabaseDriver> = AtomicPtr::new(std::ptr::null_mut(
 
 #[no_mangle]
 pub extern "C" fn llm_db_null() -> c_long {
+    static REG: Once = Once::new();
+    REG.call_once(|| unsafe {
+        raw::llm_rt_register_immortal(G_NULL.text.as_ptr() as *const c_void, rt::RT_TYPE_STRING);
+    });
     G_NULL.text.as_ptr() as c_long
 }
 
@@ -67,80 +75,23 @@ pub extern "C" fn db_is_null(v: i64) -> i64 {
     llm_db_is_null(v as c_long) as i64
 }
 
-#[cfg(target_os = "macos")]
-extern "C" {
-    fn mach_vm_read_overwrite(
-        target_task: libc::mach_port_t,
-        address: u64,
-        size: u64,
-        data: u64,
-        outsize: *mut u64,
-    ) -> c_int;
-}
-
 #[no_mangle]
 pub extern "C" fn db_param_kind(v: c_long) -> c_int {
     if llm_db_is_null(v) != 0 {
         return rt::DB_PARAM_NULL;
     }
-    if !rt::maybe_ptr(v as i64) {
-        return rt::DB_PARAM_INT;
-    }
-    let mut h = [0u32; 3];
-    let h_size = size_of::<[u32; 3]>();
-    let remote_addr = (v as usize).wrapping_sub(h_size);
-
-    #[cfg(target_os = "linux")]
-    {
-        let local = libc::iovec {
-            iov_base: h.as_mut_ptr() as *mut c_void,
-            iov_len: h_size,
-        };
-        let remote = libc::iovec {
-            iov_base: remote_addr as *mut c_void,
-            iov_len: h_size,
-        };
-        let n = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
-        if n != h_size as isize {
-            return rt::DB_PARAM_INT;
+    match unsafe { raw::llm_rt_probe(v) } {
+        t if t == rt::RT_TYPE_BYTES as c_int => rt::DB_PARAM_BYTES,
+        t if t == rt::RT_TYPE_STRING as c_int => rt::DB_PARAM_TEXT,
+        t if t >= 0 => rt::DB_PARAM_INT,
+        _ => {
+            if unsafe { raw::llm_rt_is_static_str(v) } != 0 {
+                rt::DB_PARAM_TEXT
+            } else {
+                rt::DB_PARAM_INT
+            }
         }
     }
-    #[cfg(target_os = "macos")]
-    {
-        let mut out_size: u64 = 0;
-        let kr = unsafe {
-            mach_vm_read_overwrite(
-                libc::mach_task_self(),
-                remote_addr as u64,
-                h_size as u64,
-                h.as_mut_ptr() as u64,
-                &mut out_size,
-            )
-        };
-        if kr != 0 || out_size != h_size as u64 {
-            return rt::DB_PARAM_INT;
-        }
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                remote_addr as *const u8,
-                h.as_mut_ptr() as *mut u8,
-                h_size,
-            );
-        }
-    }
-
-    let magic = h[0];
-    let ty = h[1];
-    if magic == LLM_RT_MAGIC && ty == rt::RT_TYPE_BYTES {
-        return rt::DB_PARAM_BYTES;
-    }
-    if ty == rt::RT_TYPE_STRING && (magic == LLM_RT_MAGIC || magic == 0) {
-        return rt::DB_PARAM_TEXT;
-    }
-    rt::DB_PARAM_INT
 }
 
 #[no_mangle]

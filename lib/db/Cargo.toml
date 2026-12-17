@@ -16,3 +16,4 @@ libc.workspace = true
 
 [dev-dependencies]
 llm-rt-sys = { workspace = true, features = ["stubs"] }
+llm-memory = { workspace = true, features = ["stubs"] }

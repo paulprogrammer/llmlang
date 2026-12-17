@@ -241,6 +241,9 @@ impl<'ctx> CodeGen<'ctx> {
         self.module.set_triple(&sel.triple);
         self.module.set_data_layout(&target_machine.get_target_data().get_data_layout());
 
+        // Register compiler string constants with the runtime value table.
+        self.emit_static_str_registration();
+
         // Unwind tables on every function: a panic unwinds through
         // generated frames to the nearest trap, running their cleanup
         // blocks (SPEC-panic-unwinding.md). 2 = asynchronous tables, as

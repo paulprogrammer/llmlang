@@ -10,6 +10,7 @@ members = [
     "join",
     "json",
     "db",
+    "memory",
     "spool",
     "store",
     "sqlite",
@@ -32,6 +33,7 @@ llm-bytes = { path = "bytes" }
 llm-join = { path = "join" }
 llm-json = { path = "json" }
 llm-db = { path = "db" }
+llm-memory = { path = "memory" }
 llm-spool = { path = "spool" }
 llm-store = { path = "store" }
 llm-sqlite = { path = "sqlite" }
