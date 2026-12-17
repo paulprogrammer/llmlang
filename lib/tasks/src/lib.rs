@@ -16,11 +16,12 @@ use llm_rt_sys::raw;
 use otel::OtelStack;
 use std::cell::{Cell, UnsafeCell};
 use std::cmp::{Ordering as CmpOrd, Reverse};
-use std::collections::BinaryHeap;
-use std::ffi::{c_char, c_int, c_long, c_ulong, c_void, CStr};
+use std::collections::{BinaryHeap, VecDeque};
+use std::ffi::{c_int, c_long, c_ulong, c_void};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
-use std::sync::Once;
+use std::sync::{Condvar, Mutex, Once};
+use std::time::Duration;
 
 #[cfg(test)]
 extern crate llm_db;
@@ -28,6 +29,248 @@ extern crate llm_db;
 extern crate llm_http;
 #[cfg(test)]
 extern crate llm_memory;
+
+// ---------------------------------------------------------------------------
+// Platform primitives (clock, signals, mmap stacks, epoll/poll reactor)
+// ---------------------------------------------------------------------------
+
+mod sys {
+    use super::*;
+
+    #[inline]
+    pub fn last_errno() -> c_int {
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+    }
+
+    pub fn monotonic_ns() -> c_long {
+        let mut ts: libc::timespec = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `CLOCK_MONOTONIC` writes into valid stack `timespec`.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        (ts.tv_sec as c_long)
+            .wrapping_mul(1_000_000_000)
+            .wrapping_add(ts.tv_nsec as c_long)
+    }
+
+    pub fn page_size() -> usize {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` has no memory safety preconditions.
+        unsafe { libc::sysconf(libc::_SC_PAGESIZE).max(4096) as usize }
+    }
+
+    pub fn block_async_signals() {
+        // Worker threads never take async process signals; the main thread does.
+        // Keep synchronous fault signals unblocked (blocking them is UB under POSIX
+        // and prevents guard-page faults from terminating the process on macOS).
+        // SAFETY: initializes a valid `sigset_t` and updates only the calling thread's mask.
+        unsafe {
+            let mut all: libc::sigset_t = std::mem::zeroed();
+            libc::sigfillset(&mut all);
+            libc::sigdelset(&mut all, libc::SIGSEGV);
+            libc::sigdelset(&mut all, libc::SIGBUS);
+            libc::sigdelset(&mut all, libc::SIGILL);
+            libc::sigdelset(&mut all, libc::SIGFPE);
+            libc::sigdelset(&mut all, libc::SIGABRT);
+            libc::sigdelset(&mut all, libc::SIGTRAP);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &all, null_mut());
+        }
+    }
+
+    pub fn poll_fds(fds: &mut [libc::pollfd], timeout_ms: c_int) -> c_int {
+        // SAFETY: `fds` is a valid mutable slice of `pollfd` entries.
+        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) }
+    }
+
+    pub fn stack_mmap(map_size: usize, page: usize) -> *mut c_void {
+        let mut flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+        #[cfg(target_os = "linux")]
+        {
+            flags |= libc::MAP_NORESERVE | libc::MAP_STACK;
+        }
+        // SAFETY: anonymous private mapping with a `PROT_NONE` guard page at the bottom.
+        unsafe {
+            let m = libc::mmap(null_mut(), map_size, libc::PROT_READ | libc::PROT_WRITE, flags, -1, 0);
+            if m == libc::MAP_FAILED {
+                return null_mut();
+            }
+            if libc::mprotect(m, page, libc::PROT_NONE) != 0 {
+                libc::munmap(m, map_size);
+                return null_mut();
+            }
+            m
+        }
+    }
+
+    /// # Safety
+    /// `m` must be a live mapping of `map_size` bytes returned by `stack_mmap`.
+    pub unsafe fn stack_munmap(m: *mut c_void, map_size: usize) {
+        libc::munmap(m, map_size);
+    }
+
+    pub struct Reactor {
+        #[cfg(target_os = "linux")]
+        epfd: c_int,
+        #[cfg(target_os = "linux")]
+        wake_fd: c_int,
+        #[cfg(not(target_os = "linux"))]
+        wake_pipe: [c_int; 2],
+        #[cfg(not(target_os = "linux"))]
+        psrcs: Vec<*mut PollSrc>,
+        #[cfg(not(target_os = "linux"))]
+        pfds: Vec<libc::pollfd>,
+    }
+
+    impl Reactor {
+        pub fn new() -> Self {
+            #[cfg(target_os = "linux")]
+            // SAFETY: creates epoll instance + eventfd and registers wake_fd with u64 == 0.
+            unsafe {
+                let epfd = libc::epoll_create1(libc::EPOLL_CLOEXEC);
+                let wake_fd = libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC);
+                let mut ev = libc::epoll_event { events: libc::EPOLLIN as u32, u64: 0 };
+                libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, wake_fd, &mut ev);
+                Reactor { epfd, wake_fd }
+            }
+            #[cfg(not(target_os = "linux"))]
+            // SAFETY: creates a nonblocking CLOEXEC self-pipe for cross-thread wakeups.
+            unsafe {
+                let mut wake_pipe = [-1, -1];
+                if libc::pipe(wake_pipe.as_mut_ptr()) == 0 {
+                    libc::fcntl(wake_pipe[0], libc::F_SETFL, libc::O_NONBLOCK);
+                    libc::fcntl(wake_pipe[1], libc::F_SETFL, libc::O_NONBLOCK);
+                    libc::fcntl(wake_pipe[0], libc::F_SETFD, libc::FD_CLOEXEC);
+                    libc::fcntl(wake_pipe[1], libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+                Reactor { wake_pipe, psrcs: Vec::new(), pfds: Vec::new() }
+            }
+        }
+
+        pub fn notify(&self) {
+            #[cfg(target_os = "linux")]
+            {
+                let one: u64 = 1;
+                // SAFETY: writes an 8-byte increment to the nonblocking eventfd.
+                let _ = unsafe {
+                    libc::write(self.wake_fd, &one as *const u64 as *const c_void, std::mem::size_of::<u64>())
+                };
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let b: u8 = 1;
+                // SAFETY: writes a 1-byte wake token to the nonblocking pipe.
+                let _ = unsafe { libc::write(self.wake_pipe[1], &b as *const u8 as *const c_void, 1) };
+            }
+        }
+
+        /// # Safety
+        /// `src` and `(*src).pfd` must remain valid until `del(src)` is called.
+        pub unsafe fn add(&mut self, src: *mut PollSrc) {
+            #[cfg(target_os = "linux")]
+            {
+                let pfd = &*(*src).pfd;
+                let mut events: u32 = libc::EPOLLONESHOT as u32;
+                if (pfd.events & libc::POLLIN) != 0 {
+                    events |= (libc::EPOLLIN | libc::EPOLLRDHUP) as u32;
+                }
+                if (pfd.events & libc::POLLOUT) != 0 {
+                    events |= libc::EPOLLOUT as u32;
+                }
+                let mut ev = libc::epoll_event { events, u64: src as usize as u64 };
+                if libc::epoll_ctl(self.epfd, libc::EPOLL_CTL_ADD, pfd.fd, &mut ev) != 0
+                    && last_errno() == libc::EEXIST
+                {
+                    libc::epoll_ctl(self.epfd, libc::EPOLL_CTL_MOD, pfd.fd, &mut ev);
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let pfd = &*(*src).pfd;
+                self.pfds.push(libc::pollfd { fd: pfd.fd, events: pfd.events, revents: 0 });
+                self.psrcs.push(src);
+            }
+        }
+
+        /// # Safety
+        /// `src` must have been registered with `add` and `(*src).pfd` must still be valid.
+        pub unsafe fn del(&mut self, src: *mut PollSrc) {
+            #[cfg(target_os = "linux")]
+            {
+                libc::epoll_ctl(self.epfd, libc::EPOLL_CTL_DEL, (*(*src).pfd).fd, null_mut());
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                if let Some(pos) = self.psrcs.iter().position(|&p| p == src) {
+                    self.pfds.swap_remove(pos);
+                    self.psrcs.swap_remove(pos);
+                }
+            }
+        }
+
+        /// Waits for readiness events up to `timeout_ms` (-1 = indefinitely) and
+        /// invokes `on_ready(src, revents)` for each ready registration.
+        pub fn wait_and_dispatch<F: FnMut(*mut PollSrc, libc::c_short)>(
+            &mut self,
+            timeout_ms: c_int,
+            mut on_ready: F,
+        ) {
+            #[cfg(target_os = "linux")]
+            // SAFETY: `events` is a valid stack array of 128 `epoll_event`s; `epfd`/`wake_fd` are open.
+            unsafe {
+                let mut events: [libc::epoll_event; 128] = std::mem::zeroed();
+                let n = libc::epoll_wait(self.epfd, events.as_mut_ptr(), 128, timeout_ms);
+                for ev in &events[..n.max(0) as usize] {
+                    if ev.u64 == 0 {
+                        let mut v: u64 = 0;
+                        let _ = libc::read(
+                            self.wake_fd,
+                            &mut v as *mut u64 as *mut c_void,
+                            std::mem::size_of::<u64>(),
+                        );
+                        continue;
+                    }
+                    let src = ev.u64 as usize as *mut PollSrc;
+                    let mut rev: libc::c_short = 0;
+                    let em = ev.events as c_int;
+                    if (em & (libc::EPOLLIN | libc::EPOLLRDHUP)) != 0 {
+                        rev |= libc::POLLIN;
+                    }
+                    if (em & libc::EPOLLOUT) != 0 {
+                        rev |= libc::POLLOUT;
+                    }
+                    if (em & libc::EPOLLERR) != 0 {
+                        rev |= libc::POLLERR;
+                    }
+                    if (em & libc::EPOLLHUP) != 0 {
+                        rev |= libc::POLLHUP;
+                    }
+                    on_ready(src, rev);
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let count = self.pfds.len();
+                let mut pf = Vec::with_capacity(count + 1);
+                pf.push(libc::pollfd { fd: self.wake_pipe[0], events: libc::POLLIN, revents: 0 });
+                pf.extend_from_slice(&self.pfds);
+                let srcs = self.psrcs.clone();
+                let n = poll_fds(&mut pf, timeout_ms);
+                if n > 0 {
+                    if pf[0].revents != 0 {
+                        let mut buf = [0u8; 64];
+                        // SAFETY: drains the nonblocking self-pipe.
+                        let _ = unsafe {
+                            libc::read(self.wake_pipe[0], buf.as_mut_ptr() as *mut c_void, buf.len())
+                        };
+                    }
+                    for i in 0..count {
+                        let rev = pf[i + 1].revents;
+                        if rev != 0 {
+                            on_ready(srcs[i], rev);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Data structures
@@ -42,7 +285,7 @@ const STACK_CACHE_CAP: usize = 32;
 
 /// Reactor registration: what to resume when an fd becomes ready.
 #[derive(Clone, Copy)]
-struct PollSrc {
+pub(crate) struct PollSrc {
     task: *mut LlmTask,
     token: c_ulong,
     pfd: *mut libc::pollfd,
@@ -61,7 +304,6 @@ pub struct LlmTask {
     // an entry from an earlier park (woken early by fd readiness) is still
     // queued, so the struct outlives the task until the last entry is popped.
     timer_refs: c_int,
-    next: *mut LlmTask,
     park_token: c_ulong,
     wake_reason: c_int, // 1 woken, 0 timeout
     // Saved per-task C thread-locals (trap stack, panic msg, last error, OTel ids).
@@ -94,33 +336,24 @@ impl Ord for TimerEntry {
     }
 }
 
-struct WakeNode {
-    task: *mut LlmTask,
-    token: c_ulong,
-    next: *mut WakeNode,
+struct CarrierInbox {
+    spawns: VecDeque<*mut LlmTask>,
+    wakes: VecDeque<(*mut LlmTask, c_ulong)>,
 }
+
+// SAFETY: task pointers in `CarrierInbox` are transferred across threads under `Mutex`.
+unsafe impl Send for CarrierInbox {}
 
 struct LlmCarrier {
     index: c_int,
-    thread: libc::pthread_t,
     sched_sp: *mut c_void,
     current: *mut LlmTask,
-    run_head: *mut LlmTask,
-    run_tail: *mut LlmTask,
+    run_queue: VecDeque<*mut LlmTask>,
     // Cross-thread wakeups and spawns.
-    inbox_lock: libc::pthread_mutex_t,
-    inbox: *mut WakeNode,
-    spawn_inbox: *mut LlmTask,
-    #[cfg(target_os = "linux")]
-    epfd: c_int,
-    #[cfg(target_os = "linux")]
-    wake_fd: c_int,
-    #[cfg(not(target_os = "linux"))]
-    wake_pipe: [c_int; 2],
-    #[cfg(not(target_os = "linux"))]
-    psrcs: Vec<*mut PollSrc>,
-    #[cfg(not(target_os = "linux"))]
-    pfds: Vec<libc::pollfd>,
+    inbox: Mutex<CarrierInbox>,
+    scratch_spawns: VecDeque<*mut LlmTask>,
+    scratch_wakes: VecDeque<(*mut LlmTask, c_ulong)>,
+    reactor: sys::Reactor,
     timers: BinaryHeap<Reverse<TimerEntry>>,
     // Stack cache, so short-lived connection tasks do not mmap per request.
     stack_cache: Vec<*mut c_void>,
@@ -157,34 +390,23 @@ pub(crate) unsafe fn current_task_otel_stack<'a>() -> Option<&'a mut OtelStack> 
     Some(&mut (*(*c).current).otel_stack)
 }
 
-#[inline]
-fn last_errno() -> c_int {
-    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-}
-
 #[no_mangle]
 pub extern "C" fn llm_monotonic_ns() -> c_long {
-    unsafe {
-        let mut ts: libc::timespec = std::mem::zeroed();
-        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
-        (ts.tv_sec as c_long).wrapping_mul(1_000_000_000).wrapping_add(ts.tv_nsec as c_long)
-    }
+    sys::monotonic_ns()
 }
 
 #[no_mangle]
 pub extern "C" fn llm_in_task() -> c_int {
-    unsafe {
-        let c = tl_carrier();
-        c_int::from(!c.is_null() && !(*c).current.is_null())
-    }
+    let c = tl_carrier();
+    // SAFETY: `TL_CARRIER` is null or points to this carrier thread's pinned `LlmCarrier`.
+    c_int::from(!c.is_null() && unsafe { !(*c).current.is_null() })
 }
 
 #[no_mangle]
 pub extern "C" fn llm_task_current() -> *mut LlmTask {
-    unsafe {
-        let c = tl_carrier();
-        if c.is_null() { null_mut() } else { (*c).current }
-    }
+    let c = tl_carrier();
+    // SAFETY: `TL_CARRIER` is null or points to this carrier thread's pinned `LlmCarrier`.
+    if c.is_null() { null_mut() } else { unsafe { (*c).current } }
 }
 
 #[no_mangle]
@@ -194,19 +416,20 @@ pub extern "C" fn llm_task_carrier_count() -> c_int {
 
 #[no_mangle]
 pub extern "C" fn llm_task_carrier_index() -> c_int {
-    unsafe {
-        let c = tl_carrier();
-        if c.is_null() { -1 } else { (*c).index }
-    }
+    let c = tl_carrier();
+    // SAFETY: `TL_CARRIER` is null or points to this carrier thread's pinned `LlmCarrier`.
+    if c.is_null() { -1 } else { unsafe { (*c).index } }
 }
 
 #[no_mangle]
 pub extern "C" fn llm_task_get_data(t: *mut LlmTask) -> *mut c_void {
+    // SAFETY: caller provides null or a live `LlmTask` pointer.
     unsafe { if t.is_null() { null_mut() } else { (*t).data } }
 }
 
 #[no_mangle]
 pub extern "C" fn llm_task_set_data(t: *mut LlmTask, data: *mut c_void) {
+    // SAFETY: caller provides null or a live `LlmTask` pointer owned by this carrier.
     unsafe {
         if !t.is_null() {
             (*t).data = data;
@@ -239,71 +462,12 @@ fn env_long(name: &str, dflt: i64, lo: i64, hi: i64) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// Reactor
+// Scheduling helpers
 // ---------------------------------------------------------------------------
-
-unsafe fn carrier_notify(c: &LlmCarrier) {
-    #[cfg(target_os = "linux")]
-    {
-        let one: u64 = 1;
-        let _ = libc::write(c.wake_fd, &one as *const u64 as *const c_void, std::mem::size_of::<u64>());
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let b: u8 = 1;
-        let _ = libc::write(c.wake_pipe[1], &b as *const u8 as *const c_void, 1);
-    }
-}
-
-unsafe fn reactor_add(c: &mut LlmCarrier, src: *mut PollSrc) {
-    #[cfg(target_os = "linux")]
-    {
-        let pfd = &*(*src).pfd;
-        let mut events: u32 = libc::EPOLLONESHOT as u32;
-        if (pfd.events & libc::POLLIN) != 0 {
-            events |= (libc::EPOLLIN | libc::EPOLLRDHUP) as u32;
-        }
-        if (pfd.events & libc::POLLOUT) != 0 {
-            events |= libc::EPOLLOUT as u32;
-        }
-        let mut ev = libc::epoll_event { events, u64: src as usize as u64 };
-        if libc::epoll_ctl(c.epfd, libc::EPOLL_CTL_ADD, pfd.fd, &mut ev) != 0
-            && last_errno() == libc::EEXIST
-        {
-            libc::epoll_ctl(c.epfd, libc::EPOLL_CTL_MOD, pfd.fd, &mut ev);
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let pfd = &*(*src).pfd;
-        c.pfds.push(libc::pollfd { fd: pfd.fd, events: pfd.events, revents: 0 });
-        c.psrcs.push(src);
-    }
-}
-
-unsafe fn reactor_del(c: &mut LlmCarrier, src: *mut PollSrc) {
-    #[cfg(target_os = "linux")]
-    {
-        libc::epoll_ctl(c.epfd, libc::EPOLL_CTL_DEL, (*(*src).pfd).fd, null_mut());
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        if let Some(pos) = c.psrcs.iter().position(|&p| p == src) {
-            c.pfds.swap_remove(pos);
-            c.psrcs.swap_remove(pos);
-        }
-    }
-}
 
 unsafe fn run_enqueue(c: &mut LlmCarrier, t: *mut LlmTask) {
     (*t).state = T_READY;
-    (*t).next = null_mut();
-    if !c.run_tail.is_null() {
-        (*c.run_tail).next = t;
-    } else {
-        c.run_head = t;
-    }
-    c.run_tail = t;
+    c.run_queue.push_back(t);
 }
 
 unsafe fn resume_parked(c: &mut LlmCarrier, t: *mut LlmTask, token: c_ulong, reason: c_int) {
@@ -356,21 +520,12 @@ unsafe fn stack_alloc(c: *mut LlmCarrier) -> (*mut c_void, usize) {
             return (m, map_size);
         }
     }
-    let mut flags = libc::MAP_PRIVATE | libc::MAP_ANON;
-    #[cfg(target_os = "linux")]
-    {
-        flags |= libc::MAP_NORESERVE | libc::MAP_STACK;
+    let m = sys::stack_mmap(map_size, page);
+    if m.is_null() {
+        (null_mut(), 0)
+    } else {
+        (m, map_size)
     }
-    let m = libc::mmap(null_mut(), map_size, libc::PROT_READ | libc::PROT_WRITE, flags, -1, 0);
-    if m == libc::MAP_FAILED {
-        return (null_mut(), 0);
-    }
-    // Guard page: a stack overflow faults instead of corrupting a neighbor.
-    if libc::mprotect(m, page, libc::PROT_NONE) != 0 {
-        libc::munmap(m, map_size);
-        return (null_mut(), 0);
-    }
-    (m, map_size)
 }
 
 unsafe fn stack_free(c: *mut LlmCarrier, m: *mut c_void, map_size: usize) {
@@ -378,7 +533,7 @@ unsafe fn stack_free(c: *mut LlmCarrier, m: *mut c_void, map_size: usize) {
         (*c).stack_cache.push(m);
         return;
     }
-    libc::munmap(m, map_size);
+    sys::stack_munmap(m, map_size);
 }
 
 // ---------------------------------------------------------------------------
@@ -404,6 +559,7 @@ unsafe fn san_back_in_task(c: &mut LlmCarrier, t: &LlmTask) {
 /// MUST be `extern "C-unwind"` with NO `Drop` locals so `_Unwind_ForcedUnwind`
 /// walks cleanly from `llm_panic` up to `llm_try`.
 extern "C-unwind" fn task_run_body(arg: *mut c_void) -> c_long {
+    // SAFETY: `arg` is the currently executing `LlmTask` whose `fn_` and `arg` were set by `task_new`.
     unsafe {
         let t = arg as *mut LlmTask;
         ((*t).fn_)((*t).arg);
@@ -412,16 +568,12 @@ extern "C-unwind" fn task_run_body(arg: *mut c_void) -> c_long {
 }
 
 extern "C" fn task_panic_fallback(arg: *mut c_void) -> c_long {
+    // SAFETY: called by `llm_try` after unwinding a task panic; `arg` is the current `LlmTask`.
     unsafe {
         let t = arg as *mut LlmTask;
         let raw_msg = raw::llm_task_panic_msg_get();
-        let msg_cstr = if raw_msg.is_null() {
-            b"Unknown error\0".as_ptr() as *const c_char
-        } else {
-            raw_msg
-        };
-        let msg_str = CStr::from_ptr(msg_cstr).to_string_lossy();
-        eprintln!("PANIC in task (task ended, process continues): {}", msg_str);
+        let msg_cstr = if raw_msg.is_null() { c"Unknown error".as_ptr() } else { raw_msg };
+        eprintln!("PANIC in task (task ended, process continues): {}", rt::cstr_lossy(msg_cstr));
         let hook_addr = G_PANIC_HOOK.load(Ordering::SeqCst);
         if hook_addr != 0 {
             let hook: raw::TaskPanicHookFn = std::mem::transmute(hook_addr);
@@ -432,6 +584,7 @@ extern "C" fn task_panic_fallback(arg: *mut c_void) -> c_long {
 }
 
 extern "C" fn task_trampoline() {
+    // SAFETY: entered on a newly initialized task stack switched in by `run_task`.
     unsafe {
         let c = tl_carrier();
         let t = (*c).current;
@@ -471,7 +624,6 @@ unsafe fn task_new(c: *mut LlmCarrier, fn_: raw::TaskFn, arg: *mut c_void) -> *m
         carrier: c,
         state: 0,
         timer_refs: 0,
-        next: null_mut(),
         park_token: 0,
         wake_reason: 0,
         tls: raw::LlmTaskTls::zeroed(),
@@ -531,56 +683,20 @@ unsafe fn run_task(c: &mut LlmCarrier, t: *mut LlmTask) {
 // Carrier loop
 // ---------------------------------------------------------------------------
 
-unsafe fn drain_inbox(c: &mut LlmCarrier) {
-    libc::pthread_mutex_lock(&mut c.inbox_lock);
-    let mut w = c.inbox;
-    let mut s = c.spawn_inbox;
-    c.inbox = null_mut();
-    c.spawn_inbox = null_mut();
-    libc::pthread_mutex_unlock(&mut c.inbox_lock);
-
-    // Spawn inbox is LIFO; reverse to preserve spawn order.
-    let mut rev: *mut LlmTask = null_mut();
-    while !s.is_null() {
-        let n = (*s).next;
-        (*s).next = rev;
-        rev = s;
-        s = n;
+fn drain_inbox(c: &mut LlmCarrier) {
+    {
+        let mut inbox = c.inbox.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::swap(&mut inbox.spawns, &mut c.scratch_spawns);
+        std::mem::swap(&mut inbox.wakes, &mut c.scratch_wakes);
     }
-    while !rev.is_null() {
-        let n = (*rev).next;
-        run_enqueue(c, rev);
-        rev = n;
+    while let Some(t) = c.scratch_spawns.pop_front() {
+        // SAFETY: `t` was allocated by `task_new` and sent to this carrier.
+        unsafe { run_enqueue(c, t) };
     }
-
-    let mut wrev: *mut WakeNode = null_mut();
-    while !w.is_null() {
-        let n = (*w).next;
-        (*w).next = wrev;
-        wrev = w;
-        w = n;
+    while let Some((t, token)) = c.scratch_wakes.pop_front() {
+        // SAFETY: `t` belongs to this carrier; `token` filters stale wakeups.
+        unsafe { resume_parked(c, t, token, 1) };
     }
-    while !wrev.is_null() {
-        let n = (*wrev).next;
-        let node = Box::from_raw(wrev);
-        resume_parked(c, node.task, node.token, 1);
-        wrev = n;
-    }
-}
-
-unsafe fn block_async_signals() {
-    // Worker threads never take async process signals; the main thread does.
-    // Keep synchronous fault signals unblocked (blocking them is UB under POSIX
-    // and prevents guard-page faults from terminating the process on macOS).
-    let mut all: libc::sigset_t = std::mem::zeroed();
-    libc::sigfillset(&mut all);
-    libc::sigdelset(&mut all, libc::SIGSEGV);
-    libc::sigdelset(&mut all, libc::SIGBUS);
-    libc::sigdelset(&mut all, libc::SIGILL);
-    libc::sigdelset(&mut all, libc::SIGFPE);
-    libc::sigdelset(&mut all, libc::SIGABRT);
-    libc::sigdelset(&mut all, libc::SIGTRAP);
-    libc::pthread_sigmask(libc::SIG_BLOCK, &all, null_mut());
 }
 
 fn ns_to_poll_timeout(delta_ns: i64) -> c_int {
@@ -591,103 +707,49 @@ fn ns_to_poll_timeout(delta_ns: i64) -> c_int {
     ms.min(c_int::MAX as i64) as c_int
 }
 
-extern "C" fn carrier_main(arg: *mut c_void) -> *mut c_void {
-    unsafe {
-        let c_ptr = arg as *mut LlmCarrier;
-        TL_CARRIER.with(|cell| cell.set(c_ptr));
-        block_async_signals();
-        let c = &mut *c_ptr;
-        #[cfg(target_os = "linux")]
-        let mut events: [libc::epoll_event; 128] = std::mem::zeroed();
+fn carrier_main(c_ptr: *mut LlmCarrier) {
+    TL_CARRIER.with(|cell| cell.set(c_ptr));
+    sys::block_async_signals();
+    // SAFETY: `c_ptr` points to this carrier's permanently leaked `LlmCarrier` slot.
+    let c = unsafe { &mut *c_ptr };
 
-        loop {
-            drain_inbox(c);
-            while !c.run_head.is_null() {
-                let t = c.run_head;
-                c.run_head = (*t).next;
-                if c.run_head.is_null() {
-                    c.run_tail = null_mut();
-                }
-                run_task(c, t);
-            }
-            timer_prune_top(c);
-            let timeout_ms: c_int = if let Some(&Reverse(top)) = c.timers.peek() {
-                let now = llm_monotonic_ns() as i64;
-                ns_to_poll_timeout((top.deadline as i64) - now)
-            } else {
-                -1
-            };
+    loop {
+        drain_inbox(c);
+        while let Some(t) = c.run_queue.pop_front() {
+            // SAFETY: `t` is ready and owned by this carrier.
+            unsafe { run_task(c, t) };
+        }
+        // SAFETY: all tasks in `c.timers` belong to this carrier.
+        unsafe { timer_prune_top(c) };
+        let timeout_ms: c_int = if let Some(&Reverse(top)) = c.timers.peek() {
+            let now = sys::monotonic_ns() as i64;
+            ns_to_poll_timeout((top.deadline as i64) - now)
+        } else {
+            -1
+        };
 
-            #[cfg(target_os = "linux")]
-            {
-                let n = libc::epoll_wait(c.epfd, events.as_mut_ptr(), 128, timeout_ms);
-                for i in 0..n.max(0) as usize {
-                    let ev = events[i];
-                    if ev.u64 == 0 {
-                        let mut v: u64 = 0;
-                        let _ = libc::read(
-                            c.wake_fd,
-                            &mut v as *mut u64 as *mut c_void,
-                            std::mem::size_of::<u64>(),
-                        );
-                        continue;
-                    }
-                    let src = ev.u64 as usize as *mut PollSrc;
-                    let mut rev: libc::c_short = 0;
-                    let em = ev.events as c_int;
-                    if (em & (libc::EPOLLIN | libc::EPOLLRDHUP)) != 0 {
-                        rev |= libc::POLLIN;
-                    }
-                    if (em & libc::EPOLLOUT) != 0 {
-                        rev |= libc::POLLOUT;
-                    }
-                    if (em & libc::EPOLLERR) != 0 {
-                        rev |= libc::POLLERR;
-                    }
-                    if (em & libc::EPOLLHUP) != 0 {
-                        rev |= libc::POLLHUP;
-                    }
-                    let task = (*src).task;
-                    if (*task).state == T_PARKED && (*task).park_token == (*src).token {
-                        (*(*src).pfd).revents = rev;
-                        resume_parked(c, task, (*src).token, 1);
-                    }
+        let run_q = &mut c.run_queue;
+        c.reactor.wait_and_dispatch(timeout_ms, |src, rev| {
+            // SAFETY: `src` is a live `PollSrc` on the parked task's stack until `reactor.del`.
+            unsafe {
+                let task = (*src).task;
+                if (*task).state == T_PARKED && (*task).park_token == (*src).token {
+                    (*(*src).pfd).revents = rev;
+                    (*task).wake_reason = 1;
+                    (*task).state = T_READY;
+                    run_q.push_back(task);
                 }
             }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let count = c.pfds.len();
-                let mut pf = Vec::with_capacity(count + 1);
-                pf.push(libc::pollfd { fd: c.wake_pipe[0], events: libc::POLLIN, revents: 0 });
-                pf.extend_from_slice(&c.pfds);
-                let srcs = c.psrcs.clone();
-                let n = libc::poll(pf.as_mut_ptr(), pf.len() as libc::nfds_t, timeout_ms);
-                if n > 0 {
-                    if pf[0].revents != 0 {
-                        let mut buf = [0u8; 64];
-                        let _ = libc::read(c.wake_pipe[0], buf.as_mut_ptr() as *mut c_void, buf.len());
-                    }
-                    for i in 0..count {
-                        let rev = pf[i + 1].revents;
-                        if rev == 0 {
-                            continue;
-                        }
-                        let src = srcs[i];
-                        let task = (*src).task;
-                        if (*task).state == T_PARKED && (*task).park_token == (*src).token {
-                            (*(*src).pfd).revents = rev;
-                            resume_parked(c, task, (*src).token, 1);
-                        }
-                    }
-                }
-            }
+        });
 
-            let now = llm_monotonic_ns();
-            while let Some(&Reverse(top)) = c.timers.peek() {
-                if top.deadline > now {
-                    break;
-                }
-                let Reverse(e) = c.timers.pop().unwrap();
+        let now = sys::monotonic_ns();
+        while let Some(&Reverse(top)) = c.timers.peek() {
+            if top.deadline > now {
+                break;
+            }
+            let Reverse(e) = c.timers.pop().unwrap();
+            // SAFETY: `e.task` stays allocated while `timer_refs > 0`.
+            unsafe {
                 resume_parked(c, e.task, e.token, 0);
                 timer_release(c, e.task);
             }
@@ -696,10 +758,10 @@ extern "C" fn carrier_main(arg: *mut c_void) -> *mut c_void {
 }
 
 fn ensure_tasks() {
-    G_TASKS_ONCE.call_once(|| unsafe {
-        let ncpu = libc::sysconf(libc::_SC_NPROCESSORS_ONLN).max(1) as i64;
+    G_TASKS_ONCE.call_once(|| {
+        let ncpu = std::thread::available_parallelism().map(|n| n.get() as i64).unwrap_or(1);
         let ncar = env_long("LLM_CARRIERS", ncpu.min(64), 1, 256) as usize;
-        let page = (libc::sysconf(libc::_SC_PAGESIZE).max(4096)) as usize;
+        let page = sys::page_size();
         G_PAGE.store(page, Ordering::Release);
         // Default stack reservation: 8 MiB, matching the pthread default the
         // llm_fork pool and the main thread run with. Only touched pages are
@@ -712,24 +774,16 @@ fn ensure_tasks() {
         for i in 0..ncar {
             carriers.push(LlmCarrier {
                 index: i as c_int,
-                thread: 0 as libc::pthread_t,
                 sched_sp: null_mut(),
                 current: null_mut(),
-                run_head: null_mut(),
-                run_tail: null_mut(),
-                inbox_lock: libc::PTHREAD_MUTEX_INITIALIZER,
-                inbox: null_mut(),
-                spawn_inbox: null_mut(),
-                #[cfg(target_os = "linux")]
-                epfd: -1,
-                #[cfg(target_os = "linux")]
-                wake_fd: -1,
-                #[cfg(not(target_os = "linux"))]
-                wake_pipe: [-1, -1],
-                #[cfg(not(target_os = "linux"))]
-                psrcs: Vec::new(),
-                #[cfg(not(target_os = "linux"))]
-                pfds: Vec::new(),
+                run_queue: VecDeque::new(),
+                inbox: Mutex::new(CarrierInbox {
+                    spawns: VecDeque::new(),
+                    wakes: VecDeque::new(),
+                }),
+                scratch_spawns: VecDeque::new(),
+                scratch_wakes: VecDeque::new(),
+                reactor: sys::Reactor::new(),
                 timers: BinaryHeap::new(),
                 stack_cache: Vec::with_capacity(STACK_CACHE_CAP),
                 sched_stack_bottom: null(),
@@ -742,29 +796,11 @@ fn ensure_tasks() {
         G_NCARRIERS.store(ncar as c_int, Ordering::Release);
 
         for i in 0..ncar {
-            let c = ptr.add(i);
-            libc::pthread_mutex_init(&mut (*c).inbox_lock, null());
-            #[cfg(target_os = "linux")]
-            {
-                (*c).epfd = libc::epoll_create1(libc::EPOLL_CLOEXEC);
-                (*c).wake_fd = libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC);
-                let mut ev = libc::epoll_event { events: libc::EPOLLIN as u32, u64: 0 };
-                libc::epoll_ctl((*c).epfd, libc::EPOLL_CTL_ADD, (*c).wake_fd, &mut ev);
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                if libc::pipe((*c).wake_pipe.as_mut_ptr()) == 0 {
-                    libc::fcntl((*c).wake_pipe[0], libc::F_SETFL, libc::O_NONBLOCK);
-                    libc::fcntl((*c).wake_pipe[1], libc::F_SETFL, libc::O_NONBLOCK);
-                    libc::fcntl((*c).wake_pipe[0], libc::F_SETFD, libc::FD_CLOEXEC);
-                    libc::fcntl((*c).wake_pipe[1], libc::F_SETFD, libc::FD_CLOEXEC);
-                }
-            }
-            let mut attr: libc::pthread_attr_t = std::mem::zeroed();
-            libc::pthread_attr_init(&mut attr);
-            libc::pthread_attr_setstacksize(&mut attr, 256 * 1024);
-            libc::pthread_create(&mut (*c).thread, &attr, carrier_main, c as *mut c_void);
-            libc::pthread_attr_destroy(&mut attr);
+            // SAFETY: `i < ncar` and the carrier slice lives for the duration of the process.
+            let c_addr = unsafe { ptr.add(i) } as usize;
+            let _ = std::thread::Builder::new()
+                .stack_size(256 * 1024)
+                .spawn(move || carrier_main(c_addr as *mut LlmCarrier));
         }
     });
 }
@@ -776,9 +812,10 @@ pub extern "C" fn llm_task_spawn_on(
     arg: *mut c_void,
 ) -> *mut LlmTask {
     ensure_tasks();
+    let ncar = G_NCARRIERS.load(Ordering::Acquire) as u32;
+    let idx = (carrier as u32) % ncar;
+    // SAFETY: `idx < ncar` and `G_CARRIERS` points to a permanently leaked array of `ncar` carriers.
     unsafe {
-        let ncar = G_NCARRIERS.load(Ordering::Acquire) as u32;
-        let idx = (carrier as u32) % ncar;
         let c = G_CARRIERS.load(Ordering::Acquire).add(idx as usize);
         let same = tl_carrier() == c;
         let t = task_new(if same { c } else { null_mut() }, fn_, arg);
@@ -789,11 +826,11 @@ pub extern "C" fn llm_task_spawn_on(
         if same {
             run_enqueue(&mut *c, t);
         } else {
-            libc::pthread_mutex_lock(&mut (*c).inbox_lock);
-            (*t).next = (*c).spawn_inbox;
-            (*c).spawn_inbox = t;
-            libc::pthread_mutex_unlock(&mut (*c).inbox_lock);
-            carrier_notify(&*c);
+            {
+                let mut inbox = (*c).inbox.lock().unwrap_or_else(|e| e.into_inner());
+                inbox.spawns.push_back(t);
+            }
+            (*c).reactor.notify();
         }
         t
     }
@@ -802,15 +839,14 @@ pub extern "C" fn llm_task_spawn_on(
 #[no_mangle]
 pub extern "C" fn llm_task_spawn(fn_: raw::TaskFn, arg: *mut c_void) -> *mut LlmTask {
     ensure_tasks();
-    unsafe {
-        let cur = tl_carrier();
-        if !cur.is_null() {
-            return llm_task_spawn_on((*cur).index, fn_, arg);
-        }
-        let ncar = G_NCARRIERS.load(Ordering::Acquire) as u32;
-        let idx = G_RR.fetch_add(1, Ordering::SeqCst) % ncar;
-        llm_task_spawn_on(idx as c_int, fn_, arg)
+    let cur = tl_carrier();
+    if !cur.is_null() {
+        // SAFETY: `TL_CARRIER` points to this carrier's live `LlmCarrier`.
+        return llm_task_spawn_on(unsafe { (*cur).index }, fn_, arg);
     }
+    let ncar = G_NCARRIERS.load(Ordering::Acquire) as u32;
+    let idx = G_RR.fetch_add(1, Ordering::SeqCst) % ncar;
+    llm_task_spawn_on(idx as c_int, fn_, arg)
 }
 
 // ---------------------------------------------------------------------------
@@ -819,11 +855,12 @@ pub extern "C" fn llm_task_spawn(fn_: raw::TaskFn, arg: *mut c_void) -> *mut Llm
 
 #[no_mangle]
 pub extern "C" fn llm_task_prepare_park() -> c_ulong {
+    let t = llm_task_current();
+    if t.is_null() {
+        return 0;
+    }
+    // SAFETY: `t` is the current task on this carrier thread.
     unsafe {
-        let t = llm_task_current();
-        if t.is_null() {
-            return 0;
-        }
         (*t).park_token = (*t).park_token.wrapping_add(1);
         (*t).park_token
     }
@@ -831,6 +868,7 @@ pub extern "C" fn llm_task_prepare_park() -> c_ulong {
 
 #[no_mangle]
 pub extern "C" fn llm_task_park(deadline_ns: c_long) -> c_int {
+    // SAFETY: called only from inside a running task on its pinned carrier thread.
     unsafe {
         let c = tl_carrier();
         let t = (*c).current;
@@ -849,27 +887,28 @@ pub extern "C" fn llm_task_park(deadline_ns: c_long) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn llm_task_wake(t: *mut LlmTask, token: c_ulong) {
+    // SAFETY: caller guarantees `t` is a valid task pointer whose carrier is permanently allocated.
     unsafe {
         let c = (*t).carrier;
         if tl_carrier() == c {
             resume_parked(&mut *c, t, token, 1);
             return;
         }
-        let w = Box::into_raw(Box::new(WakeNode { task: t, token, next: null_mut() }));
-        libc::pthread_mutex_lock(&mut (*c).inbox_lock);
-        (*w).next = (*c).inbox;
-        (*c).inbox = w;
-        libc::pthread_mutex_unlock(&mut (*c).inbox_lock);
-        carrier_notify(&*c);
+        {
+            let mut inbox = (*c).inbox.lock().unwrap_or_else(|e| e.into_inner());
+            inbox.wakes.push_back((t, token));
+        }
+        (*c).reactor.notify();
     }
 }
 
 #[no_mangle]
 pub extern "C" fn llm_task_yield() {
+    let c = tl_carrier();
+    // SAFETY: checks whether we are executing inside a task on this carrier thread.
     unsafe {
-        let c = tl_carrier();
         if c.is_null() || (*c).current.is_null() {
-            libc::sched_yield();
+            std::thread::yield_now();
             return;
         }
         let t = (*c).current;
@@ -882,16 +921,12 @@ pub extern "C" fn llm_task_yield() {
 #[no_mangle]
 pub extern "C" fn llm_task_sleep_ns(ns: c_long) {
     if llm_in_task() == 0 {
-        let mut ts = libc::timespec {
-            tv_sec: (ns / 1_000_000_000) as libc::time_t,
-            tv_nsec: (ns % 1_000_000_000) as c_long,
-        };
-        unsafe {
-            while libc::nanosleep(&ts, &mut ts) != 0 && last_errno() == libc::EINTR {}
+        if ns > 0 {
+            std::thread::sleep(Duration::from_nanos(ns as u64));
         }
         return;
     }
-    let target = llm_monotonic_ns().wrapping_add(ns);
+    let target = sys::monotonic_ns().wrapping_add(ns);
     llm_task_prepare_park();
     while llm_task_park(target) != 0 {
         llm_task_prepare_park();
@@ -908,14 +943,16 @@ pub extern "C" fn llm_wait_fds(fds: *mut libc::pollfd, n: c_int, deadline_ns: c_
         return 0;
     }
     let count = n as usize;
-    unsafe {
-        for i in 0..count {
-            (*fds.add(i)).revents = 0;
+    {
+        // SAFETY: caller provides `count` valid writable `pollfd` entries; dropped before parking.
+        let slice = unsafe { std::slice::from_raw_parts_mut(fds, count) };
+        for p in slice.iter_mut() {
+            p.revents = 0;
         }
         if llm_in_task() == 0 {
             loop {
                 let timeout = if deadline_ns > 0 {
-                    let d = (deadline_ns as i64) - (llm_monotonic_ns() as i64);
+                    let d = (deadline_ns as i64) - (sys::monotonic_ns() as i64);
                     if d <= 0 {
                         return 0;
                     }
@@ -923,61 +960,61 @@ pub extern "C" fn llm_wait_fds(fds: *mut libc::pollfd, n: c_int, deadline_ns: c_
                 } else {
                     -1
                 };
-                let r = libc::poll(fds, count as libc::nfds_t, timeout);
-                if r < 0 && last_errno() == libc::EINTR {
+                let r = sys::poll_fds(slice, timeout);
+                if r < 0 && sys::last_errno() == libc::EINTR {
                     continue;
                 }
                 return r;
             }
         }
-
         // Fast path: already ready? Avoids a reactor round trip for buffered sockets.
-        let ready = libc::poll(fds, count as libc::nfds_t, 0);
+        let ready = sys::poll_fds(slice, 0);
         if ready != 0 {
             return ready;
         }
-        if deadline_ns > 0 && deadline_ns <= llm_monotonic_ns() {
-            return 0;
-        }
+    }
+    if deadline_ns > 0 && deadline_ns <= sys::monotonic_ns() {
+        return 0;
+    }
 
+    // SAFETY: executing inside a task on its pinned carrier; `PollSrc` array stays pinned on
+    // this task's stack across `llm_task_park` and is unregistered before returning.
+    let woke = unsafe {
         let c = &mut *tl_carrier();
         let t = c.current;
         let token = llm_task_prepare_park();
         let mut stack_srcs = [PollSrc { task: t, token, pfd: null_mut() }; 8];
         let mut heap_srcs: Vec<PollSrc> = Vec::new();
-        let srcs_ptr: *mut PollSrc = if count <= 8 {
-            stack_srcs.as_mut_ptr()
+        let srcs: &mut [PollSrc] = if count <= 8 {
+            &mut stack_srcs[..count]
         } else {
             heap_srcs.resize(count, PollSrc { task: t, token, pfd: null_mut() });
-            heap_srcs.as_mut_ptr()
+            &mut heap_srcs[..]
         };
-        for i in 0..count {
-            let s = srcs_ptr.add(i);
-            (*s).task = t;
-            (*s).token = token;
-            (*s).pfd = fds.add(i);
-            reactor_add(c, s);
+        for (i, s) in srcs.iter_mut().enumerate() {
+            s.task = t;
+            s.token = token;
+            s.pfd = fds.add(i);
+            c.reactor.add(s as *mut PollSrc);
         }
         let woke = llm_task_park(deadline_ns);
-        for i in 0..count {
-            reactor_del(c, srcs_ptr.add(i));
+        for s in srcs.iter_mut() {
+            c.reactor.del(s as *mut PollSrc);
         }
-        if woke == 0 {
-            return 0;
-        }
-        let mut ready_cnt: c_int = 0;
-        for i in 0..count {
-            if (*fds.add(i)).revents != 0 {
-                ready_cnt += 1;
-            }
-        }
-        if ready_cnt == 0 {
-            // Woken by an event whose revents landed on a sibling registration
-            // that has since been removed; re-check readiness directly.
-            ready_cnt = libc::poll(fds, count as libc::nfds_t, 0);
-        }
-        ready_cnt
+        woke
+    };
+    if woke == 0 {
+        return 0;
     }
+    // SAFETY: all `PollSrc` registrations have been removed, so exclusive access to `fds` is restored.
+    let slice = unsafe { std::slice::from_raw_parts_mut(fds, count) };
+    let ready_cnt = slice.iter().filter(|p| p.revents != 0).count() as c_int;
+    if ready_cnt == 0 {
+        // Woken by an event whose revents landed on a sibling registration
+        // that has since been removed; re-check readiness directly.
+        return sys::poll_fds(slice, 0);
+    }
+    ready_cnt
 }
 
 #[no_mangle]
@@ -1042,6 +1079,7 @@ pub extern "C" fn llm_waitq_wait(
     m: *mut libc::pthread_mutex_t,
     deadline_ns: c_long,
 ) -> c_int {
+    // SAFETY: caller holds `m` protecting `q`; `w_cell` remains pinned on stack until removed.
     unsafe {
         let mut w_cell = UnsafeCell::new(LlmWaiter {
             task: null_mut(),
@@ -1070,7 +1108,7 @@ pub extern "C" fn llm_waitq_wait(
             libc::pthread_cond_init(&mut (*w).cond, null());
             while !(*w).signaled {
                 if deadline_ns > 0 {
-                    let d = (deadline_ns as i64) - (llm_monotonic_ns() as i64);
+                    let d = (deadline_ns as i64) - (sys::monotonic_ns() as i64);
                     if d <= 0 {
                         break;
                     }
@@ -1097,6 +1135,7 @@ pub extern "C" fn llm_waitq_wait(
 
 #[no_mangle]
 pub extern "C" fn llm_waitq_signal(q: *mut raw::LlmWaitQueue) -> c_int {
+    // SAFETY: caller holds the mutex protecting `q`.
     unsafe {
         let w = (*q).head as *mut LlmWaiter;
         if w.is_null() {
@@ -1133,57 +1172,45 @@ struct BlockingJob {
     result: c_long,
     task: *mut LlmTask,
     token: c_ulong,
-    next: *mut BlockingJob,
 }
 
-struct BlockingPool {
-    lock: libc::pthread_mutex_t,
-    cond: libc::pthread_cond_t,
-    head: *mut BlockingJob,
-    tail: *mut BlockingJob,
-}
+struct BlockingJobPtr(*mut BlockingJob);
 
-struct SyncBlockingPool(UnsafeCell<BlockingPool>);
-unsafe impl Sync for SyncBlockingPool {}
+// SAFETY: `BlockingJob` stays pinned on the parked task's stack until the worker
+// writes `result` and calls `llm_task_wake`, after which the worker never accesses it.
+unsafe impl Send for BlockingJobPtr {}
 
-static G_BLK: SyncBlockingPool = SyncBlockingPool(UnsafeCell::new(BlockingPool {
-    lock: libc::PTHREAD_MUTEX_INITIALIZER,
-    cond: libc::PTHREAD_COND_INITIALIZER,
-    head: null_mut(),
-    tail: null_mut(),
-}));
+static G_BLK_Q: Mutex<VecDeque<BlockingJobPtr>> = Mutex::new(VecDeque::new());
+static G_BLK_CV: Condvar = Condvar::new();
 static G_BLK_ONCE: Once = Once::new();
 
-extern "C" fn blocking_worker(_unused: *mut c_void) -> *mut c_void {
-    unsafe {
-        block_async_signals();
-        let pool = G_BLK.0.get();
-        loop {
-            libc::pthread_mutex_lock(&mut (*pool).lock);
-            while (*pool).head.is_null() {
-                libc::pthread_cond_wait(&mut (*pool).cond, &mut (*pool).lock);
+fn blocking_worker() {
+    sys::block_async_signals();
+    loop {
+        let job_ptr = {
+            let mut q = G_BLK_Q.lock().unwrap_or_else(|e| e.into_inner());
+            while q.is_empty() {
+                q = G_BLK_CV.wait(q).unwrap_or_else(|e| e.into_inner());
             }
-            let j = (*pool).head;
-            (*pool).head = (*j).next;
-            if (*pool).head.is_null() {
-                (*pool).tail = null_mut();
-            }
-            libc::pthread_mutex_unlock(&mut (*pool).lock);
-
-            (*j).result = ((*j).fn_)((*j).arg);
-            llm_task_wake((*j).task, (*j).token);
-        }
+            q.pop_front().unwrap()
+        };
+        // SAFETY: `job_ptr.0` points to the parked task's stack-allocated `BlockingJob`.
+        let (fn_, arg, task, token) = unsafe {
+            let j = &*job_ptr.0;
+            (j.fn_, j.arg, j.task, j.token)
+        };
+        let res = fn_(arg);
+        // SAFETY: the task remains parked until `llm_task_wake` is called below.
+        unsafe { (*job_ptr.0).result = res };
+        llm_task_wake(task, token);
     }
 }
 
 fn ensure_blocking_pool() {
-    G_BLK_ONCE.call_once(|| unsafe {
+    G_BLK_ONCE.call_once(|| {
         let n = env_long("LLM_BLOCKING_THREADS", 4, 1, 256) as usize;
         for _ in 0..n {
-            let mut th: libc::pthread_t = 0 as libc::pthread_t;
-            if libc::pthread_create(&mut th, null(), blocking_worker, null_mut()) == 0 {
-                libc::pthread_detach(th);
-            }
+            let _ = std::thread::Builder::new().spawn(blocking_worker);
         }
     });
 }
@@ -1194,31 +1221,24 @@ pub extern "C" fn llm_rt_blocking(fn_: BlockingFn, arg: *mut c_void) -> c_long {
         return fn_(arg);
     }
     ensure_blocking_pool();
-    unsafe {
-        let mut j_cell = UnsafeCell::new(BlockingJob {
-            fn_,
-            arg,
-            result: 0,
-            task: llm_task_current(),
-            token: llm_task_prepare_park(),
-            next: null_mut(),
-        });
-        let j = j_cell.get();
-        let pool = G_BLK.0.get();
-        libc::pthread_mutex_lock(&mut (*pool).lock);
-        if !(*pool).tail.is_null() {
-            (*(*pool).tail).next = j;
-        } else {
-            (*pool).head = j;
-        }
-        (*pool).tail = j;
-        libc::pthread_cond_signal(&mut (*pool).cond);
-        libc::pthread_mutex_unlock(&mut (*pool).lock);
-        while llm_task_park(0) == 0 {}
-        let res = (*j).result;
-        let _ = &mut j_cell;
-        res
+    let mut j_cell = UnsafeCell::new(BlockingJob {
+        fn_,
+        arg,
+        result: 0,
+        task: llm_task_current(),
+        token: llm_task_prepare_park(),
+    });
+    let j = j_cell.get();
+    {
+        let mut q = G_BLK_Q.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back(BlockingJobPtr(j));
+        G_BLK_CV.notify_one();
     }
+    while llm_task_park(0) == 0 {}
+    // SAFETY: worker completed writing `result` before waking this task.
+    let res = unsafe { (*j).result };
+    let _ = &mut j_cell;
+    res
 }
 
 #[cfg(test)]
@@ -1254,34 +1274,20 @@ mod tests {
 
     #[test]
     fn waitq_between_os_threads() {
-        struct Shared {
-            m: UnsafeCell<libc::pthread_mutex_t>,
-            q: UnsafeCell<raw::LlmWaitQueue>,
-            ready: Cell<bool>,
-        }
-        unsafe impl Send for Shared {}
-        unsafe impl Sync for Shared {}
-        let sh = std::sync::Arc::new(Shared {
-            m: UnsafeCell::new(libc::PTHREAD_MUTEX_INITIALIZER),
-            q: UnsafeCell::new(raw::LlmWaitQueue { head: null_mut(), tail: null_mut() }),
-            ready: Cell::new(false),
-        });
+        let sh = std::sync::Arc::new((rt::TaskMutex::new(false), rt::TaskWaitQueue::new()));
         let sh2 = sh.clone();
-        let th = std::thread::spawn(move || unsafe {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            libc::pthread_mutex_lock(sh2.m.get());
-            sh2.ready.set(true);
-            llm_waitq_signal(sh2.q.get());
-            libc::pthread_mutex_unlock(sh2.m.get());
+        let th = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let mut ready = sh2.0.lock();
+            *ready = true;
+            sh2.1.signal(&ready);
         });
-        unsafe {
-            libc::pthread_mutex_lock(sh.m.get());
-            let dl = llm_monotonic_ns() + 2_000_000_000;
-            while !sh.ready.get() {
-                assert_eq!(llm_waitq_wait(sh.q.get(), sh.m.get(), dl), 1);
-            }
-            libc::pthread_mutex_unlock(sh.m.get());
+        let mut ready = sh.0.lock();
+        let dl = llm_monotonic_ns() as i64 + 2_000_000_000;
+        while !*ready {
+            assert!(sh.1.wait(&mut ready, dl));
         }
+        drop(ready);
         th.join().unwrap();
     }
 
