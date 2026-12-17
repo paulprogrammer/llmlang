@@ -15,13 +15,13 @@ mod parse;
 use llm_rt_sys as rt;
 use llm_rt_sys::raw;
 use parse::{parse_request, ParseStatus};
-use std::cell::UnsafeCell;
-use std::ffi::{c_char, c_int, c_long, c_void, CStr};
+use std::ffi::{c_char, c_int, c_long, c_void};
 use std::io::Write;
 use std::mem::size_of;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicUsize, Ordering};
+use std::time::Duration;
 
 #[cfg(test)]
 extern crate llm_db;
@@ -56,6 +56,13 @@ pub static llm_tls_ops: AtomicPtr<LlmTlsOps> = AtomicPtr::new(null_mut());
 
 #[no_mangle]
 pub static llm_http_client_hook: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn tls_ops() -> Option<&'static LlmTlsOps> {
+    let p = llm_tls_ops.load(Ordering::Acquire);
+    // SAFETY: `llm_tls_register` only publishes `'static` `LlmTlsOps` vtables.
+    unsafe { p.as_ref() }
+}
 
 #[no_mangle]
 pub extern "C" fn llm_tls_register(ops: *const LlmTlsOps) {
@@ -93,6 +100,268 @@ pub extern "C" fn llm_http_client(
     // SAFETY: `llm_http_client_register` only stores valid `HttpClientHookFn` pointers.
     let f: raw::HttpClientHookFn = unsafe { std::mem::transmute(addr) };
     f(method_ptr, url_ptr, body_ptr)
+}
+
+// ---------------------------------------------------------------------------
+// Low-level POSIX socket & signal primitives
+// ---------------------------------------------------------------------------
+
+mod sys {
+    use super::*;
+
+    #[inline]
+    pub fn last_errno() -> c_int {
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+    }
+
+    pub fn close_fd(fd: c_int) {
+        if fd >= 0 {
+            // SAFETY: caller transfers ownership of a valid open file descriptor.
+            unsafe { libc::close(fd) };
+        }
+    }
+
+    pub fn set_nonblocking(fd: c_int) {
+        // SAFETY: `fd` is an open socket descriptor.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL, 0);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+    }
+
+    pub fn set_tcp_nodelay(fd: c_int) {
+        let one: c_int = 1;
+        // SAFETY: `fd` is an open TCP socket and `&one` is a valid `c_int`.
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_NODELAY,
+                &one as *const c_int as *const c_void,
+                size_of::<c_int>() as libc::socklen_t,
+            );
+        }
+    }
+
+    pub fn read_fd(fd: c_int, buf: &mut [u8]) -> isize {
+        // SAFETY: `buf` is valid writable memory for `buf.len()` bytes.
+        unsafe { libc::read(fd, buf.as_mut_ptr() as *mut c_void, buf.len()) }
+    }
+
+    pub fn send_fd(fd: c_int, data: &[u8]) -> isize {
+        // SAFETY: `data` is valid readable memory for `data.len()` bytes.
+        unsafe { libc::send(fd, data.as_ptr() as *const c_void, data.len(), SEND_FLAGS) }
+    }
+
+    pub fn shutdown_write(fd: c_int) {
+        if fd >= 0 {
+            // SAFETY: `fd` is an open socket descriptor.
+            unsafe { libc::shutdown(fd, libc::SHUT_WR) };
+        }
+    }
+
+    pub fn listen_tcp(port: u16) -> Option<(c_int, i32)> {
+        // SAFETY: standard POSIX socket/setsockopt/bind/listen/getsockname sequence.
+        unsafe {
+            #[cfg(target_os = "linux")]
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            #[cfg(not(target_os = "linux"))]
+            let fd = {
+                let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+                if fd >= 0 {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+                fd
+            };
+            if fd < 0 {
+                eprintln!("socket: {}", std::io::Error::last_os_error());
+                return None;
+            }
+            let opt: c_int = 1;
+            if libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                &opt as *const c_int as *const c_void,
+                size_of::<c_int>() as libc::socklen_t,
+            ) < 0
+            {
+                eprintln!("setsockopt: {}", std::io::Error::last_os_error());
+                libc::close(fd);
+                return None;
+            }
+            let mut addr: libc::sockaddr_in = std::mem::zeroed();
+            addr.sin_family = libc::AF_INET as libc::sa_family_t;
+            addr.sin_addr.s_addr = libc::INADDR_ANY.to_be();
+            addr.sin_port = port.to_be();
+            if libc::bind(
+                fd,
+                &addr as *const libc::sockaddr_in as *const libc::sockaddr,
+                size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            ) < 0
+            {
+                eprintln!("bind: {}", std::io::Error::last_os_error());
+                libc::close(fd);
+                return None;
+            }
+            if libc::listen(fd, 1024) < 0 {
+                eprintln!("listen: {}", std::io::Error::last_os_error());
+                libc::close(fd);
+                return None;
+            }
+            let mut bound: libc::sockaddr_in = std::mem::zeroed();
+            let mut blen = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            let local_port = if libc::getsockname(
+                fd,
+                &mut bound as *mut libc::sockaddr_in as *mut libc::sockaddr,
+                &mut blen,
+            ) == 0
+            {
+                u16::from_be(bound.sin_port) as i32
+            } else {
+                port as i32
+            };
+            Some((fd, local_port))
+        }
+    }
+
+    fn format_peer(peer: &libc::sockaddr_storage, peer_len: libc::socklen_t) -> (String, i32) {
+        if peer_len == 0 {
+            return (String::new(), 0);
+        }
+        let family = peer.ss_family as c_int;
+        // SAFETY: `peer_len` bounds-checks the concrete sockaddr variant matching `ss_family`.
+        unsafe {
+            if family == libc::AF_INET && (peer_len as usize) >= size_of::<libc::sockaddr_in>() {
+                let addr = &*(peer as *const libc::sockaddr_storage as *const libc::sockaddr_in);
+                let ip = Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr)).to_string();
+                let port = u16::from_be(addr.sin_port) as i32;
+                return (ip, port);
+            }
+            if family == libc::AF_INET6 && (peer_len as usize) >= size_of::<libc::sockaddr_in6>() {
+                let addr6 = &*(peer as *const libc::sockaddr_storage as *const libc::sockaddr_in6);
+                let ip = Ipv6Addr::from(addr6.sin6_addr.s6_addr).to_string();
+                let port = u16::from_be(addr6.sin6_port) as i32;
+                return (ip, port);
+            }
+        }
+        (String::new(), 0)
+    }
+
+    /// Accepts one connection on `sfd`, waiting up to `deadline` (0 = forever).
+    /// Returns `Ok((fd, peer_ip, peer_port))`, `Err(-2)` on deadline, or `Err(-1)` on error.
+    pub fn accept_fd(sfd: c_int, deadline: i64) -> Result<(c_int, String, i32), c_int> {
+        if sfd < 0 {
+            return Err(-1);
+        }
+        loop {
+            // SAFETY: `peer` is valid zeroed storage of `peer_len` bytes for `accept`/`accept4`.
+            let (fd, peer, peer_len) = unsafe {
+                let mut peer: libc::sockaddr_storage = std::mem::zeroed();
+                let mut peer_len = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                #[cfg(target_os = "linux")]
+                let fd = libc::accept4(
+                    sfd,
+                    &mut peer as *mut libc::sockaddr_storage as *mut libc::sockaddr,
+                    &mut peer_len,
+                    libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                );
+                #[cfg(not(target_os = "linux"))]
+                let fd = {
+                    let fd = libc::accept(
+                        sfd,
+                        &mut peer as *mut libc::sockaddr_storage as *mut libc::sockaddr,
+                        &mut peer_len,
+                    );
+                    if fd >= 0 {
+                        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                        let fl = libc::fcntl(fd, libc::F_GETFL, 0);
+                        if fl >= 0 {
+                            libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+                        }
+                        #[cfg(target_os = "macos")]
+                        {
+                            let one: c_int = 1;
+                            libc::setsockopt(
+                                fd,
+                                libc::SOL_SOCKET,
+                                libc::SO_NOSIGPIPE,
+                                &one as *const c_int as *const c_void,
+                                size_of::<c_int>() as libc::socklen_t,
+                            );
+                        }
+                    }
+                    fd
+                };
+                (fd, peer, peer_len)
+            };
+            if fd >= 0 {
+                let (ip, port) = format_peer(&peer, peer_len);
+                return Ok((fd, ip, port));
+            }
+            let err = last_errno();
+            if err == libc::EINTR || err == libc::ECONNABORTED {
+                continue;
+            }
+            if err != libc::EAGAIN && err != libc::EWOULDBLOCK {
+                return Err(-1);
+            }
+            if rt::wait_fd(sfd, rt::LLM_WAIT_READ, deadline) <= 0 {
+                return Err(-2);
+            }
+        }
+    }
+
+    pub fn install_stop_signals(handler: extern "C" fn(c_int)) {
+        // SAFETY: installs async-signal-safe `handler` for SIGTERM/SIGINT and ignores SIGPIPE.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = handler as *const () as usize;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(libc::SIGTERM, &sa, null_mut());
+            libc::sigaction(libc::SIGINT, &sa, null_mut());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owned runtime string helper (NUL-terminated RT_TYPE_STRING with RAII Drop)
+// ---------------------------------------------------------------------------
+
+struct RtString(rt::RtVal);
+
+impl RtString {
+    fn from_bytes(bytes: &[u8]) -> Self {
+        RtString(rt::RtVal::from_raw(rt::new_string_bytes(bytes)))
+    }
+
+    #[inline]
+    fn as_c_ptr(&self) -> *const c_char {
+        self.0.raw() as *const c_char
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `self.0` holds 0 or a live NUL-terminated `RT_TYPE_STRING` owned by `self`.
+        unsafe { rt::cstr_bytes(self.as_c_ptr()) }.unwrap_or(&[])
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(self.as_bytes()).unwrap_or("")
+    }
+
+    #[inline]
+    fn dup_raw(&self) -> c_long {
+        if self.0.raw() == 0 {
+            rt::empty_string() as c_long
+        } else {
+            rt::dup_value(self.0.raw()) as c_long
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -151,6 +420,21 @@ impl HttpServer {
             dispatch: AtomicUsize::new(0),
         }
     }
+
+    fn close_listener(&self) {
+        let fd = self.fd.swap(-1, Ordering::AcqRel);
+        sys::close_fd(fd);
+    }
+}
+
+impl Drop for HttpServer {
+    fn drop(&mut self) {
+        self.close_listener();
+        let tls = self.tls_config.swap(null_mut(), Ordering::AcqRel);
+        if !tls.is_null() {
+            rt::drop_value(tls as i64);
+        }
+    }
 }
 
 /// Heap-pinned connection state (`&mut (*c).fd` is stored by mbedTLS BIO callbacks).
@@ -169,17 +453,36 @@ struct HttpConn {
     protocol_major: i32,
 }
 
+impl HttpConn {
+    #[inline]
+    fn server(&self) -> Option<&HttpServer> {
+        // SAFETY: `self.server` points to the live `HttpServer` owning this connection.
+        unsafe { self.server.as_ref() }
+    }
+}
+
+impl Drop for HttpConn {
+    fn drop(&mut self) {
+        if !self.tls_ctx.is_null() {
+            rt::drop_value(self.tls_ctx as i64);
+            self.tls_ctx = null_mut();
+        }
+        sys::close_fd(self.fd);
+        self.fd = -1;
+    }
+}
+
 struct CtxEntry {
     key: Vec<u8>,
     value: c_long,
-    managed: bool,
+    _owned: Option<rt::RtVal>,
 }
 
 struct HttpRequest {
-    method: *mut c_char,
-    path: *mut c_char,
-    body: *mut c_char,
-    headers: Vec<(*mut c_char, *mut c_char)>,
+    method: RtString,
+    path: RtString,
+    body: Option<RtString>,
+    headers: Vec<(RtString, RtString)>,
     conn: *mut HttpConn,
     owns_conn: bool,
     minor_version: i32,
@@ -198,35 +501,27 @@ struct HttpRequest {
     in_guard_deny: bool,
 }
 
+impl HttpRequest {
+    #[inline]
+    fn conn(&self) -> Option<&HttpConn> {
+        // SAFETY: `self.conn` is null or points to the live connection serving this request.
+        unsafe { self.conn.as_ref() }
+    }
+
+    #[inline]
+    fn conn_mut(&mut self) -> Option<&mut HttpConn> {
+        // SAFETY: `self.conn` is null or exclusively accessed by the request's owning task.
+        unsafe { self.conn.as_mut() }
+    }
+}
+
 impl Drop for HttpRequest {
     fn drop(&mut self) {
-        unsafe {
-            if self.owns_conn && !self.conn.is_null() {
-                conn_free(self.conn);
-            }
-            self.conn = null_mut();
-            for e in self.ctx.drain(..) {
-                if e.managed {
-                    raw::llm_drop(e.value);
-                }
-            }
-            if !self.method.is_null() {
-                raw::llm_drop(self.method as c_long);
-                self.method = null_mut();
-            }
-            if !self.path.is_null() {
-                raw::llm_drop(self.path as c_long);
-                self.path = null_mut();
-            }
-            if !self.body.is_null() {
-                raw::llm_drop(self.body as c_long);
-                self.body = null_mut();
-            }
-            for (k, v) in self.headers.drain(..) {
-                raw::llm_drop(k as c_long);
-                raw::llm_drop(v as c_long);
-            }
+        if self.owns_conn && !self.conn.is_null() {
+            // SAFETY: `owns_conn` means this `HttpRequest` uniquely owns the heap-pinned `HttpConn`.
+            unsafe { conn_free(self.conn) };
         }
+        self.conn = null_mut();
     }
 }
 
@@ -241,46 +536,55 @@ fn env_ms(name: &str, dflt: i64) -> i64 {
 }
 
 #[inline]
-unsafe fn alloc_socket_handle<T>(sub_type: c_int, value: T) -> c_long {
+fn alloc_socket_handle<T>(sub_type: c_int, value: T) -> c_long {
     let inner = Box::into_raw(Box::new(value));
-    let obj =
-        raw::llm_rt_alloc(size_of::<SocketHandle<T>>(), rt::RT_TYPE_SOCKET) as *mut SocketHandle<T>;
-    if obj.is_null() {
-        drop(Box::from_raw(inner));
-        return 0;
+    // SAFETY: allocates a `SocketHandle<T>` payload with `RT_TYPE_SOCKET` header.
+    unsafe {
+        let obj = raw::llm_rt_alloc(size_of::<SocketHandle<T>>(), rt::RT_TYPE_SOCKET)
+            as *mut SocketHandle<T>;
+        if obj.is_null() {
+            drop(Box::from_raw(inner));
+            return 0;
+        }
+        (*obj).sub_type = sub_type;
+        (*obj).inner = inner;
+        obj as c_long
     }
-    (*obj).sub_type = sub_type;
-    (*obj).inner = inner;
-    obj as c_long
 }
 
 #[inline]
-unsafe fn as_server<'a>(v: c_long) -> Option<&'a HttpServer> {
-    if raw::llm_rt_is_type(v, rt::RT_TYPE_SOCKET) == 0 {
+fn as_server<'a>(v: c_long) -> Option<&'a HttpServer> {
+    if !rt::is_type(v as i64, rt::RT_TYPE_SOCKET) {
         return None;
     }
-    let h = v as *const SocketHandle<HttpServer>;
-    if (*h).sub_type != SOCKET_SUB_SERVER || (*h).inner.is_null() {
-        return None;
+    // SAFETY: verified live `RT_TYPE_SOCKET` allocation; `sub_type` identifies `HttpServer`.
+    unsafe {
+        let h = v as *const SocketHandle<HttpServer>;
+        if (*h).sub_type != SOCKET_SUB_SERVER || (*h).inner.is_null() {
+            return None;
+        }
+        Some(&*(*h).inner)
     }
-    Some(&*(*h).inner)
 }
 
 #[inline]
-unsafe fn as_request<'a>(v: c_long) -> Option<&'a mut HttpRequest> {
-    if raw::llm_rt_is_type(v, rt::RT_TYPE_SOCKET) == 0 {
+fn as_request<'a>(v: c_long) -> Option<&'a mut HttpRequest> {
+    if !rt::is_type(v as i64, rt::RT_TYPE_SOCKET) {
         return None;
     }
-    let h = v as *const SocketHandle<HttpRequest>;
-    if (*h).sub_type != SOCKET_SUB_REQUEST || (*h).inner.is_null() {
-        return None;
+    // SAFETY: verified live `RT_TYPE_SOCKET` allocation; `sub_type` identifies `HttpRequest`.
+    unsafe {
+        let h = v as *const SocketHandle<HttpRequest>;
+        if (*h).sub_type != SOCKET_SUB_REQUEST || (*h).inner.is_null() {
+            return None;
+        }
+        Some(&mut *(*h).inner)
     }
-    Some(&mut *(*h).inner)
 }
 
 #[no_mangle]
 pub extern "C" fn llm_is_http_request(v: c_long) -> c_int {
-    unsafe { i32::from(as_request(v).is_some()) }
+    i32::from(as_request(v).is_some())
 }
 
 #[no_mangle]
@@ -288,21 +592,14 @@ pub extern "C" fn llm_drop_socket(s: c_long) {
     if s == 0 {
         return;
     }
+    // SAFETY: called only by `llm_drop` when the socket handle refcount reaches zero.
     unsafe {
         let sub_type = *(s as *const c_int);
         if sub_type == SOCKET_SUB_SERVER {
             let h = s as *mut SocketHandle<HttpServer>;
             if !(*h).inner.is_null() {
-                let server = Box::from_raw((*h).inner);
+                drop(Box::from_raw((*h).inner));
                 (*h).inner = null_mut();
-                let fd = server.fd.swap(-1, Ordering::AcqRel);
-                if fd >= 0 {
-                    libc::close(fd);
-                }
-                let tls = server.tls_config.swap(null_mut(), Ordering::AcqRel);
-                if !tls.is_null() {
-                    raw::llm_drop(tls as c_long);
-                }
             }
         } else if sub_type == SOCKET_SUB_REQUEST {
             let h = s as *mut SocketHandle<HttpRequest>;
@@ -318,114 +615,102 @@ pub extern "C" fn llm_drop_socket(s: c_long) {
 // Connection I/O
 // ---------------------------------------------------------------------------
 
-unsafe fn format_peer(peer: *const libc::sockaddr_storage, peer_len: libc::socklen_t) -> (String, i32) {
-    if peer.is_null() || peer_len == 0 {
-        return (String::new(), 0);
+/// Heap-pinned owning pointer to `HttpConn` (`&mut c.fd` stays fixed for mbedTLS BIO).
+struct OwnedConn(*mut HttpConn);
+
+impl OwnedConn {
+    fn new(fd: c_int, server: &HttpServer, peer_ip: String, peer_port: i32) -> Self {
+        sys::set_nonblocking(fd);
+        sys::set_tcp_nodelay(fd);
+        OwnedConn(Box::into_raw(Box::new(HttpConn {
+            fd,
+            tls_ctx: null_mut(),
+            buf: Vec::with_capacity(8192),
+            server: server as *const HttpServer,
+            close_after: false,
+            responded: false,
+            requests: 0,
+            current: 0,
+            peer_ip,
+            peer_port,
+            local_port: server.local_port,
+            protocol_major: 1,
+        })))
     }
-    let family = (*peer).ss_family as c_int;
-    if family == libc::AF_INET && (peer_len as usize) >= size_of::<libc::sockaddr_in>() {
-        let addr = &*(peer as *const libc::sockaddr_in);
-        let ip = Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr)).to_string();
-        let port = u16::from_be(addr.sin_port) as i32;
-        return (ip, port);
+
+    /// # Safety
+    /// `raw` must have been produced by `OwnedConn::into_raw` and not yet reclaimed.
+    unsafe fn from_raw(raw: *mut HttpConn) -> Self {
+        OwnedConn(raw)
     }
-    if family == libc::AF_INET6 && (peer_len as usize) >= size_of::<libc::sockaddr_in6>() {
-        let addr6 = &*(peer as *const libc::sockaddr_in6);
-        let ip = Ipv6Addr::from(addr6.sin6_addr.s6_addr).to_string();
-        let port = u16::from_be(addr6.sin6_port) as i32;
-        return (ip, port);
+
+    fn into_raw(self) -> *mut HttpConn {
+        let p = self.0;
+        std::mem::forget(self);
+        p
     }
-    (String::new(), 0)
 }
 
-unsafe fn conn_new(
-    fd: c_int,
-    server: *const HttpServer,
-    peer: *const libc::sockaddr_storage,
-    peer_len: libc::socklen_t,
-) -> *mut HttpConn {
-    let (peer_ip, peer_port) = format_peer(peer, peer_len);
-    let local_port = if server.is_null() { 0 } else { (*server).local_port };
-    let flags = libc::fcntl(fd, libc::F_GETFL, 0);
-    if flags >= 0 {
-        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+impl std::ops::Deref for OwnedConn {
+    type Target = HttpConn;
+    fn deref(&self) -> &HttpConn {
+        // SAFETY: `self.0` is valid and non-null for the lifetime of `OwnedConn`.
+        unsafe { &*self.0 }
     }
-    let one: c_int = 1;
-    libc::setsockopt(
-        fd,
-        libc::IPPROTO_TCP,
-        libc::TCP_NODELAY,
-        &one as *const c_int as *const c_void,
-        size_of::<c_int>() as libc::socklen_t,
-    );
-    Box::into_raw(Box::new(HttpConn {
-        fd,
-        tls_ctx: null_mut(),
-        buf: Vec::with_capacity(8192),
-        server,
-        close_after: false,
-        responded: false,
-        requests: 0,
-        current: 0,
-        peer_ip,
-        peer_port,
-        local_port,
-        protocol_major: 1,
-    }))
 }
 
+impl std::ops::DerefMut for OwnedConn {
+    fn deref_mut(&mut self) -> &mut HttpConn {
+        // SAFETY: `OwnedConn` holds unique ownership of `self.0`.
+        unsafe { &mut *self.0 }
+    }
+}
+
+impl Drop for OwnedConn {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated by `Box::into_raw` and is uniquely owned here.
+            unsafe { drop(Box::from_raw(self.0)) };
+        }
+    }
+}
+
+/// # Safety
+/// `c` must have been allocated by `OwnedConn::new` and not yet freed.
 unsafe fn conn_free(c: *mut HttpConn) {
-    if c.is_null() {
-        return;
+    if !c.is_null() {
+        drop(OwnedConn::from_raw(c));
     }
-    let conn = Box::from_raw(c);
-    if !conn.tls_ctx.is_null() {
-        raw::llm_drop(conn.tls_ctx as c_long);
-    }
-    if conn.fd >= 0 {
-        libc::close(conn.fd);
-    }
-}
-
-#[inline]
-fn last_errno() -> c_int {
-    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
 /// Reads more bytes into the connection buffer. Returns bytes read, 0 on EOF,
 /// -1 on error and -2 on deadline.
-unsafe fn conn_fill(c: &mut HttpConn, deadline: c_long) -> c_long {
-    if c.buf.len() + 4096 > c.buf.capacity() {
-        let mut ncap = c.buf.capacity().max(8192) * 2;
-        while c.buf.len() + 4096 > ncap {
-            ncap *= 2;
-        }
-        c.buf.reserve(ncap - c.buf.len());
-    }
+fn conn_fill(c: &mut HttpConn, deadline: i64) -> c_long {
+    let mut tmp = [0u8; 16384];
     loop {
-        let len = c.buf.len();
-        let avail = c.buf.capacity() - len;
-        let dst = c.buf.as_mut_ptr().add(len);
         let n: isize = if !c.tls_ctx.is_null() {
-            ((*llm_tls_ops.load(Ordering::Acquire)).read)(c.tls_ctx, dst, avail)
+            match tls_ops() {
+                Some(ops) => (ops.read)(c.tls_ctx, tmp.as_mut_ptr(), tmp.len()),
+                None => return -1,
+            }
         } else {
-            libc::read(c.fd, dst as *mut c_void, avail)
+            sys::read_fd(c.fd, &mut tmp)
         };
         if n > 0 {
-            c.buf.set_len(len + n as usize);
+            c.buf.extend_from_slice(&tmp[..n as usize]);
             return n as c_long;
         }
         if n == 0 {
             return 0;
         }
-        let err = last_errno();
+        let err = sys::last_errno();
         if err == libc::EINTR {
             continue;
         }
         if err != libc::EAGAIN && err != libc::EWOULDBLOCK {
             return -1;
         }
-        let r = raw::llm_wait_fd(c.fd, rt::LLM_WAIT_READ, deadline);
+        let r = rt::wait_fd(c.fd, rt::LLM_WAIT_READ, deadline);
         if r == 0 {
             return -2;
         }
@@ -435,30 +720,33 @@ unsafe fn conn_fill(c: &mut HttpConn, deadline: c_long) -> c_long {
     }
 }
 
-unsafe fn conn_write_all(c: &HttpConn, mut data: &[u8]) -> bool {
-    let timeout_ms = if c.server.is_null() {
-        30_000
-    } else {
-        (*c.server).write_timeout_ms.load(Ordering::Relaxed)
-    };
-    let deadline = raw::llm_monotonic_ns() + ms(timeout_ms) as c_long;
+fn conn_write_all(c: &HttpConn, mut data: &[u8]) -> bool {
+    let timeout_ms = c
+        .server()
+        .map(|s| s.write_timeout_ms.load(Ordering::Relaxed))
+        .unwrap_or(30_000);
+    let deadline = rt::monotonic_ns() + ms(timeout_ms);
     while !data.is_empty() {
         let n: isize = if !c.tls_ctx.is_null() {
-            ((*llm_tls_ops.load(Ordering::Acquire)).write)(c.tls_ctx, data.as_ptr(), data.len())
+            match tls_ops() {
+                Some(ops) => (ops.write)(c.tls_ctx, data.as_ptr(), data.len()),
+                None => return false,
+            }
         } else {
-            libc::send(c.fd, data.as_ptr() as *const c_void, data.len(), SEND_FLAGS)
+            sys::send_fd(c.fd, data)
         };
         if n > 0 {
             data = &data[n as usize..];
             continue;
         }
-        let err = last_errno();
+        let err = sys::last_errno();
         if n < 0 && err == libc::EINTR {
             continue;
         }
         if n < 0 && (err == libc::EAGAIN || err == libc::EWOULDBLOCK) {
-            let mask = rt::LLM_WAIT_WRITE | if !c.tls_ctx.is_null() { rt::LLM_WAIT_READ } else { 0 };
-            if raw::llm_wait_fd(c.fd, mask, deadline) <= 0 {
+            let mask =
+                rt::LLM_WAIT_WRITE | if !c.tls_ctx.is_null() { rt::LLM_WAIT_READ } else { 0 };
+            if rt::wait_fd(c.fd, mask, deadline) <= 0 {
                 return false;
             }
             continue;
@@ -564,7 +852,7 @@ fn has_header_line(headers: Option<&[u8]>, name: &[u8]) -> bool {
     false
 }
 
-unsafe fn conn_reply(
+fn conn_reply(
     c: &mut HttpConn,
     mut status: c_int,
     headers: Option<&[u8]>,
@@ -609,7 +897,7 @@ unsafe fn conn_reply(
             }
         }
     }
-    if !c.server.is_null() && (*c.server).shutting_down.load(Ordering::SeqCst) {
+    if c.server().is_some_and(|s| s.shutting_down.load(Ordering::SeqCst)) {
         c.close_after = true;
     }
     let _ = write!(
@@ -636,39 +924,37 @@ pub extern "C" fn llm_http_req_reply(
     body: *const u8,
     len: usize,
 ) -> c_int {
-    unsafe {
-        let Some(req) = as_request(req_ptr) else {
-            return 0;
-        };
-        if req.conn.is_null() {
-            return 0;
-        }
-        let hdrs = if headers.is_null() {
-            None
-        } else {
-            Some(CStr::from_ptr(headers).to_bytes())
-        };
+    let Some(req) = as_request(req_ptr) else {
+        return 0;
+    };
+    let Some(c) = req.conn_mut() else {
+        return 0;
+    };
+    // SAFETY: `headers` is null or a valid NUL-terminated C string; `body` has `len` bytes.
+    let (hdrs, slice) = unsafe {
+        let hdrs = rt::cstr_bytes(headers);
         let slice = if body.is_null() || len == 0 {
             &[]
         } else {
             std::slice::from_raw_parts(body, len)
         };
-        c_int::from(conn_reply(&mut *req.conn, status, hdrs, slice, false))
-    }
+        (hdrs, slice)
+    };
+    c_int::from(conn_reply(c, status, hdrs, slice, false))
 }
 
 /// Lingering close: half-close, then discard unread client input for a bounded
 /// time and volume so the kernel does not RST the client before it reads our error.
-unsafe fn conn_linger(c: &HttpConn) {
+fn conn_linger(c: &HttpConn) {
     if c.fd < 0 {
         return;
     }
-    libc::shutdown(c.fd, libc::SHUT_WR);
-    let deadline = raw::llm_monotonic_ns() + ms(1000) as c_long;
+    sys::shutdown_write(c.fd);
+    let deadline = rt::monotonic_ns() + ms(1000);
     let mut discarded = 0usize;
     let mut sink = [0u8; 16384];
     while discarded < (4usize << 20) {
-        let n = libc::read(c.fd, sink.as_mut_ptr() as *mut c_void, sink.len());
+        let n = sys::read_fd(c.fd, &mut sink);
         if n > 0 {
             discarded += n as usize;
             continue;
@@ -676,20 +962,20 @@ unsafe fn conn_linger(c: &HttpConn) {
         if n == 0 {
             break;
         }
-        let err = last_errno();
+        let err = sys::last_errno();
         if err == libc::EINTR {
             continue;
         }
         if err != libc::EAGAIN && err != libc::EWOULDBLOCK {
             break;
         }
-        if raw::llm_wait_fd(c.fd, rt::LLM_WAIT_READ, deadline) <= 0 {
+        if rt::wait_fd(c.fd, rt::LLM_WAIT_READ, deadline) <= 0 {
             break;
         }
     }
 }
 
-unsafe fn reply_error(c: &mut HttpConn, status: c_int, msg: &str) {
+fn reply_error(c: &mut HttpConn, status: c_int, msg: &str) {
     conn_reply(
         c,
         status,
@@ -706,67 +992,46 @@ unsafe fn reply_error(c: &mut HttpConn, status: c_int, msg: &str) {
 /// body starts with `"HTTP/1."` (the connection then closes).
 #[no_mangle]
 pub extern "C" fn llm_http_server_respond(req_ptr: c_long, data_str: *const c_char) -> c_long {
-    unsafe {
-        let Some(req) = as_request(req_ptr) else {
-            return 0;
-        };
-        if req.conn.is_null() || (*req.conn).responded {
-            return 0;
-        }
-        let c = &mut *req.conn;
-        let data_val = data_str as c_long;
-        let mut body_ptr: *const u8 = null();
-        let mut body_len: usize = 0;
-        let body: &[u8] = if rt::maybe_ptr(data_val as i64)
-            && raw::llm_bytes_view(data_val, &mut body_ptr, &mut body_len) != 0
-            && !body_ptr.is_null()
-        {
-            std::slice::from_raw_parts(body_ptr, body_len)
-        } else {
-            &[]
-        };
-        if raw::llm_is_bytes(data_val) == 0 && body.starts_with(b"HTTP/1.") {
-            c.responded = true;
-            c.close_after = true;
-            return c_long::from(conn_write_all(c, body));
-        }
-        c_long::from(conn_reply(c, 200, None, body, req.owns_conn))
+    let Some(req) = as_request(req_ptr) else {
+        return 0;
+    };
+    let owns_conn = req.owns_conn;
+    let Some(c) = req.conn_mut() else {
+        return 0;
+    };
+    if c.responded {
+        return 0;
     }
+    let data_val = data_str as i64;
+    // SAFETY: `data_str` is a live llmlang string or Bytes argument for the duration of this call.
+    let body = unsafe { rt::arg_bytes(data_val) }.unwrap_or(&[]);
+    if !rt::is_bytes(data_val) && body.starts_with(b"HTTP/1.") {
+        c.responded = true;
+        c.close_after = true;
+        return c_long::from(conn_write_all(c, body));
+    }
+    c_long::from(conn_reply(c, 200, None, body, owns_conn))
 }
 
 // ---------------------------------------------------------------------------
 // Request parsing and framing validation
 // ---------------------------------------------------------------------------
 
-unsafe fn dup_token(bytes: &[u8]) -> *mut c_char {
-    let res = raw::llm_rt_alloc(bytes.len() + 1, rt::RT_TYPE_STRING) as *mut u8;
-    if res.is_null() {
-        return null_mut();
-    }
-    if !bytes.is_empty() {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), res, bytes.len());
-    }
-    *res.add(bytes.len()) = 0;
-    res as *mut c_char
-}
-
 #[no_mangle]
 pub extern "C" fn llm_http_req_header(req_ptr: c_long, name: *const c_char) -> *const c_char {
-    if name.is_null() {
+    // SAFETY: `name` is null or a valid NUL-terminated C string.
+    let Some(target) = (unsafe { rt::cstr_bytes(name) }) else {
         return null();
-    }
-    unsafe {
-        let Some(req) = as_request(req_ptr) else {
-            return null();
-        };
-        let target = CStr::from_ptr(name).to_bytes();
-        for &(k, v) in req.headers.iter().rev() {
-            if CStr::from_ptr(k).to_bytes().eq_ignore_ascii_case(target) {
-                return v as *const c_char;
-            }
+    };
+    let Some(req) = as_request(req_ptr) else {
+        return null();
+    };
+    for (k, v) in req.headers.iter().rev() {
+        if k.as_bytes().eq_ignore_ascii_case(target) {
+            return v.as_c_ptr();
         }
-        null()
     }
+    null()
 }
 
 fn header_has_token(value: Option<&[u8]>, token: &[u8]) -> bool {
@@ -801,12 +1066,15 @@ fn header_has_token(value: Option<&[u8]>, token: &[u8]) -> bool {
 ///   0  connection closed or failed
 ///  -1  idle deadline passed with nothing buffered
 ///  >0  HTTP error status to send before closing
-unsafe fn conn_read_request(c: &mut HttpConn, idle_deadline: c_long, status: &mut c_int) -> c_long {
-    let s = &*c.server;
+fn conn_read_request(c: &mut HttpConn, idle_deadline: i64, status: &mut c_int) -> c_long {
+    let Some(s) = c.server() else {
+        *status = 0;
+        return 0;
+    };
     let max_header = s.max_header.load(Ordering::Relaxed) as usize;
     let header_timeout_ms = s.header_timeout_ms.load(Ordering::Relaxed);
-    let mut head_deadline: c_long = if !c.buf.is_empty() {
-        raw::llm_monotonic_ns() + ms(header_timeout_ms) as c_long
+    let mut head_deadline: i64 = if !c.buf.is_empty() {
+        rt::monotonic_ns() + ms(header_timeout_ms)
     } else {
         0
     };
@@ -815,7 +1083,7 @@ unsafe fn conn_read_request(c: &mut HttpConn, idle_deadline: c_long, status: &mu
     loop {
         if !c.buf.is_empty() {
             if head_deadline == 0 {
-                head_deadline = raw::llm_monotonic_ns() + ms(header_timeout_ms) as c_long;
+                head_deadline = rt::monotonic_ns() + ms(header_timeout_ms);
             }
             match parse_request(&c.buf) {
                 ParseStatus::Complete(parsed) => {
@@ -823,18 +1091,18 @@ unsafe fn conn_read_request(c: &mut HttpConn, idle_deadline: c_long, status: &mu
                         *status = 431;
                         return 0;
                     }
-                    let method = dup_token(parsed.method);
-                    let path = dup_token(parsed.path);
+                    let method = RtString::from_bytes(parsed.method);
+                    let path = RtString::from_bytes(parsed.path);
                     let mut headers = Vec::with_capacity(parsed.headers.len());
                     for h in &parsed.headers {
-                        headers.push((dup_token(h.name), dup_token(h.value)));
+                        headers.push((RtString::from_bytes(h.name), RtString::from_bytes(h.value)));
                     }
                     let consumed = parsed.consumed;
                     let minor_version = parsed.minor_version;
                     let req = HttpRequest {
                         method,
                         path,
-                        body: null_mut(),
+                        body: None,
                         headers,
                         conn: c as *mut HttpConn,
                         owns_conn: false,
@@ -887,28 +1155,30 @@ unsafe fn conn_read_request(c: &mut HttpConn, idle_deadline: c_long, status: &mu
 }
 
 fn req_header_bytes<'a>(req: &'a HttpRequest, name: &[u8]) -> Option<&'a [u8]> {
-    unsafe {
-        for &(k, v) in req.headers.iter().rev() {
-            if CStr::from_ptr(k).to_bytes().eq_ignore_ascii_case(name) {
-                return Some(CStr::from_ptr(v).to_bytes());
-            }
-        }
-        None
-    }
+    req.headers
+        .iter()
+        .rev()
+        .find(|(k, _)| k.as_bytes().eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_bytes())
 }
 
 /// Validates framing headers. Returns 0 when the request may proceed, else the
 /// HTTP error status to reply with (the connection is then closed).
-unsafe fn request_prepare(req: &mut HttpRequest) -> c_int {
-    let s = &*(*req.conn).server;
-    let max_body = s.max_body.load(Ordering::Relaxed);
-    let body_timeout_ms = s.body_timeout_ms.load(Ordering::Relaxed);
+fn request_prepare(req: &mut HttpRequest) -> c_int {
+    let Some((max_body, body_timeout_ms)) = req.conn().and_then(|c| c.server()).map(|s| {
+        (
+            s.max_body.load(Ordering::Relaxed),
+            s.body_timeout_ms.load(Ordering::Relaxed),
+        )
+    }) else {
+        return 500;
+    };
     let mut te: Option<&[u8]> = None;
     let mut cl: Option<&[u8]> = None;
 
-    for &(k, v) in &req.headers {
-        let name = CStr::from_ptr(k).to_bytes();
-        let val = CStr::from_ptr(v).to_bytes();
+    for (k, v) in &req.headers {
+        let name = k.as_bytes();
+        let val = v.as_bytes();
         if name.eq_ignore_ascii_case(b"Transfer-Encoding") {
             if te.is_some() {
                 return 400;
@@ -953,13 +1223,18 @@ unsafe fn request_prepare(req: &mut HttpRequest) -> c_int {
         req.body_done = true;
     }
 
-    let conn_hdr = req_header_bytes(req, b"Connection");
-    if req.minor_version == 0 {
-        if !header_has_token(conn_hdr, b"keep-alive") {
-            (*req.conn).close_after = true;
+    let close_after = {
+        let conn_hdr = req_header_bytes(req, b"Connection");
+        if req.minor_version == 0 {
+            !header_has_token(conn_hdr, b"keep-alive")
+        } else {
+            header_has_token(conn_hdr, b"close")
         }
-    } else if header_has_token(conn_hdr, b"close") {
-        (*req.conn).close_after = true;
+    };
+    if close_after {
+        if let Some(c) = req.conn_mut() {
+            c.close_after = true;
+        }
     }
 
     if let Some(expect) = req_header_bytes(req, b"Expect") {
@@ -968,7 +1243,7 @@ unsafe fn request_prepare(req: &mut HttpRequest) -> c_int {
         }
         req.expect_continue = true;
     }
-    req.body_deadline = raw::llm_monotonic_ns() as i64 + ms(body_timeout_ms);
+    req.body_deadline = rt::monotonic_ns() + ms(body_timeout_ms);
     0
 }
 
@@ -976,26 +1251,38 @@ unsafe fn request_prepare(req: &mut HttpRequest) -> c_int {
 // Body reading
 // ---------------------------------------------------------------------------
 
-unsafe fn body_fail(req: &mut HttpRequest, status: c_int) -> c_long {
+fn body_fail(req: &mut HttpRequest, status: c_int) -> c_long {
     req.body_error = status;
     req.body_done = true;
-    (*req.conn).close_after = true; // framing is unknown now
+    if let Some(c) = req.conn_mut() {
+        c.close_after = true; // framing is unknown now
+    }
     -1
 }
 
-unsafe fn body_need(req: &mut HttpRequest) -> bool {
-    let c = &mut *req.conn;
+fn body_need(req: &mut HttpRequest) -> bool {
+    let need_continue = req.expect_continue && !req.continue_sent;
+    let body_deadline = req.body_deadline;
+    let Some(c) = req.conn_mut() else {
+        return false;
+    };
     if !c.buf.is_empty() {
         return true;
     }
-    if req.expect_continue && !req.continue_sent {
+    if need_continue {
         req.continue_sent = true;
+        let Some(c) = req.conn_mut() else {
+            return false;
+        };
         if !conn_write_all(c, b"HTTP/1.1 100 Continue\r\n\r\n") {
             body_fail(req, 400);
             return false;
         }
     }
-    let n = conn_fill(c, req.body_deadline as c_long);
+    let Some(c) = req.conn_mut() else {
+        return false;
+    };
+    let n = conn_fill(c, body_deadline);
     if n == -2 {
         body_fail(req, 408);
         return false;
@@ -1007,15 +1294,20 @@ unsafe fn body_need(req: &mut HttpRequest) -> bool {
     true
 }
 
-unsafe fn req_body_read(req: &mut HttpRequest, buf: *mut u8, cap: usize) -> c_long {
+fn req_body_read(req: &mut HttpRequest, buf: &mut [u8]) -> c_long {
     if req.conn.is_null() || req.body_error != 0 {
         return -1;
     }
-    if req.body_done || cap == 0 {
+    if req.body_done || buf.is_empty() {
         return 0;
     }
-    let c = &mut *req.conn;
-    let max_body = (*c.server).max_body.load(Ordering::Relaxed);
+    let Some(max_body) = req
+        .conn()
+        .and_then(|c| c.server())
+        .map(|s| s.max_body.load(Ordering::Relaxed))
+    else {
+        return -1;
+    };
 
     if !req.chunked {
         if req.body_remaining <= 0 {
@@ -1025,9 +1317,14 @@ unsafe fn req_body_read(req: &mut HttpRequest, buf: *mut u8, cap: usize) -> c_lo
         if !body_need(req) {
             return -1;
         }
-        let n = c.buf.len().min(req.body_remaining as usize).min(cap);
-        std::ptr::copy_nonoverlapping(c.buf.as_ptr(), buf, n);
-        conn_consume(c, n);
+        let remaining = req.body_remaining as usize;
+        let n = {
+            let c = req.conn_mut().unwrap();
+            let n = c.buf.len().min(remaining).min(buf.len());
+            buf[..n].copy_from_slice(&c.buf[..n]);
+            conn_consume(c, n);
+            n
+        };
         req.body_remaining -= n as i64;
         req.body_total += n as i64;
         if req.body_remaining == 0 {
@@ -1043,28 +1340,34 @@ unsafe fn req_body_read(req: &mut HttpRequest, buf: *mut u8, cap: usize) -> c_lo
             if !body_need(req) {
                 return -1;
             }
-            let n = c.buf.len().min(req.chunk_remaining as usize).min(cap);
-            if req.body_total + n as i64 > max_body {
+            let chunk_rem = req.chunk_remaining as usize;
+            let avail = req.conn().unwrap().buf.len().min(chunk_rem).min(buf.len());
+            if req.body_total + avail as i64 > max_body {
                 return body_fail(req, 413);
             }
-            std::ptr::copy_nonoverlapping(c.buf.as_ptr(), buf, n);
-            conn_consume(c, n);
-            req.chunk_remaining -= n as i64;
-            req.body_total += n as i64;
+            {
+                let c = req.conn_mut().unwrap();
+                buf[..avail].copy_from_slice(&c.buf[..avail]);
+                conn_consume(c, avail);
+            }
+            req.chunk_remaining -= avail as i64;
+            req.body_total += avail as i64;
             if req.chunk_remaining == 0 {
                 req.chunk_state = 2;
             }
-            return n as c_long;
+            return avail as c_long;
         }
-        let Some(nl) = memchr::memchr(b'\n', &c.buf) else {
-            if c.buf.len() > 1024 {
+        let nl = memchr::memchr(b'\n', &req.conn().unwrap().buf);
+        let Some(nl) = nl else {
+            if req.conn().unwrap().buf.len() > 1024 {
                 return body_fail(req, 400);
             }
             if !body_need(req) {
                 return -1;
             }
-            if memchr::memchr(b'\n', &c.buf).is_none() {
-                let n = conn_fill(c, req.body_deadline as c_long);
+            if memchr::memchr(b'\n', &req.conn().unwrap().buf).is_none() {
+                let dl = req.body_deadline;
+                let n = conn_fill(req.conn_mut().unwrap(), dl);
                 if n == -2 {
                     return body_fail(req, 408);
                 }
@@ -1076,16 +1379,20 @@ unsafe fn req_body_read(req: &mut HttpRequest, buf: *mut u8, cap: usize) -> c_lo
         };
         let line_len = nl + 1;
         if req.chunk_state == 2 {
-            if !((line_len == 2 && c.buf[0] == b'\r') || line_len == 1) {
+            let valid = {
+                let c = req.conn().unwrap();
+                (line_len == 2 && c.buf[0] == b'\r') || line_len == 1
+            };
+            if !valid {
                 return body_fail(req, 400);
             }
-            conn_consume(c, line_len);
+            conn_consume(req.conn_mut().unwrap(), line_len);
             req.chunk_state = 0;
             continue;
         }
         if req.chunk_state == 3 {
             let empty = line_len <= 2;
-            conn_consume(c, line_len);
+            conn_consume(req.conn_mut().unwrap(), line_len);
             if empty {
                 req.body_done = true;
                 return 0;
@@ -1093,25 +1400,35 @@ unsafe fn req_body_read(req: &mut HttpRequest, buf: *mut u8, cap: usize) -> c_lo
             continue; // trailer field: ignored
         }
         // chunk-size [; ext] CRLF
-        let mut size: i64 = 0;
-        let mut digits = 0;
-        for &ch in &c.buf[..line_len] {
-            let v = match ch {
-                b'0'..=b'9' => (ch - b'0') as i64,
-                b'a'..=b'f' => (ch - b'a' + 10) as i64,
-                b'A'..=b'F' => (ch - b'A' + 10) as i64,
-                _ => break,
-            };
-            digits += 1;
-            if digits > 15 {
-                return body_fail(req, 413);
+        let parsed_chunk = {
+            let c = req.conn().unwrap();
+            let mut size: i64 = 0;
+            let mut digits = 0;
+            let mut overflow = false;
+            for &ch in &c.buf[..line_len] {
+                let v = match ch {
+                    b'0'..=b'9' => (ch - b'0') as i64,
+                    b'a'..=b'f' => (ch - b'a' + 10) as i64,
+                    b'A'..=b'F' => (ch - b'A' + 10) as i64,
+                    _ => break,
+                };
+                digits += 1;
+                if digits > 15 {
+                    overflow = true;
+                    break;
+                }
+                size = size * 16 + v;
             }
-            size = size * 16 + v;
+            (size, digits, overflow)
+        };
+        let (size, digits, overflow) = parsed_chunk;
+        if overflow {
+            return body_fail(req, 413);
         }
         if digits == 0 {
             return body_fail(req, 400);
         }
-        conn_consume(c, line_len);
+        conn_consume(req.conn_mut().unwrap(), line_len);
         if size == 0 {
             req.chunk_state = 3;
             continue;
@@ -1126,67 +1443,70 @@ unsafe fn req_body_read(req: &mut HttpRequest, buf: *mut u8, cap: usize) -> c_lo
 
 #[no_mangle]
 pub extern "C" fn llm_http_req_body_read(req_ptr: c_long, buf: *mut u8, cap: usize) -> c_long {
-    unsafe {
-        let Some(req) = as_request(req_ptr) else {
-            return -1;
-        };
-        req_body_read(req, buf, cap)
+    let Some(req) = as_request(req_ptr) else {
+        return -1;
+    };
+    if buf.is_null() || cap == 0 {
+        return req_body_read(req, &mut []);
     }
+    // SAFETY: caller provides writable `buf` of `cap` bytes.
+    let slice = unsafe { std::slice::from_raw_parts_mut(buf, cap) };
+    req_body_read(req, slice)
 }
 
 #[no_mangle]
 pub extern "C" fn llm_http_req_max_body(req_ptr: c_long) -> c_long {
-    unsafe {
-        let Some(req) = as_request(req_ptr) else {
-            return 0;
-        };
-        if req.conn.is_null() || (*req.conn).server.is_null() {
-            return 0;
-        }
-        (*(*req.conn).server).max_body.load(Ordering::Relaxed) as c_long
-    }
+    let Some(req) = as_request(req_ptr) else {
+        return 0;
+    };
+    req.conn()
+        .and_then(|c| c.server())
+        .map(|s| s.max_body.load(Ordering::Relaxed) as c_long)
+        .unwrap_or(0)
 }
 
-unsafe fn read_full_body(req: &mut HttpRequest) -> *mut c_void {
+fn read_full_body_vec(req: &mut HttpRequest) -> Option<Vec<u8>> {
     let init_cap = if req.content_length > 0 { req.content_length as usize } else { 4096 };
     let mut tmp = Vec::with_capacity(init_cap);
     let mut chunk = [0u8; 8192];
     loop {
-        let n = req_body_read(req, chunk.as_mut_ptr(), chunk.len());
+        let n = req_body_read(req, &mut chunk);
         if n < 0 {
-            return null_mut();
+            return None;
         }
         if n == 0 {
             break;
         }
         tmp.extend_from_slice(&chunk[..n as usize]);
     }
-    raw::llm_bytes_from(tmp.as_ptr() as *const c_void, tmp.len())
+    Some(tmp)
 }
 
-unsafe fn drain_body(req: &mut HttpRequest) {
+fn drain_body(req: &mut HttpRequest) {
     if req.body_done || req.body_error != 0 {
         return;
     }
-    if !req.chunked && req.body_remaining > 256 * 1024 {
-        (*req.conn).close_after = true;
-        return;
-    }
-    if req.expect_continue && !req.continue_sent {
-        (*req.conn).close_after = true;
+    if (!req.chunked && req.body_remaining > 256 * 1024)
+        || (req.expect_continue && !req.continue_sent)
+    {
+        if let Some(c) = req.conn_mut() {
+            c.close_after = true;
+        }
         return;
     }
     let mut sink = [0u8; 8192];
     let mut drained: i64 = 0;
     while drained < 256 * 1024 {
-        let n = req_body_read(req, sink.as_mut_ptr(), sink.len());
+        let n = req_body_read(req, &mut sink);
         if n <= 0 {
             break;
         }
         drained += n as i64;
     }
     if !req.body_done {
-        (*req.conn).close_after = true;
+        if let Some(c) = req.conn_mut() {
+            c.close_after = true;
+        }
     }
 }
 
@@ -1223,71 +1543,10 @@ fn parse_port(s: Option<&[u8]>) -> u16 {
     }
 }
 
-unsafe fn listen_server(port_str: *const c_char) -> c_long {
-    let port = if port_str.is_null() {
-        8080
-    } else {
-        parse_port(Some(CStr::from_ptr(port_str).to_bytes()))
-    };
-
-    #[cfg(target_os = "linux")]
-    let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
-    #[cfg(not(target_os = "linux"))]
-    let fd = {
-        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
-        if fd >= 0 {
-            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-        }
-        fd
-    };
-    if fd < 0 {
-        eprintln!("socket: {}", std::io::Error::last_os_error());
+fn listen_server(port_bytes: Option<&[u8]>) -> c_long {
+    let port = parse_port(port_bytes);
+    let Some((fd, local_port)) = sys::listen_tcp(port) else {
         return 0;
-    }
-    let opt: c_int = 1;
-    if libc::setsockopt(
-        fd,
-        libc::SOL_SOCKET,
-        libc::SO_REUSEADDR,
-        &opt as *const c_int as *const c_void,
-        size_of::<c_int>() as libc::socklen_t,
-    ) < 0
-    {
-        eprintln!("setsockopt: {}", std::io::Error::last_os_error());
-        libc::close(fd);
-        return 0;
-    }
-    let mut addr: libc::sockaddr_in = std::mem::zeroed();
-    addr.sin_family = libc::AF_INET as libc::sa_family_t;
-    addr.sin_addr.s_addr = libc::INADDR_ANY.to_be();
-    addr.sin_port = port.to_be();
-    if libc::bind(
-        fd,
-        &addr as *const libc::sockaddr_in as *const libc::sockaddr,
-        size_of::<libc::sockaddr_in>() as libc::socklen_t,
-    ) < 0
-    {
-        eprintln!("bind: {}", std::io::Error::last_os_error());
-        libc::close(fd);
-        return 0;
-    }
-    if libc::listen(fd, 1024) < 0 {
-        eprintln!("listen: {}", std::io::Error::last_os_error());
-        libc::close(fd);
-        return 0;
-    }
-
-    let mut bound: libc::sockaddr_in = std::mem::zeroed();
-    let mut blen = size_of::<libc::sockaddr_in>() as libc::socklen_t;
-    let local_port = if libc::getsockname(
-        fd,
-        &mut bound as *mut libc::sockaddr_in as *mut libc::sockaddr,
-        &mut blen,
-    ) == 0
-    {
-        u16::from_be(bound.sin_port) as i32
-    } else {
-        port as i32
     };
     alloc_socket_handle(SOCKET_SUB_SERVER, HttpServer::new(fd, local_port))
 }
@@ -1299,248 +1558,177 @@ pub extern "C" fn llm_https_server(
     key_ptr: c_long,
     legacy: c_long,
 ) -> c_long {
-    unsafe {
-        let tls_ops = llm_tls_ops.load(Ordering::Acquire);
-        if tls_ops.is_null() {
-            eprintln!("http: HTTPS needs the tls component (I http https_serve links it)");
-            rt::set_error(501, "http: HTTPS needs the tls component");
-            return 0;
-        }
-        let port = if rt::maybe_ptr(port_ptr as i64) {
-            port_ptr as *const c_char
-        } else {
-            null()
-        };
-        let server_ptr = listen_server(port);
-        if server_ptr == 0 {
-            return 0;
-        }
-        let cfg = ((*tls_ops).config_init)(
-            cert_ptr as *const c_char,
-            key_ptr as *const c_char,
-            legacy as c_int,
-        );
-        if cfg.is_null() {
-            raw::llm_drop(server_ptr);
-            return 0;
-        }
-        if let Some(s) = as_server(server_ptr) {
-            s.tls_config.store(cfg, Ordering::Release);
-        }
-        server_ptr
+    let Some(ops) = tls_ops() else {
+        eprintln!("http: HTTPS needs the tls component (I http https_serve links it)");
+        rt::set_error(501, "http: HTTPS needs the tls component");
+        return 0;
+    };
+    // SAFETY: `port_ptr` is a live llmlang string (or integer/null).
+    let port = unsafe { rt::arg_cstr_bytes(port_ptr as i64) };
+    let server_ptr = listen_server(port);
+    if server_ptr == 0 {
+        return 0;
     }
+    let cfg = (ops.config_init)(cert_ptr as *const c_char, key_ptr as *const c_char, legacy as c_int);
+    if cfg.is_null() {
+        rt::drop_value(server_ptr as i64);
+        return 0;
+    }
+    if let Some(s) = as_server(server_ptr) {
+        s.tls_config.store(cfg, Ordering::Release);
+    }
+    server_ptr
 }
 
-unsafe fn accept_conn(
-    server: &HttpServer,
-    deadline: c_long,
-    peer: *mut libc::sockaddr_storage,
-    peer_len: *mut libc::socklen_t,
-) -> c_int {
-    let sfd = server.fd.load(Ordering::Acquire);
-    if sfd < 0 {
-        return -1;
-    }
-    loop {
-        if !peer_len.is_null() {
-            *peer_len = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-        }
-        #[cfg(target_os = "linux")]
-        let fd = libc::accept4(
-            sfd,
-            peer as *mut libc::sockaddr,
-            peer_len,
-            libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-        );
-        #[cfg(not(target_os = "linux"))]
-        let fd = {
-            let fd = libc::accept(sfd, peer as *mut libc::sockaddr, peer_len);
-            if fd >= 0 {
-                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-                let fl = libc::fcntl(fd, libc::F_GETFL, 0);
-                if fl >= 0 {
-                    libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    let one: c_int = 1;
-                    libc::setsockopt(
-                        fd,
-                        libc::SOL_SOCKET,
-                        libc::SO_NOSIGPIPE,
-                        &one as *const c_int as *const c_void,
-                        size_of::<c_int>() as libc::socklen_t,
-                    );
-                }
-            }
-            fd
-        };
-        if fd >= 0 {
-            return fd;
-        }
-        let err = last_errno();
-        if err == libc::EINTR || err == libc::ECONNABORTED {
-            continue;
-        }
-        if err != libc::EAGAIN && err != libc::EWOULDBLOCK {
-            return -1;
-        }
-        if raw::llm_wait_fd(sfd, rt::LLM_WAIT_READ, deadline) <= 0 {
-            return -2;
-        }
-    }
-}
-
-unsafe fn conn_start_tls(c: *mut HttpConn) -> bool {
-    let s = &*(*c).server;
+fn conn_start_tls(c: &mut HttpConn) -> bool {
+    let Some(s) = c.server() else {
+        return false;
+    };
     let tls_cfg = s.tls_config.load(Ordering::Acquire);
     if tls_cfg.is_null() {
         return true;
     }
-    let tls_ops = llm_tls_ops.load(Ordering::Acquire);
-    let ctx = ((*tls_ops).ctx_init)(tls_cfg, &mut (*c).fd as *mut c_int);
-    (*c).tls_ctx = ctx;
+    let Some(ops) = tls_ops() else {
+        return false;
+    };
+    let header_timeout_ms = s.header_timeout_ms.load(Ordering::Relaxed);
+    let ctx = (ops.ctx_init)(tls_cfg, &mut c.fd as *mut c_int);
+    c.tls_ctx = ctx;
     if ctx.is_null() {
         return false;
     }
-    let deadline =
-        raw::llm_monotonic_ns() + ms(s.header_timeout_ms.load(Ordering::Relaxed)) as c_long;
-    ((*tls_ops).handshake_until)(ctx, (*c).fd, deadline) == 0
+    let deadline = rt::monotonic_ns() + ms(header_timeout_ms);
+    (ops.handshake_until)(ctx, c.fd, deadline as c_long) == 0
 }
 
 /// `( server`: serial accept, one request per connection (`Connection: close`).
 #[no_mangle]
 pub extern "C" fn llm_http_server_accept(server_ptr: c_long) -> c_long {
-    unsafe {
-        let Some(server) = as_server(server_ptr) else {
+    let Some(server) = as_server(server_ptr) else {
+        return 0;
+    };
+    let sfd = server.fd.load(Ordering::Acquire);
+    if sfd < 0 {
+        return 0;
+    }
+    loop {
+        let Ok((fd, peer_ip, peer_port)) = sys::accept_fd(sfd, 0) else {
             return 0;
         };
-        if server.fd.load(Ordering::Acquire) < 0 {
-            return 0;
+        let mut conn = OwnedConn::new(fd, server, peer_ip, peer_port);
+        conn.close_after = true;
+        if !conn_start_tls(&mut conn) {
+            continue;
         }
-        loop {
-            let mut peer: libc::sockaddr_storage = std::mem::zeroed();
-            let mut peer_len = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-            let fd = accept_conn(server, 0, &mut peer, &mut peer_len);
-            if fd < 0 {
-                return 0;
+        let mut status: c_int = 0;
+        let deadline = rt::monotonic_ns() + ms(server.header_timeout_ms.load(Ordering::Relaxed));
+        let req_handle = conn_read_request(&mut conn, deadline, &mut status);
+        if req_handle == 0 {
+            if status > 0 {
+                reply_error(&mut conn, status, reason_phrase(status));
             }
-            let c = conn_new(fd, server as *const HttpServer, &peer, peer_len);
-            (*c).close_after = true;
-            if !conn_start_tls(c) {
-                conn_free(c);
-                continue;
-            }
-            let mut status: c_int = 0;
-            let deadline = raw::llm_monotonic_ns()
-                + ms(server.header_timeout_ms.load(Ordering::Relaxed)) as c_long;
-            let req_handle = conn_read_request(&mut *c, deadline, &mut status);
-            if req_handle == 0 {
-                if status > 0 {
-                    reply_error(&mut *c, status, reason_phrase(status));
-                }
-                conn_free(c);
-                continue;
-            }
-            let req = as_request(req_handle).unwrap();
-            req.owns_conn = true;
-            let bad = request_prepare(req);
-            if bad != 0 {
-                reply_error(&mut *c, bad, reason_phrase(bad));
-                raw::llm_drop(req_handle);
-                continue;
-            }
-            return req_handle;
+            continue;
         }
+        let req = as_request(req_handle).unwrap();
+        req.owns_conn = true;
+        let _ = conn.into_raw(); // ownership transferred to `HttpRequest`
+        let bad = request_prepare(req);
+        if bad != 0 {
+            if let Some(c) = req.conn_mut() {
+                reply_error(c, bad, reason_phrase(bad));
+            }
+            rt::drop_value(req_handle as i64);
+            continue;
+        }
+        return req_handle;
     }
 }
 
 /// `srv op arg`: 0 listen(port), 1 method, 2 path, 3 body, 4 close(server)
 #[no_mangle]
 pub extern "C" fn llm_http_server(op: c_long, arg: c_long) -> c_long {
-    unsafe {
-        if op == 0 {
-            let port = if rt::maybe_ptr(arg as i64) { arg as *const c_char } else { null() };
-            return listen_server(port);
-        }
-        if op == 4 {
-            if let Some(server) = as_server(arg) {
-                let fd = server.fd.swap(-1, Ordering::AcqRel);
-                if fd >= 0 {
-                    libc::close(fd);
-                }
-            }
-            return 0;
-        }
-        let Some(req) = as_request(arg) else {
-            return raw::llm_rt_strdup(b"\0".as_ptr() as *const c_char) as c_long;
-        };
-        if op == 1 {
-            let p = if req.method.is_null() { b"\0".as_ptr() as *const c_char } else { req.method };
-            return raw::llm_rt_strdup(p) as c_long;
-        }
-        if op == 2 {
-            let p = if req.path.is_null() { b"\0".as_ptr() as *const c_char } else { req.path };
-            return raw::llm_rt_strdup(p) as c_long;
-        }
-        if op == 3 {
-            if req.body.is_null() {
-                let b = read_full_body(req);
-                if b.is_null() {
-                    return raw::llm_rt_strdup(b"\0".as_ptr() as *const c_char) as c_long;
-                }
-                let text = llm_bytes::bytes_data_mut(b) as *const c_char;
-                req.body = raw::llm_rt_strdup(text);
-                raw::llm_drop(b as c_long);
-            }
-            return raw::llm_rt_strdup(req.body) as c_long;
-        }
-        0
+    if op == 0 {
+        // SAFETY: `arg` is an llmlang string or integer/null.
+        let port = unsafe { rt::arg_cstr_bytes(arg as i64) };
+        return listen_server(port);
     }
+    if op == 4 {
+        if let Some(server) = as_server(arg) {
+            server.close_listener();
+        }
+        return 0;
+    }
+    let Some(req) = as_request(arg) else {
+        return rt::empty_string() as c_long;
+    };
+    if op == 1 {
+        return rt::new_string_bytes(req.method.as_bytes()) as c_long;
+    }
+    if op == 2 {
+        return rt::new_string_bytes(req.path.as_bytes()) as c_long;
+    }
+    if op == 3 {
+        if req.body.is_none() {
+            let Some(raw_bytes) = read_full_body_vec(req) else {
+                return rt::empty_string() as c_long;
+            };
+            let cut = memchr::memchr(0, &raw_bytes).unwrap_or(raw_bytes.len());
+            req.body = Some(RtString::from_bytes(&raw_bytes[..cut]));
+        }
+        return rt::new_string_bytes(req.body.as_ref().unwrap().as_bytes()) as c_long;
+    }
+    0
 }
 
 // ---------------------------------------------------------------------------
 // Task-per-connection serving (http serve_rt)
 // ---------------------------------------------------------------------------
 
-struct SyncMutex(UnsafeCell<libc::pthread_mutex_t>);
-unsafe impl Sync for SyncMutex {}
-
-struct SyncWaitQueue(UnsafeCell<raw::LlmWaitQueue>);
-unsafe impl Sync for SyncWaitQueue {}
-
-static G_CAPACITY_LOCK: SyncMutex = SyncMutex(UnsafeCell::new(libc::PTHREAD_MUTEX_INITIALIZER));
-static G_CAPACITY_Q: SyncWaitQueue =
-    SyncWaitQueue(UnsafeCell::new(raw::LlmWaitQueue { head: null_mut(), tail: null_mut() }));
+static G_CAPACITY_LOCK: rt::TaskMutex<()> = rt::TaskMutex::new(());
+static G_CAPACITY_Q: rt::TaskWaitQueue = rt::TaskWaitQueue::new();
 static G_STOP_SIGNAL: AtomicBool = AtomicBool::new(false);
 
-unsafe fn connection_closed(s: &HttpServer) {
-    libc::pthread_mutex_lock(G_CAPACITY_LOCK.0.get());
+fn connection_closed(s: &HttpServer) {
+    let g = G_CAPACITY_LOCK.lock();
     s.active.fetch_sub(1, Ordering::SeqCst);
-    raw::llm_waitq_signal(G_CAPACITY_Q.0.get());
-    libc::pthread_mutex_unlock(G_CAPACITY_LOCK.0.get());
+    G_CAPACITY_Q.signal(&g);
 }
 
 extern "C" fn connection_panic_hook(t: *mut c_void, _msg: *const c_char) {
-    unsafe {
-        let c = raw::llm_task_get_data(t) as *mut HttpConn;
-        if c.is_null() {
-            return;
-        }
-        let s = &*(*c).server;
-        if !(*c).responded {
-            reply_error(&mut *c, 500, "Internal Server Error");
-        }
-        if (*c).current != 0 {
-            // The unwind released the dispatcher's and handler's references to
-            // the request (SPEC-panic-unwinding.md); this connection's own
-            // reference, taken before dispatch, is the one left.
-            raw::llm_drop((*c).current);
-            (*c).current = 0;
-        }
-        conn_free(c);
-        connection_closed(s);
+    // SAFETY: `t` is the panicking task whose data pointer is its uniquely owned `HttpConn`.
+    let c_ptr = unsafe { raw::llm_task_get_data(t) as *mut HttpConn };
+    if c_ptr.is_null() {
+        return;
     }
+    // SAFETY: `c_ptr` is owned by this panicking task and not yet freed.
+    let c = unsafe { &mut *c_ptr };
+    let s = c.server;
+    if !c.responded {
+        reply_error(c, 500, "Internal Server Error");
+    }
+    if c.current != 0 {
+        // The unwind released the dispatcher's and handler's references to
+        // the request (SPEC-panic-unwinding.md); this connection's own
+        // reference, taken before dispatch, is the one left.
+        rt::drop_value(c.current as i64);
+        c.current = 0;
+    }
+    // SAFETY: `c_ptr` is uniquely owned by this task; `s` remains alive until `active` hits 0.
+    unsafe {
+        conn_free(c_ptr);
+        if let Some(srv) = s.as_ref() {
+            connection_closed(srv);
+        }
+    }
+}
+
+fn handle_unresponded(c: &mut HttpConn, req: &HttpRequest) {
+    eprintln!(
+        "http: handler for {} {} returned without responding",
+        req.method.as_str(),
+        req.path.as_str()
+    );
+    reply_error(c, 500, "Internal Server Error");
 }
 
 /// Per-connection task.
@@ -1549,230 +1737,211 @@ extern "C" fn connection_panic_hook(t: *mut c_void, _msg: *const c_char) {
 /// `llm_panic` raises `_Unwind_ForcedUnwind` straight through this frame to the
 /// task trap, which then invokes `connection_panic_hook`.
 extern "C-unwind" fn connection_task(arg: *mut c_void) {
-    unsafe {
-        let c = arg as *mut HttpConn;
-        let s = &*(*c).server;
-        raw::llm_task_set_data(raw::llm_task_current(), c as *mut c_void);
-        if conn_start_tls(c) {
-            let dispatch: DispatchFn = std::mem::transmute(s.dispatch.load(Ordering::Acquire));
+    let c_ptr = arg as *mut HttpConn;
+    // SAFETY: `c_ptr` was allocated by `conn_new` for this task and stays pinned until `conn_free`.
+    let (s_ptr, tls_ok) = unsafe {
+        raw::llm_task_set_data(raw::llm_task_current(), c_ptr as *mut c_void);
+        let c = &mut *c_ptr;
+        (c.server, conn_start_tls(c))
+    };
+    // SAFETY: `s_ptr` outlives all active connection tasks.
+    let s = unsafe { &*s_ptr };
+    if tls_ok {
+        // SAFETY: `s.dispatch` was stored as a valid `DispatchFn` in `http_serve_rt`.
+        let dispatch: DispatchFn = unsafe { std::mem::transmute(s.dispatch.load(Ordering::Acquire)) };
+        loop {
+            // SAFETY: `c_ptr` is uniquely owned by this task.
+            let c = unsafe { &mut *c_ptr };
+            let wait_ms = if c.requests > 0 {
+                s.idle_timeout_ms.load(Ordering::Relaxed)
+            } else {
+                s.header_timeout_ms.load(Ordering::Relaxed)
+            };
+            let deadline = rt::monotonic_ns() + ms(wait_ms);
+            let mut status: c_int = 0;
+            let mut req_handle: c_long;
+            // Waiting for the next request wakes every 250 ms so a shutdown
+            // closes idle keep-alive connections promptly.
             loop {
-                let wait_ms = if (*c).requests > 0 {
-                    s.idle_timeout_ms.load(Ordering::Relaxed)
-                } else {
-                    s.header_timeout_ms.load(Ordering::Relaxed)
-                };
-                let deadline = raw::llm_monotonic_ns() + ms(wait_ms) as c_long;
-                let mut status: c_int = 0;
-                let mut req_handle: c_long;
-                // Waiting for the next request wakes every 250 ms so a shutdown
-                // closes idle keep-alive connections promptly.
-                loop {
-                    let step = raw::llm_monotonic_ns() + ms(250) as c_long;
-                    req_handle = conn_read_request(
-                        &mut *c,
-                        if step < deadline { step } else { deadline },
-                        &mut status,
-                    );
-                    if req_handle != 0 || status != -1 {
-                        break;
-                    }
-                    if s.shutting_down.load(Ordering::SeqCst) || raw::llm_monotonic_ns() >= deadline
-                    {
-                        status = 0;
-                        break;
-                    }
-                }
-                if req_handle == 0 {
-                    if status > 0 {
-                        reply_error(&mut *c, status, reason_phrase(status));
-                    }
+                let step = rt::monotonic_ns() + ms(250);
+                req_handle = conn_read_request(c, step.min(deadline), &mut status);
+                if req_handle != 0 || status != -1 {
                     break;
                 }
-                (*c).requests += 1;
-                (*c).responded = false;
-                let req = as_request(req_handle).unwrap();
-                let bad = request_prepare(req);
-                if bad != 0 {
-                    reply_error(&mut *c, bad, reason_phrase(bad));
-                    raw::llm_drop(req_handle);
-                    break;
-                }
-                raw::llm_dup(req_handle); // keep the request alive until dispatch returns
-                (*c).current = req_handle;
-                let _rv = dispatch(req_handle);
-                (*c).current = 0;
-                let req = as_request(req_handle).unwrap();
-                if !(*c).responded {
-                    let m = if req.method.is_null() {
-                        ""
-                    } else {
-                        CStr::from_ptr(req.method).to_str().unwrap_or("")
-                    };
-                    let p = if req.path.is_null() {
-                        ""
-                    } else {
-                        CStr::from_ptr(req.path).to_str().unwrap_or("")
-                    };
-                    eprintln!("http: handler for {} {} returned without responding", m, p);
-                    reply_error(&mut *c, 500, "Internal Server Error");
-                }
-                drain_body(req);
-                raw::llm_drop(req_handle);
-                s.served.fetch_add(1, Ordering::SeqCst);
-                if (*c).close_after || s.shutting_down.load(Ordering::SeqCst) {
+                if s.shutting_down.load(Ordering::SeqCst) || rt::monotonic_ns() >= deadline {
+                    status = 0;
                     break;
                 }
             }
+            if req_handle == 0 {
+                if status > 0 {
+                    reply_error(c, status, reason_phrase(status));
+                }
+                break;
+            }
+            c.requests += 1;
+            c.responded = false;
+            let req = as_request(req_handle).unwrap();
+            let bad = request_prepare(req);
+            if bad != 0 {
+                reply_error(c, bad, reason_phrase(bad));
+                rt::drop_value(req_handle as i64);
+                break;
+            }
+            rt::dup_value(req_handle as i64); // keep the request alive until dispatch returns
+            c.current = req_handle;
+            let _rv = dispatch(req_handle);
+            c.current = 0;
+            let req = as_request(req_handle).unwrap();
+            if !c.responded {
+                handle_unresponded(c, req);
+            }
+            drain_body(req);
+            rt::drop_value(req_handle as i64);
+            s.served.fetch_add(1, Ordering::SeqCst);
+            if c.close_after || s.shutting_down.load(Ordering::SeqCst) {
+                break;
+            }
         }
-        raw::llm_task_set_data(raw::llm_task_current(), null_mut());
-        conn_free(c);
-        connection_closed(s);
     }
+    // SAFETY: clears task data pointer before freeing `c_ptr`.
+    unsafe {
+        raw::llm_task_set_data(raw::llm_task_current(), null_mut());
+        conn_free(c_ptr);
+    }
+    connection_closed(s);
 }
 
 extern "C-unwind" fn acceptor_task(arg: *mut c_void) {
-    unsafe {
-        let server_ptr = arg as c_long;
-        let s = as_server(server_ptr).unwrap();
-        let mut next: u32 = 0;
-        let ncar = raw::llm_task_carrier_count().max(1) as u32;
-        while !s.shutting_down.load(Ordering::SeqCst) {
-            libc::pthread_mutex_lock(G_CAPACITY_LOCK.0.get());
+    let server_ptr = arg as c_long;
+    let s = as_server(server_ptr).unwrap();
+    let sfd = s.fd.load(Ordering::Acquire);
+    let mut next: u32 = 0;
+    let ncar = rt::carrier_count().max(1) as u32;
+    while !s.shutting_down.load(Ordering::SeqCst) {
+        {
+            let mut g = G_CAPACITY_LOCK.lock();
             while s.active.load(Ordering::SeqCst) >= s.max_connections.load(Ordering::Relaxed)
                 && !s.shutting_down.load(Ordering::SeqCst)
             {
-                let dl = raw::llm_monotonic_ns() + ms(250) as c_long;
-                raw::llm_waitq_wait(G_CAPACITY_Q.0.get(), G_CAPACITY_LOCK.0.get(), dl);
-            }
-            libc::pthread_mutex_unlock(G_CAPACITY_LOCK.0.get());
-            if s.shutting_down.load(Ordering::SeqCst) {
-                break;
-            }
-            let mut peer: libc::sockaddr_storage = std::mem::zeroed();
-            let mut peer_len = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-            let fd = accept_conn(s, raw::llm_monotonic_ns() + ms(250) as c_long, &mut peer, &mut peer_len);
-            if fd == -2 {
-                continue;
-            }
-            if fd < 0 {
-                raw::llm_task_sleep_ns(ms(10) as c_long); // EMFILE and friends: back off
-                continue;
-            }
-            let c = conn_new(fd, s as *const HttpServer, &peer, peer_len);
-            s.active.fetch_add(1, Ordering::SeqCst);
-            let carrier = (next % ncar) as c_int;
-            next = next.wrapping_add(1);
-            if raw::llm_task_spawn_on(carrier, connection_task, c as *mut c_void).is_null() {
-                reply_error(&mut *c, 503, "Service Unavailable");
-                conn_free(c);
-                connection_closed(s);
+                let dl = rt::monotonic_ns() + ms(250);
+                G_CAPACITY_Q.wait(&mut g, dl);
             }
         }
-        s.acceptor_done.store(true, Ordering::SeqCst);
-        raw::llm_drop(server_ptr);
+        if s.shutting_down.load(Ordering::SeqCst) {
+            break;
+        }
+        let (fd, peer_ip, peer_port) = match sys::accept_fd(sfd, rt::monotonic_ns() + ms(250)) {
+            Ok(conn) => conn,
+            Err(-2) => continue,
+            Err(_) => {
+                rt::sleep_ns(ms(10)); // EMFILE and friends: back off
+                continue;
+            }
+        };
+        let c_ptr = OwnedConn::new(fd, s, peer_ip, peer_port).into_raw();
+        s.active.fetch_add(1, Ordering::SeqCst);
+        let carrier = (next % ncar) as c_int;
+        next = next.wrapping_add(1);
+        // SAFETY: `c_ptr` ownership transfers to `connection_task` on non-null return.
+        let spawned = unsafe { raw::llm_task_spawn_on(carrier, connection_task, c_ptr as *mut c_void) };
+        if spawned.is_null() {
+            // SAFETY: spawn failed, so `c_ptr` is still uniquely owned here.
+            let mut conn = unsafe { OwnedConn::from_raw(c_ptr) };
+            reply_error(&mut conn, 503, "Service Unavailable");
+            drop(conn);
+            connection_closed(s);
+        }
     }
+    s.acceptor_done.store(true, Ordering::SeqCst);
+    rt::drop_value(server_ptr as i64);
 }
 
 extern "C" fn on_stop_signal(_sig: c_int) {
     G_STOP_SIGNAL.store(true, Ordering::Relaxed);
 }
 
-fn sleep_ms_os(dur_ms: i64) {
-    let ts = libc::timespec {
-        tv_sec: dur_ms / 1000,
-        tv_nsec: (dur_ms % 1000) * 1_000_000,
-    };
-    unsafe {
-        libc::nanosleep(&ts, null_mut());
-    }
-}
-
 /// `http serve_rt server dispatcher`: serves until SIGTERM/SIGINT, then stops
 /// accepting, lets in-flight requests finish (up to `drain_ms`) and returns 0.
 #[no_mangle]
 pub extern "C" fn http_serve_rt(server_ptr: c_long, dispatch_ptr: c_long) -> c_long {
-    unsafe {
-        let Some(s) = as_server(server_ptr) else {
-            return -1;
-        };
-        if dispatch_ptr == 0 {
-            return -1;
-        }
-        let sfd = s.fd.load(Ordering::Acquire);
-        if sfd < 0 {
-            return -1;
-        }
-        s.dispatch.store(dispatch_ptr as usize, Ordering::Release);
-        let flags = libc::fcntl(sfd, libc::F_GETFL, 0);
-        if flags >= 0 {
-            libc::fcntl(sfd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
-        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = on_stop_signal as *const () as usize;
-        libc::sigemptyset(&mut sa.sa_mask);
-        libc::sigaction(libc::SIGTERM, &sa, null_mut());
-        libc::sigaction(libc::SIGINT, &sa, null_mut());
-        raw::llm_task_set_panic_hook(connection_panic_hook);
-
-        raw::llm_dup(server_ptr); // the acceptor holds a reference until shutdown
-        if raw::llm_task_spawn_on(0, acceptor_task, server_ptr as *mut c_void).is_null() {
-            raw::llm_drop(server_ptr);
-            return -1;
-        }
-        while !G_STOP_SIGNAL.load(Ordering::Relaxed) {
-            sleep_ms_os(50);
-        }
-        s.shutting_down.store(true, Ordering::SeqCst);
-        libc::pthread_mutex_lock(G_CAPACITY_LOCK.0.get());
-        raw::llm_waitq_broadcast(G_CAPACITY_Q.0.get());
-        libc::pthread_mutex_unlock(G_CAPACITY_LOCK.0.get());
-
-        let deadline = raw::llm_monotonic_ns() + ms(s.drain_ms.load(Ordering::Relaxed)) as c_long;
-        while s.active.load(Ordering::SeqCst) > 0 && raw::llm_monotonic_ns() < deadline {
-            sleep_ms_os(20);
-        }
-        let left = s.active.load(Ordering::SeqCst);
-        // The acceptor wakes at least every 250 ms; let it release the listener.
-        let acc_deadline = raw::llm_monotonic_ns() + ms(1000) as c_long;
-        while !s.acceptor_done.load(Ordering::SeqCst) && raw::llm_monotonic_ns() < acc_deadline {
-            sleep_ms_os(10);
-        }
-        eprintln!(
-            "http: shutdown complete ({} requests served, {} connections abandoned)",
-            s.served.load(Ordering::SeqCst),
-            left
-        );
-        let _ = std::io::stdout().flush();
-        0
+    let Some(s) = as_server(server_ptr) else {
+        return -1;
+    };
+    if dispatch_ptr == 0 {
+        return -1;
     }
+    let sfd = s.fd.load(Ordering::Acquire);
+    if sfd < 0 {
+        return -1;
+    }
+    s.dispatch.store(dispatch_ptr as usize, Ordering::Release);
+    sys::set_nonblocking(sfd);
+    sys::install_stop_signals(on_stop_signal);
+    // SAFETY: registers `connection_panic_hook` and spawns `acceptor_task` with dup'd server handle.
+    let spawned = unsafe {
+        raw::llm_task_set_panic_hook(connection_panic_hook);
+        rt::dup_value(server_ptr as i64); // the acceptor holds a reference until shutdown
+        raw::llm_task_spawn_on(0, acceptor_task, server_ptr as *mut c_void)
+    };
+    if spawned.is_null() {
+        rt::drop_value(server_ptr as i64);
+        return -1;
+    }
+    while !G_STOP_SIGNAL.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    s.shutting_down.store(true, Ordering::SeqCst);
+    {
+        let g = G_CAPACITY_LOCK.lock();
+        G_CAPACITY_Q.broadcast(&g);
+    }
+
+    let deadline = rt::monotonic_ns() + ms(s.drain_ms.load(Ordering::Relaxed));
+    while s.active.load(Ordering::SeqCst) > 0 && rt::monotonic_ns() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let left = s.active.load(Ordering::SeqCst);
+    // The acceptor wakes at least every 250 ms; let it release the listener.
+    let acc_deadline = rt::monotonic_ns() + ms(1000);
+    while !s.acceptor_done.load(Ordering::SeqCst) && rt::monotonic_ns() < acc_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    eprintln!(
+        "http: shutdown complete ({} requests served, {} connections abandoned)",
+        s.served.load(Ordering::SeqCst),
+        left
+    );
+    let _ = std::io::stdout().flush();
+    0
 }
 
 /// `http set_limit server name value`
 #[no_mangle]
 pub extern "C" fn http_set_limit(server_ptr: c_long, name_ptr: c_long, value: c_long) -> c_long {
-    unsafe {
-        if !rt::maybe_ptr(name_ptr as i64) || value <= 0 {
-            return 0;
-        }
-        let Some(s) = as_server(server_ptr) else {
-            return 0;
-        };
-        let n = CStr::from_ptr(name_ptr as *const c_char).to_bytes();
-        let v = value as i64;
-        match n {
-            b"max_body" => s.max_body.store(v, Ordering::Relaxed),
-            b"max_header" => s.max_header.store(v, Ordering::Relaxed),
-            b"header_timeout_ms" => s.header_timeout_ms.store(v, Ordering::Relaxed),
-            b"body_timeout_ms" => s.body_timeout_ms.store(v, Ordering::Relaxed),
-            b"idle_timeout_ms" => s.idle_timeout_ms.store(v, Ordering::Relaxed),
-            b"write_timeout_ms" => s.write_timeout_ms.store(v, Ordering::Relaxed),
-            b"max_connections" => s.max_connections.store(v, Ordering::Relaxed),
-            b"drain_ms" => s.drain_ms.store(v, Ordering::Relaxed),
-            _ => return 0,
-        }
-        1
+    if value <= 0 {
+        return 0;
     }
+    // SAFETY: `name_ptr` is an llmlang string argument (or integer/null).
+    let Some(n) = (unsafe { rt::arg_cstr_bytes(name_ptr as i64) }) else {
+        return 0;
+    };
+    let Some(s) = as_server(server_ptr) else {
+        return 0;
+    };
+    let v = value as i64;
+    match n {
+        b"max_body" => s.max_body.store(v, Ordering::Relaxed),
+        b"max_header" => s.max_header.store(v, Ordering::Relaxed),
+        b"header_timeout_ms" => s.header_timeout_ms.store(v, Ordering::Relaxed),
+        b"body_timeout_ms" => s.body_timeout_ms.store(v, Ordering::Relaxed),
+        b"idle_timeout_ms" => s.idle_timeout_ms.store(v, Ordering::Relaxed),
+        b"write_timeout_ms" => s.write_timeout_ms.store(v, Ordering::Relaxed),
+        b"max_connections" => s.max_connections.store(v, Ordering::Relaxed),
+        b"drain_ms" => s.drain_ms.store(v, Ordering::Relaxed),
+        _ => return 0,
+    }
+    1
 }
 
 // ---------------------------------------------------------------------------
@@ -1782,64 +1951,68 @@ pub extern "C" fn http_set_limit(server_ptr: c_long, name_ptr: c_long, value: c_
 /// `http set_ctx req key value` -> 1 (0 for a bad request or reserved `conn.*` key)
 #[no_mangle]
 pub extern "C" fn http_set_ctx(req_ptr: c_long, key_ptr: c_long, value: c_long) -> c_long {
-    unsafe {
-        if !rt::maybe_ptr(key_ptr as i64) {
-            return 0;
-        }
-        let Some(req) = as_request(req_ptr) else {
-            return 0;
-        };
-        let key = CStr::from_ptr(key_ptr as *const c_char).to_bytes();
-        if key.starts_with(b"conn.") {
-            return 0; // reserved read-only transport metadata
-        }
-        let managed = raw::llm_rt_probe(value) >= 0;
-        if managed {
-            raw::llm_dup(value);
-        }
-        for e in &mut req.ctx {
-            if e.key.as_slice() == key {
-                if e.managed {
-                    raw::llm_drop(e.value);
-                }
-                e.value = value;
-                e.managed = managed;
-                return 1;
-            }
-        }
-        req.ctx.push(CtxEntry { key: key.to_vec(), value, managed });
-        1
+    // SAFETY: `key_ptr` is an llmlang string argument (or integer/null).
+    let Some(key) = (unsafe { rt::arg_cstr_bytes(key_ptr as i64) }) else {
+        return 0;
+    };
+    let Some(req) = as_request(req_ptr) else {
+        return 0;
+    };
+    if key.starts_with(b"conn.") {
+        return 0; // reserved read-only transport metadata
     }
+    let owned = if rt::probe_value(value as i64) >= 0 {
+        rt::dup_value(value as i64);
+        Some(rt::RtVal::from_raw(value as i64))
+    } else {
+        None
+    };
+    for e in &mut req.ctx {
+        if e.key.as_slice() == key {
+            e.value = value;
+            e._owned = owned;
+            return 1;
+        }
+    }
+    req.ctx.push(CtxEntry { key: key.to_vec(), value, _owned: owned });
+    1
 }
 
-unsafe fn ctx_cache_str(req: &mut HttpRequest, key: &[u8], val: &str) -> c_long {
+fn ctx_cache_str(req: &mut HttpRequest, key: &[u8], val: &str) -> c_long {
     if val.is_empty() {
         return 0;
     }
-    let dup = dup_token(val.as_bytes());
-    if dup.is_null() {
+    let dup = rt::new_string_bytes(val.as_bytes());
+    if dup == 0 {
         return 0;
     }
-    req.ctx.push(CtxEntry { key: key.to_vec(), value: dup as c_long, managed: true });
+    req.ctx.push(CtxEntry {
+        key: key.to_vec(),
+        value: dup as c_long,
+        _owned: Some(rt::RtVal::from_raw(dup)),
+    });
     dup as c_long
 }
 
-unsafe fn conn_ctx_get(req: &mut HttpRequest, key: &[u8]) -> c_long {
-    if req.conn.is_null() {
+fn conn_ctx_get(req: &mut HttpRequest, key: &[u8]) -> c_long {
+    let Some(c) = req.conn() else {
         return 0;
-    }
-    let c = &*req.conn;
+    };
+    let peer_port = c.peer_port;
+    let local_port = c.local_port;
+    let has_tls = !c.tls_ctx.is_null();
+    let proto_major = c.protocol_major;
     match &key[5..] {
         b"peer_ip" => {
             let ip = c.peer_ip.clone();
             ctx_cache_str(req, key, &ip)
         }
-        b"peer_port" => c.peer_port as c_long,
-        b"local_port" => c.local_port as c_long,
-        b"tls" => c_long::from(!c.tls_ctx.is_null()),
-        b"scheme" => ctx_cache_str(req, key, if !c.tls_ctx.is_null() { "https" } else { "http" }),
+        b"peer_port" => peer_port as c_long,
+        b"local_port" => local_port as c_long,
+        b"tls" => c_long::from(has_tls),
+        b"scheme" => ctx_cache_str(req, key, if has_tls { "https" } else { "http" }),
         b"protocol" => {
-            let proto = match c.protocol_major {
+            let proto = match proto_major {
                 3 => "HTTP/3",
                 2 => "HTTP/2",
                 _ if req.minor_version == 0 => "HTTP/1.0",
@@ -1854,30 +2027,28 @@ unsafe fn conn_ctx_get(req: &mut HttpRequest, key: &[u8]) -> c_long {
 /// `http ctx req key` -> the stored value (borrowed) or 0
 #[no_mangle]
 pub extern "C" fn http_ctx(req_ptr: c_long, key_ptr: c_long) -> c_long {
-    unsafe {
-        if !rt::maybe_ptr(key_ptr as i64) {
-            return 0;
+    // SAFETY: `key_ptr` is an llmlang string argument (or integer/null).
+    let Some(key) = (unsafe { rt::arg_cstr_bytes(key_ptr as i64) }) else {
+        return 0;
+    };
+    let Some(req) = as_request(req_ptr) else {
+        return 0;
+    };
+    for e in &req.ctx {
+        if e.key.as_slice() == key {
+            return e.value;
         }
-        let Some(req) = as_request(req_ptr) else {
-            return 0;
-        };
-        let key = CStr::from_ptr(key_ptr as *const c_char).to_bytes();
-        for e in &req.ctx {
-            if e.key.as_slice() == key {
-                return e.value;
-            }
-        }
-        if key.starts_with(b"conn.") {
-            return conn_ctx_get(req, key);
-        }
-        0
     }
+    if key.starts_with(b"conn.") {
+        return conn_ctx_get(req, key);
+    }
+    0
 }
 
 /// Generated before each guard: a guard starts with no per-task error.
 #[no_mangle]
 pub extern "C" fn http_guard_reset() -> c_long {
-    unsafe { raw::llm_clear_error() };
+    rt::clear_error();
     0
 }
 
@@ -1890,31 +2061,36 @@ pub extern "C" fn http_set_guard_deny(fn_ptr: c_long) -> c_long {
     1
 }
 
-unsafe fn guard_deny_problem_json(req_ptr: c_long, req: &HttpRequest) -> c_long {
-    let mut code = raw::llm_error_code();
-    let raw_msg = raw::llm_error_msg();
+fn guard_deny_problem_json(req_ptr: c_long, req: &HttpRequest) -> c_long {
+    let mut code = rt::error_code() as c_int;
+    let raw_msg = rt::error_msg_cstr();
+    // SAFETY: `raw_msg` is null or points to the current task's NUL-terminated error message.
+    let raw_nonempty = unsafe { rt::cstr_bytes(raw_msg) }.is_some_and(|b| !b.is_empty());
     let msg: *const c_char = if !(400..=599).contains(&code) {
         code = 403;
-        b"forbidden\0".as_ptr() as *const c_char
-    } else if raw_msg.is_null() || *raw_msg == 0 {
+        c"forbidden".as_ptr()
+    } else if !raw_nonempty {
         if code == 401 {
-            b"unauthorized\0".as_ptr() as *const c_char
+            c"unauthorized".as_ptr()
         } else {
-            b"forbidden\0".as_ptr() as *const c_char
+            c"forbidden".as_ptr()
         }
     } else {
         raw_msg
     };
-    let ctype = b"Content-Type: application/problem+json\0".as_ptr() as *const c_char;
-    let body = raw::llm_json_problem_details(code, reason_phrase_cstr(code), msg, req.path);
-    if body.is_null() {
-        let fb = b"{\"type\":\"about:blank\",\"title\":\"Forbidden\",\"status\":403,\"detail\":\"forbidden\"}";
-        return llm_http_req_reply(req_ptr, code, ctype, fb.as_ptr(), fb.len()) as c_long;
+    let ctype = c"Content-Type: application/problem+json".as_ptr();
+    // SAFETY: all C string pointers are valid NUL-terminated strings; `body` is malloc'd or null.
+    unsafe {
+        let body = raw::llm_json_problem_details(code, reason_phrase_cstr(code), msg, req.path.as_c_ptr());
+        if body.is_null() {
+            let fb = b"{\"type\":\"about:blank\",\"title\":\"Forbidden\",\"status\":403,\"detail\":\"forbidden\"}";
+            return llm_http_req_reply(req_ptr, code, ctype, fb.as_ptr(), fb.len()) as c_long;
+        }
+        let len = rt::cstr_bytes(body).map_or(0, <[u8]>::len);
+        let r = llm_http_req_reply(req_ptr, code, ctype, body as *const u8, len) as c_long;
+        raw::free(body as *mut c_void);
+        r
     }
-    let len = CStr::from_ptr(body).to_bytes().len();
-    let r = llm_http_req_reply(req_ptr, code, ctype, body as *const u8, len) as c_long;
-    raw::free(body as *mut c_void);
-    r
 }
 
 /// Generated for a denial: calls the process-wide deny hook if installed,
@@ -1923,21 +2099,20 @@ unsafe fn guard_deny_problem_json(req_ptr: c_long, req: &HttpRequest) -> c_long 
 /// MUST be `extern "C-unwind"` with no `Drop` locals live across `hook(req_ptr)`.
 #[no_mangle]
 pub extern "C-unwind" fn http_guard_deny(req_ptr: c_long) -> c_long {
-    unsafe {
-        let Some(req) = as_request(req_ptr) else {
-            return 0;
-        };
-        let hook_addr = G_GUARD_DENY_FN.load(Ordering::SeqCst);
-        if hook_addr != 0 && !req.in_guard_deny {
-            let hook: GuardDenyFn = std::mem::transmute(hook_addr);
-            req.in_guard_deny = true;
-            raw::llm_dup(req_ptr); // the llmlang deny function takes ownership of req
-            let r = hook(req_ptr);
-            req.in_guard_deny = false;
-            return r;
-        }
-        guard_deny_problem_json(req_ptr, req)
+    let Some(req) = as_request(req_ptr) else {
+        return 0;
+    };
+    let hook_addr = G_GUARD_DENY_FN.load(Ordering::SeqCst);
+    if hook_addr != 0 && !req.in_guard_deny {
+        // SAFETY: `http_set_guard_deny` installs a valid `GuardDenyFn` pointer.
+        let hook: GuardDenyFn = unsafe { std::mem::transmute(hook_addr) };
+        req.in_guard_deny = true;
+        rt::dup_value(req_ptr as i64); // the llmlang deny function takes ownership of req
+        let r = hook(req_ptr);
+        req.in_guard_deny = false;
+        return r;
     }
+    guard_deny_problem_json(req_ptr, req)
 }
 
 // ---------------------------------------------------------------------------
@@ -1952,72 +2127,67 @@ pub extern "C" fn http_reply(
     headers_ptr: c_long,
     body_ptr: c_long,
 ) -> c_long {
-    unsafe {
-        if llm_is_http_request(req_ptr) == 0 {
-            return 0;
-        }
-        let mut body: *const u8 = b"".as_ptr();
-        let mut len: usize = 0;
-        if rt::maybe_ptr(body_ptr as i64) {
-            raw::llm_bytes_view(body_ptr, &mut body, &mut len);
-        }
-        let headers = if rt::maybe_ptr(headers_ptr as i64) {
-            headers_ptr as *const c_char
-        } else {
-            null()
-        };
-        llm_http_req_reply(req_ptr, status as c_int, headers, body, len) as c_long
+    if llm_is_http_request(req_ptr) == 0 {
+        return 0;
     }
+    // SAFETY: `body_ptr` and `headers_ptr` are live llmlang arguments for the duration of this call.
+    let body = unsafe { rt::arg_bytes(body_ptr as i64) }.unwrap_or(&[]);
+    let headers = if rt::maybe_ptr(headers_ptr as i64) {
+        headers_ptr as *const c_char
+    } else {
+        null()
+    };
+    llm_http_req_reply(req_ptr, status as c_int, headers, body.as_ptr(), body.len()) as c_long
 }
 
 /// `http body req`: the whole request body as Bytes (0 on error).
 #[no_mangle]
 pub extern "C" fn http_body(req_ptr: c_long) -> c_long {
-    unsafe {
-        let Some(req) = as_request(req_ptr) else {
-            return 0;
-        };
-        read_full_body(req) as c_long
-    }
+    let Some(req) = as_request(req_ptr) else {
+        return 0;
+    };
+    read_full_body_vec(req).map(|v| rt::new_bytes(&v) as c_long).unwrap_or(0)
 }
 
 /// `http read_body req max`: the next chunk of the body as Bytes (empty at EOF),
 /// or 0 on error.
 #[no_mangle]
 pub extern "C" fn http_read_body(req_ptr: c_long, mut max: c_long) -> c_long {
-    unsafe {
-        let Some(req) = as_request(req_ptr) else {
-            return 0;
-        };
-        if max <= 0 || max > (16 << 20) {
-            max = 64 * 1024;
-        }
-        let b = llm_bytes::llm_bytes_new(max as usize);
-        if b.is_null() {
-            return 0;
-        }
+    let Some(req) = as_request(req_ptr) else {
+        return 0;
+    };
+    if max <= 0 || max > (16 << 20) {
+        max = 64 * 1024;
+    }
+    let cap = max as usize;
+    let b = llm_bytes::llm_bytes_new(cap);
+    if b.is_null() {
+        return 0;
+    }
+    // SAFETY: `llm_bytes_new(cap)` allocates `cap + 1` writable bytes after the length prefix.
+    let n = unsafe {
         let data = llm_bytes::bytes_data_mut(b);
-        let n = req_body_read(req, data, max as usize);
-        if n < 0 {
-            raw::llm_drop(b as c_long);
-            return 0;
-        }
+        let slice = std::slice::from_raw_parts_mut(data, cap);
+        req_body_read(req, slice)
+    };
+    if n < 0 {
+        rt::drop_value(b as i64);
+        return 0;
+    }
+    // SAFETY: updates the `Bytes` length prefix and trailing NUL byte to the bytes actually read.
+    unsafe {
+        let data = llm_bytes::bytes_data_mut(b);
         (b as *mut usize).write_unaligned(n as usize);
         *data.add(n as usize) = 0;
-        b as c_long
     }
+    b as c_long
 }
 
 /// `http body_error req`: the HTTP status describing why reading the body failed
 /// (400, 408, 413), or 0.
 #[no_mangle]
 pub extern "C" fn http_body_error(req_ptr: c_long) -> c_long {
-    unsafe {
-        let Some(req) = as_request(req_ptr) else {
-            return 0;
-        };
-        req.body_error as c_long
-    }
+    as_request(req_ptr).map(|r| r.body_error as c_long).unwrap_or(0)
 }
 
 #[no_mangle]
@@ -2079,35 +2249,31 @@ fn decode_percent_bytes(src: &[u8]) -> Vec<u8> {
 
 #[no_mangle]
 pub extern "C" fn http_decode(s: c_long) -> c_long {
-    unsafe {
-        if !rt::maybe_ptr(s as i64) {
-            return raw::llm_rt_strdup(b"\0".as_ptr() as *const c_char) as c_long;
-        }
-        let src = CStr::from_ptr(s as *const c_char).to_bytes();
-        let decoded = decode_percent_bytes(src);
-        dup_token(&decoded) as c_long
-    }
+    // SAFETY: `s` is an llmlang string argument (or integer/null).
+    let Some(src) = (unsafe { rt::arg_cstr_bytes(s as i64) }) else {
+        return rt::empty_string() as c_long;
+    };
+    let decoded = decode_percent_bytes(src);
+    rt::new_string_bytes(&decoded) as c_long
 }
 
 /// Owned header lookup used by llmlang's `hdr req "Name"` expression (first
 /// occurrence wins, returns a newly dup'd string or `""`).
 #[no_mangle]
 pub extern "C" fn llm_http_get_header(req_ptr: c_long, name_ptr: c_long) -> c_long {
-    unsafe {
-        if !rt::maybe_ptr(name_ptr as i64) {
-            return raw::llm_rt_strdup(b"\0".as_ptr() as *const c_char) as c_long;
+    // SAFETY: `name_ptr` is an llmlang string argument (or integer/null).
+    let Some(target) = (unsafe { rt::arg_cstr_bytes(name_ptr as i64) }) else {
+        return rt::empty_string() as c_long;
+    };
+    let Some(req) = as_request(req_ptr) else {
+        return rt::empty_string() as c_long;
+    };
+    for (k, v) in &req.headers {
+        if k.as_bytes().eq_ignore_ascii_case(target) {
+            return v.dup_raw();
         }
-        let Some(req) = as_request(req_ptr) else {
-            return raw::llm_rt_strdup(b"\0".as_ptr() as *const c_char) as c_long;
-        };
-        let target = CStr::from_ptr(name_ptr as *const c_char).to_bytes();
-        for &(k, v) in &req.headers {
-            if CStr::from_ptr(k).to_bytes().eq_ignore_ascii_case(target) {
-                return raw::llm_dup(v as c_long);
-            }
-        }
-        raw::llm_rt_strdup(b"\0".as_ptr() as *const c_char) as c_long
     }
+    rt::empty_string() as c_long
 }
 
 #[cfg(test)]
