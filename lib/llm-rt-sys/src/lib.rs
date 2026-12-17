@@ -12,8 +12,11 @@
 //!   [`sleep_ms`], body reads): tasks on one carrier share its thread;
 //! - no `thread_local!` for per-request state (it is per carrier).
 
-use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CStr, CString};
+use std::cell::UnsafeCell;
+use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr, CString};
+use std::ops::{Deref, DerefMut};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub mod raw {
     use super::*;
@@ -123,8 +126,9 @@ pub mod raw {
     pub type TryFallbackFn = extern "C" fn(*mut c_void) -> c_long;
 
     extern "C" {
-        pub static llm_ptr_floor: c_ulong;
-        pub static mut llm_http_client_hook: Option<HttpClientHookFn>;
+        pub static llm_ptr_floor: AtomicUsize;
+        pub fn llm_http_client_register(hook: Option<HttpClientHookFn>);
+        pub fn llm_http_client_available() -> c_int;
         pub fn llm_rt_alloc(size: usize, ty: c_uint) -> *mut c_void;
         pub fn llm_rt_register_type(name: *const c_char, drop_fn: Option<DropFn>) -> c_uint;
         pub fn llm_rt_is_type(v: c_long, ty: c_uint) -> c_int;
@@ -214,10 +218,67 @@ pub const DB_PARAM_NULL: c_int = 3;
 /// small integer or file descriptor (`LLM_MAYBE_PTR` in common.h).
 #[inline]
 pub fn maybe_ptr(v: i64) -> bool {
-    (v as c_ulong) >= unsafe { raw::llm_ptr_floor }
+    (v as usize) >= unsafe { raw::llm_ptr_floor.load(Ordering::Relaxed) }
 }
 
 // ---------------------------------------------------------------- values
+
+/// Borrow a NUL-terminated C string as bytes, returning `None` for null.
+///
+/// # Safety
+/// If non-null, `p` must point to a valid NUL-terminated C string alive for `'a`.
+#[inline]
+pub unsafe fn cstr_bytes<'a>(p: *const c_char) -> Option<&'a [u8]> {
+    if p.is_null() {
+        None
+    } else {
+        Some(CStr::from_ptr(p).to_bytes())
+    }
+}
+
+/// Borrow a NUL-terminated C string as UTF-8, returning `None` for null or invalid UTF-8.
+///
+/// # Safety
+/// As for [`cstr_bytes`].
+#[inline]
+pub unsafe fn cstr_str<'a>(p: *const c_char) -> Option<&'a str> {
+    cstr_bytes(p).and_then(|b| std::str::from_utf8(b).ok())
+}
+
+/// Convert a possibly-null C string to an owned `String` (empty for null).
+///
+/// # Safety
+/// If non-null, `p` must point to a valid NUL-terminated C string.
+#[inline]
+pub unsafe fn cstr_lossy(p: *const c_char) -> String {
+    if p.is_null() {
+        String::new()
+    } else {
+        CStr::from_ptr(p).to_string_lossy().into_owned()
+    }
+}
+
+/// Borrow an llmlang string argument as bytes (`None` for integers/null).
+///
+/// # Safety
+/// If `v` is above the pointer floor, it must point to a live NUL-terminated string.
+#[inline]
+pub unsafe fn arg_cstr_bytes<'a>(v: i64) -> Option<&'a [u8]> {
+    if !maybe_ptr(v) {
+        None
+    } else {
+        cstr_bytes(v as *const c_char)
+    }
+}
+
+/// Borrow an llmlang string argument as UTF-8 (`None` for integers/null/non-UTF-8).
+///
+/// # Safety
+/// As for [`arg_cstr_bytes`].
+#[inline]
+pub unsafe fn arg_cstr_str<'a>(v: i64) -> Option<&'a str> {
+    arg_cstr_bytes(v).and_then(|b| std::str::from_utf8(b).ok())
+}
 
 /// Borrows the bytes of a string or Bytes argument. `None` for integers.
 ///
@@ -242,13 +303,51 @@ pub unsafe fn arg_str<'a>(v: i64) -> Option<&'a str> {
     arg_bytes(v).and_then(|b| std::str::from_utf8(b).ok())
 }
 
+/// A new runtime string allocated from arbitrary bytes (NUL-terminated).
+pub fn new_string_bytes(bytes: &[u8]) -> i64 {
+    // SAFETY: `llm_rt_alloc` returns a writable buffer of `bytes.len() + 1` bytes or null.
+    unsafe {
+        let p = raw::llm_rt_alloc(bytes.len() + 1, RT_TYPE_STRING) as *mut u8;
+        if p.is_null() {
+            return 0;
+        }
+        if !bytes.is_empty() {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+        }
+        *p.add(bytes.len()) = 0;
+        p as i64
+    }
+}
+
 /// A new runtime string the caller owns. Interior NULs are not representable
 /// in llmlang strings; they truncate.
 pub fn new_string(s: &str) -> i64 {
     let bytes = s.as_bytes();
     let cut = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    let c = CString::new(&bytes[..cut]).expect("no interior NUL after truncation");
-    unsafe { raw::llm_rt_strdup(c.as_ptr()) as i64 }
+    new_string_bytes(&bytes[..cut])
+}
+
+/// A newly allocated empty runtime string `""`.
+#[inline]
+pub fn empty_string() -> i64 {
+    new_string_bytes(&[])
+}
+
+/// Allocates a NUL-terminated C-heap (`malloc`) copy of `bytes` (for C callers
+/// that free the returned pointer with `free()`).
+pub fn malloc_cstring(bytes: &[u8]) -> *mut c_char {
+    // SAFETY: `libc::malloc` returns a writable allocation of `bytes.len() + 1` bytes or null.
+    unsafe {
+        let p = libc::malloc(bytes.len() + 1) as *mut u8;
+        if p.is_null() {
+            return std::ptr::null_mut();
+        }
+        if !bytes.is_empty() {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+        }
+        *p.add(bytes.len()) = 0;
+        p as *mut c_char
+    }
 }
 
 /// A new runtime Bytes value the caller owns.
@@ -264,8 +363,277 @@ pub fn drop_value(v: i64) {
     unsafe { raw::llm_drop(v as c_long) }
 }
 
+#[inline]
+pub fn is_type(v: i64, ty: c_uint) -> bool {
+    unsafe { raw::llm_rt_is_type(v as c_long, ty) != 0 }
+}
+
+#[inline]
+pub fn is_bytes(v: i64) -> bool {
+    unsafe { raw::llm_is_bytes(v as c_long) != 0 }
+}
+
+#[inline]
+pub fn probe_value(v: i64) -> i32 {
+    unsafe { raw::llm_rt_probe(v as c_long) as i32 }
+}
+
+#[inline]
+pub fn is_static_str(v: i64) -> bool {
+    unsafe { raw::llm_rt_is_static_str(v as c_long) != 0 }
+}
+
+#[inline]
+pub fn db_param_kind(v: i64) -> i32 {
+    unsafe { raw::db_param_kind(v as c_long) as i32 }
+}
+
+#[inline]
+pub fn db_null() -> i64 {
+    unsafe { raw::llm_db_null() as i64 }
+}
+
+#[inline]
+pub fn db_is_null(v: i64) -> bool {
+    unsafe { raw::llm_db_is_null(v as c_long) != 0 }
+}
+
+#[inline]
+pub fn db_param(params_soa: i64, i: i32) -> i64 {
+    unsafe { raw::db_param(params_soa as c_long, i as c_int) as i64 }
+}
+
+#[inline]
+pub fn register_db_driver(driver: &'static raw::SyncDatabaseDriver) {
+    unsafe { raw::db_register_driver(driver.as_mut_ptr()) }
+}
+
+#[inline]
+pub fn wrap_db_conn(driver: &'static raw::SyncDatabaseDriver, raw_conn: i64) -> i64 {
+    unsafe { raw::llm_db_wrap(driver.as_mut_ptr(), raw_conn as c_long) as i64 }
+}
+
+/// RAII wrapper for an owned runtime value: calls `llm_drop` unless transferred
+/// with [`RtVal::into_raw`].
+pub struct RtVal(i64);
+
+impl RtVal {
+    #[inline]
+    pub fn from_raw(v: i64) -> Self {
+        RtVal(v)
+    }
+    #[inline]
+    pub fn raw(&self) -> i64 {
+        self.0
+    }
+    #[inline]
+    pub fn into_raw(self) -> i64 {
+        let v = self.0;
+        std::mem::forget(self);
+        v
+    }
+}
+
+impl Drop for RtVal {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            drop_value(self.0);
+        }
+    }
+}
+
+/// RAII wrapper for `raw::DbRows`: calls `db_rows_abort` on drop unless
+/// finalized via [`DbRowsBuilder::finish`].
+pub struct DbRowsBuilder {
+    raw: raw::DbRows,
+    finished: bool,
+}
+
+impl DbRowsBuilder {
+    pub fn new(nfields: i32) -> Self {
+        let mut r = raw::DbRows {
+            nfields: 0,
+            count: 0,
+            cap: 0,
+            cells: std::ptr::null_mut(),
+            owned_vals: std::ptr::null_mut(),
+            n_owned: 0,
+            cap_owned: 0,
+        };
+        // SAFETY: `r` is valid stack storage for `db_rows_init`.
+        unsafe { raw::db_rows_init(&mut r, nfields as c_int) };
+        DbRowsBuilder { raw: r, finished: false }
+    }
+
+    pub fn push_row(&mut self, vals: &[c_long], owned: &[u8]) {
+        debug_assert!(vals.len() >= self.raw.nfields as usize);
+        debug_assert!(owned.len() >= self.raw.nfields as usize);
+        // SAFETY: both slices have at least `nfields` elements.
+        unsafe { raw::db_rows_add(&mut self.raw, vals.as_ptr(), owned.as_ptr()) };
+    }
+
+    pub fn finish(mut self) -> i64 {
+        self.finished = true;
+        // SAFETY: `self.raw` was initialized by `db_rows_init` and is consumed once.
+        unsafe { raw::db_rows_finish(&mut self.raw) as i64 }
+    }
+}
+
+impl Drop for DbRowsBuilder {
+    fn drop(&mut self) {
+        if !self.finished {
+            // SAFETY: `self.raw` was initialized and not yet finished.
+            unsafe { raw::db_rows_abort(&mut self.raw) };
+        }
+    }
+}
+
+/// RAII view over the sorted adopted-cell array returned by `llm_soa_adopted_sorted`.
+pub struct SoaAdopted {
+    ptr: *mut c_long,
+    len: usize,
+}
+
+impl SoaAdopted {
+    /// # Safety
+    /// `instance` must be a valid SoA instance pointer.
+    pub unsafe fn from_instance(instance: *mut c_long) -> Self {
+        let mut ptr: *mut c_long = std::ptr::null_mut();
+        let n = raw::llm_soa_adopted_sorted(instance, &mut ptr);
+        if ptr.is_null() || n <= 0 {
+            SoaAdopted { ptr: std::ptr::null_mut(), len: 0 }
+        } else {
+            SoaAdopted { ptr, len: n as usize }
+        }
+    }
+}
+
+impl Deref for SoaAdopted {
+    type Target = [c_long];
+    fn deref(&self) -> &[c_long] {
+        if self.ptr.is_null() || self.len == 0 {
+            &[]
+        } else {
+            // SAFETY: `ptr` was malloc'd with `len` initialized `c_long` elements.
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+}
+
+impl Drop for SoaAdopted {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: `ptr` was allocated with `malloc` by `llm_soa_adopted_sorted`.
+            unsafe { raw::free(self.ptr as *mut c_void) };
+        }
+    }
+}
+
+/// RAII builder for a Struct-of-Arrays instance (`[count, col_0, col_1, ...]`).
+/// Automatically frees all allocated columns and the header on drop unless
+/// finalized via [`SoaBuilder::finish`].
+pub struct SoaBuilder {
+    instance: *mut c_long,
+    nfields: usize,
+    count: usize,
+    cols: Vec<*mut c_long>,
+}
+
+impl SoaBuilder {
+    pub fn new(nfields: usize, count: usize) -> Option<Self> {
+        // SAFETY: allocates header array `[count, col_0..col_{nfields-1}]` and zeroed columns.
+        unsafe {
+            let instance =
+                libc::malloc((nfields + 1) * std::mem::size_of::<c_long>()) as *mut c_long;
+            if instance.is_null() {
+                return None;
+            }
+            *instance = count as c_long;
+            let mut cols = Vec::with_capacity(nfields);
+            for i in 0..nfields {
+                let col = if count > 0 {
+                    libc::calloc(count, std::mem::size_of::<c_long>()) as *mut c_long
+                } else {
+                    std::ptr::null_mut()
+                };
+                if count > 0 && col.is_null() {
+                    for c in cols {
+                        libc::free(c as *mut c_void);
+                    }
+                    libc::free(instance as *mut c_void);
+                    return None;
+                }
+                *instance.add(i + 1) = col as c_long;
+                cols.push(col);
+            }
+            Some(SoaBuilder { instance, nfields, count, cols })
+        }
+    }
+
+    #[inline]
+    pub fn set(&mut self, col: usize, row: usize, val: c_long) {
+        assert!(col < self.nfields && row < self.count);
+        // SAFETY: `col < nfields` and `row < count`, and `self.cols[col]` has `count` slots.
+        unsafe { *self.cols[col].add(row) = val };
+    }
+
+    pub fn finish(self, adopted: &[c_long]) -> *mut c_long {
+        let inst = self.instance;
+        if !adopted.is_empty() {
+            // SAFETY: `inst` is a live SoA instance and `adopted` is a valid slice.
+            unsafe {
+                raw::llm_soa_adopt_cells(
+                    inst as *mut c_void,
+                    adopted.as_ptr(),
+                    adopted.len() as c_long,
+                );
+            }
+        }
+        std::mem::forget(self);
+        inst
+    }
+}
+
+impl Drop for SoaBuilder {
+    fn drop(&mut self) {
+        // SAFETY: each column and the instance header were allocated by `calloc`/`malloc`.
+        unsafe {
+            for &c in &self.cols {
+                if !c.is_null() {
+                    libc::free(c as *mut c_void);
+                }
+            }
+            if !self.instance.is_null() {
+                libc::free(self.instance as *mut c_void);
+            }
+        }
+    }
+}
+
+/// Fills `buf` with cryptographically strong random bytes (`getentropy` with
+/// `/dev/urandom` fallback).
+pub fn fill_random(buf: &mut [u8]) -> bool {
+    if buf.is_empty() {
+        return true;
+    }
+    if buf.len() <= 256 {
+        // SAFETY: `buf` is valid writable memory of `buf.len()` bytes (<= 256 for getentropy).
+        if unsafe { libc::getentropy(buf.as_mut_ptr() as *mut c_void, buf.len()) } == 0 {
+            return true;
+        }
+    }
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(buf))
+        .is_ok()
+}
+
 pub fn error_code() -> i32 {
     unsafe { raw::llm_error_code() as i32 }
+}
+
+pub fn error_msg_cstr() -> *const c_char {
+    unsafe { raw::llm_error_msg() }
 }
 
 // ---------------------------------------------------------------- errors
@@ -300,12 +668,154 @@ pub fn guard<F: FnOnce() -> i64>(export: &str, on_panic: i64, f: F) -> i64 {
 
 // ---------------------------------------------------------------- tasks
 
+#[inline]
+pub fn monotonic_ns() -> i64 {
+    unsafe { raw::llm_monotonic_ns() as i64 }
+}
+
+#[inline]
+pub fn sleep_ns(ns: i64) {
+    unsafe { raw::llm_task_sleep_ns(ns as c_long) }
+}
+
 pub fn sleep_ms(ms: u64) {
-    unsafe { raw::llm_task_sleep_ns((ms.min(3_600_000) * 1_000_000) as c_long) }
+    sleep_ns((ms.min(3_600_000) * 1_000_000) as i64);
 }
 
 pub fn monotonic_ms() -> u64 {
-    unsafe { (raw::llm_monotonic_ns() / 1_000_000) as u64 }
+    (monotonic_ns() / 1_000_000) as u64
+}
+
+#[inline]
+pub fn in_task() -> bool {
+    unsafe { raw::llm_in_task() != 0 }
+}
+
+#[inline]
+pub fn carrier_count() -> i32 {
+    unsafe { raw::llm_task_carrier_count() as i32 }
+}
+
+#[inline]
+pub fn wait_fd(fd: c_int, events: c_int, deadline_ns: i64) -> i32 {
+    unsafe { raw::llm_wait_fd(fd, events, deadline_ns as c_long) as i32 }
+}
+
+#[inline]
+pub fn wait_fds(fds: &mut [libc::pollfd], deadline_ns: i64) -> i32 {
+    if fds.is_empty() {
+        return 0;
+    }
+    unsafe { raw::llm_wait_fds(fds.as_mut_ptr(), fds.len() as c_int, deadline_ns as c_long) as i32 }
+}
+
+#[inline]
+pub fn register_http_client(hook: raw::HttpClientHookFn) {
+    unsafe { raw::llm_http_client_register(Some(hook)) }
+}
+
+#[inline]
+pub fn has_http_client() -> bool {
+    unsafe { raw::llm_http_client_available() != 0 }
+}
+
+#[inline]
+pub fn call_http_client(method: i64, url: i64, body: i64) -> i64 {
+    unsafe { raw::llm_http_client(method as c_long, url as c_long, body as c_long) as i64 }
+}
+
+/// Pthread mutex wrapper compatible with [`TaskWaitQueue`] (`llm_waitq_wait`).
+/// Must stay at a fixed address once locked (e.g. `static` or inside `Box`/`Arc`).
+pub struct TaskMutex<T> {
+    mutex: UnsafeCell<libc::pthread_mutex_t>,
+    data: UnsafeCell<T>,
+}
+
+// SAFETY: `TaskMutex<T>` serializes access to `T` via `pthread_mutex_t`.
+unsafe impl<T: Send> Sync for TaskMutex<T> {}
+unsafe impl<T: Send> Send for TaskMutex<T> {}
+
+pub struct TaskMutexGuard<'a, T> {
+    lock: &'a TaskMutex<T>,
+}
+
+impl<T> TaskMutex<T> {
+    pub const fn new(value: T) -> Self {
+        TaskMutex {
+            mutex: UnsafeCell::new(libc::PTHREAD_MUTEX_INITIALIZER),
+            data: UnsafeCell::new(value),
+        }
+    }
+
+    pub fn lock(&self) -> TaskMutexGuard<'_, T> {
+        // SAFETY: `self.mutex` is initialized with `PTHREAD_MUTEX_INITIALIZER`.
+        unsafe { libc::pthread_mutex_lock(self.mutex.get()) };
+        TaskMutexGuard { lock: self }
+    }
+}
+
+impl<T> Deref for TaskMutexGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        // SAFETY: holding the mutex grants shared access to `data`.
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<T> DerefMut for TaskMutexGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: holding the mutex grants exclusive access to `data`.
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<T> Drop for TaskMutexGuard<'_, T> {
+    fn drop(&mut self) {
+        // SAFETY: `self` was created by locking `self.lock.mutex`.
+        unsafe { libc::pthread_mutex_unlock(self.lock.mutex.get()) };
+    }
+}
+
+/// Task-aware wait queue paired with a [`TaskMutex`].
+pub struct TaskWaitQueue {
+    queue: UnsafeCell<raw::LlmWaitQueue>,
+}
+
+// SAFETY: all mutations of `queue` require holding a [`TaskMutexGuard`].
+unsafe impl Sync for TaskWaitQueue {}
+unsafe impl Send for TaskWaitQueue {}
+
+impl TaskWaitQueue {
+    pub const fn new() -> Self {
+        TaskWaitQueue {
+            queue: UnsafeCell::new(raw::LlmWaitQueue {
+                head: std::ptr::null_mut(),
+                tail: std::ptr::null_mut(),
+            }),
+        }
+    }
+
+    /// Releases `guard`'s mutex while parked/waiting and re-acquires it before returning.
+    /// Returns `true` when signaled, `false` on timeout.
+    pub fn wait<T>(&self, guard: &mut TaskMutexGuard<'_, T>, deadline_ns: i64) -> bool {
+        // SAFETY: caller holds `guard`'s mutex; `llm_waitq_wait` unlocks, waits, and relocks.
+        unsafe {
+            raw::llm_waitq_wait(self.queue.get(), guard.lock.mutex.get(), deadline_ns as c_long)
+                != 0
+        }
+    }
+
+    /// Wakes one waiter (FIFO). Caller must hold the associated mutex.
+    pub fn signal<T>(&self, _guard: &TaskMutexGuard<'_, T>) -> bool {
+        // SAFETY: caller holds the mutex protecting `self.queue`.
+        unsafe { raw::llm_waitq_signal(self.queue.get()) != 0 }
+    }
+
+    /// Wakes all waiters. Caller must hold the associated mutex.
+    pub fn broadcast<T>(&self, _guard: &TaskMutexGuard<'_, T>) {
+        // SAFETY: caller holds the mutex protecting `self.queue`.
+        unsafe { raw::llm_waitq_broadcast(self.queue.get()) };
+    }
 }
 
 /// Runs `f` on the blocking pool (disk I/O); inside a task the task parks.

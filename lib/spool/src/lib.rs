@@ -12,35 +12,35 @@
 //! consumer's call (store does it on the blocking pool).
 
 use llm_rt_sys as rt;
-use llm_rt_sys::raw;
 
 #[cfg(test)]
 extern crate llm_memory;
-use std::ffi::{c_char, c_int, c_long, c_void, CStr, CString};
-use std::io;
+use std::ffi::{c_char, c_int, c_long, c_void, CStr, CString, OsStr};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 struct LlmSpool {
-    fd: c_int,
+    file: File,
     path: Option<CString>,
     size: i64,
 }
 
 impl Drop for LlmSpool {
     fn drop(&mut self) {
-        if self.fd >= 0 {
-            unsafe { libc::close(self.fd) };
-            self.fd = -1;
-        }
         if let Some(p) = self.path.take() {
-            unsafe { libc::unlink(p.as_ptr()) };
+            let _ = fs::remove_file(OsStr::from_bytes(p.as_bytes()));
         }
     }
 }
 
 extern "C" fn spool_drop(obj: c_long) {
+    // SAFETY: registered as the drop function for `spool_type()` (`LlmSpool`).
     let _ = unsafe { rt::HandleType::take::<LlmSpool>(obj) };
 }
 
@@ -54,11 +54,8 @@ struct SpoolDirState {
     err: Option<String>,
 }
 
-fn last_errno() -> c_int {
-    io::Error::last_os_error().raw_os_error().unwrap_or(0)
-}
-
 fn set_errno(err: c_int) {
+    // SAFETY: `__error` / `__errno_location` returns a valid thread-local pointer.
     unsafe {
         #[cfg(target_os = "macos")]
         {
@@ -80,111 +77,79 @@ fn errno_message(err: c_int) -> String {
         .to_string()
 }
 
-fn fill_random(buf: &mut [u8]) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        unsafe { libc::getentropy(buf.as_mut_ptr() as *mut c_void, buf.len()) == 0 }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let mut off = 0;
-        while off < buf.len() {
-            let n = unsafe {
-                libc::getrandom(
-                    buf.as_mut_ptr().add(off) as *mut c_void,
-                    buf.len() - off,
-                    0,
-                )
-            };
-            if n < 0 {
-                if last_errno() == libc::EINTR {
-                    continue;
-                }
-                return false;
-            }
-            off += n as usize;
-        }
-        true
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        use std::io::Read;
-        std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(buf))
-            .is_ok()
-    }
+fn io_err_message(e: &io::Error) -> String {
+    e.raw_os_error()
+        .map(errno_message)
+        .unwrap_or_else(|| e.to_string())
 }
 
-fn sweep_dir(dir: &CStr, max_age_s: i64) -> usize {
-    let d = unsafe { libc::opendir(dir.as_ptr()) };
-    if d.is_null() {
+fn current_euid() -> u32 {
+    // SAFETY: `geteuid` is always safe and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+fn sweep_dir(dir: &Path, max_age_s: i64) -> usize {
+    let Ok(rd) = fs::read_dir(dir) else {
         return 0;
-    }
-    let dfd = unsafe { libc::dirfd(d) };
-    let now = unsafe { libc::time(std::ptr::null_mut()) };
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
     let mut swept = 0usize;
-    loop {
-        let e = unsafe { libc::readdir(d) };
-        if e.is_null() {
-            break;
-        }
-        let name_ptr = unsafe { (*e).d_name.as_ptr() };
-        let name = unsafe { CStr::from_ptr(name_ptr) }.to_bytes();
-        if !name.starts_with(b"up-") {
+    for entry in rd.flatten() {
+        let fname = entry.file_name();
+        if !fname.as_bytes().starts_with(b"up-") {
             continue;
         }
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstatat(dfd, name_ptr, &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
-        }
-        if (st.st_mode & libc::S_IFMT) == libc::S_IFREG
-            && (now as i64).saturating_sub(st.st_mtime as i64) > max_age_s
-        {
-            if unsafe { libc::unlinkat(dfd, name_ptr, 0) } == 0 {
+        };
+        if meta.file_type().is_file() && now.saturating_sub(meta.mtime()) > max_age_s {
+            if fs::remove_file(&path).is_ok() {
                 swept += 1;
             }
         }
     }
-    unsafe { libc::closedir(d) };
     if swept > 0 {
         eprintln!(
             "spool: removed {} stale upload file(s) from {}",
             swept,
-            dir.to_string_lossy()
+            dir.display()
         );
     }
     swept
 }
 
 fn check_and_init_dir(dir: &CStr, max_age_s: i64) -> Result<(), String> {
+    let dir_path = Path::new(OsStr::from_bytes(dir.to_bytes()));
     let dir_str = dir.to_string_lossy();
-    if unsafe { libc::mkdir(dir.as_ptr(), 0o700) } != 0 {
-        let err = last_errno();
-        if err != libc::EEXIST {
+    if let Err(e) = DirBuilder::new().mode(0o700).create(dir_path) {
+        if e.kind() != io::ErrorKind::AlreadyExists {
             return Err(format!(
                 "cannot create spool directory {}: {}",
                 dir_str,
-                errno_message(err)
+                io_err_message(&e)
             ));
         }
     }
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::lstat(dir.as_ptr(), &mut st) } != 0
-        || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
-    {
+    let meta = fs::symlink_metadata(dir_path)
+        .map_err(|_| format!("spool path {} is not a directory", dir_str))?;
+    if !meta.file_type().is_dir() {
         return Err(format!("spool path {} is not a directory", dir_str));
     }
-    let euid = unsafe { libc::geteuid() };
-    if st.st_uid != euid || (st.st_mode & 0o077) != 0 {
+    let euid = current_euid();
+    if meta.uid() != euid || (meta.mode() & 0o077) != 0 {
         return Err(format!(
             "spool directory {} must be owned by uid {} with mode 0700 (is uid {}, mode {:o})",
             dir_str,
             euid,
-            st.st_uid,
-            st.st_mode & 0o777
+            meta.uid(),
+            meta.mode() & 0o777
         ));
     }
-    sweep_dir(dir, max_age_s);
+    sweep_dir(dir_path, max_age_s);
     Ok(())
 }
 
@@ -196,8 +161,7 @@ fn configured_dir() -> CString {
                 Some(v) if !v.is_empty() => PathBuf::from(v),
                 _ => PathBuf::from("/tmp"),
             };
-            let euid = unsafe { libc::geteuid() };
-            tmp.join(format!("llm-spool-{}", euid))
+            tmp.join(format!("llm-spool-{}", current_euid()))
         }
     };
     let bytes = path.as_os_str().as_bytes();
@@ -223,12 +187,12 @@ fn dir_state() -> &'static SpoolDirState {
     })
 }
 
-fn open_unique_file(dir: &CStr) -> Result<(c_int, CString), (i32, String)> {
+fn open_unique_file(dir: &CStr) -> Result<(File, CString), (i32, String)> {
     let dir_bytes = dir.to_bytes();
     let mut last_err = 0;
     for _ in 0..4 {
         let mut rnd = [0u8; 16];
-        if !fill_random(&mut rnd) {
+        if !rt::fill_random(&mut rnd) {
             return Err((500, "spool: no randomness".to_string()));
         }
         let mut buf = Vec::with_capacity(dir_bytes.len() + 4 + 32);
@@ -240,19 +204,22 @@ fn open_unique_file(dir: &CStr) -> Result<(c_int, CString), (i32, String)> {
             buf.push(HEX[(b & 0x0f) as usize]);
         }
         let cpath = CString::new(buf).expect("hex filename has no NUL");
-        let fd = unsafe {
-            libc::open(
-                cpath.as_ptr(),
-                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-                0o600 as libc::c_uint,
-            )
-        };
-        if fd >= 0 {
-            return Ok((fd, cpath));
-        }
-        last_err = last_errno();
-        if last_err != libc::EEXIST {
-            break;
+        let path = Path::new(OsStr::from_bytes(cpath.as_bytes()));
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+        {
+            Ok(file) => return Ok((file, cpath)),
+            Err(e) => {
+                last_err = e.raw_os_error().unwrap_or(libc::EIO);
+                if last_err != libc::EEXIST {
+                    break;
+                }
+            }
         }
     }
     let code = if last_err == libc::ENOSPC || last_err == libc::EDQUOT {
@@ -270,6 +237,51 @@ fn open_unique_file(dir: &CStr) -> Result<(c_int, CString), (i32, String)> {
     ))
 }
 
+fn write_slice(s: &mut LlmSpool, bytes: &[u8]) -> Result<(), (i32, String)> {
+    if s.path.is_none() {
+        return Err((409, "spool: file was already moved".to_string()));
+    }
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let mut off = 0usize;
+    while off < bytes.len() {
+        match s.file.write(&bytes[off..]) {
+            Ok(0) => return Err((500, "spool: write failed: short write".to_string())),
+            Ok(n) => {
+                off += n;
+                s.size += n as i64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                let err = e.raw_os_error().unwrap_or(0);
+                let code = if err == libc::ENOSPC || err == libc::EDQUOT {
+                    507
+                } else {
+                    500
+                };
+                return Err((code, format!("spool: write failed: {}", io_err_message(&e))));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Safe Rust helper for `llm-store`: renames the spool file to `dest` and
+/// releases spool ownership of the path.
+pub fn rename_to(h: c_long, dest: &Path) -> io::Result<()> {
+    // SAFETY: `h` is checked against `spool_type()` before dereferencing.
+    let Some(s) = (unsafe { spool_type().get::<LlmSpool>(h as i64) }) else {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    };
+    let Some(ref path) = s.path else {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    };
+    fs::rename(OsStr::from_bytes(path.as_bytes()), dest)?;
+    s.path = None;
+    Ok(())
+}
+
 // ------------------------------------------------------------ C / inter-component API
 
 #[no_mangle]
@@ -279,11 +291,7 @@ pub extern "C" fn llm_spool_dir() -> *const c_char {
 
 #[no_mangle]
 pub extern "C" fn llm_spool_is(h: c_long) -> c_int {
-    if unsafe { raw::llm_rt_is_type(h, spool_type().id) } != 0 {
-        1
-    } else {
-        0
-    }
+    c_int::from(rt::is_type(h as i64, spool_type().id))
 }
 
 #[no_mangle]
@@ -297,8 +305,8 @@ pub extern "C" fn llm_spool_create() -> c_long {
             return 0;
         }
         match open_unique_file(&st.dir) {
-            Ok((fd, path)) => ty.wrap(LlmSpool {
-                fd,
+            Ok((file, path)) => ty.wrap(LlmSpool {
+                file,
                 path: Some(path),
                 size: 0,
             }),
@@ -313,55 +321,46 @@ pub extern "C" fn llm_spool_create() -> c_long {
 #[no_mangle]
 pub extern "C" fn llm_spool_write(h: c_long, data: *const c_void, len: usize) -> c_int {
     rt::guard("llm_spool_write", -1, || {
+        // SAFETY: `h` is verified by `HandleType::get`.
         let Some(s) = (unsafe { spool_type().get::<LlmSpool>(h as i64) }) else {
             rt::set_error(400, "spool: not a spool handle");
             return -1;
         };
-        if s.fd < 0 || s.path.is_none() {
-            rt::set_error(409, "spool: file was already moved");
-            return -1;
-        }
         if len == 0 {
-            return 0;
+            return if s.path.is_none() {
+                rt::set_error(409, "spool: file was already moved");
+                -1
+            } else {
+                0
+            };
         }
         if data.is_null() {
             rt::set_error(400, "spool: null buffer");
             return -1;
         }
-        let mut p = data as *const u8;
-        let mut rem = len;
-        while rem > 0 {
-            let n = unsafe { libc::write(s.fd, p as *const c_void, rem) };
-            if n < 0 {
-                let err = last_errno();
-                if err == libc::EINTR {
-                    continue;
-                }
-                let code = if err == libc::ENOSPC || err == libc::EDQUOT {
-                    507
-                } else {
-                    500
-                };
-                rt::set_error(code, &format!("spool: write failed: {}", errno_message(err)));
-                return -1;
+        // SAFETY: caller provides a readable buffer of `len` bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(data as *const u8, len) };
+        match write_slice(s, bytes) {
+            Ok(()) => 0,
+            Err((code, msg)) => {
+                rt::set_error(code, &msg);
+                -1
             }
-            p = unsafe { p.add(n as usize) };
-            rem -= n as usize;
-            s.size += n as i64;
         }
-        0
     }) as c_int
 }
 
 #[no_mangle]
 pub extern "C" fn llm_spool_fd(h: c_long) -> c_int {
+    // SAFETY: `h` is verified by `HandleType::get`.
     unsafe { spool_type().get::<LlmSpool>(h as i64) }
-        .map(|s| s.fd)
+        .map(|s| s.file.as_raw_fd())
         .unwrap_or(-1)
 }
 
 #[no_mangle]
 pub extern "C" fn llm_spool_size(h: c_long) -> c_long {
+    // SAFETY: `h` is verified by `HandleType::get`.
     unsafe { spool_type().get::<LlmSpool>(h as i64) }
         .map(|s| s.size as c_long)
         .unwrap_or(-1)
@@ -369,6 +368,7 @@ pub extern "C" fn llm_spool_size(h: c_long) -> c_long {
 
 #[no_mangle]
 pub extern "C" fn llm_spool_path(h: c_long) -> *const c_char {
+    // SAFETY: `h` is verified by `HandleType::get`.
     unsafe { spool_type().get::<LlmSpool>(h as i64) }
         .and_then(|s| s.path.as_ref().map(|p| p.as_ptr()))
         .unwrap_or(std::ptr::null())
@@ -376,23 +376,18 @@ pub extern "C" fn llm_spool_path(h: c_long) -> *const c_char {
 
 #[no_mangle]
 pub extern "C" fn llm_spool_rename_to(h: c_long, dest: *const c_char) -> c_int {
-    if dest.is_null() {
-        set_errno(libc::EINVAL);
-        return -1;
-    }
-    let Some(s) = (unsafe { spool_type().get::<LlmSpool>(h as i64) }) else {
+    // SAFETY: `dest` is checked for null inside `cstr_bytes`.
+    let Some(dest_bytes) = (unsafe { rt::cstr_bytes(dest) }) else {
         set_errno(libc::EINVAL);
         return -1;
     };
-    let Some(ref path) = s.path else {
-        set_errno(libc::EINVAL);
-        return -1;
-    };
-    if unsafe { libc::rename(path.as_ptr(), dest) } != 0 {
-        return -1;
+    match rename_to(h, Path::new(OsStr::from_bytes(dest_bytes))) {
+        Ok(()) => 0,
+        Err(e) => {
+            set_errno(e.raw_os_error().unwrap_or(libc::EIO));
+            -1
+        }
     }
-    s.path = None;
-    0
 }
 
 // ------------------------------------------------------------ llmlang API
@@ -415,13 +410,14 @@ pub extern "C" fn spool_from_body(req: i64) -> i64 {
         if h == 0 {
             return 0;
         }
+        let guard = rt::RtVal::from_raw(h as i64);
         let mut buf = [0u8; 65536];
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if llm_spool_write(h, buf.as_ptr() as *const c_void, n) != 0 {
-                        rt::drop_value(h as i64);
+                    if llm_spool_write(guard.raw() as c_long, buf.as_ptr() as *const c_void, n) != 0
+                    {
                         return 0;
                     }
                 }
@@ -432,18 +428,18 @@ pub extern "C" fn spool_from_body(req: i64) -> i64 {
                         _ => "malformed request body",
                     };
                     rt::set_error(code, msg);
-                    rt::drop_value(h as i64);
                     return 0;
                 }
             }
         }
-        h as i64
+        guard.into_raw()
     })
 }
 
 #[no_mangle]
 pub extern "C" fn spool_write(h: i64, data: i64) -> i64 {
     rt::guard("spool_write", 0, || {
+        // SAFETY: `data` is a live argument for this FFI call.
         let Some(bytes) = (unsafe { rt::arg_bytes(data) }) else {
             rt::set_error(400, "spool write: data must be a string or Bytes");
             return 0;
@@ -464,12 +460,11 @@ pub extern "C" fn spool_size(h: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn spool_path(h: i64) -> i64 {
     rt::guard("spool_path", 0, || {
-        let p = llm_spool_path(h as c_long);
-        if p.is_null() {
-            rt::new_string("")
-        } else {
-            unsafe { raw::llm_rt_strdup(p) as i64 }
-        }
+        // SAFETY: `h` is verified by `HandleType::get`.
+        let bytes = unsafe { spool_type().get::<LlmSpool>(h) }
+            .and_then(|s| s.path.as_ref().map(|p| p.as_bytes()))
+            .unwrap_or(&[]);
+        rt::new_string_bytes(bytes)
     })
 }
 
@@ -477,6 +472,7 @@ pub extern "C" fn spool_path(h: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn spool_contents(h: i64, max: i64) -> i64 {
     rt::guard("spool_contents", 0, || {
+        // SAFETY: `h` is verified by `HandleType::get`.
         let Some(s) = (unsafe { spool_type().get::<LlmSpool>(h) }) else {
             rt::set_error(400, "spool contents: not a spool handle");
             return 0;
@@ -489,50 +485,35 @@ pub extern "C" fn spool_contents(h: i64, max: i64) -> i64 {
             );
             return 0;
         }
-        if s.fd < 0 {
-            rt::set_error(409, "spool: file was already moved");
-            return 0;
-        }
-        let b = llm_bytes::llm_bytes_new(s.size as usize);
-        if b.is_null() {
-            rt::set_error(500, "spool contents: allocation failed");
-            return 0;
-        }
-        let data = unsafe { llm_bytes::bytes_data_mut(b) };
-        let mut off: i64 = 0;
-        while off < s.size {
-            let n = unsafe {
-                libc::pread(
-                    s.fd,
-                    data.add(off as usize) as *mut c_void,
-                    (s.size - off) as usize,
-                    off as libc::off_t,
-                )
-            };
-            if n <= 0 {
-                if n < 0 && last_errno() == libc::EINTR {
-                    continue;
+        let want = s.size.max(0) as usize;
+        let mut buf = vec![0u8; want];
+        let mut off = 0usize;
+        while off < want {
+            match s.file.read_at(&mut buf[off..], off as u64) {
+                Ok(0) => {
+                    rt::set_error(500, "spool contents: read failed");
+                    return 0;
                 }
-                rt::drop_value(b as i64);
-                rt::set_error(500, "spool contents: read failed");
-                return 0;
+                Ok(n) => off += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    rt::set_error(500, "spool contents: read failed");
+                    return 0;
+                }
             }
-            off += n as i64;
         }
-        unsafe { *data.add(s.size as usize) = 0 };
-        b as i64
+        rt::new_bytes(&buf)
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let mut rnd = [0u8; 8];
-        assert!(fill_random(&mut rnd));
+        assert!(rt::fill_random(&mut rnd));
         let hex: String = rnd.iter().map(|b| format!("{:02x}", b)).collect();
         let p = std::env::temp_dir().join(format!("llm-spool-test-{}-{}", tag, hex));
         fs::create_dir_all(&p).unwrap();
@@ -569,8 +550,8 @@ mod tests {
         let c_dir = CString::new(dir.as_os_str().as_bytes()).unwrap();
         check_and_init_dir(&c_dir, 3600).unwrap();
 
-        let (fd, path) = open_unique_file(&c_dir).unwrap();
-        unsafe { libc::close(fd) };
+        let (file, path) = open_unique_file(&c_dir).unwrap();
+        drop(file);
         let path_buf = PathBuf::from(path.to_str().unwrap());
         assert!(path_buf.exists());
 
@@ -589,7 +570,7 @@ mod tests {
             0
         );
 
-        let swept = sweep_dir(&c_dir, 3600);
+        let swept = sweep_dir(&dir, 3600);
         assert_eq!(swept, 1);
         assert!(!stale.exists(), "stale upload should be swept");
         assert!(path_buf.exists(), "fresh upload should remain");

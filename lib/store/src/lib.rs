@@ -12,15 +12,17 @@ pub mod crc32c;
 mod file;
 
 use llm_rt_sys as rt;
-use llm_rt_sys::raw;
 
 #[cfg(test)]
 extern crate llm_memory;
 #[cfg(test)]
 extern crate llm_tasks;
 use std::ffi::{c_char, c_int, c_long, c_void, CStr, CString};
-use std::fs;
+use std::fs::{self, File};
 use std::io;
+use std::mem::ManuallyDrop;
+use std::os::fd::FromRawFd;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
@@ -49,8 +51,26 @@ pub struct LlmStoreBackend {
 
 #[derive(Copy, Clone)]
 struct BackendPtr(*const LlmStoreBackend);
+// SAFETY: Registered `LlmStoreBackend` vtables live in static storage for the process lifetime.
 unsafe impl Send for BackendPtr {}
 unsafe impl Sync for BackendPtr {}
+
+impl BackendPtr {
+    #[inline]
+    fn vtable(&self) -> &'static LlmStoreBackend {
+        // SAFETY: Registered backends are immutable `'static` vtable structs.
+        unsafe { &*self.0 }
+    }
+
+    fn scheme_bytes(&self) -> &'static [u8] {
+        // SAFETY: `scheme` is a static NUL-terminated C string on the backend vtable.
+        unsafe { rt::cstr_bytes(self.vtable().scheme).unwrap_or(&[]) }
+    }
+
+    fn scheme_lossy(&self) -> String {
+        String::from_utf8_lossy(self.scheme_bytes()).into_owned()
+    }
+}
 
 fn backends() -> &'static Mutex<Vec<BackendPtr>> {
     static REG: OnceLock<Mutex<Vec<BackendPtr>>> = OnceLock::new();
@@ -62,47 +82,46 @@ pub extern "C" fn llm_store_register_backend(b: *const LlmStoreBackend) {
     if b.is_null() {
         return;
     }
-    let scheme = unsafe { CStr::from_ptr((*b).scheme) }.to_bytes();
+    let bp = BackendPtr(b);
+    let scheme = bp.scheme_bytes();
     let mut reg = backends().lock().unwrap_or_else(|e| e.into_inner());
     for slot in reg.iter_mut() {
-        let existing = unsafe { CStr::from_ptr((*slot.0).scheme) }.to_bytes();
-        if existing == scheme {
-            *slot = BackendPtr(b);
+        if slot.scheme_bytes() == scheme {
+            *slot = bp;
             return;
         }
     }
-    reg.push(BackendPtr(b));
+    reg.push(bp);
 }
 
-fn find_backend(scheme: &str) -> Option<*const LlmStoreBackend> {
+fn find_backend(scheme: &str) -> Option<BackendPtr> {
     let reg = backends().lock().unwrap_or_else(|e| e.into_inner());
     let mut found = None;
-    for slot in reg.iter() {
-        let s = unsafe { CStr::from_ptr((*slot.0).scheme) }.to_bytes();
-        if s == scheme.as_bytes() {
-            found = Some(slot.0);
+    for &slot in reg.iter() {
+        if slot.scheme_bytes() == scheme.as_bytes() {
+            found = Some(slot);
         }
     }
     found
 }
 
 struct LlmStore {
-    backend: *const LlmStoreBackend,
+    backend: BackendPtr,
     ctx: *mut c_void,
 }
 
 impl Drop for LlmStore {
     fn drop(&mut self) {
-        if !self.backend.is_null() && !self.ctx.is_null() {
-            let close = unsafe { (*self.backend).close };
+        if !self.ctx.is_null() {
             let ctx = self.ctx;
             self.ctx = std::ptr::null_mut();
-            close(ctx);
+            (self.backend.vtable().close)(ctx);
         }
     }
 }
 
 extern "C" fn store_drop(obj: c_long) {
+    // SAFETY: registered as the drop function for `store_type()` (`LlmStore`).
     let _ = unsafe { rt::HandleType::take::<LlmStore>(obj) };
 }
 
@@ -132,6 +151,7 @@ impl Drop for StoreReader {
 }
 
 extern "C" fn reader_drop(obj: c_long) {
+    // SAFETY: registered as the drop function for `reader_type()` (`StoreReader`).
     let _ = unsafe { rt::HandleType::take::<StoreReader>(obj) };
 }
 
@@ -188,28 +208,30 @@ fn key_ok<'a>(key: Option<&'a CStr>, what: &str) -> Option<&'a CStr> {
 }
 
 fn str_arg<'a>(v: i64) -> Option<&'a CStr> {
-    if rt::maybe_ptr(v) && llm_bytes::llm_is_bytes(v as c_long) == 0 {
+    if rt::maybe_ptr(v) && !rt::is_bytes(v) {
+        // SAFETY: `v` is a live non-Bytes string argument for this FFI call.
         Some(unsafe { CStr::from_ptr(v as *const c_char) })
     } else {
         None
     }
 }
 
-fn get_store_parts(h: i64) -> Option<(*const LlmStoreBackend, *mut c_void)> {
+fn get_store_parts(h: i64) -> Option<(&'static LlmStoreBackend, *mut c_void)> {
     let ty = store_type();
     // A 0 handle from a failed open: keep open's error (the root cause).
     if h == 0 && rt::error_code() != 0 {
         return None;
     }
+    // SAFETY: `h` is type-checked by `HandleType::get`.
     let Some(s) = (unsafe { ty.get::<LlmStore>(h) }) else {
         rt::set_error(400, "store: not an open store");
         return None;
     };
-    if s.ctx.is_null() || s.backend.is_null() {
+    if s.ctx.is_null() {
         rt::set_error(400, "store: not an open store");
         return None;
     }
-    Some((s.backend, s.ctx))
+    Some((s.backend.vtable(), s.ctx))
 }
 
 fn get_reader<'a>(h: i64) -> Option<&'a mut StoreReader> {
@@ -217,6 +239,7 @@ fn get_reader<'a>(h: i64) -> Option<&'a mut StoreReader> {
     if h == 0 && rt::error_code() != 0 {
         return None;
     }
+    // SAFETY: `h` is type-checked by `HandleType::get`.
     match unsafe { ty.get::<StoreReader>(h) } {
         Some(r) => Some(r),
         None => {
@@ -249,8 +272,7 @@ fn open_url_str(url: &str) -> i64 {
         rt::set_error(400, "store: URL contains NUL");
         return 0;
     };
-    let open_fn = unsafe { (*b).open };
-    let ctx = open_fn(c_loc.as_ptr());
+    let ctx = (b.vtable().open)(c_loc.as_ptr());
     if ctx.is_null() {
         return 0;
     }
@@ -347,31 +369,23 @@ pub extern "C" fn store_open_binding(name_ptr: i64) -> i64 {
     })
 }
 
-fn crc_fd(fd: c_int) -> Result<u32, c_int> {
+fn crc_fd(fd: c_int) -> io::Result<u32> {
+    // SAFETY: `fd` is borrowed from the caller's live spool handle; `ManuallyDrop`
+    // prevents closing it.
+    let file = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
     let mut buf = [0u8; 65536];
     let mut crc = 0u32;
-    let mut off: i64 = 0;
+    let mut off = 0u64;
     loop {
-        let n = unsafe {
-            libc::pread(
-                fd,
-                buf.as_mut_ptr() as *mut c_void,
-                buf.len(),
-                off as libc::off_t,
-            )
-        };
-        if n < 0 {
-            let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            if err == libc::EINTR {
-                continue;
+        match file.read_at(&mut buf, off) {
+            Ok(0) => break,
+            Ok(n) => {
+                crc = crc32c::crc32c(crc, &buf[..n]);
+                off += n as u64;
             }
-            return Err(err);
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
-        if n == 0 {
-            break;
-        }
-        crc = crc32c::crc32c(crc, &buf[..n as usize]);
-        off += n as i64;
     }
     Ok(crc)
 }
@@ -424,16 +438,14 @@ pub extern "C" fn store_put_file(st: i64, key_ptr: i64, spool: i64, ctype_ptr: i
         let crc = match rt::blocking(move || crc_fd(fd)) {
             Ok(c) => c,
             Err(err) => {
-                let msg = io::Error::from_raw_os_error(err).to_string();
                 rt::set_error(
                     500,
-                    &format!("store put_file: cannot read spool file: {}", msg),
+                    &format!("store put_file: cannot read spool file: {}", err),
                 );
                 return 0;
             }
         };
-        let put = unsafe { (*backend).put };
-        if put(
+        if (backend.put)(
             ctx,
             key.as_ptr(),
             spool as c_long,
@@ -463,13 +475,13 @@ pub extern "C" fn store_put_bytes(st: i64, key_ptr: i64, data: i64, ctype_ptr: i
         if !ctype_ok(ctype) {
             return 0;
         }
+        // SAFETY: `data` is a live argument for this FFI call.
         let Some(bytes) = (unsafe { rt::arg_bytes(data) }) else {
             rt::set_error(400, "store put_bytes: data must be a string or Bytes");
             return 0;
         };
         let crc = crc32c::crc32c(0, bytes);
-        let put = unsafe { (*backend).put };
-        if put(
+        if (backend.put)(
             ctx,
             key.as_ptr(),
             0,
@@ -508,8 +520,7 @@ pub extern "C" fn store_get_bytes(st: i64, key_ptr: i64, max: i64) -> i64 {
         let Some(key) = key_ok(str_arg(key_ptr), "key") else {
             return 0;
         };
-        let get = unsafe { (*backend).get };
-        get(
+        (backend.get)(
             ctx,
             key.as_ptr(),
             0,
@@ -533,8 +544,7 @@ pub extern "C" fn store_get_range(st: i64, key_ptr: i64, offset: i64, len: i64) 
             rt::set_error(400, "store get_range: offset must be >= 0 and len > 0");
             return 0;
         }
-        let get = unsafe { (*backend).get };
-        get(
+        (backend.get)(
             ctx,
             key.as_ptr(),
             offset as c_long,
@@ -574,8 +584,7 @@ pub extern "C" fn store_get_range_at(
             );
             return 0;
         }
-        let get = unsafe { (*backend).get };
-        get(
+        (backend.get)(
             ctx,
             key.as_ptr(),
             offset as c_long,
@@ -615,16 +624,16 @@ pub extern "C" fn store_reader(st: i64, key_ptr: i64) -> i64 {
         let Some(key) = key_ok(str_arg(key_ptr), "key") else {
             return 0;
         };
-        let stat_fn = unsafe { (*backend).stat };
-        let meta = stat_fn(ctx, key.as_ptr()) as i64;
+        let meta = (backend.stat)(ctx, key.as_ptr()) as i64;
         if meta == 0 {
             return 0;
         }
-        let meta_str = unsafe { CStr::from_ptr(meta as *const c_char) }
-            .to_str()
+        let meta_guard = rt::RtVal::from_raw(meta);
+        // SAFETY: `meta` is a freshly returned runtime string kept alive by `meta_guard`.
+        let meta_str = unsafe { rt::cstr_str(meta_guard.raw() as *const c_char) }
             .unwrap_or("")
             .to_string();
-        rt::drop_value(meta);
+        drop(meta_guard);
         let parsed: Option<(i64, String)> = serde_json::from_str::<serde_json::Value>(&meta_str)
             .ok()
             .and_then(|v| {
@@ -664,18 +673,17 @@ pub extern "C" fn store_reader(st: i64, key_ptr: i64) -> i64 {
 }
 
 fn reader_get(r: &StoreReader, offset: i64, len: i64) -> i64 {
+    // SAFETY: `r.store` is type-checked by `HandleType::get`.
     let Some(s) = (unsafe { store_type().get::<LlmStore>(r.store) }) else {
         rt::set_error(400, "store reader: the store is closed");
         return 0;
     };
-    if s.ctx.is_null() || s.backend.is_null() {
+    if s.ctx.is_null() {
         rt::set_error(400, "store reader: the store is closed");
         return 0;
     }
-    let (backend, ctx) = (s.backend, s.ctx);
-    let get = unsafe { (*backend).get };
-    get(
-        ctx,
+    (s.backend.vtable().get)(
+        s.ctx,
         r.key.as_ptr(),
         offset as c_long,
         len as c_long,
@@ -757,7 +765,7 @@ pub extern "C" fn store_reader_size(h: i64) -> i64 {
 pub extern "C" fn store_reader_generation(h: i64) -> i64 {
     rt::guard("store_reader_generation", 0, || {
         get_reader(h)
-            .map(|r| unsafe { raw::llm_rt_strdup(r.generation.as_ptr()) as i64 })
+            .map(|r| rt::new_string_bytes(r.generation.as_bytes()))
             .unwrap_or(0)
     })
 }
@@ -769,20 +777,23 @@ pub extern "C" fn store_get_file(st: i64, key_ptr: i64) -> i64 {
         if b == 0 {
             return 0;
         }
-        let bytes = unsafe { rt::arg_bytes(b) }.unwrap_or(&[]);
-        let mut h = llm_spool::llm_spool_create() as i64;
-        if h != 0
-            && llm_spool::llm_spool_write(
-                h as c_long,
-                bytes.as_ptr() as *const c_void,
-                bytes.len(),
-            ) != 0
-        {
-            rt::drop_value(h);
-            h = 0;
+        let b_guard = rt::RtVal::from_raw(b);
+        // SAFETY: `b_guard` keeps the Bytes value alive for this scope.
+        let bytes = unsafe { rt::arg_bytes(b_guard.raw()) }.unwrap_or(&[]);
+        let h = llm_spool::llm_spool_create() as i64;
+        if h == 0 {
+            return 0;
         }
-        rt::drop_value(b);
-        h
+        let h_guard = rt::RtVal::from_raw(h);
+        if llm_spool::llm_spool_write(
+            h_guard.raw() as c_long,
+            bytes.as_ptr() as *const c_void,
+            bytes.len(),
+        ) != 0
+        {
+            return 0;
+        }
+        h_guard.into_raw()
     })
 }
 
@@ -795,8 +806,7 @@ pub extern "C" fn store_stat(st: i64, key_ptr: i64) -> i64 {
         let Some(key) = key_ok(str_arg(key_ptr), "key") else {
             return 0;
         };
-        let stat_fn = unsafe { (*backend).stat };
-        stat_fn(ctx, key.as_ptr()) as i64
+        (backend.stat)(ctx, key.as_ptr()) as i64
     })
 }
 
@@ -826,8 +836,7 @@ pub extern "C" fn store_list(st: i64, prefix_ptr: i64, token_ptr: i64) -> i64 {
             .and_then(|v| v.parse::<i64>().ok())
             .filter(|&n| n > 0 && n < 1000)
             .unwrap_or(1000);
-        let list_fn = unsafe { (*backend).list };
-        list_fn(
+        (backend.list)(
             ctx,
             prefix.map(|c| c.as_ptr()).unwrap_or(c"".as_ptr()),
             token.map(|c| c.as_ptr()).unwrap_or(c"".as_ptr()),
@@ -845,8 +854,7 @@ pub extern "C" fn store_delete(st: i64, key_ptr: i64) -> i64 {
         let Some(key) = key_ok(str_arg(key_ptr), "key") else {
             return 0;
         };
-        let del_fn = unsafe { (*backend).del };
-        if del_fn(ctx, key.as_ptr()) != 0 {
+        if (backend.del)(ctx, key.as_ptr()) != 0 {
             return 0;
         }
         rt::clear_error();
@@ -883,9 +891,8 @@ pub extern "C" fn store_signed_url(
             );
             return 0;
         }
-        let signed = unsafe { (*backend).signed_url };
-        let Some(sign_fn) = signed else {
-            let scheme = unsafe { CStr::from_ptr((*backend).scheme) }.to_string_lossy();
+        let Some(sign_fn) = backend.signed_url else {
+            let scheme = BackendPtr(backend as *const LlmStoreBackend).scheme_lossy();
             rt::set_error(501, &format!("store: the {} backend cannot sign URLs", scheme));
             return 0;
         };

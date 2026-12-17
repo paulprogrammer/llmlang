@@ -962,9 +962,7 @@ pub extern "C" fn http_fetch(
 /// through this hook.
 #[no_mangle]
 pub extern "C" fn llm_fetch_component_init() {
-    unsafe {
-        raw::llm_http_client_hook = Some(fetch_http_client);
-    }
+    rt::register_http_client(fetch_http_client);
 }
 
 #[cfg(test)]

@@ -52,16 +52,28 @@ pub struct LlmTlsOps {
 }
 
 #[no_mangle]
-pub static mut llm_tls_ops: *const LlmTlsOps = null();
+pub static llm_tls_ops: AtomicPtr<LlmTlsOps> = AtomicPtr::new(null_mut());
 
 #[no_mangle]
-pub static mut llm_http_client_hook: Option<raw::HttpClientHookFn> = None;
+pub static llm_http_client_hook: AtomicUsize = AtomicUsize::new(0);
 
 #[no_mangle]
 pub extern "C" fn llm_tls_register(ops: *const LlmTlsOps) {
-    unsafe {
-        llm_tls_ops = ops;
-    }
+    llm_tls_ops.store(ops as *mut LlmTlsOps, Ordering::Release);
+}
+
+#[no_mangle]
+pub extern "C" fn llm_http_client_register(hook: Option<raw::HttpClientHookFn>) {
+    let addr = match hook {
+        Some(f) => f as *const () as usize,
+        None => 0,
+    };
+    llm_http_client_hook.store(addr, Ordering::Release);
+}
+
+#[no_mangle]
+pub extern "C" fn llm_http_client_available() -> c_int {
+    c_int::from(llm_http_client_hook.load(Ordering::Acquire) != 0)
 }
 
 /// Target of the `http method url body` expression. The compiler calls it
@@ -73,14 +85,14 @@ pub extern "C" fn llm_http_client(
     url_ptr: c_long,
     body_ptr: c_long,
 ) -> c_long {
-    let hook = unsafe { llm_http_client_hook };
-    match hook {
-        Some(f) => f(method_ptr, url_ptr, body_ptr),
-        None => {
-            rt::set_error(501, "http: outbound HTTP needs the fetch component");
-            0
-        }
+    let addr = llm_http_client_hook.load(Ordering::Acquire);
+    if addr == 0 {
+        rt::set_error(501, "http: outbound HTTP needs the fetch component");
+        return 0;
     }
+    // SAFETY: `llm_http_client_register` only stores valid `HttpClientHookFn` pointers.
+    let f: raw::HttpClientHookFn = unsafe { std::mem::transmute(addr) };
+    f(method_ptr, url_ptr, body_ptr)
 }
 
 // ---------------------------------------------------------------------------
@@ -395,7 +407,7 @@ unsafe fn conn_fill(c: &mut HttpConn, deadline: c_long) -> c_long {
         let avail = c.buf.capacity() - len;
         let dst = c.buf.as_mut_ptr().add(len);
         let n: isize = if !c.tls_ctx.is_null() {
-            ((*llm_tls_ops).read)(c.tls_ctx, dst, avail)
+            ((*llm_tls_ops.load(Ordering::Acquire)).read)(c.tls_ctx, dst, avail)
         } else {
             libc::read(c.fd, dst as *mut c_void, avail)
         };
@@ -432,7 +444,7 @@ unsafe fn conn_write_all(c: &HttpConn, mut data: &[u8]) -> bool {
     let deadline = raw::llm_monotonic_ns() + ms(timeout_ms) as c_long;
     while !data.is_empty() {
         let n: isize = if !c.tls_ctx.is_null() {
-            ((*llm_tls_ops).write)(c.tls_ctx, data.as_ptr(), data.len())
+            ((*llm_tls_ops.load(Ordering::Acquire)).write)(c.tls_ctx, data.as_ptr(), data.len())
         } else {
             libc::send(c.fd, data.as_ptr() as *const c_void, data.len(), SEND_FLAGS)
         };
@@ -1288,7 +1300,8 @@ pub extern "C" fn llm_https_server(
     legacy: c_long,
 ) -> c_long {
     unsafe {
-        if llm_tls_ops.is_null() {
+        let tls_ops = llm_tls_ops.load(Ordering::Acquire);
+        if tls_ops.is_null() {
             eprintln!("http: HTTPS needs the tls component (I http https_serve links it)");
             rt::set_error(501, "http: HTTPS needs the tls component");
             return 0;
@@ -1302,7 +1315,7 @@ pub extern "C" fn llm_https_server(
         if server_ptr == 0 {
             return 0;
         }
-        let cfg = ((*llm_tls_ops).config_init)(
+        let cfg = ((*tls_ops).config_init)(
             cert_ptr as *const c_char,
             key_ptr as *const c_char,
             legacy as c_int,
@@ -1384,14 +1397,15 @@ unsafe fn conn_start_tls(c: *mut HttpConn) -> bool {
     if tls_cfg.is_null() {
         return true;
     }
-    let ctx = ((*llm_tls_ops).ctx_init)(tls_cfg, &mut (*c).fd as *mut c_int);
+    let tls_ops = llm_tls_ops.load(Ordering::Acquire);
+    let ctx = ((*tls_ops).ctx_init)(tls_cfg, &mut (*c).fd as *mut c_int);
     (*c).tls_ctx = ctx;
     if ctx.is_null() {
         return false;
     }
     let deadline =
         raw::llm_monotonic_ns() + ms(s.header_timeout_ms.load(Ordering::Relaxed)) as c_long;
-    ((*llm_tls_ops).handshake_until)(ctx, (*c).fd, deadline) == 0
+    ((*tls_ops).handshake_until)(ctx, (*c).fd, deadline) == 0
 }
 
 /// `( server`: serial accept, one request per connection (`Connection: close`).

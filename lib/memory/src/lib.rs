@@ -17,9 +17,9 @@
 
 use llm_rt_sys as rt;
 use llm_rt_sys::raw::DropFn;
-use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CStr};
+use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr};
 use std::mem::size_of;
-use std::sync::atomic::{AtomicIsize, AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 
 const LLM_RT_MAGIC: u32 = 0x4C4C_4D52;
@@ -43,7 +43,7 @@ const RT_TYPE_MAX: usize = 256;
 /// callers (`io.c`, `http_server.c`, `errors.c`). Value classification and
 /// refcounting no longer depend on this heuristic.
 #[no_mangle]
-pub static mut llm_ptr_floor: c_ulong = 65536;
+pub static llm_ptr_floor: AtomicUsize = AtomicUsize::new(65536);
 
 #[repr(C)]
 pub struct LlmRtHeader {

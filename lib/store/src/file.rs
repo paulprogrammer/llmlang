@@ -11,19 +11,16 @@
 use crate::crc32c::crc32c_b64_string;
 use crate::LlmStoreBackend;
 use llm_rt_sys as rt;
-use std::ffi::{c_char, c_int, c_long, c_void, CStr, CString};
-use std::fs::{self, DirBuilder};
-use std::io;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::DirBuilderExt;
+use std::ffi::{c_char, c_int, c_long, c_void};
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use std::io::{self, Write};
+use std::mem::ManuallyDrop;
+use std::os::fd::FromRawFd;
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub struct FileStore {
     base: PathBuf,
-}
-
-fn last_errno() -> c_int {
-    io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
 fn errno_message(err: c_int) -> String {
@@ -35,51 +32,14 @@ fn errno_message(err: c_int) -> String {
         .to_string()
 }
 
-fn path_to_cstring(p: &Path) -> Result<CString, i32> {
-    CString::new(p.as_os_str().as_bytes()).map_err(|_| libc::EINVAL)
+fn io_err_message(e: &io::Error) -> String {
+    e.raw_os_error()
+        .map(errno_message)
+        .unwrap_or_else(|| e.to_string())
 }
 
-fn fill_random(buf: &mut [u8]) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        unsafe { libc::getentropy(buf.as_mut_ptr() as *mut c_void, buf.len()) == 0 }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let mut off = 0;
-        while off < buf.len() {
-            let n = unsafe {
-                libc::getrandom(
-                    buf.as_mut_ptr().add(off) as *mut c_void,
-                    buf.len() - off,
-                    0,
-                )
-            };
-            if n < 0 {
-                if last_errno() == libc::EINTR {
-                    continue;
-                }
-                return false;
-            }
-            off += n as usize;
-        }
-        true
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        use std::io::Read;
-        std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(buf))
-            .is_ok()
-    }
-}
-
-fn mkdir_mode(path: &Path, mode: libc::mode_t) {
-    if let Ok(c) = path_to_cstring(path) {
-        unsafe {
-            libc::mkdir(c.as_ptr(), mode);
-        }
-    }
+fn mkdir_mode(path: &Path, mode: u32) {
+    let _ = DirBuilder::new().mode(mode).create(path);
 }
 
 fn mkdirs_for(path: &Path) -> io::Result<()> {
@@ -89,10 +49,7 @@ fn mkdirs_for(path: &Path) -> io::Result<()> {
     if parent.as_os_str().is_empty() {
         return Ok(());
     }
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o750)
-        .create(parent)
+    DirBuilder::new().recursive(true).mode(0o750).create(parent)
 }
 
 /// The real path of `base/rel` must stay under `base`. For a path that does
@@ -116,101 +73,63 @@ fn inside(base: &Path, path: &Path) -> bool {
     real.starts_with(base)
 }
 
-fn tmp_path(base: &Path) -> Option<CString> {
+fn tmp_path(base: &Path) -> Option<PathBuf> {
     let mut r = [0u8; 12];
-    if !fill_random(&mut r) {
+    if !rt::fill_random(&mut r) {
         return None;
     }
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut name = Vec::with_capacity(24);
+    let mut name = String::with_capacity(24);
     for &b in &r {
-        name.push(HEX[(b >> 4) as usize]);
-        name.push(HEX[(b & 0x0f) as usize]);
+        name.push(HEX[(b >> 4) as usize] as char);
+        name.push(HEX[(b & 0x0f) as usize] as char);
     }
-    let name_str = std::str::from_utf8(&name).ok()?;
-    path_to_cstring(&base.join(".llm-tmp").join(name_str)).ok()
+    Some(base.join(".llm-tmp").join(name))
 }
 
-fn write_all_and_fsync(fd: c_int, data: &[u8]) -> Result<(), c_int> {
-    let mut done = 0usize;
-    while done < data.len() {
-        let k = unsafe {
-            libc::write(
-                fd,
-                data.as_ptr().add(done) as *const c_void,
-                data.len() - done,
-            )
-        };
-        if k < 0 {
-            let err = last_errno();
-            if err == libc::EINTR {
-                continue;
-            }
-            return Err(err);
-        }
-        done += k as usize;
-    }
-    if unsafe { libc::fsync(fd) } != 0 {
-        return Err(last_errno());
-    }
-    Ok(())
+fn create_tmp_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o640)
+        .open(path)
 }
 
-fn copy_fd_and_fsync(dst_fd: c_int, src_fd: c_int) -> Result<(), c_int> {
+fn write_all_and_fsync(mut file: File, data: &[u8]) -> io::Result<()> {
+    file.write_all(data)?;
+    file.sync_all()
+}
+
+fn copy_fd_and_fsync(mut dst: File, src_fd: c_int) -> io::Result<()> {
+    // SAFETY: `src_fd` is borrowed from the caller's live spool handle for this
+    // synchronous copy; `ManuallyDrop` ensures we do not close it.
+    let src = ManuallyDrop::new(unsafe { File::from_raw_fd(src_fd) });
     let mut buf = [0u8; 65536];
-    let mut off: i64 = 0;
+    let mut off = 0u64;
     loop {
-        let n = unsafe {
-            libc::pread(
-                src_fd,
-                buf.as_mut_ptr() as *mut c_void,
-                buf.len(),
-                off as libc::off_t,
-            )
-        };
-        if n < 0 {
-            let err = last_errno();
-            if err == libc::EINTR {
-                continue;
+        match src.read_at(&mut buf, off) {
+            Ok(0) => break,
+            Ok(n) => {
+                dst.write_all(&buf[..n])?;
+                off += n as u64;
             }
-            return Err(err);
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
-        if n == 0 {
-            break;
-        }
-        let mut w = 0usize;
-        while w < n as usize {
-            let k = unsafe {
-                libc::write(
-                    dst_fd,
-                    buf.as_ptr().add(w) as *const c_void,
-                    n as usize - w,
-                )
-            };
-            if k < 0 {
-                let err = last_errno();
-                if err == libc::EINTR {
-                    continue;
-                }
-                return Err(err);
-            }
-            w += k as usize;
-        }
-        off += n as i64;
     }
-    if unsafe { libc::fsync(dst_fd) } != 0 {
-        return Err(last_errno());
-    }
-    Ok(())
+    dst.sync_all()
 }
 
 /// Generation of a stored file. Writes are temp file + rename, so every write
 /// yields a new inode and mtime; size guards against inode reuse within one
 /// mtime tick.
-fn generation_of(st: &libc::stat) -> String {
+fn generation_of(meta: &fs::Metadata) -> String {
     format!(
         "{}.{}{:09}.{}",
-        st.st_ino, st.st_mtime, st.st_mtime_nsec, st.st_size
+        meta.ino(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.size()
     )
 }
 
@@ -253,10 +172,10 @@ impl FileStore {
         ctype: &str,
         size: i64,
         crc: u32,
-        run_blocking: R,
+        mut run_blocking: R,
     ) -> Result<(), ()>
     where
-        R: FnOnce(Box<dyn FnOnce() -> Result<(), c_int>>) -> Result<(), c_int>,
+        R: FnMut(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()>,
     {
         let mpath = self.meta_path(key);
         if mkdirs_for(&mpath).is_err() {
@@ -265,32 +184,22 @@ impl FileStore {
         let Some(tpath) = tmp_path(&self.base) else {
             return Err(());
         };
-        let Ok(c_mpath) = path_to_cstring(&mpath) else {
-            return Err(());
-        };
         let crc_b64 = crc32c_b64_string(crc);
-        let json = serde_json::json!({
+        let bytes = serde_json::json!({
             "key": key,
             "size": size,
             "content_type": ctype,
             "crc32c": crc_b64,
         })
-        .to_string();
-        let fd = unsafe {
-            libc::open(
-                tpath.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
-                0o640 as libc::c_uint,
-            )
-        };
-        if fd < 0 {
+        .to_string()
+        .into_bytes();
+        let Ok(file) = create_tmp_file(&tpath) else {
             return Err(());
-        }
-        let bytes = json.into_bytes();
-        let rc = run_blocking(Box::new(move || write_all_and_fsync(fd, &bytes)));
-        unsafe { libc::close(fd) };
-        if rc.is_err() || unsafe { libc::rename(tpath.as_ptr(), c_mpath.as_ptr()) } != 0 {
-            unsafe { libc::unlink(tpath.as_ptr()) };
+        };
+        let mut slot = Some(file);
+        let rc = run_blocking(&mut || write_all_and_fsync(slot.take().unwrap(), &bytes));
+        if rc.is_err() || fs::rename(&tpath, &mpath).is_err() {
+            let _ = fs::remove_file(&tpath);
             return Err(());
         }
         Ok(())
@@ -306,7 +215,7 @@ impl FileStore {
         mut run_blocking: R,
     ) -> Result<(), (i32, String)>
     where
-        R: FnMut(Box<dyn FnOnce() -> Result<(), c_int>>) -> Result<(), c_int>,
+        R: FnMut(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()>,
     {
         let path = self.obj_path(key);
         if !inside(&self.base, &path) {
@@ -338,112 +247,69 @@ impl FileStore {
         let Some(tpath) = tmp_path(&self.base) else {
             return Err((500, "store: no randomness".to_string()));
         };
-        let c_path = path_to_cstring(&path)
-            .map_err(|_| (400, format!("store: invalid key '{}'", key)))?;
 
         let size: i64;
         if spool != 0 {
             size = llm_spool::llm_spool_size(spool) as i64;
-            if llm_spool::llm_spool_rename_to(spool, tpath.as_ptr()) == 0 {
-                let fd = unsafe { libc::open(tpath.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-                let rc = if fd >= 0 {
-                    run_blocking(Box::new(move || {
-                        if unsafe { libc::fsync(fd) } == 0 {
-                            Ok(())
-                        } else {
-                            Err(last_errno())
-                        }
-                    }))
-                } else {
-                    Err(last_errno())
-                };
-                if fd >= 0 {
-                    unsafe { libc::close(fd) };
-                }
-                if rc.is_err() {
-                    unsafe { libc::unlink(tpath.as_ptr()) };
-                    return Err((500, format!("store: fsync failed for '{}'", key)));
-                }
-            } else {
-                let err = last_errno();
-                if err == libc::EXDEV {
-                    let fd = unsafe {
-                        libc::open(
-                            tpath.as_ptr(),
-                            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
-                            0o640 as libc::c_uint,
-                        )
-                    };
-                    let src_fd = llm_spool::llm_spool_fd(spool);
-                    let rc = if fd >= 0 {
-                        run_blocking(Box::new(move || copy_fd_and_fsync(fd, src_fd)))
-                    } else {
-                        Err(last_errno())
-                    };
-                    if fd >= 0 {
-                        unsafe { libc::close(fd) };
+            match llm_spool::rename_to(spool, &tpath) {
+                Ok(()) => {
+                    let rc = File::open(&tpath).and_then(|f| {
+                        let mut slot = Some(f);
+                        run_blocking(&mut || slot.take().unwrap().sync_all())
+                    });
+                    if rc.is_err() {
+                        let _ = fs::remove_file(&tpath);
+                        return Err((500, format!("store: fsync failed for '{}'", key)));
                     }
+                }
+                Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                    let src_fd = llm_spool::llm_spool_fd(spool);
+                    let rc = create_tmp_file(&tpath).and_then(|f| {
+                        let mut slot = Some(f);
+                        run_blocking(&mut || copy_fd_and_fsync(slot.take().unwrap(), src_fd))
+                    });
                     if let Err(e) = rc {
-                        unsafe { libc::unlink(tpath.as_ptr()) };
-                        let code = if e == libc::ENOSPC { 507 } else { 500 };
+                        let _ = fs::remove_file(&tpath);
+                        let code = if e.raw_os_error() == Some(libc::ENOSPC) { 507 } else { 500 };
                         return Err((
                             code,
-                            format!("store: cannot write '{}': {}", key, errno_message(e)),
+                            format!("store: cannot write '{}': {}", key, io_err_message(&e)),
                         ));
                     }
-                } else {
+                }
+                Err(e) => {
                     return Err((
                         500,
-                        format!("store: cannot move spool file: {}", errno_message(err)),
+                        format!("store: cannot move spool file: {}", io_err_message(&e)),
                     ));
                 }
             }
-            unsafe { libc::chmod(tpath.as_ptr(), 0o640) };
+            let _ = fs::set_permissions(&tpath, Permissions::from_mode(0o640));
         } else {
             size = data.len() as i64;
-            let fd = unsafe {
-                libc::open(
-                    tpath.as_ptr(),
-                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
-                    0o640 as libc::c_uint,
-                )
-            };
-            if fd < 0 {
-                return Err((
+            let file = create_tmp_file(&tpath).map_err(|e| {
+                (
                     500,
-                    format!(
-                        "store: cannot create temp file: {}",
-                        errno_message(last_errno())
-                    ),
-                ));
-            }
-            let ptr = data.as_ptr() as usize;
-            let len = data.len();
-            let rc = run_blocking(Box::new(move || {
-                let slice = if len == 0 {
-                    &[]
-                } else {
-                    unsafe { std::slice::from_raw_parts(ptr as *const u8, len) }
-                };
-                write_all_and_fsync(fd, slice)
-            }));
-            unsafe { libc::close(fd) };
+                    format!("store: cannot create temp file: {}", io_err_message(&e)),
+                )
+            })?;
+            let mut slot = Some(file);
+            let rc = run_blocking(&mut || write_all_and_fsync(slot.take().unwrap(), data));
             if let Err(e) = rc {
-                unsafe { libc::unlink(tpath.as_ptr()) };
-                let code = if e == libc::ENOSPC { 507 } else { 500 };
+                let _ = fs::remove_file(&tpath);
+                let code = if e.raw_os_error() == Some(libc::ENOSPC) { 507 } else { 500 };
                 return Err((
                     code,
-                    format!("store: cannot write '{}': {}", key, errno_message(e)),
+                    format!("store: cannot write '{}': {}", key, io_err_message(&e)),
                 ));
             }
         }
 
-        if unsafe { libc::rename(tpath.as_ptr(), c_path.as_ptr()) } != 0 {
-            let e = last_errno();
-            unsafe { libc::unlink(tpath.as_ptr()) };
+        if let Err(e) = fs::rename(&tpath, &path) {
+            let _ = fs::remove_file(&tpath);
             return Err((
                 500,
-                format!("store: cannot commit '{}': {}", key, errno_message(e)),
+                format!("store: cannot commit '{}': {}", key, io_err_message(&e)),
             ));
         }
         if self.write_meta(key, ctype, size, crc, run_blocking).is_err() {
@@ -462,7 +328,7 @@ impl FileStore {
         len: i64,
         max: i64,
         generation: Option<&str>,
-    ) -> Result<(c_int, i64, usize), (i32, String)> {
+    ) -> Result<(File, u64, usize), (i32, String)> {
         let path = self.obj_path(key);
         if !inside(&self.base, &path) {
             return Err((
@@ -470,28 +336,21 @@ impl FileStore {
                 format!("store: key '{}' resolves outside the store", key),
             ));
         }
-        let c_path = path_to_cstring(&path).map_err(|_| (404, format!("store: no object '{}'", key)))?;
-        let fd = unsafe {
-            libc::open(
-                c_path.as_ptr(),
-                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            )
-        };
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if fd < 0
-            || unsafe { libc::fstat(fd, &mut st) } != 0
-            || (st.st_mode & libc::S_IFMT) != libc::S_IFREG
-        {
-            if fd >= 0 {
-                unsafe { libc::close(fd) };
-            }
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(|_| (404, format!("store: no object '{}'", key)))?;
+        let meta = file
+            .metadata()
+            .map_err(|_| (404, format!("store: no object '{}'", key)))?;
+        if !meta.file_type().is_file() {
             return Err((404, format!("store: no object '{}'", key)));
         }
         if let Some(expected) = generation {
             if !expected.is_empty() {
-                let gen = generation_of(&st);
+                let gen = generation_of(&meta);
                 if gen != expected {
-                    unsafe { libc::close(fd) };
                     return Err((
                         412,
                         format!(
@@ -502,7 +361,7 @@ impl FileStore {
                 }
             }
         }
-        let file_size = st.st_size as i64;
+        let file_size = meta.size() as i64;
         let (mut off, mut req_len) = (offset, len);
         if off == -1 {
             off = if req_len >= file_size {
@@ -524,26 +383,48 @@ impl FileStore {
             want = file_size - off;
         }
         if want > max {
-            unsafe { libc::close(fd) };
             return Err((
                 413,
                 format!("store: object '{}' is {} bytes, limit {}", key, want, max),
             ));
         }
-        Ok((fd, off, want as usize))
+        Ok((file, off.max(0) as u64, want.max(0) as usize))
+    }
+
+    fn read_range_bytes(
+        &self,
+        key: &str,
+        offset: i64,
+        len: i64,
+        max: i64,
+        generation: Option<&str>,
+    ) -> Result<Vec<u8>, (i32, String)> {
+        let (file, off, want) = self.get_open(key, offset, len, max, generation)?;
+        let mut out = vec![0u8; want];
+        let mut got = 0usize;
+        while got < want {
+            match file.read_at(&mut out[got..], off + got as u64) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        out.truncate(got);
+        Ok(out)
     }
 
     fn stat_json(&self, key: &str) -> Result<String, (i32, String)> {
         let path = self.obj_path(key);
-        let c_path = path_to_cstring(&path).map_err(|_| (404, format!("store: no object '{}'", key)))?;
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if !inside(&self.base, &path)
-            || unsafe { libc::lstat(c_path.as_ptr(), &mut st) } != 0
-            || (st.st_mode & libc::S_IFMT) != libc::S_IFREG
-        {
+        if !inside(&self.base, &path) {
             return Err((404, format!("store: no object '{}'", key)));
         }
-        let gen = generation_of(&st);
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|_| (404, format!("store: no object '{}'", key)))?;
+        if !meta.file_type().is_file() {
+            return Err((404, format!("store: no object '{}'", key)));
+        }
+        let gen = generation_of(&meta);
         let mpath = self.meta_path(key);
         if let Ok(raw) = fs::read_to_string(&mpath) {
             if let Ok(serde_json::Value::Object(mut obj)) = serde_json::from_str(&raw) {
@@ -555,7 +436,7 @@ impl FileStore {
         Ok(serde_json::json!({
             "generation": gen,
             "key": key,
-            "size": st.st_size as i64,
+            "size": meta.size() as i64,
             "content_type": "application/octet-stream",
             "crc32c": "",
         })
@@ -597,27 +478,21 @@ impl FileStore {
 
     fn del_key(&self, key: &str) -> Result<(), (i32, String)> {
         let path = self.obj_path(key);
-        let c_path = path_to_cstring(&path).map_err(|_| (404, format!("store: no object '{}'", key)))?;
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if !inside(&self.base, &path)
-            || unsafe { libc::lstat(c_path.as_ptr(), &mut st) } != 0
-            || (st.st_mode & libc::S_IFMT) != libc::S_IFREG
-        {
+        if !inside(&self.base, &path) {
             return Err((404, format!("store: no object '{}'", key)));
         }
-        if unsafe { libc::unlink(c_path.as_ptr()) } != 0 {
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|_| (404, format!("store: no object '{}'", key)))?;
+        if !meta.file_type().is_file() {
+            return Err((404, format!("store: no object '{}'", key)));
+        }
+        if let Err(e) = fs::remove_file(&path) {
             return Err((
                 500,
-                format!(
-                    "store: cannot delete '{}': {}",
-                    key,
-                    errno_message(last_errno())
-                ),
+                format!("store: cannot delete '{}': {}", key, io_err_message(&e)),
             ));
         }
-        if let Ok(c_mpath) = path_to_cstring(&self.meta_path(key)) {
-            unsafe { libc::unlink(c_mpath.as_ptr()) };
-        }
+        let _ = fs::remove_file(self.meta_path(key));
         Ok(())
     }
 }
@@ -658,26 +533,28 @@ fn walk_dir(base: &Path, rel: &str, out: &mut Vec<(String, i64)>) {
 
 // ------------------------------------------------------------ C backend vtable
 
-fn cstr<'a>(p: *const c_char) -> &'a str {
-    if p.is_null() {
-        ""
-    } else {
-        unsafe { CStr::from_ptr(p) }.to_str().unwrap_or("")
-    }
+#[inline]
+unsafe fn cstr<'a>(p: *const c_char) -> &'a str {
+    rt::cstr_str(p).unwrap_or("")
 }
 
 extern "C" fn fstore_open(location: *const c_char) -> *mut c_void {
-    rt::guard("store_file open", 0, || match FileStore::open_path(cstr(location)) {
-        Ok(fs) => Box::into_raw(Box::new(fs)) as i64,
-        Err((code, msg)) => {
-            rt::set_error(code, &msg);
-            0
+    rt::guard("store_file open", 0, || {
+        // SAFETY: `location` is a C string provided by the backend caller.
+        let loc = unsafe { cstr(location) };
+        match FileStore::open_path(loc) {
+            Ok(fs) => Box::into_raw(Box::new(fs)) as i64,
+            Err((code, msg)) => {
+                rt::set_error(code, &msg);
+                0
+            }
         }
     }) as *mut c_void
 }
 
 extern "C" fn fstore_close(ctx: *mut c_void) {
     if !ctx.is_null() {
+        // SAFETY: `ctx` was allocated by `fstore_open` via `Box::into_raw`.
         let _ = std::panic::catch_unwind(|| drop(unsafe { Box::from_raw(ctx as *mut FileStore) }));
     }
 }
@@ -692,15 +569,16 @@ extern "C" fn fstore_put(
     crc: u32,
 ) -> c_int {
     rt::guard("store_file put", -1, || {
-        let fs = unsafe { &*(ctx as *const FileStore) };
-        let slice = if len == 0 || data.is_null() {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(data, len) }
+        // SAFETY: `ctx`, `key`, `ctype`, and `data[..len]` are valid for this FFI call.
+        let (fs, key_s, ctype_s, slice) = unsafe {
+            let slice = if len == 0 || data.is_null() {
+                &[]
+            } else {
+                std::slice::from_raw_parts(data, len)
+            };
+            (&*(ctx as *const FileStore), cstr(key), cstr(ctype), slice)
         };
-        match fs.put_inner(cstr(key), spool, slice, cstr(ctype), crc, |job| {
-            rt::blocking(job)
-        }) {
+        match fs.put_inner(key_s, spool, slice, ctype_s, crc, |job| rt::blocking(job)) {
             Ok(()) => 0,
             Err((code, msg)) => {
                 rt::set_error(code, &msg);
@@ -719,58 +597,26 @@ extern "C" fn fstore_get(
     generation: *const c_char,
 ) -> c_long {
     rt::guard("store_file get", 0, || {
-        let fs = unsafe { &*(ctx as *const FileStore) };
-        let gen = if generation.is_null() {
-            None
-        } else {
-            Some(cstr(generation))
+        // SAFETY: `ctx`, `key`, and optional `generation` are valid for this FFI call.
+        let (fs, key_s, gen) = unsafe {
+            let gen = if generation.is_null() { None } else { Some(cstr(generation)) };
+            (&*(ctx as *const FileStore), cstr(key), gen)
         };
-        let (fd, off, want) = match fs.get_open(cstr(key), offset as i64, len as i64, max as i64, gen)
-        {
-            Ok(v) => v,
+        match fs.read_range_bytes(key_s, offset as i64, len as i64, max as i64, gen) {
+            Ok(bytes) => rt::new_bytes(&bytes),
             Err((code, msg)) => {
                 rt::set_error(code, &msg);
-                return 0;
+                0
             }
-        };
-        let b = llm_bytes::llm_bytes_new(want);
-        if b.is_null() {
-            unsafe { libc::close(fd) };
-            rt::set_error(500, "store: allocation failed");
-            return 0;
         }
-        let buf = unsafe { llm_bytes::bytes_data_mut(b) };
-        let mut got = 0usize;
-        while got < want {
-            let n = unsafe {
-                libc::pread(
-                    fd,
-                    buf.add(got) as *mut c_void,
-                    want - got,
-                    (off + got as i64) as libc::off_t,
-                )
-            };
-            if n < 0 && last_errno() == libc::EINTR {
-                continue;
-            }
-            if n <= 0 {
-                break;
-            }
-            got += n as usize;
-        }
-        unsafe {
-            libc::close(fd);
-            (b as *mut usize).write_unaligned(got);
-            *buf.add(got) = 0;
-        }
-        b as i64
     }) as c_long
 }
 
 extern "C" fn fstore_stat(ctx: *mut c_void, key: *const c_char) -> c_long {
     rt::guard("store_file stat", 0, || {
-        let fs = unsafe { &*(ctx as *const FileStore) };
-        match fs.stat_json(cstr(key)) {
+        // SAFETY: `ctx` and `key` are valid for this FFI call.
+        let (fs, key_s) = unsafe { (&*(ctx as *const FileStore), cstr(key)) };
+        match fs.stat_json(key_s) {
             Ok(s) => rt::new_string(&s),
             Err((code, msg)) => {
                 rt::set_error(code, &msg);
@@ -787,16 +633,19 @@ extern "C" fn fstore_list(
     max: c_long,
 ) -> c_long {
     rt::guard("store_file list", 0, || {
-        let fs = unsafe { &*(ctx as *const FileStore) };
-        let json = fs.list_json(cstr(prefix), cstr(token), max as i64);
+        // SAFETY: `ctx`, `prefix`, and `token` are valid for this FFI call.
+        let (fs, pref_s, tok_s) =
+            unsafe { (&*(ctx as *const FileStore), cstr(prefix), cstr(token)) };
+        let json = fs.list_json(pref_s, tok_s, max as i64);
         rt::new_string(&json)
     }) as c_long
 }
 
 extern "C" fn fstore_del(ctx: *mut c_void, key: *const c_char) -> c_int {
     rt::guard("store_file del", -1, || {
-        let fs = unsafe { &*(ctx as *const FileStore) };
-        match fs.del_key(cstr(key)) {
+        // SAFETY: `ctx` and `key` are valid for this FFI call.
+        let (fs, key_s) = unsafe { (&*(ctx as *const FileStore), cstr(key)) };
+        match fs.del_key(key_s) {
             Ok(()) => 0,
             Err((code, msg)) => {
                 rt::set_error(code, &msg);
@@ -807,6 +656,7 @@ extern "C" fn fstore_del(ctx: *mut c_void, key: *const c_char) -> c_int {
 }
 
 struct SyncBackend(LlmStoreBackend);
+// SAFETY: `FILE_BACKEND` contains only stateless function pointers and a static C string.
 unsafe impl Sync for SyncBackend {}
 
 static FILE_BACKEND: SyncBackend = SyncBackend(LlmStoreBackend {
@@ -832,35 +682,12 @@ mod tests {
 
     fn temp_store(tag: &str) -> (PathBuf, FileStore) {
         let mut r = [0u8; 8];
-        assert!(fill_random(&mut r));
+        assert!(rt::fill_random(&mut r));
         let hex: String = r.iter().map(|b| format!("{:02x}", b)).collect();
         let dir = std::env::temp_dir().join(format!("llm-store-file-test-{}-{}", tag, hex));
         fs::create_dir_all(&dir).unwrap();
         let store = FileStore::open_path(dir.to_str().unwrap()).unwrap();
         (dir, store)
-    }
-
-    fn read_range(fs: &FileStore, key: &str, off: i64, len: i64, max: i64, gen: Option<&str>) -> Result<Vec<u8>, (i32, String)> {
-        let (fd, start, want) = fs.get_open(key, off, len, max, gen)?;
-        let mut out = vec![0u8; want];
-        let mut got = 0usize;
-        while got < want {
-            let n = unsafe {
-                libc::pread(
-                    fd,
-                    out.as_mut_ptr().add(got) as *mut c_void,
-                    want - got,
-                    (start + got as i64) as libc::off_t,
-                )
-            };
-            if n <= 0 {
-                break;
-            }
-            got += n as usize;
-        }
-        unsafe { libc::close(fd) };
-        out.truncate(got);
-        Ok(out)
     }
 
     #[test]
@@ -887,14 +714,14 @@ mod tests {
         assert!(!gen1.is_empty());
 
         // Range and suffix reads with matching generation.
-        assert_eq!(read_range(&store, "a/b.txt", 6, 5, 1024, Some(&gen1)).unwrap(), b"world");
-        assert_eq!(read_range(&store, "a/b.txt", -1, 4, 1024, Some(&gen1)).unwrap(), b"6789");
+        assert_eq!(store.read_range_bytes("a/b.txt", 6, 5, 1024, Some(&gen1)).unwrap(), b"world");
+        assert_eq!(store.read_range_bytes("a/b.txt", -1, 4, 1024, Some(&gen1)).unwrap(), b"6789");
 
         // Overwrite changes generation -> 412 with old generation.
         store
             .put_inner("a/b.txt", 0, b"new", "text/plain", crc32c(0, b"new"), |job| job())
             .unwrap();
-        let err = read_range(&store, "a/b.txt", 0, -1, 1024, Some(&gen1)).unwrap_err();
+        let err = store.read_range_bytes("a/b.txt", 0, -1, 1024, Some(&gen1)).unwrap_err();
         assert_eq!(err.0, 412);
 
         // List with pagination & prefix.
@@ -923,7 +750,7 @@ mod tests {
         let link = dir.join("escape");
         std::os::unix::fs::symlink(&outside, &link).unwrap();
 
-        assert_eq!(read_range(&store, "escape", 0, -1, 1024, None).unwrap_err().0, 403);
+        assert_eq!(store.read_range_bytes("escape", 0, -1, 1024, None).unwrap_err().0, 403);
         assert_eq!(store.stat_json("escape").unwrap_err().0, 404);
         assert_eq!(store.del_key("escape").unwrap_err().0, 404);
 

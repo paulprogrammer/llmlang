@@ -175,9 +175,8 @@ extern "C" fn emission_flusher_thread(_arg: *mut c_void) -> *mut c_void {
             if !task_ptr.is_null() {
                 let task = Box::from_raw(task_ptr);
                 if task.ty == 1 || task.ty == 3 {
-                    let has_hook = std::ptr::addr_of!(raw::llm_http_client_hook).read().is_some();
-                    let res = if has_hook {
-                        raw::llm_http_client(task.arg1, task.arg2, task.arg3)
+                    let res = if rt::has_http_client() {
+                        rt::call_http_client(task.arg1 as i64, task.arg2 as i64, task.arg3 as i64) as c_long
                     } else {
                         if !G_OTEL_HTTP_WARNED.swap(true, Ordering::Relaxed) {
                             eprintln!(
