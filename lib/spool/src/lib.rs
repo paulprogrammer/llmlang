@@ -5,7 +5,7 @@
 //! component refuses to use it (another local user could read uploads or plant
 //! symlinks). Files are `up-<32 hex>` created with `O_EXCL|O_NOFOLLOW`, mode
 //! 0600. Dropping a handle deletes its file unless a consumer moved it out
-//! (`llm_spool_rename_to`). At first use, files older than `LLM_SPOOL_MAX_AGE_S`
+//! (`rename_to`). At first use, files older than `LLM_SPOOL_MAX_AGE_S`
 //! (default 3600) left by crashed processes are swept.
 //!
 //! Writes go straight to the page cache from the calling task; fsync is the
@@ -15,14 +15,14 @@ use llm_rt_sys as rt;
 
 #[cfg(test)]
 extern crate llm_memory;
-use std::ffi::{c_char, c_int, c_long, c_void, CStr, CString, OsStr};
+use std::ffi::{c_int, CStr, CString, OsStr};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct LlmSpool {
@@ -39,33 +39,14 @@ impl Drop for LlmSpool {
     }
 }
 
-extern "C" fn spool_drop(obj: c_long) {
-    // SAFETY: registered as the drop function for `spool_type()` (`LlmSpool`).
-    let _ = unsafe { rt::HandleType::take::<LlmSpool>(obj) };
-}
-
-fn spool_type() -> &'static rt::HandleType {
-    static TYPE: OnceLock<rt::HandleType> = OnceLock::new();
-    TYPE.get_or_init(|| rt::HandleType::register("spool.file", spool_drop))
+fn spool_type() -> &'static rt::HandleType<Mutex<LlmSpool>> {
+    static TYPE: OnceLock<rt::HandleType<Mutex<LlmSpool>>> = OnceLock::new();
+    TYPE.get_or_init(|| rt::HandleType::register("spool.file"))
 }
 
 struct SpoolDirState {
     dir: CString,
     err: Option<String>,
-}
-
-fn set_errno(err: c_int) {
-    // SAFETY: `__error` / `__errno_location` returns a valid thread-local pointer.
-    unsafe {
-        #[cfg(target_os = "macos")]
-        {
-            *libc::__error() = err;
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            *libc::__errno_location() = err;
-        }
-    }
 }
 
 fn errno_message(err: c_int) -> String {
@@ -267,126 +248,85 @@ fn write_slice(s: &mut LlmSpool, bytes: &[u8]) -> Result<(), (i32, String)> {
     Ok(())
 }
 
+// ------------------------------------------------------------ Rust inter-component API
+
+pub fn is_spool(h: i64) -> bool {
+    spool_type().is(h)
+}
+
+pub fn create() -> i64 {
+    let ty = spool_type();
+    let st = dir_state();
+    if let Some(ref err) = st.err {
+        eprintln!("spool: {}", err);
+        rt::set_error(500, err);
+        return 0;
+    }
+    match open_unique_file(&st.dir) {
+        Ok((file, path)) => ty.wrap(Mutex::new(LlmSpool {
+            file,
+            path: Some(path),
+            size: 0,
+        })),
+        Err((code, msg)) => {
+            rt::set_error(code, &msg);
+            0
+        }
+    }
+}
+
+pub fn write_bytes(h: i64, bytes: &[u8]) -> bool {
+    let Some(res) = spool_type().with_ref(h, |mu| {
+        let mut s = mu.lock().unwrap_or_else(|e| e.into_inner());
+        write_slice(&mut s, bytes)
+    }) else {
+        rt::set_error(400, "spool: not a spool handle");
+        return false;
+    };
+    match res {
+        Ok(()) => true,
+        Err((code, msg)) => {
+            rt::set_error(code, &msg);
+            false
+        }
+    }
+}
+
+pub fn fd(h: i64) -> Option<c_int> {
+    spool_type().with_ref(h, |mu| {
+        mu.lock().unwrap_or_else(|e| e.into_inner()).file.as_raw_fd()
+    })
+}
+
+pub fn size(h: i64) -> Option<i64> {
+    spool_type().with_ref(h, |mu| {
+        mu.lock().unwrap_or_else(|e| e.into_inner()).size
+    })
+}
+
+pub fn try_clone_file(h: i64) -> io::Result<File> {
+    match spool_type().with_ref(h, |mu| {
+        mu.lock().unwrap_or_else(|e| e.into_inner()).file.try_clone()
+    }) {
+        Some(res) => res,
+        None => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+    }
+}
+
 /// Safe Rust helper for `llm-store`: renames the spool file to `dest` and
 /// releases spool ownership of the path.
-pub fn rename_to(h: c_long, dest: &Path) -> io::Result<()> {
-    // SAFETY: `h` is checked against `spool_type()` before dereferencing.
-    let Some(s) = (unsafe { spool_type().get::<LlmSpool>(h as i64) }) else {
-        return Err(io::Error::from_raw_os_error(libc::EINVAL));
-    };
-    let Some(ref path) = s.path else {
-        return Err(io::Error::from_raw_os_error(libc::EINVAL));
-    };
-    fs::rename(OsStr::from_bytes(path.as_bytes()), dest)?;
-    s.path = None;
-    Ok(())
-}
-
-// ------------------------------------------------------------ C / inter-component API
-
-#[no_mangle]
-pub extern "C" fn llm_spool_dir() -> *const c_char {
-    dir_state().dir.as_ptr()
-}
-
-#[no_mangle]
-pub extern "C" fn llm_spool_is(h: c_long) -> c_int {
-    c_int::from(rt::is_type(h as i64, spool_type().id))
-}
-
-#[no_mangle]
-pub extern "C" fn llm_spool_create() -> c_long {
-    rt::guard("llm_spool_create", 0, || {
-        let ty = spool_type();
-        let st = dir_state();
-        if let Some(ref err) = st.err {
-            eprintln!("spool: {}", err);
-            rt::set_error(500, err);
-            return 0;
-        }
-        match open_unique_file(&st.dir) {
-            Ok((file, path)) => ty.wrap(LlmSpool {
-                file,
-                path: Some(path),
-                size: 0,
-            }),
-            Err((code, msg)) => {
-                rt::set_error(code, &msg);
-                0
-            }
-        }
-    }) as c_long
-}
-
-#[no_mangle]
-pub extern "C" fn llm_spool_write(h: c_long, data: *const c_void, len: usize) -> c_int {
-    rt::guard("llm_spool_write", -1, || {
-        // SAFETY: `h` is verified by `HandleType::get`.
-        let Some(s) = (unsafe { spool_type().get::<LlmSpool>(h as i64) }) else {
-            rt::set_error(400, "spool: not a spool handle");
-            return -1;
+pub fn rename_to(h: i64, dest: &Path) -> io::Result<()> {
+    match spool_type().with_ref(h, |mu| {
+        let mut s = mu.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref path) = s.path else {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
         };
-        if len == 0 {
-            return if s.path.is_none() {
-                rt::set_error(409, "spool: file was already moved");
-                -1
-            } else {
-                0
-            };
-        }
-        if data.is_null() {
-            rt::set_error(400, "spool: null buffer");
-            return -1;
-        }
-        // SAFETY: caller provides a readable buffer of `len` bytes.
-        let bytes = unsafe { std::slice::from_raw_parts(data as *const u8, len) };
-        match write_slice(s, bytes) {
-            Ok(()) => 0,
-            Err((code, msg)) => {
-                rt::set_error(code, &msg);
-                -1
-            }
-        }
-    }) as c_int
-}
-
-#[no_mangle]
-pub extern "C" fn llm_spool_fd(h: c_long) -> c_int {
-    // SAFETY: `h` is verified by `HandleType::get`.
-    unsafe { spool_type().get::<LlmSpool>(h as i64) }
-        .map(|s| s.file.as_raw_fd())
-        .unwrap_or(-1)
-}
-
-#[no_mangle]
-pub extern "C" fn llm_spool_size(h: c_long) -> c_long {
-    // SAFETY: `h` is verified by `HandleType::get`.
-    unsafe { spool_type().get::<LlmSpool>(h as i64) }
-        .map(|s| s.size as c_long)
-        .unwrap_or(-1)
-}
-
-#[no_mangle]
-pub extern "C" fn llm_spool_path(h: c_long) -> *const c_char {
-    // SAFETY: `h` is verified by `HandleType::get`.
-    unsafe { spool_type().get::<LlmSpool>(h as i64) }
-        .and_then(|s| s.path.as_ref().map(|p| p.as_ptr()))
-        .unwrap_or(std::ptr::null())
-}
-
-#[no_mangle]
-pub extern "C" fn llm_spool_rename_to(h: c_long, dest: *const c_char) -> c_int {
-    // SAFETY: `dest` is checked for null inside `cstr_bytes`.
-    let Some(dest_bytes) = (unsafe { rt::cstr_bytes(dest) }) else {
-        set_errno(libc::EINVAL);
-        return -1;
-    };
-    match rename_to(h, Path::new(OsStr::from_bytes(dest_bytes))) {
-        Ok(()) => 0,
-        Err(e) => {
-            set_errno(e.raw_os_error().unwrap_or(libc::EIO));
-            -1
-        }
+        fs::rename(OsStr::from_bytes(path.as_bytes()), dest)?;
+        s.path = None;
+        Ok(())
+    }) {
+        Some(res) => res,
+        None => Err(io::Error::from_raw_os_error(libc::EINVAL)),
     }
 }
 
@@ -394,7 +334,7 @@ pub extern "C" fn llm_spool_rename_to(h: c_long, dest: *const c_char) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn spool_create() -> i64 {
-    llm_spool_create() as i64
+    rt::guard("spool_create", 0, create)
 }
 
 /// Streams the whole request body into a new spool file (bounded by the
@@ -406,18 +346,17 @@ pub extern "C" fn spool_from_body(req: i64) -> i64 {
             rt::set_error(400, "spool from_body: not an HTTP request");
             return 0;
         };
-        let h = llm_spool_create();
+        let h = create();
         if h == 0 {
             return 0;
         }
-        let guard = rt::RtVal::from_raw(h as i64);
+        let guard = rt::RtVal::from_raw(h);
         let mut buf = [0u8; 65536];
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if llm_spool_write(guard.raw() as c_long, buf.as_ptr() as *const c_void, n) != 0
-                    {
+                    if !write_bytes(guard.raw(), &buf[..n]) {
                         return 0;
                     }
                 }
@@ -444,7 +383,7 @@ pub extern "C" fn spool_write(h: i64, data: i64) -> i64 {
             rt::set_error(400, "spool write: data must be a string or Bytes");
             return 0;
         };
-        if llm_spool_write(h as c_long, bytes.as_ptr() as *const c_void, bytes.len()) == 0 {
+        if write_bytes(h, bytes) {
             bytes.len() as i64
         } else {
             0
@@ -454,17 +393,23 @@ pub extern "C" fn spool_write(h: i64, data: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn spool_size(h: i64) -> i64 {
-    llm_spool_size(h as c_long) as i64
+    size(h).unwrap_or(-1)
 }
 
 #[no_mangle]
 pub extern "C" fn spool_path(h: i64) -> i64 {
     rt::guard("spool_path", 0, || {
-        // SAFETY: `h` is verified by `HandleType::get`.
-        let bytes = unsafe { spool_type().get::<LlmSpool>(h) }
-            .and_then(|s| s.path.as_ref().map(|p| p.as_bytes()))
-            .unwrap_or(&[]);
-        rt::new_string_bytes(bytes)
+        let bytes = spool_type()
+            .with_ref(h, |mu| {
+                mu.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .path
+                    .as_ref()
+                    .map(|p| p.as_bytes().to_vec())
+            })
+            .flatten()
+            .unwrap_or_default();
+        rt::new_string_bytes(&bytes)
     })
 }
 
@@ -472,24 +417,30 @@ pub extern "C" fn spool_path(h: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn spool_contents(h: i64, max: i64) -> i64 {
     rt::guard("spool_contents", 0, || {
-        // SAFETY: `h` is verified by `HandleType::get`.
-        let Some(s) = (unsafe { spool_type().get::<LlmSpool>(h) }) else {
+        let Some((file_res, sz)) = spool_type().with_ref(h, |mu| {
+            let s = mu.lock().unwrap_or_else(|e| e.into_inner());
+            (s.file.try_clone(), s.size)
+        }) else {
             rt::set_error(400, "spool contents: not a spool handle");
             return 0;
         };
         let max = if max <= 0 { 64i64 << 20 } else { max };
-        if s.size > max {
+        if sz > max {
             rt::set_error(
                 413,
-                &format!("spool contents: file is {} bytes, limit {}", s.size, max),
+                &format!("spool contents: file is {} bytes, limit {}", sz, max),
             );
             return 0;
         }
-        let want = s.size.max(0) as usize;
+        let Ok(file) = file_res else {
+            rt::set_error(500, "spool contents: read failed");
+            return 0;
+        };
+        let want = sz.max(0) as usize;
         let mut buf = vec![0u8; want];
         let mut off = 0usize;
         while off < want {
-            match s.file.read_at(&mut buf[off..], off as u64) {
+            match file.read_at(&mut buf[off..], off as u64) {
                 Ok(0) => {
                     rt::set_error(500, "spool contents: read failed");
                     return 0;
@@ -510,6 +461,7 @@ pub extern "C" fn spool_contents(h: i64, max: i64) -> i64 {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let mut rnd = [0u8; 8];
@@ -560,15 +512,12 @@ mod tests {
         fs::write(&keep, b"keep").unwrap();
         let stale = dir.join("up-00000000000000000000000000000000");
         fs::write(&stale, b"stale").unwrap();
-        let c_stale = CString::new(stale.as_os_str().as_bytes()).unwrap();
-        let old = [
-            libc::timespec { tv_sec: 1000, tv_nsec: 0 },
-            libc::timespec { tv_sec: 1000, tv_nsec: 0 },
-        ];
-        assert_eq!(
-            unsafe { libc::utimensat(libc::AT_FDCWD, c_stale.as_ptr(), old.as_ptr(), 0) },
-            0
-        );
+        OpenOptions::new()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1000))
+            .unwrap();
 
         let swept = sweep_dir(&dir, 3600);
         assert_eq!(swept, 1);

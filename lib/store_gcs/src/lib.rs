@@ -29,25 +29,15 @@ use llm_rt_sys as rt;
 #[cfg(test)]
 extern crate llm_bytes;
 #[cfg(test)]
-extern crate llm_spool;
-#[cfg(test)]
-extern crate llm_store;
-#[cfg(test)]
 extern crate llm_fetch;
 #[cfg(test)]
 extern crate llm_memory;
+use llm_store::{PutSource, StoreBackend, StoreError};
 use serde_json::{json, Value};
-use std::ffi::{c_char, c_int, c_long, c_void, CStr};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-
-extern "C" {
-    fn llm_store_register_backend(b: *const Backend);
-    fn llm_spool_fd(h: c_long) -> c_int;
-    fn llm_spool_size(h: c_long) -> c_long;
-}
 
 const SCOPE: &str = "https://www.googleapis.com/auth/devstorage.read_write";
 
@@ -602,114 +592,83 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{:02x}", x)).collect()
 }
 
-// ------------------------------------------------------------------ C vtable
+// ------------------------------------------------------------------ StoreBackend impl
 
-#[repr(C)]
-pub struct Backend {
-    scheme: *const c_char,
-    open: extern "C" fn(*const c_char) -> *mut c_void,
-    close: extern "C" fn(*mut c_void),
-    put: extern "C" fn(*mut c_void, *const c_char, c_long, *const u8, usize, *const c_char, u32) -> c_int,
-    get: extern "C" fn(*mut c_void, *const c_char, c_long, c_long, c_long, *const c_char) -> c_long,
-    stat: extern "C" fn(*mut c_void, *const c_char) -> c_long,
-    list: extern "C" fn(*mut c_void, *const c_char, *const c_char, c_long) -> c_long,
-    del: extern "C" fn(*mut c_void, *const c_char) -> c_int,
-    signed_url: Option<extern "C" fn(*mut c_void, *const c_char, *const c_char, c_long) -> c_long>,
-}
-
-struct SyncBackend(Backend);
-unsafe impl Sync for SyncBackend {}
-
-static BACKEND: SyncBackend = SyncBackend(Backend {
-    scheme: b"gs\0".as_ptr() as *const c_char,
-    open: c_open,
-    close: c_close,
-    put: c_put,
-    get: c_get,
-    stat: c_stat,
-    list: c_list,
-    del: c_del,
-    signed_url: Some(c_signed_url),
-});
-
-fn cstr<'a>(p: *const c_char) -> &'a str {
-    if p.is_null() {
-        ""
-    } else {
-        unsafe { CStr::from_ptr(p) }.to_str().unwrap_or("")
+impl From<Fail> for StoreError {
+    fn from(f: Fail) -> Self {
+        StoreError { code: f.code, msg: f.msg }
     }
 }
 
-fn store<'a>(ctx: *mut c_void) -> &'a Gcs {
-    unsafe { &*(ctx as *const Gcs) }
-}
-
-fn report<T>(r: Result<T, Fail>, on_err: T) -> T {
-    match r {
-        Ok(v) => v,
-        Err(e) => {
-            rt::set_error(e.code, &e.msg);
-            on_err
-        }
+impl StoreBackend for Gcs {
+    fn scheme(&self) -> &'static str {
+        "gs"
     }
-}
 
-extern "C" fn c_open(location: *const c_char) -> *mut c_void {
-    rt::guard("store_gcs open", 0, || report(open(cstr(location)).map(|g| Box::into_raw(Box::new(g)) as i64), 0)) as *mut c_void
-}
-
-extern "C" fn c_close(ctx: *mut c_void) {
-    if !ctx.is_null() {
-        let _ = std::panic::catch_unwind(|| drop(unsafe { Box::from_raw(ctx as *mut Gcs) }));
-    }
-}
-
-extern "C" fn c_put(ctx: *mut c_void, key: *const c_char, spool: c_long, data: *const u8, len: usize, ctype: *const c_char, crc: u32) -> c_int {
-    rt::guard("store_gcs put", -1, || {
-        let content = if spool != 0 {
-            Content::Spool { fd: unsafe { llm_spool_fd(spool) }, size: unsafe { llm_spool_size(spool) } as i64 }
-        } else {
-            Content::Mem(if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(data, len) } })
+    fn put(&self, key: &str, src: PutSource<'_>, ctype: &str, crc: u32) -> Result<(), StoreError> {
+        let content = match src {
+            PutSource::Spool(spool) => Content::Spool {
+                fd: llm_spool::fd(spool).unwrap_or(-1),
+                size: llm_spool::size(spool).unwrap_or(-1),
+            },
+            PutSource::Bytes(data) => Content::Mem(data),
         };
-        report(put(store(ctx), cstr(key), content, cstr(ctype), crc).map(|_| 0), -1)
-    }) as c_int
-}
+        put(self, key, content, ctype, crc).map_err(Into::into)
+    }
 
-extern "C" fn c_get(ctx: *mut c_void, key: *const c_char, offset: c_long, len: c_long, max: c_long, generation: *const c_char) -> c_long {
-    rt::guard("store_gcs get", 0, || {
-        let gen = if generation.is_null() { "" } else { cstr(generation) };
-        report(get(store(ctx), cstr(key), offset as i64, len as i64, max as i64, gen).map(|b| rt::new_bytes(&b)), 0)
-    }) as c_long
-}
+    fn get(
+        &self,
+        key: &str,
+        offset: i64,
+        len: i64,
+        max: i64,
+        generation: Option<&str>,
+    ) -> Result<Vec<u8>, StoreError> {
+        get(self, key, offset, len, max, generation.unwrap_or("")).map_err(Into::into)
+    }
 
-extern "C" fn c_stat(ctx: *mut c_void, key: *const c_char) -> c_long {
-    rt::guard("store_gcs stat", 0, || report(stat(store(ctx), cstr(key)).map(|s| rt::new_string(&s)), 0)) as c_long
-}
+    fn stat(&self, key: &str) -> Result<String, StoreError> {
+        stat(self, key).map_err(Into::into)
+    }
 
-extern "C" fn c_list(ctx: *mut c_void, prefix: *const c_char, token: *const c_char, max: c_long) -> c_long {
-    rt::guard("store_gcs list", 0, || report(list(store(ctx), cstr(prefix), cstr(token), max as i64).map(|s| rt::new_string(&s)), 0)) as c_long
-}
+    fn list(&self, prefix: &str, token: &str, max: i64) -> Result<String, StoreError> {
+        list(self, prefix, token, max).map_err(Into::into)
+    }
 
-extern "C" fn c_del(ctx: *mut c_void, key: *const c_char) -> c_int {
-    rt::guard("store_gcs delete", -1, || report(delete(store(ctx), cstr(key)).map(|_| 0), -1)) as c_int
-}
+    fn delete(&self, key: &str) -> Result<(), StoreError> {
+        delete(self, key).map_err(Into::into)
+    }
 
-extern "C" fn c_signed_url(ctx: *mut c_void, key: *const c_char, method: *const c_char, expires: c_long) -> c_long {
-    rt::guard("store_gcs signed_url", 0, || {
-        let g = store(ctx);
-        let r = match &g.creds {
-            Creds::Key(k) => sign_url(&k.client_email, k.private_key.as_bytes(), &endpoint(), &g.bucket, &g.object(cstr(key)), cstr(method), expires as i64, now_s())
-                .map_err(|e| Fail { code: 500, msg: format!("signed_url: {}", e) }),
-            Creds::Metadata(_) => fail(501, "signed URLs need a service-account key (metadata-server credentials cannot sign locally)"),
+    fn signed_url(&self, key: &str, method: &str, expires_s: i64) -> Result<String, StoreError> {
+        let r = match &self.creds {
+            Creds::Key(k) => sign_url(
+                &k.client_email,
+                k.private_key.as_bytes(),
+                &endpoint(),
+                &self.bucket,
+                &self.object(key),
+                method,
+                expires_s,
+                now_s(),
+            )
+            .map_err(|e| Fail { code: 500, msg: format!("signed_url: {}", e) }),
+            Creds::Metadata(_) => fail(
+                501,
+                "signed URLs need a service-account key (metadata-server credentials cannot sign locally)",
+            ),
         };
-        report(r.map(|u| rt::new_string(&u)), 0)
-    }) as c_long
+        r.map_err(Into::into)
+    }
 }
 
 /// Called from the generated component constructor (manifest `init`).
 #[no_mangle]
 pub extern "C" fn store_gcs_register() {
-    unsafe { llm_store_register_backend(&BACKEND.0) }
+    llm_store::register_backend("gs", |loc| {
+        open(loc)
+            .map(|g| Arc::new(g) as Arc<dyn StoreBackend>)
+            .map_err(Into::into)
+    });
 }
 
 /// `I store_gcs enabled`: importing anything links the backend.

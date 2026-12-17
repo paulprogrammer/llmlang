@@ -12,10 +12,10 @@ path = "src/lib.rs"
 
 [dependencies]
 llm-rt-sys.workspace = true
+llm-spool.workspace = true
 memchr.workspace = true
 
 [dev-dependencies]
 llm-rt-sys = { workspace = true, features = ["stubs"] }
 llm-bytes.workspace = true
-llm-spool.workspace = true
 llm-memory = { workspace = true, features = ["stubs"] }

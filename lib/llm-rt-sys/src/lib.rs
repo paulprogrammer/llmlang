@@ -14,6 +14,7 @@
 
 use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr, CString};
+use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -845,22 +846,49 @@ pub fn blocking<F: FnOnce() -> R, R>(f: F) -> R {
 
 // ---------------------------------------------------------------- handles
 
-/// A component handle type: an llmlang value that owns a boxed Rust `T`
-/// and frees it from `llm_drop` through the type registry.
-pub struct HandleType {
+/// A typed component handle: an llmlang value that owns a boxed Rust `T`
+/// and frees it automatically from `llm_drop` through the type registry.
+pub struct HandleType<T: 'static> {
     pub id: c_uint,
+    _marker: PhantomData<fn() -> T>,
 }
 
-impl HandleType {
-    /// Registers (or looks up) the type. Re-registration by name returns
-    /// the same id, so this is safe to call from a `OnceLock`.
-    pub fn register(name: &str, drop_fn: raw::DropFn) -> HandleType {
-        let c = CString::new(name).unwrap();
-        HandleType { id: unsafe { raw::llm_rt_register_type(c.as_ptr(), Some(drop_fn)) } }
+impl<T: 'static> HandleType<T> {
+    extern "C" fn drop_impl(obj: c_long) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if obj == 0 {
+                return;
+            }
+            // SAFETY: `drop_impl` is registered exclusively for `Self::id`,
+            // whose payload is a single `*mut T` written by `HandleType::<T>::wrap`.
+            unsafe {
+                let slot = obj as *mut *mut T;
+                let ptr = slot.read_unaligned();
+                if !ptr.is_null() {
+                    slot.write_unaligned(std::ptr::null_mut());
+                    drop(Box::from_raw(ptr));
+                }
+            }
+        }));
     }
 
-    pub fn wrap<T>(&self, value: T) -> i64 {
+    /// Registers (or looks up) the type. Re-registration by name returns
+    /// the same id, so this is safe to call from a `OnceLock`.
+    pub fn register(name: &str) -> HandleType<T> {
+        let c = CString::new(name).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated C string and `Self::drop_impl` matches `T`.
+        let id = unsafe { raw::llm_rt_register_type(c.as_ptr(), Some(Self::drop_impl)) };
+        HandleType { id, _marker: PhantomData }
+    }
+
+    #[inline]
+    pub fn is(&self, v: i64) -> bool {
+        is_type(v, self.id)
+    }
+
+    pub fn wrap(&self, value: T) -> i64 {
         let ptr = Box::into_raw(Box::new(value));
+        // SAFETY: allocates a pointer-sized payload under `self.id` holding `ptr`.
         unsafe {
             let obj = raw::llm_rt_alloc(std::mem::size_of::<*mut T>(), self.id) as *mut *mut T;
             if obj.is_null() {
@@ -872,31 +900,18 @@ impl HandleType {
         }
     }
 
-    /// Borrows the value behind a handle of this type.
-    ///
-    /// # Safety
-    /// The handle must stay alive while the reference is used, and `T` must
-    /// be the type it was wrapped with.
-    pub unsafe fn get<'a, T>(&self, v: i64) -> Option<&'a mut T> {
-        if raw::llm_rt_is_type(v as c_long, self.id) == 0 {
+    /// Borrows `&T` for the duration of `f` while holding an `RtVal` refcount guard
+    /// so the handle cannot be freed concurrently during `f`.
+    pub fn with_ref<R>(&self, v: i64, f: impl FnOnce(&T) -> R) -> Option<R> {
+        if !self.is(v) {
             return None;
         }
-        let ptr = (v as *const *mut T).read_unaligned();
-        ptr.as_mut()
-    }
-
-    /// For drop functions: takes the boxed value back out of the object.
-    ///
-    /// # Safety
-    /// Call once, from the registered drop function, with `T` as wrapped.
-    pub unsafe fn take<T>(obj: c_long) -> Option<Box<T>> {
-        let slot = obj as *mut *mut T;
-        let ptr = slot.read_unaligned();
-        if ptr.is_null() {
-            return None;
-        }
-        slot.write_unaligned(std::ptr::null_mut());
-        Some(Box::from_raw(ptr))
+        let _guard = RtVal::from_raw(dup_value(v));
+        // SAFETY: `self.is(v)` guarantees `v` is a live `HandleType<T>` payload,
+        // and `_guard` keeps its refcount >= 1 until `f` returns.
+        let ptr = unsafe { (v as *const *const T).read_unaligned() };
+        let r = unsafe { ptr.as_ref()? };
+        Some(f(r))
     }
 }
 

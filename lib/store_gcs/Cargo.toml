@@ -12,6 +12,8 @@ path = "src/lib.rs"
 
 [dependencies]
 llm-rt-sys.workspace = true
+llm-spool.workspace = true
+llm-store.workspace = true
 llm-jose = { path = "../jose" }
 openssl.workspace = true
 serde_json.workspace = true
@@ -20,7 +22,5 @@ base64.workspace = true
 [dev-dependencies]
 llm-rt-sys = { workspace = true, features = ["stubs"] }
 llm-bytes.workspace = true
-llm-spool.workspace = true
-llm-store.workspace = true
 llm-fetch = { workspace = true, features = ["stubs"] }
 llm-memory = { workspace = true, features = ["stubs"] }

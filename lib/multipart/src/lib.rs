@@ -23,20 +23,12 @@
 
 use llm_rt_sys as rt;
 use memchr::memmem;
-use std::ffi::c_long;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 #[cfg(test)]
 extern crate llm_bytes;
 #[cfg(test)]
-extern crate llm_spool;
-#[cfg(test)]
 extern crate llm_memory;
-
-extern "C" {
-    fn llm_spool_create() -> c_long;
-    fn llm_spool_write(h: c_long, data: *const u8, len: usize) -> i32;
-}
 
 const READ_CHUNK: usize = 64 * 1024;
 
@@ -140,14 +132,14 @@ struct SpoolSink;
 
 impl Sink for SpoolSink {
     fn create(&mut self) -> Result<i64, Failure> {
-        let h = unsafe { llm_spool_create() } as i64;
+        let h = llm_spool::create();
         if h == 0 {
             return fail(500, "cannot create spool file for upload");
         }
         Ok(h)
     }
     fn write(&mut self, h: i64, data: &[u8]) -> Result<(), Failure> {
-        if unsafe { llm_spool_write(h as c_long, data.as_ptr(), data.len()) } != 0 {
+        if !llm_spool::write_bytes(h, data) {
             return fail(507, "cannot write upload to spool");
         }
         Ok(())
@@ -373,26 +365,27 @@ pub fn parse<S: Source, K: Sink>(src: &mut S, sink: &mut K, boundary: &str, limi
 
 // ------------------------------------------------------------------ exports
 
-fn form_type() -> &'static rt::HandleType {
-    static T: OnceLock<rt::HandleType> = OnceLock::new();
-    T.get_or_init(|| rt::HandleType::register("multipart.form", drop_form))
-}
-
-extern "C" fn drop_form(obj: c_long) {
-    let _ = std::panic::catch_unwind(|| unsafe { rt::HandleType::take::<Form>(obj) });
+fn form_type() -> &'static rt::HandleType<Mutex<Form>> {
+    static T: OnceLock<rt::HandleType<Mutex<Form>>> = OnceLock::new();
+    T.get_or_init(|| rt::HandleType::register("multipart.form"))
 }
 
 fn with_part<F: FnOnce(&mut Part) -> i64>(form: i64, name: i64, absent: i64, f: F) -> i64 {
-    let Some(form) = (unsafe { form_type().get::<Form>(form) }) else {
-        rt::set_error(400, "not a multipart form");
-        return absent;
-    };
     let Some(name) = (unsafe { rt::arg_str(name) }) else {
         return absent;
     };
-    match form.parts.iter_mut().find(|p| p.name == name) {
-        Some(p) => f(p),
-        None => absent,
+    match form_type().with_ref(form, |mu| {
+        let mut form = mu.lock().unwrap_or_else(|e| e.into_inner());
+        match form.parts.iter_mut().find(|p| p.name == name) {
+            Some(p) => f(p),
+            None => absent,
+        }
+    }) {
+        Some(v) => v,
+        None => {
+            rt::set_error(400, "not a multipart form");
+            absent
+        }
     }
 }
 
@@ -414,7 +407,7 @@ pub extern "C" fn multipart_parse(req: i64) -> i64 {
         match parse(&mut ReqSource(body), &mut SpoolSink, &boundary, &Limits::from_env()) {
             Ok(form) => {
                 rt::clear_error();
-                form_type().wrap(form)
+                form_type().wrap(Mutex::new(form))
             }
             Err(e) => {
                 rt::set_error(e.code, &e.msg);
@@ -478,7 +471,11 @@ pub extern "C" fn multipart_part_size(form: i64, name: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn multipart_count(form: i64) -> i64 {
-    rt::guard("multipart_count", 0, || unsafe { form_type().get::<Form>(form) }.map(|f| f.parts.len() as i64).unwrap_or(0))
+    rt::guard("multipart_count", 0, || {
+        form_type()
+            .with_ref(form, |mu| mu.lock().unwrap_or_else(|e| e.into_inner()).parts.len() as i64)
+            .unwrap_or(0)
+    })
 }
 
 #[cfg(test)]

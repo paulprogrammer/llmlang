@@ -9,15 +9,14 @@
 //! tree cannot make the store read or delete files elsewhere.
 
 use crate::crc32c::crc32c_b64_string;
-use crate::LlmStoreBackend;
+use crate::{PutSource, StoreBackend, StoreError};
 use llm_rt_sys as rt;
-use std::ffi::{c_char, c_int, c_long, c_void};
+use std::ffi::c_int;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, Write};
-use std::mem::ManuallyDrop;
-use std::os::fd::FromRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub struct FileStore {
     base: PathBuf,
@@ -100,10 +99,7 @@ fn write_all_and_fsync(mut file: File, data: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
-fn copy_fd_and_fsync(mut dst: File, src_fd: c_int) -> io::Result<()> {
-    // SAFETY: `src_fd` is borrowed from the caller's live spool handle for this
-    // synchronous copy; `ManuallyDrop` ensures we do not close it.
-    let src = ManuallyDrop::new(unsafe { File::from_raw_fd(src_fd) });
+fn copy_file_and_fsync(mut dst: File, src: File) -> io::Result<()> {
     let mut buf = [0u8; 65536];
     let mut off = 0u64;
     loop {
@@ -208,7 +204,7 @@ impl FileStore {
     fn put_inner<R>(
         &self,
         key: &str,
-        spool: c_long,
+        spool: i64,
         data: &[u8],
         ctype: &str,
         crc: u32,
@@ -250,7 +246,7 @@ impl FileStore {
 
         let size: i64;
         if spool != 0 {
-            size = llm_spool::llm_spool_size(spool) as i64;
+            size = llm_spool::size(spool).unwrap_or(-1);
             match llm_spool::rename_to(spool, &tpath) {
                 Ok(()) => {
                     let rc = File::open(&tpath).and_then(|f| {
@@ -263,10 +259,13 @@ impl FileStore {
                     }
                 }
                 Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
-                    let src_fd = llm_spool::llm_spool_fd(spool);
-                    let rc = create_tmp_file(&tpath).and_then(|f| {
-                        let mut slot = Some(f);
-                        run_blocking(&mut || copy_fd_and_fsync(slot.take().unwrap(), src_fd))
+                    let rc = llm_spool::try_clone_file(spool).and_then(|src| {
+                        let dst = create_tmp_file(&tpath)?;
+                        let mut slots = Some((dst, src));
+                        run_blocking(&mut || {
+                            let (d, s) = slots.take().unwrap();
+                            copy_file_and_fsync(d, s)
+                        })
                     });
                     if let Err(e) = rc {
                         let _ = fs::remove_file(&tpath);
@@ -531,148 +530,53 @@ fn walk_dir(base: &Path, rel: &str, out: &mut Vec<(String, i64)>) {
     }
 }
 
-// ------------------------------------------------------------ C backend vtable
+// ------------------------------------------------------------ StoreBackend impl
 
-#[inline]
-unsafe fn cstr<'a>(p: *const c_char) -> &'a str {
-    rt::cstr_str(p).unwrap_or("")
-}
+impl StoreBackend for FileStore {
+    fn scheme(&self) -> &'static str {
+        "file"
+    }
 
-extern "C" fn fstore_open(location: *const c_char) -> *mut c_void {
-    rt::guard("store_file open", 0, || {
-        // SAFETY: `location` is a C string provided by the backend caller.
-        let loc = unsafe { cstr(location) };
-        match FileStore::open_path(loc) {
-            Ok(fs) => Box::into_raw(Box::new(fs)) as i64,
-            Err((code, msg)) => {
-                rt::set_error(code, &msg);
-                0
-            }
-        }
-    }) as *mut c_void
-}
+    fn put(&self, key: &str, src: PutSource<'_>, ctype: &str, crc: u32) -> Result<(), StoreError> {
+        let (spool, slice) = match src {
+            PutSource::Spool(h) => (h, &[][..]),
+            PutSource::Bytes(b) => (0, b),
+        };
+        self.put_inner(key, spool, slice, ctype, crc, |job| rt::blocking(job))
+            .map_err(|(code, msg)| StoreError { code, msg })
+    }
 
-extern "C" fn fstore_close(ctx: *mut c_void) {
-    if !ctx.is_null() {
-        // SAFETY: `ctx` was allocated by `fstore_open` via `Box::into_raw`.
-        let _ = std::panic::catch_unwind(|| drop(unsafe { Box::from_raw(ctx as *mut FileStore) }));
+    fn get(
+        &self,
+        key: &str,
+        offset: i64,
+        len: i64,
+        max: i64,
+        generation: Option<&str>,
+    ) -> Result<Vec<u8>, StoreError> {
+        self.read_range_bytes(key, offset, len, max, generation)
+            .map_err(|(code, msg)| StoreError { code, msg })
+    }
+
+    fn stat(&self, key: &str) -> Result<String, StoreError> {
+        self.stat_json(key)
+            .map_err(|(code, msg)| StoreError { code, msg })
+    }
+
+    fn list(&self, prefix: &str, token: &str, max: i64) -> Result<String, StoreError> {
+        Ok(self.list_json(prefix, token, max))
+    }
+
+    fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.del_key(key)
+            .map_err(|(code, msg)| StoreError { code, msg })
     }
 }
 
-extern "C" fn fstore_put(
-    ctx: *mut c_void,
-    key: *const c_char,
-    spool: c_long,
-    data: *const u8,
-    len: usize,
-    ctype: *const c_char,
-    crc: u32,
-) -> c_int {
-    rt::guard("store_file put", -1, || {
-        // SAFETY: `ctx`, `key`, `ctype`, and `data[..len]` are valid for this FFI call.
-        let (fs, key_s, ctype_s, slice) = unsafe {
-            let slice = if len == 0 || data.is_null() {
-                &[]
-            } else {
-                std::slice::from_raw_parts(data, len)
-            };
-            (&*(ctx as *const FileStore), cstr(key), cstr(ctype), slice)
-        };
-        match fs.put_inner(key_s, spool, slice, ctype_s, crc, |job| rt::blocking(job)) {
-            Ok(()) => 0,
-            Err((code, msg)) => {
-                rt::set_error(code, &msg);
-                -1
-            }
-        }
-    }) as c_int
-}
-
-extern "C" fn fstore_get(
-    ctx: *mut c_void,
-    key: *const c_char,
-    offset: c_long,
-    len: c_long,
-    max: c_long,
-    generation: *const c_char,
-) -> c_long {
-    rt::guard("store_file get", 0, || {
-        // SAFETY: `ctx`, `key`, and optional `generation` are valid for this FFI call.
-        let (fs, key_s, gen) = unsafe {
-            let gen = if generation.is_null() { None } else { Some(cstr(generation)) };
-            (&*(ctx as *const FileStore), cstr(key), gen)
-        };
-        match fs.read_range_bytes(key_s, offset as i64, len as i64, max as i64, gen) {
-            Ok(bytes) => rt::new_bytes(&bytes),
-            Err((code, msg)) => {
-                rt::set_error(code, &msg);
-                0
-            }
-        }
-    }) as c_long
-}
-
-extern "C" fn fstore_stat(ctx: *mut c_void, key: *const c_char) -> c_long {
-    rt::guard("store_file stat", 0, || {
-        // SAFETY: `ctx` and `key` are valid for this FFI call.
-        let (fs, key_s) = unsafe { (&*(ctx as *const FileStore), cstr(key)) };
-        match fs.stat_json(key_s) {
-            Ok(s) => rt::new_string(&s),
-            Err((code, msg)) => {
-                rt::set_error(code, &msg);
-                0
-            }
-        }
-    }) as c_long
-}
-
-extern "C" fn fstore_list(
-    ctx: *mut c_void,
-    prefix: *const c_char,
-    token: *const c_char,
-    max: c_long,
-) -> c_long {
-    rt::guard("store_file list", 0, || {
-        // SAFETY: `ctx`, `prefix`, and `token` are valid for this FFI call.
-        let (fs, pref_s, tok_s) =
-            unsafe { (&*(ctx as *const FileStore), cstr(prefix), cstr(token)) };
-        let json = fs.list_json(pref_s, tok_s, max as i64);
-        rt::new_string(&json)
-    }) as c_long
-}
-
-extern "C" fn fstore_del(ctx: *mut c_void, key: *const c_char) -> c_int {
-    rt::guard("store_file del", -1, || {
-        // SAFETY: `ctx` and `key` are valid for this FFI call.
-        let (fs, key_s) = unsafe { (&*(ctx as *const FileStore), cstr(key)) };
-        match fs.del_key(key_s) {
-            Ok(()) => 0,
-            Err((code, msg)) => {
-                rt::set_error(code, &msg);
-                -1
-            }
-        }
-    }) as c_int
-}
-
-struct SyncBackend(LlmStoreBackend);
-// SAFETY: `FILE_BACKEND` contains only stateless function pointers and a static C string.
-unsafe impl Sync for SyncBackend {}
-
-static FILE_BACKEND: SyncBackend = SyncBackend(LlmStoreBackend {
-    scheme: b"file\0".as_ptr() as *const c_char,
-    open: fstore_open,
-    close: fstore_close,
-    put: fstore_put,
-    get: fstore_get,
-    stat: fstore_stat,
-    list: fstore_list,
-    del: fstore_del,
-    signed_url: None,
-});
-
-pub fn file_backend() -> *const LlmStoreBackend {
-    &FILE_BACKEND.0
+pub fn open_backend(location: &str) -> Result<Arc<dyn StoreBackend>, StoreError> {
+    FileStore::open_path(location)
+        .map(|fs| Arc::new(fs) as Arc<dyn StoreBackend>)
+        .map_err(|(code, msg)| StoreError { code, msg })
 }
 
 #[cfg(test)]
