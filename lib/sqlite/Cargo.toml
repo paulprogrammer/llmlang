@@ -16,3 +16,4 @@ llm-bytes.workspace = true
 
 [dev-dependencies]
 llm-rt-sys = { workspace = true, features = ["stubs"] }
+llm-db.workspace = true

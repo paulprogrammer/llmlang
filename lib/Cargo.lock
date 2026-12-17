@@ -77,6 +77,7 @@ name = "llm-components"
 version = "0.1.0"
 dependencies = [
  "llm-bytes",
+ "llm-db",
  "llm-duckdb",
  "llm-fetch",
  "llm-join",
@@ -91,10 +92,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "llm-db"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "llm-rt-sys",
+]
+
+[[package]]
 name = "llm-duckdb"
 version = "0.1.0"
 dependencies = [
  "llm-bytes",
+ "llm-db",
  "llm-rt-sys",
 ]
 
@@ -113,6 +123,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "llm-bytes",
+ "llm-db",
  "llm-rt-sys",
 ]
 
@@ -134,6 +145,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "llm-bytes",
+ "llm-db",
  "llm-rt-sys",
  "serde_json",
 ]
@@ -154,6 +166,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "llm-bytes",
+ "llm-db",
  "llm-rt-sys",
 ]
 
@@ -178,6 +191,7 @@ name = "llm-sqlite"
 version = "0.1.0"
 dependencies = [
  "llm-bytes",
+ "llm-db",
  "llm-rt-sys",
 ]
 

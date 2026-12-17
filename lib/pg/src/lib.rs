@@ -17,6 +17,9 @@
 
 use llm_rt_sys as rt;
 use llm_rt_sys::raw::{self, DatabaseDriver, DbRows, LlmDbView, LlmWaitQueue, SyncDatabaseDriver};
+
+#[cfg(test)]
+extern crate llm_db;
 use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr, CString};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Mutex, OnceLock};

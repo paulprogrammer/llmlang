@@ -536,16 +536,6 @@ pub mod stubs {
         llm_http_req_header(a: c_long, b: *const c_char) -> *const c_char;
         llm_http_req_max_body(a: c_long) -> c_long;
         http_body_error(a: c_long) -> c_long;
-        db_register_driver(a: *mut super::raw::DatabaseDriver) -> ();
-        llm_db_null() -> c_long;
-        llm_db_is_null(a: c_long) -> c_int;
-        llm_db_wrap(a: *mut super::raw::DatabaseDriver, b: c_long) -> c_long;
-        db_param(a: c_long, b: c_int) -> c_long;
-        db_param_kind(a: c_long) -> c_int;
-        db_rows_init(a: *mut super::raw::DbRows, b: c_int) -> ();
-        db_rows_add(a: *mut super::raw::DbRows, b: *const c_long, c: *const u8) -> ();
-        db_rows_finish(a: *mut super::raw::DbRows) -> c_long;
-        db_rows_abort(a: *mut super::raw::DbRows) -> ();
         llm_soa_adopt_cells(a: *mut c_void, b: *const c_long, c: c_long) -> ();
         llm_soa_adopted_sorted(a: *mut c_long, b: *mut *mut c_long) -> c_long;
     }

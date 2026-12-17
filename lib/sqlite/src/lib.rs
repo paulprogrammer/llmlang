@@ -5,6 +5,9 @@
 
 use llm_rt_sys as rt;
 use llm_rt_sys::raw::{self, DatabaseDriver, DbRows, SyncDatabaseDriver};
+
+#[cfg(test)]
+extern crate llm_db;
 use std::ffi::{c_char, c_int, c_long, c_void, CStr, CString};
 
 const SQLITE_OK: c_int = 0;

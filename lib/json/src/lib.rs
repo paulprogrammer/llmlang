@@ -8,6 +8,9 @@
 
 use llm_rt_sys as rt;
 use llm_rt_sys::raw;
+
+#[cfg(test)]
+extern crate llm_db;
 use serde_json::Value;
 use std::ffi::{c_char, c_int, c_long, c_void, CStr};
 use std::mem::size_of;
