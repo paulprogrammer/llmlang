@@ -47,8 +47,9 @@ M "guard" "role:approver"
 | `M "guard" "name" : handler ...` | Run guard `name req` before `handler`. |
 | `M "guard" "name:arg" : handler ...` | Run guard `name req "arg"` (arg passed as a string). |
 | `M "guard" "a" M "guard" "b" : handler ...` | Stack: `a` runs first, then `b`, then the handler. |
+| `M "deny" "fn" M "guard" "a" : handler ...` | Use `fn req` instead of the default denial responder for `handler`. |
 
-`M "guard"` composes with other metadata (`M "otel" "span"`) in any order.
+`M "guard"` and `M "deny"` compose with each other and with other metadata (`M "otel" "span"`) in any order. At most one `M "deny"` may be attached to a guarded handler.
 
 ### 2.2 Guard contract
 
@@ -80,22 +81,38 @@ the compiler emits
 ```
 
 * `guard_reset` clears the per-task error before each guard, so a stale code from earlier work cannot leak into a denial.
-* `guard_deny req` replies with the per-task error when its code is 400-599, else `403 forbidden`, as `text/plain`. A guard that returns 0 without setting an error therefore yields 403.
+* `guard_deny req` replies with an RFC 9457 Problem Details response (`Content-Type: application/problem+json`):
+  ```json
+  {"type":"about:blank","title":"Unauthorized","status":401,"detail":"missing API key","instance":"/expenses/EXP-7"}
+  ```
+  `status` comes from the per-task error when in 400–599, else `403`; `title` is the standard HTTP reason phrase; `detail` is the per-task error message (defaulting to `"unauthorized"` for 401 or `"forbidden"` otherwise); `instance` is the request path with any query string stripped.
+* Custom denials: attach `M "deny" "fn"` on a guarded handler to emit `@1 fn > req` instead of `@1 guard_deny > req`, or call `@1 set_guard_deny fn` (`I http set_guard_deny`, pass `0` to reset) to install a process-wide default deny hook invoked by `guard_deny`. A deny function takes `req` (arity 1), can inspect `@0 code`, `@0 msg`, headers, and `@2 ctx $ req "..."`, and replies with `@4 reply > req ...` (for custom `type` URIs, extension fields, `WWW-Authenticate` headers, or `text/plain`). Calling `@1 guard_deny > req` from inside the global hook falls back to the built-in RFC 9457 responder without recursing.
 * Route parameters other than `req` are passed borrowed (`$`), so both branches leave them in the same state (E009) and the inner handler gets its own reference.
 * Guards run in order and stop at the first denial.
 
-### 2.4 Request context
+### 2.4 Request context and connection metadata
 
 | Builtin | Meaning |
 |---|---|
-| `@3 http set_ctx req key value` | Stores `value` under `key` on the request; returns 1. The request takes its own reference (strings, Bytes, JSON handles, shapes from the runtime) and drops it when the request is dropped. Setting a key again replaces and drops the old value. Integers are stored as is. |
+| `@3 http set_ctx req key value` | Stores `value` under `key` on the request; returns 1. The request takes its own reference (strings, Bytes, JSON handles, shapes from the runtime) and drops it when the request is dropped. Setting a key again replaces and drops the old value. Integers are stored as is. Keys prefixed with `"conn."` are reserved and read-only (`set_ctx` returns 0 without modifying context). |
 | `@2 http ctx req key` | The value stored under `key`, or 0. Borrowed: the request keeps ownership. |
 
 Keys are strings, so stacked guards do not collide (`"email"` from `iap`, `"tenant"` from a tenant guard). `ctx` works in any function that has the request, guarded or not.
 
+Mutable `set_ctx` entries are strictly **request-scoped**: under HTTP/2 and HTTP/3 stream multiplexing, concurrent requests share a connection and must not overwrite each other's guard state. Read-only **connection metadata** is exposed lazily from `HttpConn` under the reserved `conn.` prefix (zero allocation unless queried, safe across HTTP/1.1 keep-alive, HTTP/2 streams, and HTTP/3 connection migration):
+
+| Key | Type | Value |
+|---|---|---|
+| `"conn.peer_ip"` | `str` (borrowed) | Peer IP address (`AF_INET` / `AF_INET6`), or `0` if unavailable. |
+| `"conn.peer_port"` | `int` | Peer TCP/UDP port, or `0` if unavailable. |
+| `"conn.local_port"` | `int` | Local server port, or `0` if unavailable. |
+| `"conn.protocol"` | `str` (borrowed) | `"HTTP/1.0"`, `"HTTP/1.1"`, `"HTTP/2"`, or `"HTTP/3"`. |
+| `"conn.scheme"` | `str` (borrowed) | `"https"` when TLS is active, else `"http"`. |
+| `"conn.tls"` | `int` | `1` when TLS is active, else `0`. |
+
 ### 2.5 Diagnostics
 
-* **E026** (compile time): `M "guard"` on something that is not a function definition; a guarded function with no parameters (it must take `req` first); a malformed guard string (empty name, or a name that is not an identifier); a guard function that does not exist; a guard whose arity does not match (1 without `:arg`, 2 with).
+* **E026** (compile time): `M "guard"` or `M "deny"` on something that is not a function definition; a guarded function with no parameters (it must take `req` first); a malformed guard string (empty name, or a name that is not an identifier); a guard function that does not exist; a guard whose arity does not match (1 without `:arg`, 2 with); `M "deny"` without any `M "guard"`, more than one `M "deny"` on a handler, a malformed deny function name, or a deny function that does not exist or does not have arity 1.
 
 ## 3. Alternatives considered
 
@@ -121,10 +138,10 @@ LLM_SUITES=e2e_payables tests/integration/run_integration.sh
 | Path | Change |
 |---|---|
 | `src/compiler/parser/guards.rs` | Desugaring pass and E026 checks. |
-| `src/compiler/parser/mod.rs` | `http` builtins `ctx`, `set_ctx`, `guard_reset`, `guard_deny`; `err fail`; records guard metadata lines. |
+| `src/compiler/parser/mod.rs` | `http` builtins `ctx`, `set_ctx`, `guard_reset`, `guard_deny`, `set_guard_deny`; `err fail`; records guard and deny metadata lines. |
 | `src/main.rs`, `src/testing/mod.rs` | Generate functions under any metadata chain (previously an unknown tag dropped the function). |
 | `src/compiler/codegen/expr.rs` | `sl` drops an owned operand. |
-| `src/runtime/http_server.c` | Context list on `HttpRequest`, the four builtins. |
+| `src/runtime/http_server.c` | Context list on `HttpRequest`, connection metadata on `HttpConn`, RFC 9457 `guard_deny`, `set_guard_deny`, and the context builtins. |
 | `src/runtime/errors.c` | `err_fail`. |
 | `src/runtime/memory.c` | `llm_rt_probe`, a safe header probe used to decide what to reference-count. |
 | `tests/integration/guards/expense_api.llm`, `tests/integration/test_guards.py` | Business-case server and tests (14). |
@@ -152,14 +169,14 @@ LLM_SUITES=e2e_payables tests/integration/run_integration.sh
 * The payables app drops its hand-written preambles and passes its suite.
 * `./llm-test` passes.
 
-## 9. Assumptions to review
+## 9. Assumptions (reviewed)
 
-1. **Guard granularity is the handler function.** A guarded function is guarded everywhere it is called, including direct calls from other functions. If you wanted route-level guards (same handler, different guards per route), this is the wrong unit.
-2. **Deny response format** is `text/plain` with the error message, status from the per-task error (400-599) else 403. No `WWW-Authenticate` header on 401, no JSON error body. A JSON API might want `{"error": ...}`.
-3. **Guard return value is a boolean.** Allow = nonzero. A guard that returns an owned value (claims) leaks it; guards are expected to store such values with `set_ctx` and return 1.
-4. **`ctx` is keyed by string**, request-scoped, and owned by the request. There is no global (per-connection or per-process) context.
-5. **One argument per guard**, a string after `:`. `"role:approver"` is supported; `"role:approver,admin"` is passed as one string for the guard to split.
-6. **Non-`req` route parameters are passed borrowed** to the inner handler. Observable only through reference counts; semantics are unchanged.
-7. **`M "guard"` on a non-HTTP function** is allowed (the first parameter is whatever it is); the generated `guard_deny` only replies when that parameter is a request, and otherwise returns 0.
-8. **Error reset per guard**: each guard starts with a clear per-task error. A guard cannot read an error left by the previous guard.
-9. **`ctx` naming**: `ctx`/`set_ctx` in the `http` module. If "ctx" in the original discussion meant something broader (a context object passed as a handler parameter), this is the narrower reading.
+1. **Guard granularity is the handler function.** A guarded function is guarded everywhere it is called, including direct calls from other functions. *(Confirmed.)*
+2. **Deny response format** defaults to RFC 9457 `application/problem+json` (`type`, `title`, `status`, `detail`, `instance` with query stripped), status from the per-task error (400–599) else 403. Apps needing custom `type` URIs, extension fields, `WWW-Authenticate` headers, or `text/plain` override via `M "deny" "fn"` (per-handler) or `@1 set_guard_deny fn` (process-wide). *(Updated per review.)*
+3. **Guard return value is a boolean.** Allow = nonzero. A guard that returns an owned value (claims) leaks it; guards are expected to store such values with `set_ctx` and return 1. *(Confirmed.)*
+4. **`ctx` is keyed by string**: mutable entries (`set_ctx`) are strictly request-scoped (safe under HTTP/2 and HTTP/3 stream multiplexing), while read-only transport/connection details (`conn.peer_ip`, `conn.peer_port`, `conn.local_port`, `conn.protocol`, `conn.scheme`, `conn.tls`) are resolved lazily from `HttpConn` under the reserved `conn.` prefix. *(Updated per review.)*
+5. **One argument per guard**, a string after `:`. `"role:approver"` is supported; `"role:approver,admin"` is passed as one string for the guard to split. *(Confirmed.)*
+6. **Non-`req` route parameters are passed borrowed** to the inner handler. Observable only through reference counts; semantics are unchanged. *(Confirmed.)*
+7. **`M "guard"` on a non-HTTP function** is allowed (the first parameter is whatever it is); the generated `guard_deny` only replies when that parameter is a request, and otherwise returns 0. *(Confirmed.)*
+8. **Error reset per guard**: each guard starts with a clear per-task error. A guard cannot read an error left by the previous guard. *(Confirmed.)*
+9. **`ctx` naming**: `ctx`/`set_ctx` in the `http` module. *(Confirmed.)*

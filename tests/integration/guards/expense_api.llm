@@ -8,6 +8,10 @@
 I http reply
 I http ctx
 I http set_ctx
+I http guard_deny
+I http set_guard_deny
+I err code
+I err msg
 I err fail
 I num int
 
@@ -53,8 +57,48 @@ I num int
         @2 fail 403 sc "requires role " $ wanted
         1
 
+// Per-handler custom deny (M "deny" "custom_deny"): emits a custom problem+json
+// type with connection metadata and WWW-Authenticate on 401.
+: custom_deny req
+    L c @0 code
+    L status ? lt $ c 400 403 $ c
+    L m @0 msg
+    L detail ? = sl $ m 0 "forbidden" $ m
+    L hdrs ? = $ status 401 "Content-Type: application/problem+json\nWWW-Authenticate: Bearer realm=\"expenses\"" "Content-Type: application/problem+json"
+    L body sc "{\"type\":\"https://api.example/problems/auth\",\"status\":" sc str $ status sc ",\"detail\":\"" sc $ detail sc "\",\"peer_ip\":\"" sc @2 ctx $ req "conn.peer_ip" "\"}"
+    @4 reply > req $ status $ hdrs > body
+
+// Process-wide deny hook (installed when GLOBAL_DENY=1): customizes 401 with
+// WWW-Authenticate and delegates all other codes back to built-in guard_deny.
+: global_deny req
+    L c @0 code
+    ? = $ c 401
+        L body sc "{\"type\":\"https://api.example/problems/api-key\",\"status\":401,\"detail\":\"" sc @0 msg "\"}"
+        @4 reply > req 401 "Content-Type: application/problem+json\nWWW-Authenticate: ApiKey" > body
+        @1 guard_deny > req
+
 : h_health req
     @4 reply > req 200 "" "ok"
+
+// Exposes read-only conn.* metadata and verifies set_ctx cannot overwrite it.
+: h_conn req
+    L spoof @3 set_ctx $ req "conn.peer_ip" "9.9.9.9"
+    L bogus @2 ctx $ req "conn.unknown"
+    L body sc @2 ctx $ req "conn.peer_ip"
+        sc "|" sc str @2 ctx $ req "conn.peer_port"
+        sc "|" sc str @2 ctx $ req "conn.local_port"
+        sc "|" sc @2 ctx $ req "conn.protocol"
+        sc "|" sc @2 ctx $ req "conn.scheme"
+        sc "|" sc str @2 ctx $ req "conn.tls"
+        sc "|" sc str $ spoof
+        sc "|" str $ bogus
+    @4 reply > req 200 "" > body
+
+M "guard" "svc"
+M "deny" "custom_deny"
+: h_custom req id
+    L body sc @2 ctx $ req "caller" sc "|" $ id
+    @4 reply > req 200 "" > body
 
 M "guard" "svc"
 M "guard" "tenant"
@@ -84,11 +128,17 @@ M "guard" "svc"
 
 : main
     .
-        rt env "APP_PORT" 5
-            "GET" "/health" h_health
-            "GET" "/expenses/:id" h_expense
-            "POST" "/expenses/:id/approve" h_approve
-            "GET" "/whoami" h_whoami
-            "GET" "/summary/:id" h_summary
-            h_fallback
-        0
+        ? @2 same env "GLOBAL_DENY" "1"
+            @1 set_guard_deny global_deny
+            0
+        .
+            rt env "APP_PORT" 7
+                "GET" "/health" h_health
+                "GET" "/conn-info" h_conn
+                "GET" "/custom/:id" h_custom
+                "GET" "/expenses/:id" h_expense
+                "POST" "/expenses/:id/approve" h_approve
+                "GET" "/whoami" h_whoami
+                "GET" "/summary/:id" h_summary
+                h_fallback
+            0

@@ -15,7 +15,7 @@ impl SignatureResolver for FsSignatureResolver {
         if module == "http" {
             return Ok(": get 1\n: post 2\n: serve 1\n: https_serve 4\n: accept 1\n: respond 2\n: decode 1\n: get_header 2\n\
 : serve_rt 2\n: set_limit 3\n: reply 4\n: body 1 owned\n: read_body 2 owned\n: body_error 1\n: fetch 4 owned\n\
-: ctx 2\n: set_ctx 3\n: guard_reset 0\n: guard_deny 1\n".to_string());
+: ctx 2\n: set_ctx 3\n: guard_reset 0\n: guard_deny 1\n: set_guard_deny 1\n".to_string());
         }
         if module == "db" {
             return Ok(": connect 2\n: connect_binding 2\n: query 4\n: exec 3\n: insert 3\n: get 4\n: error 1\n: null 0\n: is_null 1\n".to_string());
@@ -172,6 +172,8 @@ pub struct Parser {
     pub ffi_modules: std::collections::HashSet<String>,
     /// `M "guard"` sites, for the desugaring pass (guards.rs).
     pub guard_sites: Vec<guards::GuardSite>,
+    /// `M "deny"` sites, for the desugaring pass (guards.rs).
+    pub deny_sites: Vec<guards::GuardSite>,
     /// Imported function name -> module (E028 on a second module).
     imported_fns: std::collections::HashMap<String, String>,
     /// Imported function name -> (module, declared parameter types). Shape
@@ -211,6 +213,7 @@ impl Parser {
             owned_imports: Vec::new(),
             ffi_modules: std::collections::HashSet::new(),
             guard_sites: Vec::new(),
+            deny_sites: Vec::new(),
             imported_fns: std::collections::HashMap::new(),
             imported_params: std::collections::HashMap::new(),
             imported_borrows: std::collections::HashMap::new(),
@@ -484,6 +487,33 @@ impl Parser {
                             }
                             _ => {
                                 eprintln!("note: M \"guard\" must be attached to a function definition (:)");
+                                return Err(self.error("E026"));
+                            }
+                        }
+                    }
+                    if tag_str == "deny" {
+                        let mut inner = &target;
+                        while let Expr::Metadata(_, _, t) = inner {
+                            inner = t;
+                        }
+                        let spec = match &val {
+                            Expr::String(v) => v.clone(),
+                            _ => String::new(),
+                        };
+                        match inner {
+                            Expr::Define(name, params, _, _) if !params.is_empty() => {
+                                if !guards::is_ident(&spec) {
+                                    eprintln!("note: M \"deny\" \"{}\": expected a deny handler function name (identifier)", spec);
+                                    return Err(self.error("E026"));
+                                }
+                                self.deny_sites.push(guards::GuardSite { handler: name.clone(), spec, line: self.lexer.line });
+                            }
+                            Expr::Define(name, _, _, _) => {
+                                eprintln!("note: guarded function '{}' takes no parameters; its first parameter must be the request", name);
+                                return Err(self.error("E026"));
+                            }
+                            _ => {
+                                eprintln!("note: M \"deny\" must be attached to a function definition (:)");
                                 return Err(self.error("E026"));
                             }
                         }
@@ -954,6 +984,7 @@ impl Parser {
             expressions.push(expr);
         }
         let sites = std::mem::take(&mut self.guard_sites);
-        guards::desugar(expressions, &self.filename, &sites)
+        let deny_sites = std::mem::take(&mut self.deny_sites);
+        guards::desugar(expressions, &self.filename, &sites, &deny_sites)
     }
 }

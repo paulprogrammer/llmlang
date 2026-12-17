@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <signal.h>
 #include <poll.h>
+#include "cJSON.h"
 #include "picohttpparser.h"
 
 #ifndef MSG_NOSIGNAL
@@ -55,6 +56,11 @@ struct HttpConn {
     int responded;
     long requests;
     HttpRequest* current; // the request being dispatched, for the panic hook
+    // Transport / connection metadata exposed lazily via read-only conn.* ctx keys.
+    char peer_ip[INET6_ADDRSTRLEN];
+    int peer_port;
+    int local_port;
+    int protocol_major; // 1 for HTTP/1.x (minor on HttpRequest); 2/3 for HTTP/2 & HTTP/3
 };
 
 #define MS(x) ((long)(x) * 1000000L)
@@ -89,11 +95,29 @@ static int is_server(long v) {
 // ---------------------------------------------------------------------------
 // Connection I/O
 // ---------------------------------------------------------------------------
-static HttpConn* conn_new(int fd, HttpServer* server) {
+static void conn_set_peer(HttpConn* c, const struct sockaddr_storage* peer, socklen_t peer_len) {
+    c->peer_ip[0] = '\0';
+    c->peer_port = 0;
+    if (!peer || peer_len == 0) return;
+    if (peer->ss_family == AF_INET && peer_len >= (socklen_t)sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in* in = (const struct sockaddr_in*)peer;
+        inet_ntop(AF_INET, &in->sin_addr, c->peer_ip, sizeof(c->peer_ip));
+        c->peer_port = (int)ntohs(in->sin_port);
+    } else if (peer->ss_family == AF_INET6 && peer_len >= (socklen_t)sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6* in6 = (const struct sockaddr_in6*)peer;
+        inet_ntop(AF_INET6, &in6->sin6_addr, c->peer_ip, sizeof(c->peer_ip));
+        c->peer_port = (int)ntohs(in6->sin6_port);
+    }
+}
+
+static HttpConn* conn_new(int fd, HttpServer* server, const struct sockaddr_storage* peer, socklen_t peer_len) {
     HttpConn* c = calloc(1, sizeof(HttpConn));
     if (!c) return NULL;
     c->fd = fd;
     c->server = server;
+    c->local_port = server ? server->local_port : 0;
+    c->protocol_major = 1;
+    conn_set_peer(c, peer, peer_len);
     c->cap = 8192;
     c->buf = malloc(c->cap);
     if (!c->buf) {
@@ -695,6 +719,13 @@ static long listen_server(const char* port_str) {
     memset(server, 0, sizeof(*server));
     server->type = 1;
     server->fd = fd;
+    struct sockaddr_in bound;
+    socklen_t blen = sizeof(bound);
+    if (getsockname(fd, (struct sockaddr*)&bound, &blen) == 0) {
+        server->local_port = (int)ntohs(bound.sin_port);
+    } else {
+        server->local_port = port;
+    }
     server_defaults(server);
     return (long)server;
 }
@@ -718,12 +749,13 @@ long llm_https_server(long port_ptr, long cert_ptr, long key_ptr, long legacy) {
     return server_ptr;
 }
 
-static int accept_conn(HttpServer* server, long deadline) {
+static int accept_conn(HttpServer* server, long deadline, struct sockaddr_storage* peer, socklen_t* peer_len) {
     for (;;) {
+        if (peer_len) *peer_len = sizeof(*peer);
 #ifdef __linux__
-        int fd = accept4(server->fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        int fd = accept4(server->fd, (struct sockaddr*)peer, peer_len, SOCK_NONBLOCK | SOCK_CLOEXEC);
 #else
-        int fd = accept(server->fd, NULL, NULL);
+        int fd = accept(server->fd, (struct sockaddr*)peer, peer_len);
         if (fd >= 0) {
             fcntl(fd, F_SETFD, FD_CLOEXEC);
             int fl = fcntl(fd, F_GETFL, 0);
@@ -753,9 +785,11 @@ static int conn_start_tls(HttpConn* c) {
 long llm_http_server_accept(HttpServer* server) {
     if (!server || server->type != 1 || server->fd < 0) return 0;
     for (;;) {
-        int fd = accept_conn(server, 0);
+        struct sockaddr_storage peer;
+        socklen_t peer_len = sizeof(peer);
+        int fd = accept_conn(server, 0, &peer, &peer_len);
         if (fd < 0) return 0;
-        HttpConn* c = conn_new(fd, server);
+        HttpConn* c = conn_new(fd, server, &peer, peer_len);
         if (!c) {
             close(fd);
             continue;
@@ -946,13 +980,15 @@ static void acceptor_task(void* arg) {
         }
         pthread_mutex_unlock(&g_capacity_lock);
         if (atomic_load(&s->shutting_down)) break;
-        int fd = accept_conn(s, llm_monotonic_ns() + MS(250));
+        struct sockaddr_storage peer;
+        socklen_t peer_len = sizeof(peer);
+        int fd = accept_conn(s, llm_monotonic_ns() + MS(250), &peer, &peer_len);
         if (fd == -2) continue;
         if (fd < 0) {
             llm_task_sleep_ns(MS(10)); // EMFILE and friends: back off
             continue;
         }
-        HttpConn* c = conn_new(fd, s);
+        HttpConn* c = conn_new(fd, s, &peer, peer_len);
         if (!c) {
             close(fd); // out of memory: refuse this connection, keep serving
             continue;
@@ -1068,11 +1104,12 @@ static void ctx_free_all(HttpRequest* req) {
     req->ctx = NULL;
 }
 
-// http set_ctx req key value -> 1 (0 for a bad request or key)
+// http set_ctx req key value -> 1 (0 for a bad request, reserved conn.* key, or OOM)
 long http_set_ctx(long req_ptr, long key_ptr, long value) {
     if (!llm_is_http_request(req_ptr) || !LLM_MAYBE_PTR(key_ptr)) return 0;
     HttpRequest* req = (HttpRequest*)req_ptr;
     const char* key = (const char*)key_ptr;
+    if (strncmp(key, "conn.", 5) == 0) return 0; // reserved read-only transport metadata
     int managed = llm_rt_probe(value) >= 0;
     if (managed) llm_dup(value);
     for (LlmCtxEntry* e = req->ctx; e; e = e->next) {
@@ -1097,12 +1134,55 @@ long http_set_ctx(long req_ptr, long key_ptr, long value) {
     return 1;
 }
 
+static long ctx_cache_str(HttpRequest* req, const char* key, const char* val) {
+    if (!val || !*val) return 0;
+    char* dup = llm_rt_strdup(val);
+    if (!dup) return 0;
+    LlmCtxEntry* e = malloc(sizeof *e);
+    if (!e) {
+        llm_drop((long)dup);
+        return 0;
+    }
+    e->key = strdup(key);
+    if (!e->key) {
+        free(e);
+        llm_drop((long)dup);
+        return 0;
+    }
+    e->value = (long)dup;
+    e->managed = 1;
+    e->next = req->ctx;
+    req->ctx = e;
+    return (long)dup;
+}
+
+static long conn_ctx_get(HttpRequest* req, const char* key) {
+    HttpConn* c = req->conn;
+    if (!c) return 0;
+    const char* sub = key + 5;
+    if (strcmp(sub, "peer_ip") == 0) return ctx_cache_str(req, key, c->peer_ip);
+    if (strcmp(sub, "peer_port") == 0) return (long)c->peer_port;
+    if (strcmp(sub, "local_port") == 0) return (long)c->local_port;
+    if (strcmp(sub, "tls") == 0) return c->tls_ctx ? 1 : 0;
+    if (strcmp(sub, "scheme") == 0) return ctx_cache_str(req, key, c->tls_ctx ? "https" : "http");
+    if (strcmp(sub, "protocol") == 0) {
+        const char* proto = c->protocol_major == 3 ? "HTTP/3"
+                          : c->protocol_major == 2 ? "HTTP/2"
+                          : (req->minor_version == 0 ? "HTTP/1.0" : "HTTP/1.1");
+        return ctx_cache_str(req, key, proto);
+    }
+    return 0;
+}
+
 // http ctx req key -> the stored value (borrowed) or 0
 long http_ctx(long req_ptr, long key_ptr) {
     if (!llm_is_http_request(req_ptr) || !LLM_MAYBE_PTR(key_ptr)) return 0;
-    for (LlmCtxEntry* e = ((HttpRequest*)req_ptr)->ctx; e; e = e->next) {
-        if (strcmp(e->key, (const char*)key_ptr) == 0) return e->value;
+    HttpRequest* req = (HttpRequest*)req_ptr;
+    const char* key = (const char*)key_ptr;
+    for (LlmCtxEntry* e = req->ctx; e; e = e->next) {
+        if (strcmp(e->key, key) == 0) return e->value;
     }
+    if (strncmp(key, "conn.", 5) == 0) return conn_ctx_get(req, key);
     return 0;
 }
 
@@ -1112,9 +1192,16 @@ long http_guard_reset(void) {
     return 0;
 }
 
-// Generated for a denial: the guard's error (400-599) or 403.
-long http_guard_deny(long req_ptr) {
-    if (!llm_is_http_request(req_ptr)) return 0;
+typedef long (*LlmGuardDenyFn)(long req_ptr);
+static _Atomic(uintptr_t) g_guard_deny_fn = 0;
+
+// http set_guard_deny fn -> 1 (pass 0 to restore built-in problem+json responder)
+long http_set_guard_deny(long fn_ptr) {
+    atomic_store(&g_guard_deny_fn, (uintptr_t)fn_ptr);
+    return 1;
+}
+
+static long guard_deny_problem_json(HttpRequest* req) {
     int code = llm_error_code();
     const char* msg = llm_error_msg();
     if (code < 400 || code > 599) {
@@ -1123,7 +1210,59 @@ long http_guard_deny(long req_ptr) {
     } else if (!msg || !*msg) {
         msg = code == 401 ? "unauthorized" : "forbidden";
     }
-    return llm_http_req_reply((HttpRequest*)req_ptr, code, "Content-Type: text/plain", (const unsigned char*)msg, strlen(msg));
+    cJSON* obj = cJSON_CreateObject();
+    char* body = NULL;
+    if (obj) {
+        cJSON_AddStringToObject(obj, "type", "about:blank");
+        cJSON_AddStringToObject(obj, "title", reason_phrase(code));
+        cJSON_AddNumberToObject(obj, "status", code);
+        cJSON_AddStringToObject(obj, "detail", msg);
+        if (req->path && *req->path) {
+            const char* q = strchr(req->path, '?');
+            if (q) {
+                size_t n = (size_t)(q - req->path);
+                char* inst = malloc(n + 1);
+                if (inst) {
+                    memcpy(inst, req->path, n);
+                    inst[n] = '\0';
+                    cJSON_AddStringToObject(obj, "instance", inst);
+                    free(inst);
+                }
+            } else {
+                cJSON_AddStringToObject(obj, "instance", req->path);
+            }
+        }
+        body = cJSON_PrintUnformatted(obj);
+        cJSON_Delete(obj);
+    }
+    if (!body) {
+        const char* fallback = "{\"type\":\"about:blank\",\"title\":\"Forbidden\",\"status\":403,\"detail\":\"forbidden\"}";
+        return llm_http_req_reply(req, code, "Content-Type: application/problem+json",
+                                  (const unsigned char*)fallback, strlen(fallback));
+    }
+    long r = llm_http_req_reply(req, code, "Content-Type: application/problem+json",
+                                (const unsigned char*)body, strlen(body));
+    free(body);
+    return r;
+}
+
+// Generated for a denial: calls the process-wide deny hook if installed,
+// otherwise replies with RFC 9457 application/problem+json (status 400-599
+// from per-task error, else 403). Re-entering from inside the hook falls back
+// to the built-in responder.
+long http_guard_deny(long req_ptr) {
+    if (!llm_is_http_request(req_ptr)) return 0;
+    HttpRequest* req = (HttpRequest*)req_ptr;
+    uintptr_t hook_addr = atomic_load(&g_guard_deny_fn);
+    if (hook_addr && !req->in_guard_deny) {
+        LlmGuardDenyFn hook = (LlmGuardDenyFn)hook_addr;
+        req->in_guard_deny = 1;
+        llm_dup(req_ptr); // the llmlang deny function takes ownership of req
+        long r = hook(req_ptr);
+        req->in_guard_deny = 0;
+        return r;
+    }
+    return guard_deny_problem_json(req);
 }
 
 // http reply req status headers body (body: string or Bytes)

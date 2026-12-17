@@ -4,6 +4,7 @@ The server is tests/integration/guards/expense_api.llm: an internal expense
 approval API behind an API-key guard, a tenant guard and a role guard.
 """
 import concurrent.futures
+import json
 import os
 import sys
 import unittest
@@ -29,6 +30,11 @@ class Guards(unittest.TestCase):
         status, hdrs, body = self.srv.get(path, method, b"", headers)
         return status, body.decode(), hdrs
 
+    def problem(self, path, method="GET", **headers):
+        status, body, hdrs = self.call(path, method, **headers)
+        self.assertEqual(hdrs.get("Content-Type"), "application/problem+json", body)
+        return status, json.loads(body), hdrs
+
     # --- allowed -------------------------------------------------------------
 
     def test_unguarded_route_needs_nothing(self):
@@ -48,45 +54,123 @@ class Guards(unittest.TestCase):
         status, body, _ = self.call("/expenses/EXP-7/approve", "POST", **OK, **{"x-roles": "clerk,approver"})
         self.assertEqual((status, body), (200, "approved EXP-7 by payroll-sync for acme"))
 
-    # --- denied --------------------------------------------------------------
+    # --- denied (RFC 9457 application/problem+json) --------------------------
 
-    def test_missing_key_is_401_with_the_guards_message(self):
-        status, body, hdrs = self.call("/expenses/EXP-7")
-        self.assertEqual((status, body), (401, "missing API key"))
-        self.assertEqual(hdrs.get("Content-Type"), "text/plain")
+    def test_missing_key_is_401_problem_json(self):
+        status, prob, _ = self.problem("/expenses/EXP-7?token=do-not-leak")
+        self.assertEqual(status, 401)
+        self.assertEqual(prob, {
+            "type": "about:blank",
+            "title": "Unauthorized",
+            "status": 401,
+            "detail": "missing API key",
+            "instance": "/expenses/EXP-7",
+        })
 
     def test_wrong_key_is_401(self):
-        self.assertEqual(self.call("/expenses/EXP-7", **{**OK, "x-api-key": "k3y"})[:2], (401, "invalid API key"))
+        status, prob, _ = self.problem("/expenses/EXP-7", **{**OK, "x-api-key": "k3y"})
+        self.assertEqual((status, prob["title"], prob["detail"]), (401, "Unauthorized", "invalid API key"))
 
     def test_guard_without_error_denies_with_default_403(self):
-        self.assertEqual(self.call("/expenses/EXP-7", **{**OK, "x-tenant": "globex"})[:2], (403, "forbidden"))
-        self.assertEqual(self.call("/expenses/EXP-7", **{"x-api-key": KEY})[:2], (403, "forbidden"))
+        status, prob, _ = self.problem("/expenses/EXP-7", **{**OK, "x-tenant": "globex"})
+        self.assertEqual((status, prob["title"], prob["detail"]), (403, "Forbidden", "forbidden"))
+        status, prob, _ = self.problem("/expenses/EXP-7", **{"x-api-key": KEY})
+        self.assertEqual((status, prob["title"], prob["detail"]), (403, "Forbidden", "forbidden"))
 
     def test_error_from_an_allowing_guard_does_not_leak(self):
         # svc tolerates a malformed caller id (error 400 set, guard allows);
         # tenant then denies without an error: 403, not 400.
-        self.assertEqual(self.call("/expenses/EXP-7", **{**OK, "x-tenant": "globex", "x-caller-id": "abc"})[:2],
-                         (403, "forbidden"))
+        status, prob, _ = self.problem("/expenses/EXP-7", **{**OK, "x-tenant": "globex", "x-caller-id": "abc"})
+        self.assertEqual((status, prob["status"], prob["detail"]), (403, 403, "forbidden"))
 
     def test_role_guard_denies_missing_and_lookalike_roles(self):
         for roles in ("", "clerk", "approvers", "pre-approver"):
-            status, body, _ = self.call("/expenses/EXP-7/approve", "POST", **OK, **{"x-roles": roles})
-            self.assertEqual((status, body), (403, "requires role approver"), roles)
+            status, prob, _ = self.problem("/expenses/EXP-7/approve", "POST", **OK, **{"x-roles": roles})
+            self.assertEqual((status, prob["detail"]), (403, "requires role approver"), roles)
 
     def test_first_denial_wins(self):
         # No key and no role: svc (first) answers; the role guard never runs.
-        status, body, _ = self.call("/expenses/EXP-7/approve", "POST", **{"x-tenant": "acme"})
-        self.assertEqual((status, body), (401, "missing API key"))
+        status, prob, _ = self.problem("/expenses/EXP-7/approve", "POST", **{"x-tenant": "acme"})
+        self.assertEqual((status, prob["detail"]), (401, "missing API key"))
         # Key but unknown tenant: tenant (second) answers before role (third).
-        status, body, _ = self.call("/expenses/EXP-7/approve", "POST", **{**OK, "x-tenant": "globex"})
-        self.assertEqual((status, body), (403, "forbidden"))
+        status, prob, _ = self.problem("/expenses/EXP-7/approve", "POST", **{**OK, "x-tenant": "globex"})
+        self.assertEqual((status, prob["detail"]), (403, "forbidden"))
 
     def test_guarded_handler_called_directly_is_still_guarded(self):
-        self.assertEqual(self.call("/summary/EXP-9")[:2], (401, "missing API key"))
+        status, prob, _ = self.problem("/summary/EXP-9")
+        self.assertEqual((status, prob["detail"]), (401, "missing API key"))
         self.assertEqual(self.call("/summary/EXP-9", **OK)[:2], (200, "acme|payroll-sync|EXP-9"))
 
     def test_unknown_route_is_404(self):
         self.assertEqual(self.call("/expenses", **OK)[0], 404)
+
+    # --- custom deny handlers (M "deny" and http set_guard_deny) -------------
+
+    def test_per_handler_custom_deny_metadata(self):
+        status, prob, hdrs = self.problem("/custom/EXP-8")
+        self.assertEqual(status, 401)
+        self.assertEqual(hdrs.get("WWW-Authenticate"), 'Bearer realm="expenses"')
+        self.assertEqual(prob, {
+            "type": "https://api.example/problems/auth",
+            "status": 401,
+            "detail": "missing API key",
+            "peer_ip": "127.0.0.1",
+        })
+        self.assertEqual(self.call("/custom/EXP-8", **OK)[:2], (200, "payroll-sync|EXP-8"))
+
+    def test_global_deny_hook_and_fallback_to_builtin(self):
+        srv = Server({"API_KEY": KEY, "TENANTS": "acme", "GLOBAL_DENY": "1"}, bin_path=BIN, port_var="APP_PORT")
+        try:
+            # 401 intercepted by global_deny hook
+            status, hdrs, body = srv.get("/expenses/EXP-1", "GET", b"", {})
+            self.assertEqual(status, 401)
+            self.assertEqual(hdrs.get("Content-Type"), "application/problem+json")
+            self.assertEqual(hdrs.get("WWW-Authenticate"), "ApiKey")
+            self.assertEqual(json.loads(body), {
+                "type": "https://api.example/problems/api-key",
+                "status": 401,
+                "detail": "missing API key",
+            })
+            # 403 delegates back to guard_deny -> built-in RFC 9457 problem+json without recursing
+            status, hdrs, body = srv.get("/expenses/EXP-1", "GET", b"", {**OK, "x-tenant": "globex"})
+            self.assertEqual(status, 403)
+            self.assertEqual(hdrs.get("Content-Type"), "application/problem+json")
+            self.assertEqual(json.loads(body), {
+                "type": "about:blank",
+                "title": "Forbidden",
+                "status": 403,
+                "detail": "forbidden",
+                "instance": "/expenses/EXP-1",
+            })
+            # Per-handler M "deny" still wins over global set_guard_deny
+            status, hdrs, body = srv.get("/custom/EXP-1", "GET", b"", {})
+            self.assertEqual(status, 401)
+            self.assertEqual(hdrs.get("WWW-Authenticate"), 'Bearer realm="expenses"')
+        finally:
+            srv.stop()
+
+    # --- read-only connection metadata (conn.*) ------------------------------
+
+    def test_connection_metadata_ctx_is_lazy_and_read_only(self):
+        status, body, _ = self.call("/conn-info")
+        self.assertEqual(status, 200)
+        peer_ip, peer_port, local_port, protocol, scheme, tls, spoof, bogus = body.split("|")
+        self.assertEqual(peer_ip, "127.0.0.1")
+        self.assertGreater(int(peer_port), 0)
+        self.assertEqual(int(local_port), self.srv.port)
+        self.assertEqual(protocol, "HTTP/1.1")
+        self.assertEqual(scheme, "http")
+        self.assertEqual(tls, "0")
+        self.assertEqual(spoof, "0")
+        self.assertEqual(bogus, "0")
+
+    def test_connection_metadata_reports_http_1_0(self):
+        raw = self.srv.raw(b"GET /conn-info HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+        head, body = raw.split(b"\r\n\r\n", 1)
+        self.assertTrue(head.startswith(b"HTTP/1.1 200 "), head)
+        parts = body.decode().split("|")
+        self.assertEqual(parts[0], "127.0.0.1")
+        self.assertEqual(parts[3], "HTTP/1.0")
 
     # --- isolation -----------------------------------------------------------
 
@@ -104,7 +188,8 @@ class Guards(unittest.TestCase):
     def test_denials_and_successes_interleave(self):
         def one(i):
             if i % 3 == 0:
-                return self.call("/expenses/EXP-1")[:2] == (401, "missing API key")
+                status, prob, _ = self.problem("/expenses/EXP-1")
+                return status == 401 and prob["detail"] == "missing API key"
             return self.call("/expenses/EXP-1", **OK)[:2] == (200, "acme|payroll-sync|EXP-1")
 
         with concurrent.futures.ThreadPoolExecutor(12) as pool:

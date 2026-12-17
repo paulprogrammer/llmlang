@@ -1,0 +1,21 @@
+// expect: E026
+// At most one M "deny" may be attached to a handler.
+I http reply
+
+: iap req
+    1
+
+: deny_a req
+    @4 reply > req 401 "" "a"
+
+: deny_b req
+    @4 reply > req 403 "" "b"
+
+M "guard" "iap"
+M "deny" "deny_a"
+M "deny" "deny_b"
+: h_invoice req
+    @4 reply > req 200 "" "ok"
+
+: main
+    0

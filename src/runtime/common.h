@@ -103,6 +103,7 @@ typedef struct HttpConn HttpConn;
 typedef struct {
     int type; // 1 = HttpServer
     int fd;
+    int local_port;
     void* tls_config;
     // core-http-server limits (defaults from LLM_HTTP_* env, then set_limit)
     long max_body;          // bytes, default 10 MiB
@@ -150,6 +151,7 @@ typedef struct {
     int chunk_state;
     long body_deadline;
     struct LlmCtxEntry* ctx;  // request context (http set_ctx / ctx)
+    int in_guard_deny;        // re-entrancy guard for custom guard_deny hook
 } HttpRequest;
 
 // C API for components that need the request (multipart, spool, jose).

@@ -1,0 +1,17 @@
+// expect: E026
+// A deny handler must take exactly one parameter (req).
+I http reply
+
+: iap req
+    1
+
+: bad_deny req extra
+    @4 reply > req 403 "" $ extra
+
+M "guard" "iap"
+M "deny" "bad_deny"
+: h_invoice req
+    @4 reply > req 200 "" "ok"
+
+: main
+    0

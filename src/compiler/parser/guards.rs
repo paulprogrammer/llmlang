@@ -28,38 +28,48 @@ pub struct GuardSpec {
     pub arg: Option<String>,
 }
 
+/// Returns true when `s` is a valid llmlang identifier.
+pub fn is_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let first_ok = chars.next().map(|c| c.is_ascii_alphabetic() || c == '_').unwrap_or(false);
+    first_ok && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// Parses the metadata value. None when malformed.
 pub fn parse_spec(s: &str) -> Option<GuardSpec> {
     let (name, arg) = match s.split_once(':') {
         Some((n, a)) => (n, Some(a.to_string())),
         None => (s, None),
     };
-    let mut chars = name.chars();
-    let first_ok = chars.next().map(|c| c.is_ascii_alphabetic() || c == '_').unwrap_or(false);
-    if !first_ok || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+    if !is_ident(name) {
         return None;
     }
     Some(GuardSpec { name: name.to_string(), arg })
 }
 
-/// Guard metadata recorded while parsing, for line numbers in diagnostics.
+/// Guard or deny metadata recorded while parsing, for line numbers in diagnostics.
 pub struct GuardSite {
     pub handler: String,
     pub spec: String,
     pub line: usize,
 }
 
-fn deny(req: usize) -> Expr {
+fn deny(deny_fn: &str, req: usize) -> Expr {
     Expr::Apply(
-        Box::new(Expr::Identifier("guard_deny".to_string())),
+        Box::new(Expr::Identifier(deny_fn.to_string())),
         vec![Expr::Move(Box::new(Expr::DeBruijn(req)))],
     )
 }
 
 /// Rewrites every guarded definition in the module. Fails with E026 when a
-/// guard function is missing or has the wrong arity.
-pub fn desugar(exprs: Vec<Expr>, filename: &str, sites: &[GuardSite]) -> Result<Vec<Expr>, CompileError> {
-    if sites.is_empty() {
+/// guard or deny function is missing, misattached, or has the wrong arity.
+pub fn desugar(
+    exprs: Vec<Expr>,
+    filename: &str,
+    sites: &[GuardSite],
+    deny_sites: &[GuardSite],
+) -> Result<Vec<Expr>, CompileError> {
+    if sites.is_empty() && deny_sites.is_empty() {
         return Ok(exprs);
     }
     // Arity of everything callable: local definitions and imports.
@@ -82,13 +92,18 @@ pub fn desugar(exprs: Vec<Expr>, filename: &str, sites: &[GuardSite]) -> Result<
     let line_of = |handler: &str, spec: &str| {
         sites.iter().find(|s| s.handler == handler && s.spec == spec).map(|s| s.line).unwrap_or(1)
     };
+    let deny_line_of = |handler: &str, spec: &str| {
+        deny_sites.iter().find(|s| s.handler == handler && s.spec == spec).map(|s| s.line).unwrap_or(1)
+    };
 
     let mut out = Vec::with_capacity(exprs.len() + sites.len() + 2);
-    let mut used = false;
+    let mut used_reset = false;
+    let mut used_default_deny = false;
     for e in exprs {
-        // Peel the metadata chain: guards in order (outermost first), the
-        // rest kept to re-wrap the outer function.
+        // Peel the metadata chain: guards in order (outermost first), optional
+        // deny override, and the rest kept to re-wrap the outer function.
         let mut guards: Vec<(GuardSpec, String)> = Vec::new();
+        let mut denies: Vec<String> = Vec::new();
         let mut others: Vec<(Expr, Expr)> = Vec::new();
         let mut cur = e;
         loop {
@@ -98,6 +113,9 @@ pub fn desugar(exprs: Vec<Expr>, filename: &str, sites: &[GuardSite]) -> Result<
                         (Expr::String(t), Expr::String(v)) if t == "guard" => {
                             // Validated at parse time.
                             guards.push((parse_spec(v).expect("guard spec checked by the parser"), v.clone()));
+                        }
+                        (Expr::String(t), Expr::String(v)) if t == "deny" => {
+                            denies.push(v.clone());
                         }
                         _ => others.push((*tag, *val)),
                     }
@@ -109,7 +127,7 @@ pub fn desugar(exprs: Vec<Expr>, filename: &str, sites: &[GuardSite]) -> Result<
                 }
             }
         }
-        if guards.is_empty() {
+        if guards.is_empty() && denies.is_empty() {
             let mut rebuilt = cur;
             for (tag, val) in others.into_iter().rev() {
                 rebuilt = Expr::Metadata(Box::new(tag), Box::new(val), Box::new(rebuilt));
@@ -119,8 +137,31 @@ pub fn desugar(exprs: Vec<Expr>, filename: &str, sites: &[GuardSite]) -> Result<
         }
         let (name, params, body, exported) = match cur {
             Expr::Define(n, p, b, x) => (n, p, b, x),
-            _ => unreachable!("guard target checked by the parser"),
+            _ => unreachable!("guard/deny target checked by the parser"),
         };
+        if guards.is_empty() {
+            let raw = &denies[0];
+            eprintln!("note: M \"deny\" \"{}\" on '{}' requires at least one M \"guard\"", raw, name);
+            return Err(CompileError::new("E026", filename, deny_line_of(&name, raw)));
+        }
+        if denies.len() > 1 {
+            let raw = &denies[1];
+            eprintln!("note: '{}' has more than one M \"deny\" (saw '{}' and '{}')", name, denies[0], raw);
+            return Err(CompileError::new("E026", filename, deny_line_of(&name, raw)));
+        }
+        if let Some(deny_fn) = denies.first() {
+            match arity.get(deny_fn) {
+                None => {
+                    eprintln!("note: deny handler '{}' on '{}' is not a function defined or imported in this module", deny_fn, name);
+                    return Err(CompileError::new("E026", filename, deny_line_of(&name, deny_fn)));
+                }
+                Some(&a) if a != 1 => {
+                    eprintln!("note: deny handler '{}' on '{}' takes {} parameter(s); expected 1 (req)", deny_fn, name, a);
+                    return Err(CompileError::new("E026", filename, deny_line_of(&name, deny_fn)));
+                }
+                _ => {}
+            }
+        }
         for (g, raw) in &guards {
             let want = if g.arg.is_some() { 2 } else { 1 };
             match arity.get(&g.name) {
@@ -138,7 +179,14 @@ pub fn desugar(exprs: Vec<Expr>, filename: &str, sites: &[GuardSite]) -> Result<
                 _ => {}
             }
         }
-        used = true;
+        used_reset = true;
+        let deny_fn = match denies.first() {
+            Some(f) => f.as_str(),
+            None => {
+                used_default_deny = true;
+                "guard_deny"
+            }
+        };
         let n = params.len();
         let req = n - 1; // De Bruijn index of the first parameter
         let inner_name = format!("{}__guarded", name);
@@ -156,7 +204,7 @@ pub fn desugar(exprs: Vec<Expr>, filename: &str, sites: &[GuardSite]) -> Result<
                 Box::new(Expr::Apply(Box::new(Expr::Identifier("guard_reset".to_string())), vec![])),
                 Box::new(Expr::Apply(Box::new(Expr::Identifier(g.name.clone())), args)),
             );
-            wrapper = Expr::If(Box::new(check), Box::new(wrapper), Box::new(deny(req)));
+            wrapper = Expr::If(Box::new(check), Box::new(wrapper), Box::new(deny(deny_fn, req)));
         }
         out.push(Expr::Define(inner_name, params.clone(), body, false));
         let mut outer = Expr::Define(name, params, Box::new(wrapper), exported);
@@ -165,13 +213,11 @@ pub fn desugar(exprs: Vec<Expr>, filename: &str, sites: &[GuardSite]) -> Result<
         }
         out.push(outer);
     }
-    if used {
-        for sym in ["guard_reset", "guard_deny"] {
-            if !arity.contains_key(sym) {
-                let a = if sym == "guard_reset" { 0 } else { 1 };
-                out.insert(0, Expr::Import("http".to_string(), sym.to_string(), a));
-            }
-        }
+    if used_reset && !arity.contains_key("guard_reset") {
+        out.insert(0, Expr::Import("http".to_string(), "guard_reset".to_string(), 0));
+    }
+    if used_default_deny && !arity.contains_key("guard_deny") {
+        out.insert(0, Expr::Import("http".to_string(), "guard_deny".to_string(), 1));
     }
     Ok(out)
 }
@@ -189,5 +235,9 @@ mod tests {
         assert_eq!(parse_spec(":x"), None);
         assert_eq!(parse_spec("9lives"), None);
         assert_eq!(parse_spec("has space"), None);
+        assert!(is_ident("custom_deny"));
+        assert!(!is_ident(""));
+        assert!(!is_ident("custom:arg"));
+        assert!(!is_ident("1bad"));
     }
 }

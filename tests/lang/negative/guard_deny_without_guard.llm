@@ -1,0 +1,13 @@
+// expect: E026
+// M "deny" without any M "guard" on the handler has no denial path.
+I http reply
+
+: my_deny req
+    @4 reply > req 403 "" "no"
+
+M "deny" "my_deny"
+: h_invoice req
+    @4 reply > req 200 "" "ok"
+
+: main
+    0

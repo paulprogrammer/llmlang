@@ -4,7 +4,6 @@ Items discussed and agreed or proposed, not yet built. Ordered by priority withi
 
 ## Decisions needed first
 
-- **Review the guard spec assumptions.** `SPEC-guards.md` section 9: built from no recorded design discussion. In particular whether `ctx` means the narrow per-request key/value store that was built, or a context object passed to handlers.
 - **Review the db helper assumptions.** `SPEC-db-helpers.md` section 9. The biggest guess is that `jn` is an in-memory inner join; left-wins on field-name clashes and no quoting of column names (Postgres lower-cases them) are the next ones.
 - **`sp` and empty fields.** It skips empty fields, which path routing depends on. If CSV semantics are wanted, add a separate operator instead of changing `sp`.
 - **Floats from external functions** (maturity finding #9). Calls into C or Rust cannot return a double, so `json get_float` comes back as an integer. Either teach codegen a float-returning FFI convention, or adopt the money fixed-point convention for these values. `maturity_report.md`.
@@ -46,6 +45,7 @@ Later phases: OpenCL component with kernel cache and cost model, then a Vulkan b
 
 ## Testing
 
+- **Parallelize tests.** `./llm-test` runs self-hosted programs, negative/valgrind checks, integration suites (`tests/integration/run_integration.sh`), and sanitizer builds sequentially. Run independent compile/run items and integration suites concurrently (with isolated output/temp paths and ephemeral ports) to cut local and CI runtime.
 - **Long soak tests.** The longest leak test runs 200 to 300 rounds and the HTTP soak 30,000 requests; nothing runs for hours.
 - **Default CPU baseline.** Consider making `--cpu x86-64-v2` the default for `llm-clang` so a binary built on an AVX-512 workstation runs on any server.
 

@@ -1,0 +1,17 @@
+// expect: E026
+// M "deny" takes a plain function identifier, not name:arg.
+I http reply
+
+: iap req
+    1
+
+: my_deny req
+    @4 reply > req 403 "" "no"
+
+M "guard" "iap"
+M "deny" "my_deny:extra"
+: h_invoice req
+    @4 reply > req 200 "" "ok"
+
+: main
+    0

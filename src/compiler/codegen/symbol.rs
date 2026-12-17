@@ -627,6 +627,24 @@ impl<'ctx> CodeGen<'ctx> {
                             self.mark_as_inst(arg, stack_ptrs.len(), param_ptrs.len());
                         }
                     }
+                    // HTTP builtins whose first argument is a request handle (pointer),
+                    // plus set_guard_deny whose callback takes a request handle.
+                    if self.imports.borrow().get(callee_name).map(String::as_str) == Some("http") {
+                        match callee_name.as_str() {
+                            "reply" | "respond" | "guard_deny" | "ctx" | "set_ctx"
+                            | "body" | "read_body" | "body_error" | "get_header" => {
+                                if let Some(arg) = args.first() {
+                                    self.mark_as_ptr(arg, stack_ptrs, param_ptrs);
+                                }
+                            }
+                            "set_guard_deny" => {
+                                if let Some(Expr::Identifier(cb)) = args.first() {
+                                    self.call_site_ptrs.borrow_mut().push((cb.clone(), 0));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     
                     if resolved == "verify" || resolved == "crypto_verify" {
                         if args.len() >= 3 {
