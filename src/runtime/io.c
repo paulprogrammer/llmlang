@@ -175,3 +175,62 @@ long llm_try(long (*body)(void*), void* arg, long (*fallback)(void*), void* farg
         return fallback(farg);
     }
 }
+
+// Per-task C thread-local state swapped by lib/tasks across coroutine switches.
+__thread long current_trace_id = 0;
+__thread long current_span_id = 0;
+
+typedef struct {
+    void* trap_stack;
+    char* panic_msg;
+    int err_code;
+    char* err_msg;
+    long trace_id;
+    long span_id;
+} LlmTaskTls;
+
+void llm_task_tls_enter(const LlmTaskTls* task_tls, LlmTaskTls* saved) {
+    saved->trap_stack = llm_trap_stack;
+    saved->panic_msg = llm_panic_msg;
+    saved->err_code = llm_last_error.code;
+    saved->err_msg = llm_last_error.msg;
+    saved->trace_id = current_trace_id;
+    saved->span_id = current_span_id;
+
+    llm_trap_stack = (llm_trap_frame_t*)task_tls->trap_stack;
+    llm_panic_msg = task_tls->panic_msg;
+    llm_last_error.code = task_tls->err_code;
+    llm_last_error.msg = task_tls->err_msg;
+    current_trace_id = task_tls->trace_id;
+    current_span_id = task_tls->span_id;
+}
+
+void llm_task_tls_leave(LlmTaskTls* task_tls, const LlmTaskTls* saved) {
+    task_tls->trap_stack = llm_trap_stack;
+    task_tls->panic_msg = llm_panic_msg;
+    task_tls->err_code = llm_last_error.code;
+    task_tls->err_msg = llm_last_error.msg;
+    task_tls->trace_id = current_trace_id;
+    task_tls->span_id = current_span_id;
+
+    llm_trap_stack = (llm_trap_frame_t*)saved->trap_stack;
+    llm_panic_msg = saved->panic_msg;
+    llm_last_error.code = saved->err_code;
+    llm_last_error.msg = saved->err_msg;
+    current_trace_id = saved->trace_id;
+    current_span_id = saved->span_id;
+}
+
+const char* llm_task_panic_msg_get(void) {
+    return llm_panic_msg;
+}
+
+void llm_otel_get_ids(long* trace_id, long* span_id) {
+    *trace_id = current_trace_id;
+    *span_id = current_span_id;
+}
+
+void llm_otel_set_ids(long trace_id, long span_id) {
+    current_trace_id = trace_id;
+    current_span_id = span_id;
+}

@@ -1,0 +1,21 @@
+[package]
+name = "llm-tasks"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "llmlang core stackful coroutine runtime, per-carrier reactor, wait queues, blocking pool, and OTel span context"
+
+[lib]
+name = "llm_tasks"
+path = "src/lib.rs"
+
+[dependencies]
+llm-rt-sys.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+llm-rt-sys = { workspace = true, features = ["stubs"] }
+llm-memory = { workspace = true, features = ["stubs"] }
+llm-db.workspace = true
+llm-http.workspace = true

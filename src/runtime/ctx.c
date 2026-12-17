@@ -72,3 +72,44 @@ void* llm_ctx_init(void* base, size_t size, void (*entry)(void)) {
 }
 
 #endif
+
+// AddressSanitizer fiber-switching hooks compiled alongside the C runtime so
+// LLM_SANITIZE=1 builds announce task stack switches even though Rust
+// components (libllm_components.a) are linked uninstrumented.
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define LLM_ASAN 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) && !defined(LLM_ASAN)
+#define LLM_ASAN 1
+#endif
+#ifdef LLM_ASAN
+void __asan_unpoison_memory_region(void const volatile* addr, size_t size);
+void __sanitizer_start_switch_fiber(void** fake_stack_save, const void* bottom, size_t size);
+void __sanitizer_finish_switch_fiber(void* fake_stack_save, const void** bottom_old, size_t* size_old);
+#endif
+
+void llm_san_start_switch_fiber(void** fake_stack_save, const void* bottom, size_t size) {
+#ifdef LLM_ASAN
+    __sanitizer_start_switch_fiber(fake_stack_save, bottom, size);
+#else
+    (void)fake_stack_save; (void)bottom; (void)size;
+#endif
+}
+
+void llm_san_finish_switch_fiber(void* fake_stack_save, const void** bottom_old, size_t* size_old) {
+#ifdef LLM_ASAN
+    __sanitizer_finish_switch_fiber(fake_stack_save, bottom_old, size_old);
+#else
+    (void)fake_stack_save; (void)bottom_old; (void)size_old;
+#endif
+}
+
+void llm_san_unpoison_region(const void* addr, size_t size) {
+#ifdef LLM_ASAN
+    __asan_unpoison_memory_region(addr, size);
+#else
+    (void)addr; (void)size;
+#endif
+}

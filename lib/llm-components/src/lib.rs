@@ -15,6 +15,8 @@ pub use llm_db;
 pub use llm_memory;
 #[cfg(feature = "http")]
 pub use llm_http;
+#[cfg(feature = "tasks")]
+pub use llm_tasks;
 #[cfg(feature = "spool")]
 pub use llm_spool;
 #[cfg(feature = "store")]

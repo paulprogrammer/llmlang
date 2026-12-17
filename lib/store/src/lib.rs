@@ -16,6 +16,8 @@ use llm_rt_sys::raw;
 
 #[cfg(test)]
 extern crate llm_memory;
+#[cfg(test)]
+extern crate llm_tasks;
 use std::ffi::{c_char, c_int, c_long, c_void, CStr, CString};
 use std::fs;
 use std::io;

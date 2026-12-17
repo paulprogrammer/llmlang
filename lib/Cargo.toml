@@ -12,6 +12,7 @@ members = [
     "db",
     "memory",
     "http",
+    "tasks",
     "spool",
     "store",
     "sqlite",
@@ -36,6 +37,7 @@ llm-json = { path = "json" }
 llm-db = { path = "db" }
 llm-memory = { path = "memory" }
 llm-http = { path = "http" }
+llm-tasks = { path = "tasks" }
 llm-spool = { path = "spool" }
 llm-store = { path = "store" }
 llm-sqlite = { path = "sqlite" }

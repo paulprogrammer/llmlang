@@ -91,10 +91,36 @@ pub mod raw {
         pub tail: *mut c_void,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct LlmTaskTls {
+        pub trap_stack: *mut c_void,
+        pub panic_msg: *mut c_char,
+        pub err_code: c_int,
+        pub err_msg: *mut c_char,
+        pub trace_id: c_long,
+        pub span_id: c_long,
+    }
+
+    impl LlmTaskTls {
+        pub const fn zeroed() -> Self {
+            LlmTaskTls {
+                trap_stack: std::ptr::null_mut(),
+                panic_msg: std::ptr::null_mut(),
+                err_code: 0,
+                err_msg: std::ptr::null_mut(),
+                trace_id: 0,
+                span_id: 0,
+            }
+        }
+    }
+
     pub type DropFn = extern "C" fn(obj: c_long);
     pub type HttpClientHookFn = extern "C" fn(c_long, c_long, c_long) -> c_long;
     pub type TaskFn = extern "C-unwind" fn(*mut c_void);
     pub type TaskPanicHookFn = extern "C" fn(*mut c_void, *const c_char);
+    pub type TryBodyFn = extern "C-unwind" fn(*mut c_void) -> c_long;
+    pub type TryFallbackFn = extern "C" fn(*mut c_void) -> c_long;
 
     extern "C" {
         pub static llm_ptr_floor: c_ulong;
@@ -134,6 +160,18 @@ pub mod raw {
         pub fn llm_waitq_signal(q: *mut LlmWaitQueue) -> c_int;
         pub fn llm_waitq_broadcast(q: *mut LlmWaitQueue);
         pub fn llm_rt_blocking(f: extern "C" fn(*mut c_void) -> c_long, arg: *mut c_void) -> c_long;
+        pub fn llm_ctx_swap(save: *mut *mut c_void, next: *mut c_void);
+        pub fn llm_ctx_init(base: *mut c_void, size: usize, entry: extern "C" fn()) -> *mut c_void;
+        pub fn llm_try(body: TryBodyFn, arg: *mut c_void, fallback: TryFallbackFn, farg: *mut c_void) -> c_long;
+        pub fn llm_san_start_switch_fiber(fake_stack_save: *mut *mut c_void, bottom: *const c_void, size: usize);
+        pub fn llm_san_finish_switch_fiber(fake_stack_save: *mut c_void, bottom_old: *mut *const c_void, size_old: *mut usize);
+        pub fn llm_san_unpoison_region(addr: *const c_void, size: usize);
+        pub fn llm_task_tls_enter(task_tls: *const LlmTaskTls, saved: *mut LlmTaskTls);
+        pub fn llm_task_tls_leave(task_tls: *mut LlmTaskTls, saved: *const LlmTaskTls);
+        pub fn llm_task_panic_msg_get() -> *const c_char;
+        pub fn llm_otel_get_ids(trace_id: *mut c_long, span_id: *mut c_long);
+        pub fn llm_otel_set_ids(trace_id: c_long, span_id: c_long);
+        pub fn llm_http_client(method: c_long, url: c_long, body: c_long) -> c_long;
         pub fn llm_is_http_request(v: c_long) -> c_int;
         pub fn llm_http_req_body_read(req: c_long, buf: *mut u8, cap: usize) -> c_long;
         pub fn llm_http_req_header(req: c_long, name: *const c_char) -> *const c_char;
@@ -527,20 +565,16 @@ pub mod stubs {
         llm_clear_error() -> ();
         llm_error_code() -> c_int;
         llm_error_msg() -> *const c_char;
-        llm_task_sleep_ns(a: c_long) -> ();
-        llm_monotonic_ns() -> c_long;
-        llm_in_task() -> c_int;
-        llm_task_spawn_on(a: c_int, b: super::raw::TaskFn, c: *mut c_void) -> *mut c_void;
-        llm_task_current() -> *mut c_void;
-        llm_task_carrier_count() -> c_int;
-        llm_task_set_panic_hook(a: super::raw::TaskPanicHookFn) -> ();
-        llm_task_get_data(a: *mut c_void) -> *mut c_void;
-        llm_task_set_data(a: *mut c_void, b: *mut c_void) -> ();
-        llm_wait_fd(a: c_int, b: c_int, c: c_long) -> c_int;
-        llm_wait_fds(a: *mut libc::pollfd, b: c_int, c: c_long) -> c_int;
-        llm_waitq_wait(a: *mut super::raw::LlmWaitQueue, b: *mut libc::pthread_mutex_t, c: c_long) -> c_int;
-        llm_waitq_signal(a: *mut super::raw::LlmWaitQueue) -> c_int;
-        llm_waitq_broadcast(a: *mut super::raw::LlmWaitQueue) -> ();
-        llm_rt_blocking(a: extern "C" fn(*mut c_void) -> c_long, b: *mut c_void) -> c_long;
+        llm_ctx_swap(a: *mut *mut c_void, b: *mut c_void) -> ();
+        llm_ctx_init(a: *mut c_void, b: usize, c: extern "C" fn()) -> *mut c_void;
+        llm_try(a: super::raw::TryBodyFn, b: *mut c_void, c: super::raw::TryFallbackFn, d: *mut c_void) -> c_long;
+        llm_san_start_switch_fiber(a: *mut *mut c_void, b: *const c_void, c: usize) -> ();
+        llm_san_finish_switch_fiber(a: *mut c_void, b: *mut *const c_void, c: *mut usize) -> ();
+        llm_san_unpoison_region(a: *const c_void, b: usize) -> ();
+        llm_task_tls_enter(a: *const super::raw::LlmTaskTls, b: *mut super::raw::LlmTaskTls) -> ();
+        llm_task_tls_leave(a: *mut super::raw::LlmTaskTls, b: *const super::raw::LlmTaskTls) -> ();
+        llm_task_panic_msg_get() -> *const c_char;
+        llm_otel_get_ids(a: *mut c_long, b: *mut c_long) -> ();
+        llm_otel_set_ids(a: c_long, b: c_long) -> ();
     }
 }

@@ -20,3 +20,4 @@ serde_json.workspace = true
 [dev-dependencies]
 llm-rt-sys = { workspace = true, features = ["stubs"] }
 llm-memory = { workspace = true, features = ["stubs"] }
+llm-tasks.workspace = true

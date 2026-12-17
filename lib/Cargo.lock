@@ -92,6 +92,7 @@ dependencies = [
  "llm-sqlite",
  "llm-store",
  "llm-store-gcs",
+ "llm-tasks",
 ]
 
 [[package]]
@@ -238,6 +239,7 @@ dependencies = [
  "llm-memory",
  "llm-rt-sys",
  "llm-spool",
+ "llm-tasks",
  "serde_json",
 ]
 
@@ -255,6 +257,17 @@ dependencies = [
  "llm-store",
  "openssl",
  "serde_json",
+]
+
+[[package]]
+name = "llm-tasks"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "llm-db",
+ "llm-http",
+ "llm-memory",
+ "llm-rt-sys",
 ]
 
 [[package]]
