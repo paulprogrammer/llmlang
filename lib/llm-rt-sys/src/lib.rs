@@ -137,12 +137,14 @@ pub mod raw {
         pub fn db_rows_finish(r: *mut DbRows) -> c_long;
         pub fn db_rows_abort(r: *mut DbRows);
         pub fn llm_soa_adopt_cells(inst: *mut c_void, vals: *const c_long, count: c_long);
+        pub fn llm_soa_adopted_sorted(inst: *mut c_long, out: *mut *mut c_long) -> c_long;
         pub fn free(p: *mut c_void);
     }
 }
 
 /// RT_TYPE_* constants from common.h.
 pub const RT_TYPE_STRING: c_uint = 1;
+pub const RT_TYPE_JSON: c_uint = 2;
 pub const RT_TYPE_DB: c_uint = 4;
 pub const RT_TYPE_BYTES: c_uint = 9;
 
@@ -545,5 +547,6 @@ pub mod stubs {
         db_rows_finish(a: *mut super::raw::DbRows) -> c_long;
         db_rows_abort(a: *mut super::raw::DbRows) -> ();
         llm_soa_adopt_cells(a: *mut c_void, b: *const c_long, c: c_long) -> ();
+        llm_soa_adopted_sorted(a: *mut c_long, b: *mut *mut c_long) -> c_long;
     }
 }

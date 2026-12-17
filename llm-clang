@@ -242,7 +242,7 @@ RUST_OBJ_ROOT="$COMP_OBJ_ROOT"
 comp_link=()
 comp_whole=()
 comp_ldflags=()
-rust_feats=("bytes" "join")
+rust_feats=("bytes" "join" "json")
 rust_manifest="$(dirname "$0")/lib/llm-components/Cargo.toml"
 init_syms=()
 # A library object built from a .llm source (lib/jwt.o from lib/jwt.llm)

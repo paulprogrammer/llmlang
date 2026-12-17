@@ -81,6 +81,7 @@ dependencies = [
  "llm-fetch",
  "llm-join",
  "llm-jose",
+ "llm-json",
  "llm-multipart",
  "llm-pg",
  "llm-spool",
@@ -124,6 +125,16 @@ dependencies = [
  "llm-fetch",
  "llm-rt-sys",
  "openssl",
+ "serde_json",
+]
+
+[[package]]
+name = "llm-json"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "llm-bytes",
+ "llm-rt-sys",
  "serde_json",
 ]
 

@@ -7,6 +7,8 @@
 pub use llm_bytes;
 #[cfg(feature = "join")]
 pub use llm_join;
+#[cfg(feature = "json")]
+pub use llm_json;
 #[cfg(feature = "spool")]
 pub use llm_spool;
 #[cfg(feature = "store")]

@@ -18,8 +18,8 @@
 #include <errno.h>
 #include <signal.h>
 #include <poll.h>
-#include "cJSON.h"
 #include "picohttpparser.h"
+extern char* llm_json_problem_details(int code, const char* title, const char* detail, const char* instance);
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
@@ -1210,31 +1210,7 @@ static long guard_deny_problem_json(HttpRequest* req) {
     } else if (!msg || !*msg) {
         msg = code == 401 ? "unauthorized" : "forbidden";
     }
-    cJSON* obj = cJSON_CreateObject();
-    char* body = NULL;
-    if (obj) {
-        cJSON_AddStringToObject(obj, "type", "about:blank");
-        cJSON_AddStringToObject(obj, "title", reason_phrase(code));
-        cJSON_AddNumberToObject(obj, "status", code);
-        cJSON_AddStringToObject(obj, "detail", msg);
-        if (req->path && *req->path) {
-            const char* q = strchr(req->path, '?');
-            if (q) {
-                size_t n = (size_t)(q - req->path);
-                char* inst = malloc(n + 1);
-                if (inst) {
-                    memcpy(inst, req->path, n);
-                    inst[n] = '\0';
-                    cJSON_AddStringToObject(obj, "instance", inst);
-                    free(inst);
-                }
-            } else {
-                cJSON_AddStringToObject(obj, "instance", req->path);
-            }
-        }
-        body = cJSON_PrintUnformatted(obj);
-        cJSON_Delete(obj);
-    }
+    char* body = llm_json_problem_details(code, reason_phrase(code), msg, req->path);
     if (!body) {
         const char* fallback = "{\"type\":\"about:blank\",\"title\":\"Forbidden\",\"status\":403,\"detail\":\"forbidden\"}";
         return llm_http_req_reply(req, code, "Content-Type: application/problem+json",

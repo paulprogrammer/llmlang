@@ -8,6 +8,7 @@ members = [
     "llm-components",
     "bytes",
     "join",
+    "json",
     "spool",
     "store",
     "sqlite",
@@ -28,6 +29,7 @@ publish = false
 llm-rt-sys = { path = "llm-rt-sys" }
 llm-bytes = { path = "bytes" }
 llm-join = { path = "join" }
+llm-json = { path = "json" }
 llm-spool = { path = "spool" }
 llm-store = { path = "store" }
 llm-sqlite = { path = "sqlite" }

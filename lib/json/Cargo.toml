@@ -1,0 +1,20 @@
+[package]
+name = "llm-json"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "llmlang core JSON runtime (jp/ju SoA serialization and json_* API over serde_json)"
+
+[lib]
+name = "llm_json"
+path = "src/lib.rs"
+
+[dependencies]
+llm-rt-sys.workspace = true
+llm-bytes.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+llm-rt-sys = { workspace = true, features = ["stubs"] }
