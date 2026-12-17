@@ -7,7 +7,6 @@
 //! to the root (`llm_dup`), keeping the tree alive until the child is dropped.
 
 use llm_rt_sys as rt;
-use llm_rt_sys::raw;
 
 #[cfg(test)]
 extern crate llm_db;
@@ -43,16 +42,16 @@ pub extern "C" fn llm_drop_json(s: c_long) {
 }
 
 fn json_handle(node: *const Value, root: c_long) -> i64 {
-    // SAFETY: allocates an `RT_TYPE_JSON` payload of `size_of::<LlmJson>()` bytes.
+    let p = rt::rt_alloc(size_of::<LlmJson>(), rt::RT_TYPE_JSON) as *mut LlmJson;
+    if p.is_null() {
+        return 0;
+    }
+    // SAFETY: `p` is a freshly allocated `LlmJson` payload.
     unsafe {
-        let p = raw::llm_rt_alloc(size_of::<LlmJson>(), rt::RT_TYPE_JSON) as *mut LlmJson;
-        if p.is_null() {
-            return 0;
-        }
         (*p).node = node;
         (*p).root = root;
-        p as i64
     }
+    p as i64
 }
 
 fn json_child(parent: i64, item: &Value) -> i64 {
@@ -250,8 +249,8 @@ fn pack_cell(t: FieldType, v: c_long, out: &mut String) {
         FieldType::Int | FieldType::Money | FieldType::F64 | FieldType::Bool
     );
     if is_numeric_or_bool && rt::db_param_kind(v as i64) == rt::DB_PARAM_TEXT {
-        // SAFETY: `db_param_kind == DB_PARAM_TEXT` guarantees `v` is a live NUL-terminated string.
-        let s = unsafe { rt::cstr_lossy(v as *const c_char) };
+        let s = rt::with_arg_cstr_bytes(v as i64, |b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
         pack_text_as(t, &s, out);
         return;
     }
@@ -273,30 +272,31 @@ fn pack_cell(t: FieldType, v: c_long, out: &mut String) {
                 push_json_str(out, &(v as i64).to_string());
                 return;
             }
-            // SAFETY: `v` is a live string or Bytes cell inside the SoA instance.
-            if let Some(bytes) = unsafe { rt::arg_bytes(v as i64) } {
+            if rt::with_arg_bytes(v as i64, |bytes| {
                 let cut = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
                 push_json_str(out, &String::from_utf8_lossy(&bytes[..cut]));
-            } else {
+            })
+            .is_none()
+            {
                 out.push_str("null");
             }
         }
         FieldType::Bytes => {
             let kind = rt::db_param_kind(v as i64);
-            // SAFETY: `v` is a live Bytes or text cell inside the SoA instance.
-            let slice = if kind == rt::DB_PARAM_BYTES || kind == rt::DB_PARAM_TEXT {
-                unsafe { rt::arg_bytes(v as i64) }
+            let encoded = if kind == rt::DB_PARAM_BYTES || kind == rt::DB_PARAM_TEXT {
+                rt::with_arg_bytes(v as i64, |slice| {
+                    let mut buf = vec![0u8; (slice.len() + 2) / 3 * 4];
+                    let written = llm_bytes::encode_b64_to(slice, false, &mut buf);
+                    let enc = std::str::from_utf8(&buf[..written]).unwrap_or("");
+                    push_json_str(out, enc);
+                })
+                .is_some()
             } else {
-                None
+                false
             };
-            let Some(slice) = slice else {
+            if !encoded {
                 out.push_str("null");
-                return;
-            };
-            let mut buf = vec![0u8; (slice.len() + 2) / 3 * 4];
-            let written = llm_bytes::encode_b64_to(slice, false, &mut buf);
-            let enc = std::str::from_utf8(&buf[..written]).unwrap_or("");
-            push_json_str(out, enc);
+            }
         }
         FieldType::Untyped => out.push_str(&(v as i64).to_string()),
     }
@@ -309,12 +309,12 @@ pub extern "C" fn llm_pack(instance: *mut c_long, fields_csv: *const c_char) -> 
             return rt::new_string("{}");
         }
         // SAFETY: `instance` is a valid SoA layout `[count, col_0..]` and `fields_csv` is a C string.
-        let (count, csv, adopted) = unsafe {
-            let count = (*instance).max(0) as usize;
-            let csv = rt::cstr_str(fields_csv).unwrap_or("");
-            let adopted = rt::SoaAdopted::from_instance(instance);
-            (count, csv, adopted)
+        let Some(soa) = (unsafe { rt::SoaView::from_raw(instance as i64) }) else {
+            return rt::new_string("{}");
         };
+        let count = soa.len();
+        let csv = unsafe { rt::cstr_str(fields_csv) }.unwrap_or("");
+        let adopted = rt::soa_adopted_sorted(instance);
         let fields = parse_fields(csv);
 
         let mut out = String::with_capacity(64 + fields.len() * count * 8);
@@ -325,11 +325,8 @@ pub extern "C" fn llm_pack(instance: *mut c_long, fields_csv: *const c_char) -> 
             }
             push_json_str(&mut out, name);
             out.push_str(":[");
-            // SAFETY: `i < fields.len()` and `col` has `count` initialized `c_long` entries.
-            let col = unsafe {
-                let p = *instance.add(i + 1) as *const c_long;
-                if count == 0 || p.is_null() { &[] } else { std::slice::from_raw_parts(p, count) }
-            };
+            // SAFETY: `i < fields.len()` is within the SoA instance's field count.
+            let col = unsafe { soa.col(i) };
             for (j, &v) in col.iter().enumerate() {
                 if j > 0 {
                     out.push(',');
@@ -339,8 +336,10 @@ pub extern "C" fn llm_pack(instance: *mut c_long, fields_csv: *const c_char) -> 
                     && adopted.binary_search(&v).is_ok()
                     && rt::db_param_kind(v as i64) == rt::DB_PARAM_TEXT
                 {
-                    // SAFETY: `db_param_kind == DB_PARAM_TEXT` guarantees `v` is a live C string.
-                    let s = unsafe { rt::cstr_lossy(v as *const c_char) };
+                    let s = rt::with_arg_cstr_bytes(v as i64, |b| {
+                        String::from_utf8_lossy(b).into_owned()
+                    })
+                    .unwrap_or_default();
                     push_json_str(&mut out, &s);
                 } else {
                     pack_cell(ty, v, &mut out);
@@ -442,21 +441,13 @@ fn unpack_cell(
         }
         FieldType::Bytes => {
             if let Value::String(s) = item {
-                let raw_b = s.as_bytes();
-                let mut b = llm_bytes::llm_b64_decode(
-                    raw_b.as_ptr() as *const c_char,
-                    raw_b.len(),
-                    0,
-                );
-                if b.is_null() {
-                    b = llm_bytes::llm_b64_decode(
-                        raw_b.as_ptr() as *const c_char,
-                        raw_b.len(),
-                        1,
-                    );
-                }
-                if !b.is_null() {
-                    return Ok((b as c_long, true));
+                let decoded = llm_bytes::decode_b64_strict(s.as_bytes(), false)
+                    .or_else(|| llm_bytes::decode_b64_strict(s.as_bytes(), true));
+                if let Some(bytes) = decoded {
+                    let b = rt::new_bytes(&bytes);
+                    if b != 0 {
+                        return Ok((b as c_long, true));
+                    }
                 }
                 return Err(format!("ju: field '{}' must be base64 bytes", field));
             }
@@ -548,11 +539,9 @@ pub extern "C" fn llm_unpack(json: *const c_char, fields_csv: *const c_char) -> 
 #[no_mangle]
 pub extern "C" fn json_parse(str_ptr: i64) -> i64 {
     rt::guard("json_parse", 0, || {
-        // SAFETY: `str_ptr` is a live llmlang string argument (or integer/null).
-        let Some(s) = (unsafe { rt::arg_cstr_str(str_ptr) }) else {
-            return 0;
-        };
-        let Ok(val) = serde_json::from_str::<Value>(s) else {
+        let Some(val) = rt::with_arg_cstr_str(str_ptr, |s| serde_json::from_str::<Value>(s).ok())
+            .flatten()
+        else {
             return 0;
         };
         let boxed = Box::into_raw(Box::new(val));
@@ -582,17 +571,14 @@ pub extern "C" fn json_get_int(handle: i64, key_ptr: i64) -> i64 {
         let Some(node) = get_node(handle) else {
             return 0;
         };
-        // SAFETY: `key_ptr` is a live llmlang string argument (or integer/null).
-        let Some(key) = (unsafe { rt::arg_cstr_str(key_ptr) }) else {
-            return 0;
-        };
-        match node.get(key) {
+        rt::with_arg_cstr_str(key_ptr, |key| match node.get(key) {
             Some(Value::Number(n)) => n
                 .as_i64()
                 .or_else(|| n.as_f64().map(|d| d as i64))
                 .unwrap_or(0),
             _ => 0,
-        }
+        })
+        .unwrap_or(0)
     })
 }
 
@@ -607,14 +593,11 @@ pub extern "C" fn json_get_str(handle: i64, key_ptr: i64) -> i64 {
         let Some(node) = get_node(handle) else {
             return rt::empty_string();
         };
-        // SAFETY: `key_ptr` is a live llmlang string argument (or integer/null).
-        let Some(key) = (unsafe { rt::arg_cstr_str(key_ptr) }) else {
-            return rt::empty_string();
-        };
-        match node.get(key) {
+        rt::with_arg_cstr_str(key_ptr, |key| match node.get(key) {
             Some(Value::String(s)) => rt::new_string(s),
             _ => rt::empty_string(),
-        }
+        })
+        .unwrap_or_else(rt::empty_string)
     })
 }
 
@@ -624,14 +607,11 @@ pub extern "C" fn json_get_obj(handle: i64, key_ptr: i64) -> i64 {
         let Some(node) = get_node(handle) else {
             return 0;
         };
-        // SAFETY: `key_ptr` is a live llmlang string argument (or integer/null).
-        let Some(key) = (unsafe { rt::arg_cstr_str(key_ptr) }) else {
-            return 0;
-        };
-        match node.get(key) {
+        rt::with_arg_cstr_str(key_ptr, |key| match node.get(key) {
             Some(item) if item.is_object() => json_child(handle, item),
             _ => 0,
-        }
+        })
+        .unwrap_or(0)
     })
 }
 
@@ -641,14 +621,11 @@ pub extern "C" fn json_get_arr(handle: i64, key_ptr: i64) -> i64 {
         let Some(node) = get_node(handle) else {
             return 0;
         };
-        // SAFETY: `key_ptr` is a live llmlang string argument (or integer/null).
-        let Some(key) = (unsafe { rt::arg_cstr_str(key_ptr) }) else {
-            return 0;
-        };
-        match node.get(key) {
+        rt::with_arg_cstr_str(key_ptr, |key| match node.get(key) {
             Some(item) if item.is_array() => json_child(handle, item),
             _ => 0,
-        }
+        })
+        .unwrap_or(0)
     })
 }
 
@@ -680,6 +657,24 @@ pub extern "C" fn json_arr_get(handle: i64, index: i64) -> i64 {
 
 // ------------------------------------------------------------ RFC 9457 helper
 
+/// Builds an RFC 9457 Problem Details JSON object.
+pub fn problem_details(code: i32, title: &str, detail: &str, instance: &str) -> String {
+    let mut out = String::with_capacity(128);
+    out.push_str("{\"type\":\"about:blank\",\"title\":");
+    push_json_str(&mut out, title);
+    out.push_str(",\"status\":");
+    out.push_str(&code.to_string());
+    out.push_str(",\"detail\":");
+    push_json_str(&mut out, detail);
+    if !instance.is_empty() {
+        let path = instance.split('?').next().unwrap_or(instance);
+        out.push_str(",\"instance\":");
+        push_json_str(&mut out, path);
+    }
+    out.push('}');
+    out
+}
+
 /// Builds an RFC 9457 Problem Details JSON object as a `malloc`'d C string for
 /// `http_server.c`'s `guard_deny_problem_json`.
 #[no_mangle]
@@ -697,19 +692,7 @@ pub extern "C" fn llm_json_problem_details(
             rt::cstr_str(instance).unwrap_or(""),
         )
     };
-    let mut out = String::with_capacity(128);
-    out.push_str("{\"type\":\"about:blank\",\"title\":");
-    push_json_str(&mut out, title_s);
-    out.push_str(",\"status\":");
-    out.push_str(&code.to_string());
-    out.push_str(",\"detail\":");
-    push_json_str(&mut out, detail_s);
-    if !inst_s.is_empty() {
-        let path = inst_s.split('?').next().unwrap_or(inst_s);
-        out.push_str(",\"instance\":");
-        push_json_str(&mut out, path);
-    }
-    out.push('}');
+    let out = problem_details(code as i32, title_s, detail_s, inst_s);
     rt::malloc_cstring(out.as_bytes())
 }
 

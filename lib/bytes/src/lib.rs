@@ -4,7 +4,6 @@
 //! `[len: usize][data: [u8; len]][0u8]` allocated with `RT_TYPE_BYTES`.
 
 use llm_rt_sys as rt;
-use llm_rt_sys::raw;
 
 #[cfg(test)]
 extern crate llm_memory;
@@ -23,30 +22,7 @@ const HDR_SIZE: usize = size_of::<usize>();
 /// return the actual byte length (clamped to `cap`), or drops it and returns null
 /// if `fill` returns `None`.
 pub fn new_bytes_with<F: FnOnce(&mut [u8]) -> Option<usize>>(cap: usize, fill: F) -> *mut c_void {
-    let p = llm_bytes_new(cap);
-    if p.is_null() {
-        return std::ptr::null_mut();
-    }
-    // SAFETY: `llm_bytes_new(cap)` allocates `[len: usize][data: cap + 1 bytes]`.
-    let res = {
-        let buf = unsafe { std::slice::from_raw_parts_mut((p as *mut u8).add(HDR_SIZE), cap) };
-        fill(buf)
-    };
-    match res {
-        Some(n) => {
-            let written = n.min(cap);
-            // SAFETY: updates the length header and trailing NUL terminator inside the allocation.
-            unsafe {
-                (p as *mut usize).write_unaligned(written);
-                *(p as *mut u8).add(HDR_SIZE + written) = 0;
-            }
-            p
-        }
-        None => {
-            rt::drop_value(p as i64);
-            std::ptr::null_mut()
-        }
-    }
+    rt::new_bytes_with(cap, fill)
 }
 
 #[inline]
@@ -72,19 +48,7 @@ unsafe fn view_slice<'a>(v: c_long) -> Option<&'a [u8]> {
 
 #[no_mangle]
 pub extern "C" fn llm_bytes_new(len: usize) -> *mut c_void {
-    let Some(total) = HDR_SIZE.checked_add(len).and_then(|n| n.checked_add(1)) else {
-        return std::ptr::null_mut();
-    };
-    // SAFETY: `llm_rt_alloc` returns a writable allocation of `HDR_SIZE + len + 1` bytes or null.
-    unsafe {
-        let p = raw::llm_rt_alloc(total, rt::RT_TYPE_BYTES);
-        if p.is_null() {
-            return std::ptr::null_mut();
-        }
-        (p as *mut usize).write_unaligned(len);
-        *(p as *mut u8).add(HDR_SIZE + len) = 0;
-        p
-    }
+    rt::alloc_bytes(len)
 }
 
 #[no_mangle]

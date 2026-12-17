@@ -353,8 +353,8 @@ fn finish(r: Result<Map<String, Value>, Rejection>) -> i64 {
     }
 }
 
-fn str_arg<'a>(v: i64, what: &str) -> Result<&'a str, Rejection> {
-    unsafe { rt::arg_str(v) }.ok_or_else(|| Rejection { code: 400, msg: format!("{} must be a string", what) })
+fn str_arg(v: i64, what: &str) -> Result<String, Rejection> {
+    rt::arg_string(v).ok_or_else(|| Rejection { code: 400, msg: format!("{} must be a string", what) })
 }
 
 #[no_mangle]
@@ -368,7 +368,7 @@ pub extern "C" fn jose_verify_iap(token: i64, audience: i64) -> i64 {
             }
             let jwks = std::env::var("JOSE_IAP_JWKS_URL").unwrap_or_else(|_| DEFAULT_IAP_JWKS.to_string());
             let issuer = std::env::var("JOSE_IAP_ISSUER").unwrap_or_else(|_| DEFAULT_IAP_ISSUER.to_string());
-            let claims = verify_with(token, &jwks, &issuer, audience, &["ES256"])?;
+            let claims = verify_with(&token, &jwks, &issuer, &audience, &["ES256"])?;
             // IAP tokens always carry the user's email; refuse anything else.
             if claims.get("email").and_then(Value::as_str).map(str::is_empty).unwrap_or(true) {
                 return Err(reject("IAP token has no email"));
@@ -385,8 +385,8 @@ pub extern "C" fn jose_verify(token: i64, issuer: i64, audience: i64) -> i64 {
             let token = str_arg(token, "token")?;
             let issuer = str_arg(issuer, "issuer")?;
             let audience = str_arg(audience, "audience")?;
-            let jwks = jwks_uri_for(issuer)?;
-            verify_with(token, &jwks, issuer, audience, &["RS256", "ES256"])
+            let jwks = jwks_uri_for(&issuer)?;
+            verify_with(&token, &jwks, &issuer, &audience, &["RS256", "ES256"])
         })())
     })
 }
@@ -399,7 +399,7 @@ pub extern "C" fn jose_verify_jwks(token: i64, jwks_url: i64, issuer: i64, audie
             let jwks = str_arg(jwks_url, "jwks_url")?;
             let issuer = str_arg(issuer, "issuer")?;
             let audience = str_arg(audience, "audience")?;
-            verify_with(token, jwks, issuer, audience, &["RS256", "ES256"])
+            verify_with(&token, &jwks, &issuer, &audience, &["RS256", "ES256"])
         })())
     })
 }
@@ -407,22 +407,19 @@ pub extern "C" fn jose_verify_jwks(token: i64, jwks_url: i64, issuer: i64, audie
 #[no_mangle]
 pub extern "C" fn jose_sign_rs256(claims: i64, pem: i64, kid: i64) -> i64 {
     rt::guard("jose_sign_rs256", 0, || {
-        let claims = match unsafe { rt::arg_str(claims) }.map(serde_json::from_str::<Value>) {
+        let claims = match rt::with_arg_str(claims, |s| serde_json::from_str::<Value>(s)) {
             Some(Ok(Value::Object(m))) => m,
             _ => {
                 rt::set_error(400, "claims must be a JSON object");
                 return 0;
             }
         };
-        let pem = match unsafe { rt::arg_bytes(pem) } {
-            Some(p) => p,
-            None => {
-                rt::set_error(400, "private key must be a PEM string");
-                return 0;
-            }
+        let Some(pem) = rt::arg_bytes_vec(pem) else {
+            rt::set_error(400, "private key must be a PEM string");
+            return 0;
         };
-        let kid = unsafe { rt::arg_str(kid) }.unwrap_or("");
-        match sign_rs256(&claims, pem, kid) {
+        let kid = rt::arg_string(kid).unwrap_or_default();
+        match sign_rs256(&claims, &pem, &kid) {
             Ok(t) => rt::new_string(&t),
             Err(e) => {
                 rt::set_error(400, &e);
@@ -435,9 +432,9 @@ pub extern "C" fn jose_sign_rs256(claims: i64, pem: i64, kid: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn jose_claim(claims: i64, name: i64) -> i64 {
     rt::guard("jose_claim", 0, || {
-        let parsed = unsafe { rt::arg_str(claims) }.and_then(|s| serde_json::from_str::<Value>(s).ok());
-        let name = unsafe { rt::arg_str(name) }.unwrap_or("");
-        let out = match parsed.as_ref().and_then(|v| v.get(name)) {
+        let parsed = rt::with_arg_str(claims, |s| serde_json::from_str::<Value>(s).ok()).flatten();
+        let name = rt::arg_string(name).unwrap_or_default();
+        let out = match parsed.as_ref().and_then(|v| v.get(&name)) {
             Some(Value::String(s)) => s.clone(),
             Some(Value::Null) | None => String::new(),
             Some(other) => other.to_string(),

@@ -14,8 +14,4 @@ path = "src/lib.rs"
 stubs = []
 
 [dependencies]
-llm-rt-sys.workspace = true
 libc.workspace = true
-
-[dev-dependencies]
-llm-rt-sys = { workspace = true, features = ["stubs"] }

@@ -17,7 +17,6 @@ use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr, CString};
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub mod raw {
     use super::*;
@@ -119,7 +118,7 @@ pub mod raw {
         }
     }
 
-    pub type DropFn = extern "C" fn(obj: c_long);
+    pub use llm_memory::DropFn;
     pub type HttpClientHookFn = extern "C" fn(c_long, c_long, c_long) -> c_long;
     pub type TaskFn = extern "C-unwind" fn(*mut c_void);
     pub type TaskPanicHookFn = extern "C" fn(*mut c_void, *const c_char);
@@ -127,22 +126,8 @@ pub mod raw {
     pub type TryFallbackFn = extern "C" fn(*mut c_void) -> c_long;
 
     extern "C" {
-        pub static llm_ptr_floor: AtomicUsize;
         pub fn llm_http_client_register(hook: Option<HttpClientHookFn>);
         pub fn llm_http_client_available() -> c_int;
-        pub fn llm_rt_alloc(size: usize, ty: c_uint) -> *mut c_void;
-        pub fn llm_rt_register_type(name: *const c_char, drop_fn: Option<DropFn>) -> c_uint;
-        pub fn llm_rt_is_type(v: c_long, ty: c_uint) -> c_int;
-        pub fn llm_rt_probe(v: c_long) -> c_int;
-        pub fn llm_rt_is_static_str(v: c_long) -> c_int;
-        pub fn llm_rt_register_immortal(ptr: *const c_void, ty: c_uint);
-        pub fn llm_rt_strdup(s: *const c_char) -> *mut c_char;
-        pub fn llm_drop(v: c_long);
-        pub fn llm_dup(v: c_long) -> c_long;
-        pub fn llm_bytes_new(len: usize) -> *mut c_void;
-        pub fn llm_bytes_from(data: *const c_void, len: usize) -> *mut c_void;
-        pub fn llm_is_bytes(v: c_long) -> c_int;
-        pub fn llm_bytes_view(v: c_long, data: *mut *const u8, len: *mut usize) -> c_int;
         pub fn llm_set_error(code: c_int, fmt: *const c_char, ...);
         pub fn llm_clear_error();
         pub fn llm_error_code() -> c_int;
@@ -181,7 +166,6 @@ pub mod raw {
         pub fn llm_http_req_body_read(req: c_long, buf: *mut u8, cap: usize) -> c_long;
         pub fn llm_http_req_header(req: c_long, name: *const c_char) -> *const c_char;
         pub fn llm_http_req_max_body(req: c_long) -> c_long;
-        pub fn llm_json_problem_details(code: c_int, title: *const c_char, detail: *const c_char, instance: *const c_char) -> *mut c_char;
         pub fn db_register_driver(driver: *mut DatabaseDriver);
         pub fn llm_db_null() -> c_long;
         pub fn llm_db_is_null(v: c_long) -> c_int;
@@ -192,8 +176,6 @@ pub mod raw {
         pub fn db_rows_add(r: *mut DbRows, row: *const c_long, owned: *const u8);
         pub fn db_rows_finish(r: *mut DbRows) -> c_long;
         pub fn db_rows_abort(r: *mut DbRows);
-        pub fn llm_soa_adopt_cells(inst: *mut c_void, vals: *const c_long, count: c_long);
-        pub fn llm_soa_adopted_sorted(inst: *mut c_long, out: *mut *mut c_long) -> c_long;
         pub fn free(p: *mut c_void);
     }
 }
@@ -219,10 +201,32 @@ pub const DB_PARAM_NULL: c_int = 3;
 /// small integer or file descriptor (`LLM_MAYBE_PTR` in common.h).
 #[inline]
 pub fn maybe_ptr(v: i64) -> bool {
-    (v as usize) >= unsafe { raw::llm_ptr_floor.load(Ordering::Relaxed) }
+    llm_memory::maybe_ptr(v)
+}
+
+#[inline]
+pub fn rt_alloc(size: usize, ty: c_uint) -> *mut c_void {
+    llm_memory::rt_alloc(size, ty)
+}
+
+#[inline]
+pub fn register_immortal(ptr: *const c_void, ty: c_uint) {
+    llm_memory::rt_register_immortal(ptr, ty);
+}
+
+#[inline]
+pub fn soa_adopt_cells(inst: *mut c_void, vals: &[c_long]) {
+    llm_memory::soa_adopt_slice(inst as usize, vals);
+}
+
+#[inline]
+pub fn soa_adopted_sorted(inst: *const c_long) -> Vec<c_long> {
+    llm_memory::soa_adopted_sorted(inst as usize)
 }
 
 // ---------------------------------------------------------------- values
+
+const BYTES_HDR_SIZE: usize = std::mem::size_of::<usize>();
 
 /// Borrow a NUL-terminated C string as bytes, returning `None` for null.
 ///
@@ -287,12 +291,15 @@ pub unsafe fn arg_cstr_str<'a>(v: i64) -> Option<&'a str> {
 /// `v` must be a live llmlang value for the duration of the borrow, which
 /// holds for the arguments of an `@ffi` call (the caller keeps them alive).
 pub unsafe fn arg_bytes<'a>(v: i64) -> Option<&'a [u8]> {
-    let mut data: *const u8 = std::ptr::null();
-    let mut len: usize = 0;
-    if raw::llm_bytes_view(v as c_long, &mut data, &mut len) == 0 || data.is_null() {
+    if !maybe_ptr(v) {
         return None;
     }
-    Some(std::slice::from_raw_parts(data, len))
+    if is_bytes(v) {
+        let p = v as *const u8;
+        let len = (p as *const usize).read_unaligned();
+        return Some(std::slice::from_raw_parts(p.add(BYTES_HDR_SIZE), len));
+    }
+    cstr_bytes(v as *const c_char)
 }
 
 /// Borrows a string argument as UTF-8 (lossy conversion is not done: invalid
@@ -304,20 +311,86 @@ pub unsafe fn arg_str<'a>(v: i64) -> Option<&'a str> {
     arg_bytes(v).and_then(|b| std::str::from_utf8(b).ok())
 }
 
+/// Safely borrows the bytes of a runtime `Bytes`, runtime `String`, or
+/// compiler-registered static string argument, holding a refcount guard for
+/// heap values so `v` cannot be freed during `f`. Returns `None` for integers,
+/// other runtime handle types, or unregistered addresses.
+pub fn with_arg_bytes<R>(v: i64, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    if let Some((ty, owned)) = llm_memory::rt_probe_and_dup(v as c_long) {
+        let _guard = if owned { Some(RtVal::from_raw(v)) } else { None };
+        return match ty {
+            RT_TYPE_BYTES => {
+                // SAFETY: `v` is a live `RT_TYPE_BYTES` payload `[len: usize][data]` pinned by `_guard`.
+                let slice = unsafe {
+                    let p = v as *const u8;
+                    let len = (p as *const usize).read_unaligned();
+                    std::slice::from_raw_parts(p.add(BYTES_HDR_SIZE), len)
+                };
+                Some(f(slice))
+            }
+            RT_TYPE_STRING => {
+                // SAFETY: `v` is a live NUL-terminated `RT_TYPE_STRING` pinned by `_guard`.
+                let slice = unsafe { CStr::from_ptr(v as *const c_char).to_bytes() };
+                Some(f(slice))
+            }
+            _ => None,
+        };
+    }
+    if llm_memory::rt_is_static_str(v as c_long) {
+        // SAFETY: `v` is a compiler-registered static NUL-terminated string literal.
+        let slice = unsafe { CStr::from_ptr(v as *const c_char).to_bytes() };
+        return Some(f(slice));
+    }
+    None
+}
+
+/// Safely borrows a runtime `Bytes`, runtime `String`, or static string as UTF-8.
+pub fn with_arg_str<R>(v: i64, f: impl FnOnce(&str) -> R) -> Option<R> {
+    with_arg_bytes(v, |b| std::str::from_utf8(b).ok().map(f)).flatten()
+}
+
+/// Safely borrows a runtime `String` or static string as bytes (rejects `Bytes`).
+pub fn with_arg_cstr_bytes<R>(v: i64, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    if let Some((ty, owned)) = llm_memory::rt_probe_and_dup(v as c_long) {
+        let _guard = if owned { Some(RtVal::from_raw(v)) } else { None };
+        if ty == RT_TYPE_STRING {
+            // SAFETY: `v` is a live NUL-terminated `RT_TYPE_STRING` pinned by `_guard`.
+            let slice = unsafe { CStr::from_ptr(v as *const c_char).to_bytes() };
+            return Some(f(slice));
+        }
+        return None;
+    }
+    if llm_memory::rt_is_static_str(v as c_long) {
+        // SAFETY: `v` is a compiler-registered static NUL-terminated string literal.
+        let slice = unsafe { CStr::from_ptr(v as *const c_char).to_bytes() };
+        return Some(f(slice));
+    }
+    None
+}
+
+/// Safely borrows a runtime `String` or static string as UTF-8 (rejects `Bytes`).
+pub fn with_arg_cstr_str<R>(v: i64, f: impl FnOnce(&str) -> R) -> Option<R> {
+    with_arg_cstr_bytes(v, |b| std::str::from_utf8(b).ok().map(f)).flatten()
+}
+
+/// Clones a runtime `Bytes`, runtime `String`, or static string into an owned `String`.
+pub fn arg_string(v: i64) -> Option<String> {
+    with_arg_str(v, str::to_owned)
+}
+
+/// Clones a runtime `String` or static string into an owned `String` (rejects `Bytes`).
+pub fn arg_cstr_string(v: i64) -> Option<String> {
+    with_arg_cstr_str(v, str::to_owned)
+}
+
+/// Clones a runtime `Bytes`, runtime `String`, or static string into an owned `Vec<u8>`.
+pub fn arg_bytes_vec(v: i64) -> Option<Vec<u8>> {
+    with_arg_bytes(v, <[u8]>::to_vec)
+}
+
 /// A new runtime string allocated from arbitrary bytes (NUL-terminated).
 pub fn new_string_bytes(bytes: &[u8]) -> i64 {
-    // SAFETY: `llm_rt_alloc` returns a writable buffer of `bytes.len() + 1` bytes or null.
-    unsafe {
-        let p = raw::llm_rt_alloc(bytes.len() + 1, RT_TYPE_STRING) as *mut u8;
-        if p.is_null() {
-            return 0;
-        }
-        if !bytes.is_empty() {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
-        }
-        *p.add(bytes.len()) = 0;
-        p as i64
-    }
+    llm_memory::alloc_string_bytes(bytes) as i64
 }
 
 /// A new runtime string the caller owns. Interior NULs are not representable
@@ -351,37 +424,96 @@ pub fn malloc_cstring(bytes: &[u8]) -> *mut c_char {
     }
 }
 
+/// Allocates an uninitialized `RT_TYPE_BYTES` buffer of length `len` with its
+/// length header and trailing NUL initialized.
+pub fn alloc_bytes(len: usize) -> *mut c_void {
+    let Some(total) = BYTES_HDR_SIZE.checked_add(len).and_then(|n| n.checked_add(1)) else {
+        return std::ptr::null_mut();
+    };
+    let p = llm_memory::rt_alloc(total, RT_TYPE_BYTES);
+    if p.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `p` is a writable allocation of `BYTES_HDR_SIZE + len + 1` bytes.
+    unsafe {
+        (p as *mut usize).write_unaligned(len);
+        *(p as *mut u8).add(BYTES_HDR_SIZE + len) = 0;
+    }
+    p
+}
+
+/// Allocates a `Bytes` buffer with capacity `cap`, lets `fill` write into it and
+/// return the actual byte length (clamped to `cap`), or drops it and returns null
+/// if `fill` returns `None`.
+pub fn new_bytes_with<F: FnOnce(&mut [u8]) -> Option<usize>>(cap: usize, fill: F) -> *mut c_void {
+    let p = alloc_bytes(cap);
+    if p.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `alloc_bytes(cap)` allocates `[len: usize][data: cap + 1 bytes]`.
+    let res = {
+        let buf = unsafe { std::slice::from_raw_parts_mut((p as *mut u8).add(BYTES_HDR_SIZE), cap) };
+        fill(buf)
+    };
+    match res {
+        Some(n) => {
+            let written = n.min(cap);
+            // SAFETY: updates the length header and trailing NUL inside the allocation.
+            unsafe {
+                (p as *mut usize).write_unaligned(written);
+                *(p as *mut u8).add(BYTES_HDR_SIZE + written) = 0;
+            }
+            p
+        }
+        None => {
+            drop_value(p as i64);
+            std::ptr::null_mut()
+        }
+    }
+}
+
 /// A new runtime Bytes value the caller owns.
 pub fn new_bytes(data: &[u8]) -> i64 {
-    unsafe { raw::llm_bytes_from(data.as_ptr() as *const c_void, data.len()) as i64 }
+    if data.is_empty() {
+        return alloc_bytes(0) as i64;
+    }
+    new_bytes_with(data.len(), |dst| {
+        dst.copy_from_slice(data);
+        Some(data.len())
+    }) as i64
 }
 
 pub fn dup_value(v: i64) -> i64 {
-    unsafe { raw::llm_dup(v as c_long) as i64 }
+    llm_memory::dup(v as c_long) as i64
 }
 
 pub fn drop_value(v: i64) {
-    unsafe { raw::llm_drop(v as c_long) }
+    llm_memory::drop_val(v as c_long);
 }
 
 #[inline]
 pub fn is_type(v: i64, ty: c_uint) -> bool {
-    unsafe { raw::llm_rt_is_type(v as c_long, ty) != 0 }
+    llm_memory::rt_is_type(v as c_long, ty)
 }
 
 #[inline]
 pub fn is_bytes(v: i64) -> bool {
-    unsafe { raw::llm_is_bytes(v as c_long) != 0 }
+    llm_memory::rt_is_type(v as c_long, RT_TYPE_BYTES)
 }
 
 #[inline]
 pub fn probe_value(v: i64) -> i32 {
-    unsafe { raw::llm_rt_probe(v as c_long) as i32 }
+    llm_memory::rt_probe(v as c_long).map(|t| t as i32).unwrap_or(-1)
+}
+
+#[inline]
+pub fn probe_and_dup(v: i64) -> Option<(c_uint, bool)> {
+    llm_memory::rt_probe_and_dup(v as c_long)
 }
 
 #[inline]
 pub fn is_static_str(v: i64) -> bool {
-    unsafe { raw::llm_rt_is_static_str(v as c_long) != 0 }
+    llm_memory::rt_is_static_str(v as c_long)
 }
 
 #[inline]
@@ -489,43 +621,61 @@ impl Drop for DbRowsBuilder {
     }
 }
 
-/// RAII view over the sorted adopted-cell array returned by `llm_soa_adopted_sorted`.
-pub struct SoaAdopted {
-    ptr: *mut c_long,
-    len: usize,
+/// Borrowed view over a Struct-of-Arrays instance (`[count, col_0, col_1, ...]`).
+#[derive(Clone, Copy)]
+pub struct SoaView {
+    base: *const c_long,
+    count: usize,
 }
 
-impl SoaAdopted {
+impl SoaView {
     /// # Safety
-    /// `instance` must be a valid SoA instance pointer.
-    pub unsafe fn from_instance(instance: *mut c_long) -> Self {
-        let mut ptr: *mut c_long = std::ptr::null_mut();
-        let n = raw::llm_soa_adopted_sorted(instance, &mut ptr);
-        if ptr.is_null() || n <= 0 {
-            SoaAdopted { ptr: std::ptr::null_mut(), len: 0 }
-        } else {
-            SoaAdopted { ptr, len: n as usize }
+    /// If `inst` is above `llm_ptr_floor`, it must point to a live SoA layout
+    /// `[count, col_0, ...]` for the duration of any column reads.
+    #[inline]
+    pub unsafe fn from_raw(inst: i64) -> Option<Self> {
+        if !maybe_ptr(inst) {
+            return None;
         }
+        let base = inst as *const c_long;
+        let count = (*base).max(0) as usize;
+        Some(SoaView { base, count })
     }
-}
 
-impl Deref for SoaAdopted {
-    type Target = [c_long];
-    fn deref(&self) -> &[c_long] {
-        if self.ptr.is_null() || self.len == 0 {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// # Safety
+    /// `col` must be within the SoA instance's field count.
+    #[inline]
+    pub unsafe fn col(&self, col: usize) -> &[c_long] {
+        if self.count == 0 {
+            return &[];
+        }
+        let p = *self.base.add(col + 1) as *const c_long;
+        if p.is_null() {
             &[]
         } else {
-            // SAFETY: `ptr` was malloc'd with `len` initialized `c_long` elements.
-            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+            std::slice::from_raw_parts(p, self.count)
         }
     }
-}
 
-impl Drop for SoaAdopted {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            // SAFETY: `ptr` was allocated with `malloc` by `llm_soa_adopted_sorted`.
-            unsafe { raw::free(self.ptr as *mut c_void) };
+    /// # Safety
+    /// `col` must be within the SoA instance's field count and `row < self.len()`.
+    #[inline]
+    pub unsafe fn cell(&self, col: usize, row: usize) -> c_long {
+        let p = *self.base.add(col + 1) as *const c_long;
+        if p.is_null() {
+            0
+        } else {
+            *p.add(row)
         }
     }
 }
@@ -578,14 +728,7 @@ impl SoaBuilder {
     pub fn finish(mut self, adopted: &[c_long]) -> *mut c_long {
         let inst = self.instance;
         if !adopted.is_empty() {
-            // SAFETY: `inst` is a live SoA instance and `adopted` is a valid slice.
-            unsafe {
-                raw::llm_soa_adopt_cells(
-                    inst as *mut c_void,
-                    adopted.as_ptr(),
-                    adopted.len() as c_long,
-                );
-            }
+            soa_adopt_cells(inst as *mut c_void, adopted);
         }
         // Clear `instance` so `Drop` releases only `self.cols`'s Vec buffer, not the SoA allocation.
         self.instance = std::ptr::null_mut();
@@ -875,9 +1018,7 @@ impl<T: 'static> HandleType<T> {
     /// Registers (or looks up) the type. Re-registration by name returns
     /// the same id, so this is safe to call from a `OnceLock`.
     pub fn register(name: &str) -> HandleType<T> {
-        let c = CString::new(name).unwrap();
-        // SAFETY: `c` is a valid NUL-terminated C string and `Self::drop_impl` matches `T`.
-        let id = unsafe { raw::llm_rt_register_type(c.as_ptr(), Some(Self::drop_impl)) };
+        let id = llm_memory::rt_register_type_bytes(name.as_bytes(), Some(Self::drop_impl));
         HandleType { id, _marker: PhantomData }
     }
 
@@ -888,9 +1029,9 @@ impl<T: 'static> HandleType<T> {
 
     pub fn wrap(&self, value: T) -> i64 {
         let ptr = Box::into_raw(Box::new(value));
-        // SAFETY: allocates a pointer-sized payload under `self.id` holding `ptr`.
+        let obj = llm_memory::rt_alloc(std::mem::size_of::<*mut T>(), self.id) as *mut *mut T;
+        // SAFETY: `obj` is either null or a freshly allocated pointer-sized payload for `self.id`.
         unsafe {
-            let obj = raw::llm_rt_alloc(std::mem::size_of::<*mut T>(), self.id) as *mut *mut T;
             if obj.is_null() {
                 drop(Box::from_raw(ptr));
                 return 0;
@@ -903,11 +1044,12 @@ impl<T: 'static> HandleType<T> {
     /// Borrows `&T` for the duration of `f` while holding an `RtVal` refcount guard
     /// so the handle cannot be freed concurrently during `f`.
     pub fn with_ref<R>(&self, v: i64, f: impl FnOnce(&T) -> R) -> Option<R> {
-        if !self.is(v) {
+        let (ty, owned) = llm_memory::rt_probe_and_dup(v as c_long)?;
+        let _guard = if owned { Some(RtVal::from_raw(v)) } else { None };
+        if ty != self.id {
             return None;
         }
-        let _guard = RtVal::from_raw(dup_value(v));
-        // SAFETY: `self.is(v)` guarantees `v` is a live `HandleType<T>` payload,
+        // SAFETY: `ty == self.id` guarantees `v` is a live `HandleType<T>` payload,
         // and `_guard` keeps its refcount >= 1 until `f` returns.
         let ptr = unsafe { (v as *const *const T).read_unaligned() };
         let r = unsafe { ptr.as_ref()? };
@@ -999,7 +1141,7 @@ pub fn fetch(rq: &FetchRequest) -> Result<FetchResponse, String> {
         let msg = unsafe { CStr::from_ptr(res.error.as_ptr()) }.to_string_lossy().into_owned();
         return Err(if msg.is_empty() { "transport failure".to_string() } else { msg });
     }
-    let body = unsafe { arg_bytes(res.body as i64) }.map(|b| b.to_vec()).unwrap_or_default();
+    let body = arg_bytes_vec(res.body as i64).unwrap_or_default();
     let headers = if res.headers.is_null() {
         String::new()
     } else {

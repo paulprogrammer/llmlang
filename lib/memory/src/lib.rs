@@ -15,29 +15,43 @@
 //! startup via `llm_rt_register_static_strs` into a zero-allocation intrusive
 //! linked list so `db_param_kind` recognizes string literals exactly.
 
-use llm_rt_sys as rt;
-use llm_rt_sys::raw::DropFn;
 use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicIsize, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 
+pub type DropFn = extern "C" fn(obj: c_long);
+
 const LLM_RT_MAGIC: u32 = 0x4C4C_4D52;
 const LLM_RT_IMMORTAL: u32 = 0xFFFF_FFFF;
 const LLM_RT_PREFIX: usize = 16;
 
-const RT_TYPE_RAW: u32 = 0;
-const RT_TYPE_STRING: u32 = 1;
-const RT_TYPE_JSON: u32 = 2;
-const RT_TYPE_SOCKET: u32 = 3;
-const RT_TYPE_DB: u32 = 4;
-const RT_TYPE_FILE: u32 = 5;
-const RT_TYPE_TLS_CONFIG: u32 = 6;
-const RT_TYPE_TLS_CTX: u32 = 7;
-const RT_TYPE_CRYPTO_KEY: u32 = 8;
-const RT_TYPE_BYTES: u32 = 9;
+pub const RT_TYPE_RAW: u32 = 0;
+pub const RT_TYPE_STRING: u32 = 1;
+pub const RT_TYPE_JSON: u32 = 2;
+pub const RT_TYPE_SOCKET: u32 = 3;
+pub const RT_TYPE_DB: u32 = 4;
+pub const RT_TYPE_FILE: u32 = 5;
+pub const RT_TYPE_TLS_CONFIG: u32 = 6;
+pub const RT_TYPE_TLS_CTX: u32 = 7;
+pub const RT_TYPE_CRYPTO_KEY: u32 = 8;
+pub const RT_TYPE_BYTES: u32 = 9;
 const RT_TYPE_FIRST_DYNAMIC: usize = 64;
 const RT_TYPE_MAX: usize = 256;
+
+#[inline]
+pub fn maybe_ptr(v: i64) -> bool {
+    (v as usize) >= llm_ptr_floor.load(Ordering::Relaxed)
+}
+
+#[inline]
+unsafe fn cstr_bytes<'a>(p: *const c_char) -> Option<&'a [u8]> {
+    if p.is_null() {
+        None
+    } else {
+        Some(CStr::from_ptr(p).to_bytes())
+    }
+}
 
 /// Kept exported for C tests (`core_abi_test.c`) and remaining C runtime
 /// callers (`io.c`, `http_server.c`, `errors.c`). Value classification and
@@ -304,11 +318,10 @@ pub extern "C" fn llm_rt_register_static_strs(node: *mut StaticStrNode) {
     }
 }
 
-#[no_mangle]
-pub extern "C" fn llm_rt_is_static_str(v: c_long) -> c_int {
+pub fn rt_is_static_str(v: c_long) -> bool {
     let addr = v as usize;
     if addr == 0 {
-        return 0;
+        return false;
     }
     let mut cur = G_STATIC_STRS.load(Ordering::Acquire);
     while !cur.is_null() {
@@ -317,27 +330,36 @@ pub extern "C" fn llm_rt_is_static_str(v: c_long) -> c_int {
             if addr >= n.min_addr && addr <= n.max_addr {
                 for i in 0..n.len {
                     if *n.ptrs.add(i) == v {
-                        return 1;
+                        return true;
                     }
                 }
             }
             cur = n.next;
         }
     }
-    0
+    false
+}
+
+#[no_mangle]
+pub extern "C" fn llm_rt_is_static_str(v: c_long) -> c_int {
+    c_int::from(rt_is_static_str(v))
 }
 
 /// Registers an immortal static runtime object (such as the DB NULL sentinel)
 /// in `LiveRegistry` so `llm_rt_header` / `llm_rt_probe` / `llm_rt_is_type`
 /// recognize it without dereferencing unmapped memory.
-#[no_mangle]
-pub extern "C" fn llm_rt_register_immortal(ptr: *const c_void, ty: c_uint) {
+pub fn rt_register_immortal(ptr: *const c_void, ty: u32) {
     let addr = ptr as usize;
     if addr <= 1 {
         return;
     }
     let mut g = shard_of(addr).write().unwrap_or_else(|e| e.into_inner());
     g.insert(addr, ty);
+}
+
+#[no_mangle]
+pub extern "C" fn llm_rt_register_immortal(ptr: *const c_void, ty: c_uint) {
+    rt_register_immortal(ptr, ty);
 }
 
 // ------------------------------------------------------------ open type registry
@@ -413,21 +435,18 @@ pub extern "C" fn llm_rt_set_builtin_drop(ty: c_uint, name: *const c_char, drop_
     let mut reg = TYPES.lock().unwrap_or_else(|e| e.into_inner());
     if !reg.entries[t].has_name {
         // SAFETY: `name` is null or a valid NUL-terminated C string.
-        if let Some(bytes) = unsafe { rt::cstr_bytes(name) } {
+        if let Some(bytes) = unsafe { cstr_bytes(name) } {
             reg.entries[t].set_name(bytes);
         }
     }
     reg.entries[t].drop_fn = drop_fn;
 }
 
-#[no_mangle]
-pub extern "C" fn llm_rt_register_type(name: *const c_char, drop_fn: Option<DropFn>) -> c_uint {
-    // SAFETY: `name` is null or a valid NUL-terminated C string.
-    let bytes = unsafe { rt::cstr_bytes(name) }.unwrap_or(&[]);
+pub fn rt_register_type_bytes(bytes: &[u8], drop_fn: Option<DropFn>) -> u32 {
     let mut reg = TYPES.lock().unwrap_or_else(|e| e.into_inner());
     for t in RT_TYPE_FIRST_DYNAMIC..reg.next_type {
         if reg.entries[t].has_name && reg.entries[t].name_bytes() == bytes {
-            return t as c_uint;
+            return t as u32;
         }
     }
     if reg.next_type >= RT_TYPE_MAX {
@@ -441,7 +460,14 @@ pub extern "C" fn llm_rt_register_type(name: *const c_char, drop_fn: Option<Drop
     reg.next_type += 1;
     reg.entries[t].set_name(bytes);
     reg.entries[t].drop_fn = drop_fn;
-    t as c_uint
+    t as u32
+}
+
+#[no_mangle]
+pub extern "C" fn llm_rt_register_type(name: *const c_char, drop_fn: Option<DropFn>) -> c_uint {
+    // SAFETY: `name` is null or a valid NUL-terminated C string.
+    let bytes = unsafe { cstr_bytes(name) }.unwrap_or(&[]);
+    rt_register_type_bytes(bytes, drop_fn) as c_uint
 }
 
 #[no_mangle]
@@ -460,14 +486,55 @@ pub extern "C" fn llm_rt_type_name(ty: c_uint) -> *const c_char {
 
 // ------------------------------------------------------------ probes & allocation
 
-#[no_mangle]
-pub extern "C" fn llm_rt_probe(v: c_long) -> c_int {
+pub fn rt_probe(v: c_long) -> Option<u32> {
     let addr = v as usize;
     if addr <= 1 {
-        return -1;
+        return None;
     }
     let g = shard_of(addr).read().unwrap_or_else(|e| e.into_inner());
-    match g.get(addr) {
+    g.get(addr)
+}
+
+/// Atomically checks whether `v` is a live runtime object and, if so, acquires
+/// a reference while holding the shard read lock. Returns `Some((ty, needs_drop))`
+/// where `needs_drop` is `false` for immortal objects and `true` when the caller
+/// now owns one reference to release via [`drop_val`].
+pub fn rt_probe_and_dup(v: c_long) -> Option<(u32, bool)> {
+    let addr = v as usize;
+    if addr <= 1 {
+        return None;
+    }
+    let g = shard_of(addr).read().unwrap_or_else(|e| e.into_inner());
+    let ty = g.get(addr)?;
+    let header = header_ptr(addr) as *const LlmRtHeader;
+    // SAFETY: `addr` is in `LiveRegistry` and we hold the shard read lock, so
+    // `llm_drop` cannot remove or free the header until we drop `g`.
+    unsafe {
+        let mut rc = (*header).ref_cnt.load(Ordering::Acquire);
+        loop {
+            if rc == LLM_RT_IMMORTAL {
+                return Some((ty, false));
+            }
+            if rc == 0 {
+                // Object is currently tearing down in `llm_drop`.
+                return None;
+            }
+            match (*header).ref_cnt.compare_exchange_weak(
+                rc,
+                rc + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some((ty, true)),
+                Err(cur) => rc = cur,
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn llm_rt_probe(v: c_long) -> c_int {
+    match rt_probe(v) {
         Some(ty) => ty as c_int,
         None => -1,
     }
@@ -487,14 +554,13 @@ pub extern "C" fn llm_rt_header(v: c_long) -> *mut LlmRtHeader {
     }
 }
 
+pub fn rt_is_type(v: c_long, ty: u32) -> bool {
+    rt_probe(v) == Some(ty)
+}
+
 #[no_mangle]
 pub extern "C" fn llm_rt_is_type(v: c_long, ty: c_uint) -> c_int {
-    let addr = v as usize;
-    if addr <= 1 {
-        return 0;
-    }
-    let g = shard_of(addr).read().unwrap_or_else(|e| e.into_inner());
-    c_int::from(g.get(addr) == Some(ty))
+    c_int::from(rt_is_type(v, ty))
 }
 
 #[inline]
@@ -502,8 +568,7 @@ fn header_ptr(addr: usize) -> *mut LlmRtHeader {
     (addr - size_of::<LlmRtHeader>()) as *mut LlmRtHeader
 }
 
-#[no_mangle]
-pub extern "C" fn llm_rt_alloc(size: usize, ty: c_uint) -> *mut c_void {
+pub fn rt_alloc(size: usize, ty: u32) -> *mut c_void {
     let Some(total) = LLM_RT_PREFIX.checked_add(size) else {
         return std::ptr::null_mut();
     };
@@ -529,12 +594,35 @@ pub extern "C" fn llm_rt_alloc(size: usize, ty: c_uint) -> *mut c_void {
 }
 
 #[no_mangle]
-pub extern "C" fn llm_rt_strdup(s: *const c_char) -> *mut c_char {
-    // SAFETY: `s` is null or a valid NUL-terminated C string.
-    let Some(bytes) = (unsafe { rt::cstr_bytes(s) }) else {
+pub extern "C" fn llm_rt_alloc(size: usize, ty: c_uint) -> *mut c_void {
+    rt_alloc(size, ty)
+}
+
+pub fn alloc_string_bytes(bytes: &[u8]) -> *mut c_char {
+    let Some(alloc_len) = bytes.len().checked_add(1) else {
         return std::ptr::null_mut();
     };
-    rt::new_string_bytes(bytes) as *mut c_char
+    let p = rt_alloc(alloc_len, RT_TYPE_STRING) as *mut u8;
+    if p.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `p` is a writable buffer of `bytes.len() + 1` bytes.
+    unsafe {
+        if !bytes.is_empty() {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+        }
+        *p.add(bytes.len()) = 0;
+    }
+    p as *mut c_char
+}
+
+#[no_mangle]
+pub extern "C" fn llm_rt_strdup(s: *const c_char) -> *mut c_char {
+    // SAFETY: `s` is null or a valid NUL-terminated C string.
+    let Some(bytes) = (unsafe { cstr_bytes(s) }) else {
+        return std::ptr::null_mut();
+    };
+    alloc_string_bytes(bytes)
 }
 
 #[no_mangle]
@@ -559,8 +647,7 @@ pub extern "C" fn llm_alloc(size: c_long) -> *mut c_void {
 
 // ------------------------------------------------------------ dup & drop
 
-#[no_mangle]
-pub extern "C" fn llm_dup(s: c_long) -> c_long {
+pub fn dup(s: c_long) -> c_long {
     let addr = s as usize;
     if addr <= 1 {
         return s;
@@ -577,6 +664,11 @@ pub extern "C" fn llm_dup(s: c_long) -> c_long {
     s
 }
 
+#[no_mangle]
+pub extern "C" fn llm_dup(s: c_long) -> c_long {
+    dup(s)
+}
+
 fn lookup_drop_fn(ty: u32) -> Option<DropFn> {
     let t = ty as usize;
     if t >= RT_TYPE_MAX {
@@ -586,8 +678,7 @@ fn lookup_drop_fn(ty: u32) -> Option<DropFn> {
     reg.entries[t].drop_fn
 }
 
-#[no_mangle]
-pub extern "C" fn llm_drop(s: c_long) {
+pub fn drop_val(s: c_long) {
     let addr = s as usize;
     if addr <= 1 {
         return;
@@ -680,6 +771,11 @@ pub extern "C" fn llm_drop(s: c_long) {
     }
 }
 
+#[no_mangle]
+pub extern "C" fn llm_drop(s: c_long) {
+    drop_val(s);
+}
+
 // ------------------------------------------------------------ SoA adopted cells
 
 struct AdoptedEntry {
@@ -700,13 +796,10 @@ fn adopt_shard_of(inst: usize) -> &'static Mutex<Vec<AdoptedEntry>> {
     &ADOPTED[idx].0
 }
 
-#[no_mangle]
-pub extern "C" fn llm_soa_adopt_cells(instance: *mut c_void, vals: *const c_long, n: c_long) {
-    if instance.is_null() || vals.is_null() || n <= 0 {
+pub fn soa_adopt_slice(inst: usize, slice: &[c_long]) {
+    if inst == 0 || slice.is_empty() {
         return;
     }
-    let inst = instance as usize;
-    let slice = unsafe { std::slice::from_raw_parts(vals, n as usize) };
     let mut bucket = adopt_shard_of(inst).lock().unwrap_or_else(|e| e.into_inner());
     for entry in bucket.iter_mut() {
         if entry.instance == inst {
@@ -722,8 +815,32 @@ pub extern "C" fn llm_soa_adopt_cells(instance: *mut c_void, vals: *const c_long
 }
 
 #[no_mangle]
+pub extern "C" fn llm_soa_adopt_cells(instance: *mut c_void, vals: *const c_long, n: c_long) {
+    if instance.is_null() || vals.is_null() || n <= 0 {
+        return;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(vals, n as usize) };
+    soa_adopt_slice(instance as usize, slice);
+}
+
+#[no_mangle]
 pub extern "C" fn llm_soa_adopt(instance: c_long, val: c_long) {
-    llm_soa_adopt_cells(instance as *mut c_void, &val, 1);
+    soa_adopt_slice(instance as usize, &[val]);
+}
+
+pub fn soa_adopted_sorted(inst: usize) -> Vec<c_long> {
+    if inst == 0 || ADOPTED_LIVE.load(Ordering::Relaxed) == 0 {
+        return Vec::new();
+    }
+    let mut copy: Vec<c_long> = {
+        let bucket = adopt_shard_of(inst).lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = bucket.iter().find(|e| e.instance == inst) else {
+            return Vec::new();
+        };
+        entry.vals.clone()
+    };
+    copy.sort_unstable();
+    copy
 }
 
 #[no_mangle]
@@ -731,21 +848,13 @@ pub extern "C" fn llm_soa_adopted_sorted(instance: *mut c_long, out: *mut *mut c
     if !out.is_null() {
         unsafe { *out = std::ptr::null_mut() };
     }
-    if instance.is_null() || out.is_null() || ADOPTED_LIVE.load(Ordering::Relaxed) == 0 {
+    if instance.is_null() || out.is_null() {
         return 0;
     }
-    let inst = instance as usize;
-    let mut copy: Vec<c_long> = {
-        let bucket = adopt_shard_of(inst).lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = bucket.iter().find(|e| e.instance == inst) else {
-            return 0;
-        };
-        entry.vals.clone()
-    };
+    let copy = soa_adopted_sorted(instance as usize);
     if copy.is_empty() {
         return 0;
     }
-    copy.sort_unstable();
     let buf = unsafe { libc::malloc(copy.len() * size_of::<c_long>()) as *mut c_long };
     if buf.is_null() {
         return 0;
@@ -776,7 +885,7 @@ fn release_adopted(inst: usize) {
     };
     if let Some(vals) = found {
         for v in vals {
-            llm_drop(v);
+            drop_val(v);
         }
     }
 }
@@ -784,7 +893,7 @@ fn release_adopted(inst: usize) {
 #[no_mangle]
 pub extern "C" fn llm_drop_soa(instance: *mut c_long, field_count: c_long) {
     let addr = instance as usize;
-    if !rt::maybe_ptr(addr as i64) {
+    if !maybe_ptr(addr as i64) {
         return;
     }
     release_adopted(addr);
@@ -792,7 +901,7 @@ pub extern "C" fn llm_drop_soa(instance: *mut c_long, field_count: c_long) {
     unsafe {
         for i in 0..(field_count.max(0) as usize) {
             let col = *instance.add(i + 1);
-            if rt::maybe_ptr(col as i64) {
+            if maybe_ptr(col as i64) {
                 libc::free(col as *mut c_void);
             }
         }
@@ -878,5 +987,17 @@ mod tests {
         assert_eq!(llm_rt_is_static_str(600_000), 0);
         // Clean up global list before stack node drops!
         G_STATIC_STRS.store(std::ptr::null_mut(), Ordering::SeqCst);
+    }
+
+    #[test]
+    fn probe_and_dup_acquires_ref_and_rejects_dropped() {
+        let s = alloc_string_bytes(b"hello") as c_long;
+        assert_eq!(rt_probe_and_dup(s), Some((RT_TYPE_STRING, true)));
+        assert_eq!(rt_probe_and_dup(12345), None);
+        drop_val(s);
+        assert_eq!(rt_probe(s), Some(RT_TYPE_STRING));
+        drop_val(s);
+        assert_eq!(rt_probe(s), None);
+        assert_eq!(rt_probe_and_dup(s), None);
     }
 }

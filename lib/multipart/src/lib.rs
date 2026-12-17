@@ -371,22 +371,22 @@ fn form_type() -> &'static rt::HandleType<Mutex<Form>> {
 }
 
 fn with_part<F: FnOnce(&mut Part) -> i64>(form: i64, name: i64, absent: i64, f: F) -> i64 {
-    let Some(name) = (unsafe { rt::arg_str(name) }) else {
-        return absent;
-    };
-    match form_type().with_ref(form, |mu| {
-        let mut form = mu.lock().unwrap_or_else(|e| e.into_inner());
-        match form.parts.iter_mut().find(|p| p.name == name) {
-            Some(p) => f(p),
-            None => absent,
+    rt::with_arg_str(name, |name| {
+        match form_type().with_ref(form, |mu| {
+            let mut form = mu.lock().unwrap_or_else(|e| e.into_inner());
+            match form.parts.iter_mut().find(|p| p.name == name) {
+                Some(p) => f(p),
+                None => absent,
+            }
+        }) {
+            Some(v) => v,
+            None => {
+                rt::set_error(400, "not a multipart form");
+                absent
+            }
         }
-    }) {
-        Some(v) => v,
-        None => {
-            rt::set_error(400, "not a multipart form");
-            absent
-        }
-    }
+    })
+    .unwrap_or(absent)
 }
 
 #[no_mangle]

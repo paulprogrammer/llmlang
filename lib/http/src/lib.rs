@@ -538,10 +538,10 @@ fn env_ms(name: &str, dflt: i64) -> i64 {
 #[inline]
 fn alloc_socket_handle<T>(sub_type: c_int, value: T) -> c_long {
     let inner = Box::into_raw(Box::new(value));
-    // SAFETY: allocates a `SocketHandle<T>` payload with `RT_TYPE_SOCKET` header.
+    let obj = rt::rt_alloc(size_of::<SocketHandle<T>>(), rt::RT_TYPE_SOCKET)
+        as *mut SocketHandle<T>;
+    // SAFETY: `obj` is null or a freshly allocated `SocketHandle<T>` payload.
     unsafe {
-        let obj = raw::llm_rt_alloc(size_of::<SocketHandle<T>>(), rt::RT_TYPE_SOCKET)
-            as *mut SocketHandle<T>;
         if obj.is_null() {
             drop(Box::from_raw(inner));
             return 0;
@@ -803,40 +803,6 @@ fn reason_phrase(status: c_int) -> &'static str {
     }
 }
 
-fn reason_phrase_cstr(status: c_int) -> *const c_char {
-    let bytes: &'static [u8] = match status {
-        100 => b"Continue\0",
-        200 => b"OK\0",
-        201 => b"Created\0",
-        202 => b"Accepted\0",
-        204 => b"No Content\0",
-        301 => b"Moved Permanently\0",
-        302 => b"Found\0",
-        304 => b"Not Modified\0",
-        400 => b"Bad Request\0",
-        401 => b"Unauthorized\0",
-        403 => b"Forbidden\0",
-        404 => b"Not Found\0",
-        405 => b"Method Not Allowed\0",
-        408 => b"Request Timeout\0",
-        409 => b"Conflict\0",
-        411 => b"Length Required\0",
-        413 => b"Content Too Large\0",
-        415 => b"Unsupported Media Type\0",
-        417 => b"Expectation Failed\0",
-        422 => b"Unprocessable Content\0",
-        429 => b"Too Many Requests\0",
-        431 => b"Request Header Fields Too Large\0",
-        500 => b"Internal Server Error\0",
-        501 => b"Not Implemented\0",
-        502 => b"Bad Gateway\0",
-        503 => b"Service Unavailable\0",
-        504 => b"Gateway Timeout\0",
-        _ => b"Status\0",
-    };
-    bytes.as_ptr() as *const c_char
-}
-
 fn has_header_line(headers: Option<&[u8]>, name: &[u8]) -> bool {
     let Some(h) = headers else {
         return false;
@@ -1003,14 +969,14 @@ pub extern "C" fn llm_http_server_respond(req_ptr: c_long, data_str: *const c_ch
         return 0;
     }
     let data_val = data_str as i64;
-    // SAFETY: `data_str` is a live llmlang string or Bytes argument for the duration of this call.
-    let body = unsafe { rt::arg_bytes(data_val) }.unwrap_or(&[]);
-    if !rt::is_bytes(data_val) && body.starts_with(b"HTTP/1.") {
+    let is_bytes = rt::is_bytes(data_val);
+    let body = rt::arg_bytes_vec(data_val).unwrap_or_default();
+    if !is_bytes && body.starts_with(b"HTTP/1.") {
         c.responded = true;
         c.close_after = true;
-        return c_long::from(conn_write_all(c, body));
+        return c_long::from(conn_write_all(c, &body));
     }
-    c_long::from(conn_reply(c, 200, None, body, owns_conn))
+    c_long::from(conn_reply(c, 200, None, &body, owns_conn))
 }
 
 // ---------------------------------------------------------------------------
@@ -1563,9 +1529,8 @@ pub extern "C" fn llm_https_server(
         rt::set_error(501, "http: HTTPS needs the tls component");
         return 0;
     };
-    // SAFETY: `port_ptr` is a live llmlang string (or integer/null).
-    let port = unsafe { rt::arg_cstr_bytes(port_ptr as i64) };
-    let server_ptr = listen_server(port);
+    let port = rt::with_arg_cstr_bytes(port_ptr as i64, <[u8]>::to_vec);
+    let server_ptr = listen_server(port.as_deref());
     if server_ptr == 0 {
         return 0;
     }
@@ -1648,9 +1613,8 @@ pub extern "C" fn llm_http_server_accept(server_ptr: c_long) -> c_long {
 #[no_mangle]
 pub extern "C" fn llm_http_server(op: c_long, arg: c_long) -> c_long {
     if op == 0 {
-        // SAFETY: `arg` is an llmlang string or integer/null.
-        let port = unsafe { rt::arg_cstr_bytes(arg as i64) };
-        return listen_server(port);
+        let port = rt::with_arg_cstr_bytes(arg as i64, <[u8]>::to_vec);
+        return listen_server(port.as_deref());
     }
     if op == 4 {
         if let Some(server) = as_server(arg) {
@@ -1922,26 +1886,25 @@ pub extern "C" fn http_set_limit(server_ptr: c_long, name_ptr: c_long, value: c_
     if value <= 0 {
         return 0;
     }
-    // SAFETY: `name_ptr` is an llmlang string argument (or integer/null).
-    let Some(n) = (unsafe { rt::arg_cstr_bytes(name_ptr as i64) }) else {
-        return 0;
-    };
     let Some(s) = as_server(server_ptr) else {
         return 0;
     };
     let v = value as i64;
-    match n {
-        b"max_body" => s.max_body.store(v, Ordering::Relaxed),
-        b"max_header" => s.max_header.store(v, Ordering::Relaxed),
-        b"header_timeout_ms" => s.header_timeout_ms.store(v, Ordering::Relaxed),
-        b"body_timeout_ms" => s.body_timeout_ms.store(v, Ordering::Relaxed),
-        b"idle_timeout_ms" => s.idle_timeout_ms.store(v, Ordering::Relaxed),
-        b"write_timeout_ms" => s.write_timeout_ms.store(v, Ordering::Relaxed),
-        b"max_connections" => s.max_connections.store(v, Ordering::Relaxed),
-        b"drain_ms" => s.drain_ms.store(v, Ordering::Relaxed),
-        _ => return 0,
-    }
-    1
+    rt::with_arg_cstr_bytes(name_ptr as i64, |n| {
+        match n {
+            b"max_body" => s.max_body.store(v, Ordering::Relaxed),
+            b"max_header" => s.max_header.store(v, Ordering::Relaxed),
+            b"header_timeout_ms" => s.header_timeout_ms.store(v, Ordering::Relaxed),
+            b"body_timeout_ms" => s.body_timeout_ms.store(v, Ordering::Relaxed),
+            b"idle_timeout_ms" => s.idle_timeout_ms.store(v, Ordering::Relaxed),
+            b"write_timeout_ms" => s.write_timeout_ms.store(v, Ordering::Relaxed),
+            b"max_connections" => s.max_connections.store(v, Ordering::Relaxed),
+            b"drain_ms" => s.drain_ms.store(v, Ordering::Relaxed),
+            _ => return 0,
+        }
+        1
+    })
+    .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -1951,31 +1914,30 @@ pub extern "C" fn http_set_limit(server_ptr: c_long, name_ptr: c_long, value: c_
 /// `http set_ctx req key value` -> 1 (0 for a bad request or reserved `conn.*` key)
 #[no_mangle]
 pub extern "C" fn http_set_ctx(req_ptr: c_long, key_ptr: c_long, value: c_long) -> c_long {
-    // SAFETY: `key_ptr` is an llmlang string argument (or integer/null).
-    let Some(key) = (unsafe { rt::arg_cstr_bytes(key_ptr as i64) }) else {
-        return 0;
-    };
     let Some(req) = as_request(req_ptr) else {
         return 0;
     };
-    if key.starts_with(b"conn.") {
-        return 0; // reserved read-only transport metadata
-    }
-    let owned = if rt::probe_value(value as i64) >= 0 {
-        rt::dup_value(value as i64);
-        Some(rt::RtVal::from_raw(value as i64))
-    } else {
-        None
-    };
-    for e in &mut req.ctx {
-        if e.key.as_slice() == key {
-            e.value = value;
-            e._owned = owned;
-            return 1;
+    rt::with_arg_cstr_bytes(key_ptr as i64, |key| {
+        if key.starts_with(b"conn.") {
+            return 0; // reserved read-only transport metadata
         }
-    }
-    req.ctx.push(CtxEntry { key: key.to_vec(), value, _owned: owned });
-    1
+        let owned = if rt::probe_value(value as i64) >= 0 {
+            rt::dup_value(value as i64);
+            Some(rt::RtVal::from_raw(value as i64))
+        } else {
+            None
+        };
+        for e in &mut req.ctx {
+            if e.key.as_slice() == key {
+                e.value = value;
+                e._owned = owned;
+                return 1;
+            }
+        }
+        req.ctx.push(CtxEntry { key: key.to_vec(), value, _owned: owned });
+        1
+    })
+    .unwrap_or(0)
 }
 
 fn ctx_cache_str(req: &mut HttpRequest, key: &[u8], val: &str) -> c_long {
@@ -2027,22 +1989,21 @@ fn conn_ctx_get(req: &mut HttpRequest, key: &[u8]) -> c_long {
 /// `http ctx req key` -> the stored value (borrowed) or 0
 #[no_mangle]
 pub extern "C" fn http_ctx(req_ptr: c_long, key_ptr: c_long) -> c_long {
-    // SAFETY: `key_ptr` is an llmlang string argument (or integer/null).
-    let Some(key) = (unsafe { rt::arg_cstr_bytes(key_ptr as i64) }) else {
-        return 0;
-    };
     let Some(req) = as_request(req_ptr) else {
         return 0;
     };
-    for e in &req.ctx {
-        if e.key.as_slice() == key {
-            return e.value;
+    rt::with_arg_cstr_bytes(key_ptr as i64, |key| {
+        for e in &req.ctx {
+            if e.key.as_slice() == key {
+                return e.value;
+            }
         }
-    }
-    if key.starts_with(b"conn.") {
-        return conn_ctx_get(req, key);
-    }
-    0
+        if key.starts_with(b"conn.") {
+            return conn_ctx_get(req, key);
+        }
+        0
+    })
+    .unwrap_or(0)
 }
 
 /// Generated before each guard: a guard starts with no per-task error.
@@ -2061,36 +2022,31 @@ pub extern "C" fn http_set_guard_deny(fn_ptr: c_long) -> c_long {
     1
 }
 
-fn guard_deny_problem_json(req_ptr: c_long, req: &HttpRequest) -> c_long {
-    let mut code = rt::error_code() as c_int;
+fn guard_deny_problem_json(req: &mut HttpRequest) -> c_long {
+    let mut code = rt::error_code();
     let raw_msg = rt::error_msg_cstr();
     // SAFETY: `raw_msg` is null or points to the current task's NUL-terminated error message.
-    let raw_nonempty = unsafe { rt::cstr_bytes(raw_msg) }.is_some_and(|b| !b.is_empty());
-    let msg: *const c_char = if !(400..=599).contains(&code) {
+    let detail_owned = unsafe { rt::cstr_lossy(raw_msg) };
+    let detail: &str = if !(400..=599).contains(&code) {
         code = 403;
-        c"forbidden".as_ptr()
-    } else if !raw_nonempty {
-        if code == 401 {
-            c"unauthorized".as_ptr()
-        } else {
-            c"forbidden".as_ptr()
-        }
+        "forbidden"
+    } else if detail_owned.is_empty() {
+        if code == 401 { "unauthorized" } else { "forbidden" }
     } else {
-        raw_msg
+        &detail_owned
     };
-    let ctype = c"Content-Type: application/problem+json".as_ptr();
-    // SAFETY: all C string pointers are valid NUL-terminated strings; `body` is malloc'd or null.
-    unsafe {
-        let body = raw::llm_json_problem_details(code, reason_phrase_cstr(code), msg, req.path.as_c_ptr());
-        if body.is_null() {
-            let fb = b"{\"type\":\"about:blank\",\"title\":\"Forbidden\",\"status\":403,\"detail\":\"forbidden\"}";
-            return llm_http_req_reply(req_ptr, code, ctype, fb.as_ptr(), fb.len()) as c_long;
-        }
-        let len = rt::cstr_bytes(body).map_or(0, <[u8]>::len);
-        let r = llm_http_req_reply(req_ptr, code, ctype, body as *const u8, len) as c_long;
-        raw::free(body as *mut c_void);
-        r
-    }
+    let instance = std::str::from_utf8(req.path.as_bytes()).unwrap_or("");
+    let body = llm_json::problem_details(code, reason_phrase(code as c_int), detail, instance);
+    let Some(c) = req.conn_mut() else {
+        return 0;
+    };
+    c_long::from(conn_reply(
+        c,
+        code as c_int,
+        Some(b"Content-Type: application/problem+json"),
+        body.as_bytes(),
+        false,
+    ))
 }
 
 /// Generated for a denial: calls the process-wide deny hook if installed,
@@ -2112,7 +2068,7 @@ pub extern "C-unwind" fn http_guard_deny(req_ptr: c_long) -> c_long {
         req.in_guard_deny = false;
         return r;
     }
-    guard_deny_problem_json(req_ptr, req)
+    guard_deny_problem_json(req)
 }
 
 // ---------------------------------------------------------------------------
@@ -2127,17 +2083,15 @@ pub extern "C" fn http_reply(
     headers_ptr: c_long,
     body_ptr: c_long,
 ) -> c_long {
-    if llm_is_http_request(req_ptr) == 0 {
+    let Some(req) = as_request(req_ptr) else {
         return 0;
-    }
-    // SAFETY: `body_ptr` and `headers_ptr` are live llmlang arguments for the duration of this call.
-    let body = unsafe { rt::arg_bytes(body_ptr as i64) }.unwrap_or(&[]);
-    let headers = if rt::maybe_ptr(headers_ptr as i64) {
-        headers_ptr as *const c_char
-    } else {
-        null()
     };
-    llm_http_req_reply(req_ptr, status as c_int, headers, body.as_ptr(), body.len()) as c_long
+    let Some(c) = req.conn_mut() else {
+        return 0;
+    };
+    let body = rt::arg_bytes_vec(body_ptr as i64).unwrap_or_default();
+    let headers = rt::with_arg_cstr_bytes(headers_ptr as i64, <[u8]>::to_vec);
+    c_long::from(conn_reply(c, status as c_int, headers.as_deref(), &body, false))
 }
 
 /// `http body req`: the whole request body as Bytes (0 on error).
@@ -2231,31 +2185,29 @@ fn decode_percent_bytes(src: &[u8]) -> Vec<u8> {
 
 #[no_mangle]
 pub extern "C" fn http_decode(s: c_long) -> c_long {
-    // SAFETY: `s` is an llmlang string argument (or integer/null).
-    let Some(src) = (unsafe { rt::arg_cstr_bytes(s as i64) }) else {
-        return rt::empty_string() as c_long;
-    };
-    let decoded = decode_percent_bytes(src);
-    rt::new_string_bytes(&decoded) as c_long
+    rt::with_arg_cstr_bytes(s as i64, |src| {
+        let decoded = decode_percent_bytes(src);
+        rt::new_string_bytes(&decoded) as c_long
+    })
+    .unwrap_or_else(|| rt::empty_string() as c_long)
 }
 
 /// Owned header lookup used by llmlang's `hdr req "Name"` expression (first
 /// occurrence wins, returns a newly dup'd string or `""`).
 #[no_mangle]
 pub extern "C" fn llm_http_get_header(req_ptr: c_long, name_ptr: c_long) -> c_long {
-    // SAFETY: `name_ptr` is an llmlang string argument (or integer/null).
-    let Some(target) = (unsafe { rt::arg_cstr_bytes(name_ptr as i64) }) else {
-        return rt::empty_string() as c_long;
-    };
     let Some(req) = as_request(req_ptr) else {
         return rt::empty_string() as c_long;
     };
-    for (k, v) in &req.headers {
-        if k.as_bytes().eq_ignore_ascii_case(target) {
-            return v.dup_raw();
+    rt::with_arg_cstr_bytes(name_ptr as i64, |target| {
+        for (k, v) in &req.headers {
+            if k.as_bytes().eq_ignore_ascii_case(target) {
+                return v.dup_raw();
+            }
         }
-    }
-    rt::empty_string() as c_long
+        rt::empty_string() as c_long
+    })
+    .unwrap_or_else(|| rt::empty_string() as c_long)
 }
 
 #[cfg(test)]

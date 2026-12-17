@@ -378,16 +378,17 @@ pub extern "C" fn spool_from_body(req: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn spool_write(h: i64, data: i64) -> i64 {
     rt::guard("spool_write", 0, || {
-        // SAFETY: `data` is a live argument for this FFI call.
-        let Some(bytes) = (unsafe { rt::arg_bytes(data) }) else {
+        rt::with_arg_bytes(data, |bytes| {
+            if write_bytes(h, bytes) {
+                bytes.len() as i64
+            } else {
+                0
+            }
+        })
+        .unwrap_or_else(|| {
             rt::set_error(400, "spool write: data must be a string or Bytes");
-            return 0;
-        };
-        if write_bytes(h, bytes) {
-            bytes.len() as i64
-        } else {
             0
-        }
+        })
     })
 }
 

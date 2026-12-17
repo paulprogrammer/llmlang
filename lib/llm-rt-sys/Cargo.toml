@@ -11,8 +11,12 @@ path = "src/lib.rs"
 
 [dependencies]
 libc.workspace = true
+llm-memory.workspace = true
+
+[dev-dependencies]
+llm-memory = { workspace = true, features = ["stubs"] }
 
 [features]
 # Panicking stand-ins for the C runtime symbols, so component unit tests
 # link without libllm_rt. Enable only as a dev-dependency.
-stubs = []
+stubs = ["llm-memory/stubs"]

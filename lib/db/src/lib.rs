@@ -3,16 +3,17 @@
 //! URL construction.
 
 use llm_rt_sys as rt;
-use llm_rt_sys::raw::{self, DatabaseDriver, DbRows};
+use llm_rt_sys::raw::{DatabaseDriver, DbRows};
 
 #[cfg(test)]
 extern crate llm_memory;
+use std::any::Any;
 use std::ffi::{c_char, c_int, c_long, c_void, CString};
 use std::fs;
 use std::mem::size_of;
 use std::path::Path;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
-use std::sync::Once;
+use std::sync::{Arc, Mutex, Once};
 
 const LLM_RT_MAGIC: u32 = 0x4C4C_4D52;
 const LLM_RT_IMMORTAL: u32 = 0xFFFF_FFFF;
@@ -41,12 +42,217 @@ static G_NULL: NullSentinel = NullSentinel {
     text: [0, 0, 0, 0],
 };
 
+// ------------------------------------------------------------ safe Rust driver API
+
+#[derive(Debug, Clone)]
+pub struct DbError {
+    pub code: i32,
+    pub msg: String,
+}
+
+impl DbError {
+    pub fn new(code: i32, msg: impl Into<String>) -> Self {
+        DbError { code, msg: msg.into() }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DbParam {
+    Null,
+    Int(i64),
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
+pub struct DbParams<'a>(DbParamsInner<'a>);
+
+enum DbParamsInner<'a> {
+    Soa(i64),
+    Slice(&'a [c_long]),
+}
+
+impl<'a> DbParams<'a> {
+    pub fn from_soa(params_soa: i64) -> Self {
+        DbParams(DbParamsInner::Soa(params_soa))
+    }
+
+    pub fn from_slice(slice: &'a [c_long]) -> Self {
+        DbParams(DbParamsInner::Slice(slice))
+    }
+
+    pub fn get(&self, i: usize) -> DbParam {
+        let v = match self.0 {
+            DbParamsInner::Soa(soa) => db_param(soa as c_long, i as c_int),
+            DbParamsInner::Slice(s) => s.get(i).copied().unwrap_or(0),
+        };
+        decode_param(v)
+    }
+}
+
+fn decode_param(v: c_long) -> DbParam {
+    if llm_db_is_null(v) != 0 {
+        return DbParam::Null;
+    }
+    match rt::probe_value(v as i64) {
+        t if t == rt::RT_TYPE_BYTES as i32 => rt::arg_bytes_vec(v as i64)
+            .map(DbParam::Bytes)
+            .unwrap_or(DbParam::Int(v as i64)),
+        t if t == rt::RT_TYPE_STRING as i32 => {
+            rt::with_arg_cstr_bytes(v as i64, |b| String::from_utf8_lossy(b).into_owned())
+                .map(DbParam::Text)
+                .unwrap_or(DbParam::Int(v as i64))
+        }
+        t if t >= 0 => DbParam::Int(v as i64),
+        _ => {
+            if rt::is_static_str(v as i64) {
+                rt::with_arg_cstr_bytes(v as i64, |b| String::from_utf8_lossy(b).into_owned())
+                    .map(DbParam::Text)
+                    .unwrap_or(DbParam::Int(v as i64))
+            } else {
+                DbParam::Int(v as i64)
+            }
+        }
+    }
+}
+
+/// Safe RAII builder for SoA query results (`[count, col_0, ...]`).
+/// Drops all owned cell values automatically if aborted before [`RowsBuilder::finish`].
+pub struct RowsBuilder {
+    nfields: usize,
+    count: usize,
+    cells: Vec<c_long>,
+    owned: Vec<c_long>,
+}
+
+impl RowsBuilder {
+    pub fn new(nfields: usize) -> Self {
+        RowsBuilder {
+            nfields,
+            count: 0,
+            cells: Vec::new(),
+            owned: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn push_null(&mut self) {
+        self.cells.push(llm_db_null());
+    }
+
+    #[inline]
+    pub fn push_int(&mut self, v: i64) {
+        self.cells.push(v as c_long);
+    }
+
+    #[inline]
+    pub fn push_text(&mut self, s: &str) {
+        let v = rt::new_string(s) as c_long;
+        self.cells.push(v);
+        if v != 0 {
+            self.owned.push(v);
+        }
+    }
+
+    #[inline]
+    pub fn push_text_bytes(&mut self, b: &[u8]) {
+        let cut = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+        let v = rt::new_string_bytes(&b[..cut]) as c_long;
+        self.cells.push(v);
+        if v != 0 {
+            self.owned.push(v);
+        }
+    }
+
+    #[inline]
+    pub fn push_bytes(&mut self, b: &[u8]) {
+        let v = rt::new_bytes(b) as c_long;
+        self.cells.push(v);
+        if v != 0 {
+            self.owned.push(v);
+        }
+    }
+
+    #[inline]
+    pub fn end_row(&mut self) {
+        self.count += 1;
+        debug_assert_eq!(self.cells.len(), self.count * self.nfields);
+    }
+
+    pub fn finish(mut self) -> i64 {
+        let Some(mut soa) = rt::SoaBuilder::new(self.nfields, self.count) else {
+            return 0;
+        };
+        for r in 0..self.count {
+            for c in 0..self.nfields {
+                soa.set(c, r, self.cells[r * self.nfields + c]);
+            }
+        }
+        let inst = soa.finish(&self.owned);
+        self.owned.clear();
+        inst as i64
+    }
+}
+
+impl Drop for RowsBuilder {
+    fn drop(&mut self) {
+        for &v in &self.owned {
+            rt::drop_value(v as i64);
+        }
+    }
+}
+
+pub trait DbConn: Send + Sync + Any {
+    fn query(&self, sql: &str, fields_csv: &str, params: &DbParams<'_>) -> Result<i64, DbError>;
+    fn exec(&self, sql: &str, params: &DbParams<'_>) -> Result<i64, DbError>;
+    fn as_any(&self) -> &dyn Any;
+}
+
+pub trait DbDriver: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn connect(&self, conn_str: &str) -> Result<Arc<dyn DbConn>, DbError>;
+}
+
+static RUST_DRIVERS: Mutex<[Option<&'static dyn DbDriver>; 16]> = Mutex::new([None; 16]);
+
+pub fn register_rust_driver(driver: &'static dyn DbDriver) {
+    let mut reg = RUST_DRIVERS.lock().unwrap_or_else(|e| e.into_inner());
+    for slot in reg.iter_mut() {
+        if let Some(existing) = slot {
+            if existing.name() == driver.name() {
+                *slot = Some(driver);
+                return;
+            }
+        }
+    }
+    for slot in reg.iter_mut() {
+        if slot.is_none() {
+            *slot = Some(driver);
+            return;
+        }
+    }
+    eprintln!("llmlang db: driver table full");
+    std::process::abort();
+}
+
+fn find_rust_driver(name: &str) -> Option<&'static dyn DbDriver> {
+    let reg = RUST_DRIVERS.lock().unwrap_or_else(|e| e.into_inner());
+    reg.iter().flatten().find(|d| d.name() == name).copied()
+}
+
+pub fn count_csv_fields(fields_csv: &str) -> usize {
+    if fields_csv.is_empty() {
+        return 0;
+    }
+    fields_csv.as_bytes().iter().filter(|&&b| b == b',').count() + 1
+}
+
 #[repr(C)]
 struct LlmDbConn {
     ty: c_int, // 4 = RT_TYPE_DB
     driver: *mut DatabaseDriver,
     conn: c_long,
-    last_error: *mut c_char,
+    last_error: Mutex<String>,
+    rust_conn: Option<Arc<dyn DbConn>>,
 }
 
 impl LlmDbConn {
@@ -56,34 +262,53 @@ impl LlmDbConn {
         unsafe { self.driver.as_ref() }
     }
 
-    fn clear_last_error(&mut self) {
-        if !self.last_error.is_null() {
-            // SAFETY: `self.last_error` was allocated by `rt::malloc_cstring`.
-            unsafe { libc::free(self.last_error as *mut c_void) };
-            self.last_error = std::ptr::null_mut();
-        }
+    fn set_last_error(&self, msg: &str) {
+        let mut g = self.last_error.lock().unwrap_or_else(|e| e.into_inner());
+        g.clear();
+        g.push_str(msg);
     }
 
-    fn set_last_error(&mut self, bytes: Option<&[u8]>) {
-        self.clear_last_error();
-        if let Some(b) = bytes {
-            self.last_error = rt::malloc_cstring(b);
-        }
-    }
-
-    fn last_error_bytes(&self) -> Option<&[u8]> {
-        // SAFETY: `self.last_error` is null or a NUL-terminated string owned by `self`.
-        unsafe { rt::cstr_bytes(self.last_error) }
+    fn last_error_string(&self) -> String {
+        self.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
-fn as_db_conn<'a>(conn_ptr: i64) -> Option<&'a mut LlmDbConn> {
-    if !rt::is_type(conn_ptr, rt::RT_TYPE_DB) {
+fn with_db_conn<R>(conn_ptr: i64, f: impl FnOnce(&LlmDbConn) -> R) -> Option<R> {
+    let (ty, owned) = rt::probe_and_dup(conn_ptr)?;
+    let _guard = if owned { Some(rt::RtVal::from_raw(conn_ptr)) } else { None };
+    if ty != rt::RT_TYPE_DB {
         return None;
     }
-    // SAFETY: verified live `RT_TYPE_DB` allocation created by `llm_db_wrap`.
-    let conn = unsafe { &mut *(conn_ptr as *mut LlmDbConn) };
-    if conn.ty != 4 { None } else { Some(conn) }
+    // SAFETY: verified live `RT_TYPE_DB` allocation pinned by `_guard`.
+    let conn = unsafe { &*(conn_ptr as *const LlmDbConn) };
+    if conn.ty != 4 { None } else { Some(f(conn)) }
+}
+
+pub fn wrap_rust_conn(conn: Arc<dyn DbConn>) -> i64 {
+    let ptr = rt::rt_alloc(size_of::<LlmDbConn>(), rt::RT_TYPE_DB) as *mut LlmDbConn;
+    if ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: `ptr` is freshly allocated storage of `size_of::<LlmDbConn>()` bytes.
+    unsafe {
+        std::ptr::write(
+            ptr,
+            LlmDbConn {
+                ty: 4,
+                driver: std::ptr::null_mut(),
+                conn: 0,
+                last_error: Mutex::new(String::new()),
+                rust_conn: Some(conn),
+            },
+        );
+    }
+    ptr as i64
+}
+
+pub fn with_rust_conn<T: DbConn + 'static, R>(conn_ptr: i64, f: impl FnOnce(&T) -> R) -> Option<R> {
+    let arc = with_db_conn(conn_ptr, |c| c.rust_conn.clone()).flatten()?;
+    let concrete = arc.as_any().downcast_ref::<T>()?;
+    Some(f(concrete))
 }
 
 static G_DRIVERS: AtomicPtr<DatabaseDriver> = AtomicPtr::new(std::ptr::null_mut());
@@ -92,10 +317,7 @@ static G_DRIVERS: AtomicPtr<DatabaseDriver> = AtomicPtr::new(std::ptr::null_mut(
 pub extern "C" fn llm_db_null() -> c_long {
     static REG: Once = Once::new();
     REG.call_once(|| {
-        // SAFETY: `G_NULL.text` is a `'static` immortal runtime string sentinel.
-        unsafe {
-            raw::llm_rt_register_immortal(G_NULL.text.as_ptr() as *const c_void, rt::RT_TYPE_STRING);
-        }
+        rt::register_immortal(G_NULL.text.as_ptr() as *const c_void, rt::RT_TYPE_STRING);
     });
     G_NULL.text.as_ptr() as c_long
 }
@@ -136,18 +358,24 @@ pub extern "C" fn db_param_kind(v: c_long) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn llm_db_wrap(driver: *mut DatabaseDriver, raw_conn: c_long) -> c_long {
-    // SAFETY: allocates an `RT_TYPE_DB` payload of `size_of::<LlmDbConn>()` bytes.
-    unsafe {
-        let conn = raw::llm_rt_alloc(size_of::<LlmDbConn>(), rt::RT_TYPE_DB) as *mut LlmDbConn;
-        if conn.is_null() {
-            return 0;
-        }
-        (*conn).ty = 4;
-        (*conn).driver = driver;
-        (*conn).conn = raw_conn;
-        (*conn).last_error = std::ptr::null_mut();
-        conn as c_long
+    let conn = rt::rt_alloc(size_of::<LlmDbConn>(), rt::RT_TYPE_DB) as *mut LlmDbConn;
+    if conn.is_null() {
+        return 0;
     }
+    // SAFETY: `conn` is freshly allocated storage of `size_of::<LlmDbConn>()` bytes.
+    unsafe {
+        std::ptr::write(
+            conn,
+            LlmDbConn {
+                ty: 4,
+                driver,
+                conn: raw_conn,
+                last_error: Mutex::new(String::new()),
+                rust_conn: None,
+            },
+        );
+    }
+    conn as c_long
 }
 
 #[no_mangle]
@@ -157,17 +385,15 @@ pub extern "C" fn db_cell_is_string(v: c_long) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn db_param(params_soa: c_long, i: c_int) -> c_long {
-    if !rt::maybe_ptr(params_soa as i64) || i < 0 {
+    if i < 0 {
         return 0;
     }
     // SAFETY: `params_soa` is a compiler-emitted SoA layout `[count, col_0..]` with `count > 0`.
     unsafe {
-        let inst = params_soa as *const c_long;
-        if inst.is_null() || *inst <= 0 {
+        let Some(soa) = rt::SoaView::from_raw(params_soa as i64) else {
             return 0;
-        }
-        let col = *inst.add((i as usize) + 1) as *const c_long;
-        if col.is_null() { 0 } else { *col }
+        };
+        if soa.is_empty() { 0 } else { soa.cell(i as usize, 0) }
     }
 }
 
@@ -254,7 +480,10 @@ pub extern "C" fn db_rows_finish(r: *mut DbRows) -> c_long {
         }
         libc::free(r.cells as *mut c_void);
         r.cells = std::ptr::null_mut();
-        raw::llm_soa_adopt_cells(instance as *mut c_void, r.owned_vals, r.n_owned);
+        if !r.owned_vals.is_null() && r.n_owned > 0 {
+            let slice = std::slice::from_raw_parts(r.owned_vals, r.n_owned as usize);
+            rt::soa_adopt_cells(instance as *mut c_void, slice);
+        }
         libc::free(r.owned_vals as *mut c_void);
         r.owned_vals = std::ptr::null_mut();
         r.n_owned = 0;
@@ -323,7 +552,7 @@ pub extern "C" fn db_find_driver(name: *const c_char) -> *mut DatabaseDriver {
     std::ptr::null_mut()
 }
 
-fn record_error(conn: &mut LlmDbConn) {
+fn record_c_error(conn: &LlmDbConn) {
     let Some(drv) = conn.driver() else {
         rt::set_error(500, "database error");
         return;
@@ -334,13 +563,10 @@ fn record_error(conn: &mut LlmDbConn) {
         .unwrap_or(std::ptr::null());
     let code = drv.error_code.map(|f| f(conn.conn)).unwrap_or(500);
     // SAFETY: `get_error` returns null or a valid NUL-terminated C string owned by the driver.
-    let err_bytes = unsafe { rt::cstr_bytes(err) }.map(<[u8]>::to_vec);
-    conn.set_last_error(err_bytes.as_deref());
-    let msg = match err_bytes.as_deref() {
-        Some(b) if !b.is_empty() => String::from_utf8_lossy(b).into_owned(),
-        _ => "database error".to_string(),
-    };
-    rt::set_error(code, &msg);
+    let err_str = unsafe { rt::cstr_lossy(err) };
+    conn.set_last_error(&err_str);
+    let msg = if err_str.is_empty() { "database error" } else { &err_str };
+    rt::set_error(code, msg);
 }
 
 #[no_mangle]
@@ -349,32 +575,54 @@ pub extern "C" fn llm_drop_db(s: c_long) {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
+        let ptr = s as *mut LlmDbConn;
         // SAFETY: called only by `llm_drop` when the `RT_TYPE_DB` refcount reaches zero.
-        let conn = unsafe { &mut *(s as *mut LlmDbConn) };
-        if let Some(drv) = conn.driver() {
-            if let Some(close_fn) = drv.close {
-                close_fn(conn.conn);
+        unsafe {
+            if let Some(drv) = (*ptr).driver() {
+                if let Some(close_fn) = drv.close {
+                    close_fn((*ptr).conn);
+                }
             }
+            std::ptr::drop_in_place(ptr);
         }
-        conn.clear_last_error();
     });
 }
 
 // ------------------------------------------------------------ FFI entry points
 
-fn connect_cstr(driver_name: *const c_char, conn_str: *const c_char) -> i64 {
-    if driver_name.is_null() || conn_str.is_null() {
-        return 0;
+fn connect_str(driver_name: &str, conn_str: &str) -> i64 {
+    if let Some(drv) = find_rust_driver(driver_name) {
+        return match drv.connect(conn_str) {
+            Ok(conn) => {
+                rt::clear_error();
+                wrap_rust_conn(conn)
+            }
+            Err(e) => {
+                let code = if e.code != 0 { e.code } else { 503 };
+                let msg = if e.msg.is_empty() {
+                    format!("db: {} connection failed", driver_name)
+                } else {
+                    e.msg
+                };
+                rt::set_error(code, &msg);
+                0
+            }
+        };
     }
-    // SAFETY: `driver_name` is non-null and a valid NUL-terminated C string.
-    let name_s = unsafe { rt::cstr_lossy(driver_name) };
-    let drv = db_find_driver(driver_name);
+
+    let Ok(c_drv) = CString::new(driver_name) else {
+        return 0;
+    };
+    let Ok(c_conn) = CString::new(conn_str) else {
+        return 0;
+    };
+    let drv = db_find_driver(c_drv.as_ptr());
     if drv.is_null() {
         rt::set_error(
             501,
             &format!(
                 "db: no driver '{}' (link it: I sqlite enabled, I pg enabled or I duckdb enabled)",
-                name_s
+                driver_name
             ),
         );
         return 0;
@@ -384,10 +632,10 @@ fn connect_cstr(driver_name: *const c_char, conn_str: *const c_char) -> i64 {
         rt::set_error(501, "db: driver cannot connect directly");
         return 0;
     };
-    let raw_conn = connect_fn(conn_str);
+    let raw_conn = connect_fn(c_conn.as_ptr());
     if raw_conn == 0 {
         if rt::error_code() == 0 {
-            rt::set_error(503, &format!("db: {} connection failed", name_s));
+            rt::set_error(503, &format!("db: {} connection failed", driver_name));
         }
         return 0;
     }
@@ -397,10 +645,13 @@ fn connect_cstr(driver_name: *const c_char, conn_str: *const c_char) -> i64 {
 #[no_mangle]
 pub extern "C" fn llm_db_connect(driver_name_ptr: i64, conn_str_ptr: i64) -> i64 {
     rt::guard("llm_db_connect", 0, || {
-        connect_cstr(
-            driver_name_ptr as *const c_char,
-            conn_str_ptr as *const c_char,
-        )
+        let Some(drv) = rt::arg_cstr_string(driver_name_ptr) else {
+            return 0;
+        };
+        let Some(conn) = rt::arg_cstr_string(conn_str_ptr) else {
+            return 0;
+        };
+        connect_str(&drv, &conn)
     })
 }
 
@@ -412,10 +663,7 @@ pub extern "C" fn llm_db_query(
     params_soa: i64,
 ) -> i64 {
     rt::guard("llm_db_query", 0, || {
-        let sql = sql_ptr as *const c_char;
-        let fields_csv = fields_csv_ptr as *const c_char;
-        let Some(conn) = as_db_conn(conn_ptr).filter(|_| !sql.is_null() && !fields_csv.is_null())
-        else {
+        let Some(sql) = rt::arg_cstr_string(sql_ptr) else {
             if rt::error_code() == 0 {
                 rt::set_error(
                     400,
@@ -424,24 +672,65 @@ pub extern "C" fn llm_db_query(
             }
             return 0;
         };
-        let Some(query_fn) = conn.driver().and_then(|d| d.query) else {
+        let Some(fields_csv) = rt::arg_cstr_string(fields_csv_ptr) else {
+            if rt::error_code() == 0 {
+                rt::set_error(
+                    400,
+                    "db query: no connection (db connect failed or was not called)",
+                );
+            }
             return 0;
         };
-        let res = query_fn(conn.conn, sql, fields_csv, params_soa as c_long);
-        if res == 0 {
-            record_error(conn);
-        } else {
-            rt::clear_error();
-        }
-        res as i64
+        let Some(res) = with_db_conn(conn_ptr, |conn| {
+            if let Some(ref rc) = conn.rust_conn {
+                let rc = Arc::clone(rc);
+                let params = DbParams::from_soa(params_soa);
+                return match rc.query(&sql, &fields_csv, &params) {
+                    Ok(soa) => {
+                        rt::clear_error();
+                        soa
+                    }
+                    Err(e) => {
+                        conn.set_last_error(&e.msg);
+                        let code = if e.code != 0 { e.code } else { 500 };
+                        let msg = if e.msg.is_empty() { "database error" } else { &e.msg };
+                        rt::set_error(code, msg);
+                        0
+                    }
+                };
+            }
+            let Some(query_fn) = conn.driver().and_then(|d| d.query) else {
+                return 0;
+            };
+            let res = query_fn(
+                conn.conn,
+                sql_ptr as *const c_char,
+                fields_csv_ptr as *const c_char,
+                params_soa as c_long,
+            );
+            if res == 0 {
+                record_c_error(conn);
+            } else {
+                rt::clear_error();
+            }
+            res as i64
+        }) else {
+            if rt::error_code() == 0 {
+                rt::set_error(
+                    400,
+                    "db query: no connection (db connect failed or was not called)",
+                );
+            }
+            return 0;
+        };
+        res
     })
 }
 
 #[no_mangle]
 pub extern "C" fn llm_db_exec(conn_ptr: i64, sql_ptr: i64, params_soa: i64) -> i64 {
     rt::guard("llm_db_exec", -1, || {
-        let sql = sql_ptr as *const c_char;
-        let Some(conn) = as_db_conn(conn_ptr).filter(|_| !sql.is_null()) else {
+        let Some(sql) = rt::arg_cstr_string(sql_ptr) else {
             if rt::error_code() == 0 {
                 rt::set_error(
                     400,
@@ -450,29 +739,52 @@ pub extern "C" fn llm_db_exec(conn_ptr: i64, sql_ptr: i64, params_soa: i64) -> i
             }
             return -1;
         };
-        let Some(exec_fn) = conn.driver().and_then(|d| d.exec) else {
+        let Some(res) = with_db_conn(conn_ptr, |conn| {
+            if let Some(ref rc) = conn.rust_conn {
+                let rc = Arc::clone(rc);
+                let params = DbParams::from_soa(params_soa);
+                return match rc.exec(&sql, &params) {
+                    Ok(n) => {
+                        rt::clear_error();
+                        n
+                    }
+                    Err(e) => {
+                        conn.set_last_error(&e.msg);
+                        let code = if e.code != 0 { e.code } else { 500 };
+                        let msg = if e.msg.is_empty() { "database error" } else { &e.msg };
+                        rt::set_error(code, msg);
+                        -1
+                    }
+                };
+            }
+            let Some(exec_fn) = conn.driver().and_then(|d| d.exec) else {
+                return -1;
+            };
+            let res = exec_fn(conn.conn, sql_ptr as *const c_char, params_soa as c_long);
+            if res < 0 {
+                record_c_error(conn);
+            } else {
+                rt::clear_error();
+            }
+            res as i64
+        }) else {
+            if rt::error_code() == 0 {
+                rt::set_error(
+                    400,
+                    "db exec: no connection (db connect failed or was not called)",
+                );
+            }
             return -1;
         };
-        let res = exec_fn(conn.conn, sql, params_soa as c_long);
-        if res < 0 {
-            record_error(conn);
-        } else {
-            rt::clear_error();
-        }
-        res as i64
+        res
     })
 }
 
 #[no_mangle]
 pub extern "C" fn llm_db_error(conn_ptr: i64) -> i64 {
     rt::guard("llm_db_error", 0, || {
-        let Some(conn) = as_db_conn(conn_ptr) else {
-            return rt::empty_string();
-        };
-        match conn.last_error_bytes() {
-            Some(b) => rt::new_string_bytes(b),
-            None => rt::empty_string(),
-        }
+        with_db_conn(conn_ptr, |conn| rt::new_string(&conn.last_error_string()))
+            .unwrap_or_else(rt::empty_string)
     })
 }
 
@@ -546,25 +858,18 @@ fn build_binding_conn_str(root: &str, driver_name: &str, binding_name: &str) -> 
 #[no_mangle]
 pub extern "C" fn llm_db_connect_binding(driver_name_ptr: i64, binding_name_ptr: i64) -> i64 {
     rt::guard("llm_db_connect_binding", 0, || {
-        let drv_p = driver_name_ptr as *const c_char;
-        let bind_p = binding_name_ptr as *const c_char;
-        if drv_p.is_null() || bind_p.is_null() {
+        let Some(driver_name) = rt::arg_cstr_string(driver_name_ptr) else {
             return 0;
-        }
-        // SAFETY: `drv_p` and `bind_p` are non-null valid NUL-terminated C strings.
-        let (driver_name, binding_name) = unsafe {
-            (
-                rt::cstr_str(drv_p).unwrap_or(""),
-                rt::cstr_str(bind_p).unwrap_or(""),
-            )
+        };
+        let Some(binding_name) = rt::arg_cstr_string(binding_name_ptr) else {
+            return 0;
         };
         let root = std::env::var("SERVICE_BINDING_ROOT")
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "/bindings".to_string());
-        let conn_str = build_binding_conn_str(&root, driver_name, binding_name);
-        let c_conn = CString::new(conn_str).unwrap_or_else(|_| CString::new("").unwrap());
-        connect_cstr(drv_p, c_conn.as_ptr())
+        let conn_str = build_binding_conn_str(&root, &driver_name, &binding_name);
+        connect_str(&driver_name, &conn_str)
     })
 }
 
@@ -603,8 +908,7 @@ pub extern "C" fn db_error(conn_ptr: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn db_insert(conn_ptr: i64, sql_ptr: i64, rows_soa: i64) -> i64 {
     rt::guard("db_insert", -1, || {
-        let sql = sql_ptr as *const c_char;
-        let Some(conn) = as_db_conn(conn_ptr).filter(|_| !sql.is_null()) else {
+        let Some(sql) = rt::arg_cstr_string(sql_ptr) else {
             if rt::error_code() == 0 {
                 rt::set_error(
                     400,
@@ -613,54 +917,74 @@ pub extern "C" fn db_insert(conn_ptr: i64, sql_ptr: i64, rows_soa: i64) -> i64 {
             }
             return -1;
         };
-        if !rt::maybe_ptr(rows_soa) {
-            rt::set_error(400, "db insert: no rows");
-            return -1;
-        }
-        let Some(exec_fn) = conn.driver().and_then(|d| d.exec) else {
-            return -1;
-        };
-        // SAFETY: `sql` is a non-null C string; `rows_soa` is a valid SoA layout `[count, col_0..]`.
-        let (nfields, count, cols) = unsafe {
-            let nfields = rt::cstr_bytes(sql)
-                .unwrap_or(&[])
-                .iter()
-                .filter(|&&b| b == b'?')
-                .count();
-            let inst = rows_soa as *const c_long;
-            let count = (*inst).max(0) as usize;
-            let mut cols = Vec::with_capacity(nfields);
-            for c in 0..nfields {
-                cols.push(*inst.add(c + 1) as *const c_long);
-            }
-            (nfields, count, cols)
-        };
-        let mut view = vec![0 as c_long; nfields + 1];
-        view[0] = 1;
-        let mut done: i64 = 0;
-        for r in 0..count {
-            for (c, &col) in cols.iter().enumerate() {
-                // SAFETY: `r < count` and each column has `count` elements.
-                view[c + 1] = unsafe { col.add(r) as c_long };
-            }
-            let n = exec_fn(conn.conn, sql, view.as_ptr() as c_long);
-            if n < 0 {
-                record_error(conn);
-                let code = match rt::error_code() {
-                    0 => 500,
-                    c => c,
-                };
-                let msg = conn
-                    .last_error_bytes()
-                    .map(|b| String::from_utf8_lossy(b).into_owned())
-                    .unwrap_or_else(|| "failed".to_string());
-                rt::set_error(code, &format!("db insert: row {}: {}", r, msg));
+        let Some(res) = with_db_conn(conn_ptr, |conn| {
+            // SAFETY: `rows_soa` is a compiler-emitted SoA instance (or integer/null).
+            let Some(soa) = (unsafe { rt::SoaView::from_raw(rows_soa) }) else {
+                rt::set_error(400, "db insert: no rows");
                 return -1;
+            };
+            let nfields = sql.as_bytes().iter().filter(|&&b| b == b'?').count();
+            let count = soa.len();
+            if let Some(ref rc) = conn.rust_conn {
+                let rc = Arc::clone(rc);
+                let mut row_vals = vec![0 as c_long; nfields];
+                let mut done: i64 = 0;
+                for r in 0..count {
+                    for c in 0..nfields {
+                        // SAFETY: `c < nfields` and `r < count`.
+                        row_vals[c] = unsafe { soa.cell(c, r) };
+                    }
+                    if let Err(e) = rc.exec(&sql, &DbParams::from_slice(&row_vals)) {
+                        conn.set_last_error(&e.msg);
+                        let code = if e.code != 0 { e.code } else { 500 };
+                        let msg = if e.msg.is_empty() { "failed" } else { &e.msg };
+                        rt::set_error(code, &format!("db insert: row {}: {}", r, msg));
+                        return -1;
+                    }
+                    done += 1;
+                }
+                rt::clear_error();
+                return done;
             }
-            done += 1;
-        }
-        rt::clear_error();
-        done
+            let Some(exec_fn) = conn.driver().and_then(|d| d.exec) else {
+                return -1;
+            };
+            let mut view = vec![0 as c_long; nfields + 1];
+            view[0] = 1;
+            let mut row_vals = vec![0 as c_long; nfields];
+            let mut done: i64 = 0;
+            for r in 0..count {
+                for c in 0..nfields {
+                    // SAFETY: `c < nfields` and `r < count`.
+                    row_vals[c] = unsafe { soa.cell(c, r) };
+                    view[c + 1] = (&row_vals[c] as *const c_long) as c_long;
+                }
+                let n = exec_fn(conn.conn, sql_ptr as *const c_char, view.as_ptr() as c_long);
+                if n < 0 {
+                    record_c_error(conn);
+                    let code = match rt::error_code() {
+                        0 => 500,
+                        c => c,
+                    };
+                    let err_str = conn.last_error_string();
+                    let msg = if err_str.is_empty() { "failed" } else { &err_str };
+                    rt::set_error(code, &format!("db insert: row {}: {}", r, msg));
+                    return -1;
+                }
+                done += 1;
+            }
+            rt::clear_error();
+            done
+        }) else {
+            if rt::error_code() == 0 {
+                rt::set_error(
+                    400,
+                    "db insert: no connection (db connect failed or was not called)",
+                );
+            }
+            return -1;
+        };
+        res
     })
 }
 

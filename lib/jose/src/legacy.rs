@@ -91,11 +91,11 @@ fn verify(token: &str, pem: &[u8]) -> bool {
 pub extern "C" fn jose_legacy_sign(header: i64, payload: i64, pem: i64) -> i64 {
     rt::guard("jose_legacy_sign", 0, || {
         warn_once();
-        let (Some(h), Some(p), Some(k)) = (unsafe { rt::arg_bytes(header) }, unsafe { rt::arg_bytes(payload) }, unsafe { rt::arg_bytes(pem) }) else {
+        let (Some(h), Some(p), Some(k)) = (rt::arg_bytes_vec(header), rt::arg_bytes_vec(payload), rt::arg_bytes_vec(pem)) else {
             rt::set_error(400, "jwt sign: header, payload and key must be strings");
             return 0;
         };
-        match sign(h, p, k) {
+        match sign(&h, &p, &k) {
             Ok(t) => rt::new_string(&t),
             Err(e) => {
                 rt::set_error(400, &format!("jwt sign: {}", e));
@@ -109,8 +109,8 @@ pub extern "C" fn jose_legacy_sign(header: i64, payload: i64, pem: i64) -> i64 {
 pub extern "C" fn jose_legacy_verify(token: i64, pem: i64) -> i64 {
     rt::guard("jose_legacy_verify", 0, || {
         warn_once();
-        match (unsafe { rt::arg_str(token) }, unsafe { rt::arg_bytes(pem) }) {
-            (Some(t), Some(k)) => verify(t, k) as i64,
+        match (rt::arg_string(token), rt::arg_bytes_vec(pem)) {
+            (Some(t), Some(k)) => verify(&t, &k) as i64,
             _ => 0,
         }
     })
@@ -120,11 +120,14 @@ pub extern "C" fn jose_legacy_verify(token: i64, pem: i64) -> i64 {
 pub extern "C" fn jose_legacy_decode(token: i64) -> i64 {
     rt::guard("jose_legacy_decode", 0, || {
         warn_once();
-        let payload = unsafe { rt::arg_str(token) }
-            .and_then(|t| t.split('.').nth(1))
-            .and_then(|p| URL_SAFE_NO_PAD.decode(p).ok())
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .unwrap_or_default();
+        let payload = rt::with_arg_str(token, |t| {
+            t.split('.')
+                .nth(1)
+                .and_then(|p| URL_SAFE_NO_PAD.decode(p).ok())
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+        })
+        .flatten()
+        .unwrap_or_default();
         rt::new_string(&payload)
     })
 }

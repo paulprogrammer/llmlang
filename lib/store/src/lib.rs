@@ -149,17 +149,12 @@ fn validate_key(key: Option<&str>, what: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn str_arg<'a>(v: i64) -> Option<&'a str> {
-    if rt::maybe_ptr(v) && !rt::is_bytes(v) {
-        // SAFETY: `v` is a live non-Bytes string argument for this FFI call.
-        unsafe { rt::arg_cstr_str(v) }
-    } else {
-        None
-    }
+fn str_arg(v: i64) -> Option<String> {
+    rt::arg_cstr_string(v)
 }
 
-fn key_ok<'a>(key: Option<&'a str>, what: &str) -> Option<&'a str> {
-    if let Err(msg) = validate_key(key, what) {
+fn key_ok(key: Option<String>, what: &str) -> Option<String> {
+    if let Err(msg) = validate_key(key.as_deref(), what) {
         rt::set_error(400, &msg);
         return None;
     }
@@ -239,7 +234,7 @@ pub extern "C" fn store_open(url_ptr: i64) -> i64 {
             );
             return 0;
         };
-        open_url_str(url)
+        open_url_str(&url)
     })
 }
 
@@ -307,7 +302,7 @@ pub extern "C" fn store_open_binding(name_ptr: i64) -> i64 {
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "/bindings".to_string());
-        match resolve_binding_url(&root, name) {
+        match resolve_binding_url(&root, &name) {
             Ok(url) => open_url_str(&url),
             Err((code, msg)) => {
                 rt::set_error(code, &msg);
@@ -337,10 +332,10 @@ fn crc_file(file: File) -> io::Result<u32> {
 
 const DEFAULT_CTYPE: &str = "application/octet-stream";
 
-fn ctype_arg<'a>(v: i64) -> &'a str {
+fn ctype_arg(v: i64) -> String {
     match str_arg(v) {
         Some(s) if !s.is_empty() => s,
-        _ => DEFAULT_CTYPE,
+        _ => DEFAULT_CTYPE.to_string(),
     }
 }
 
@@ -369,7 +364,7 @@ pub extern "C" fn store_put_file(st: i64, key_ptr: i64, spool: i64, ctype_ptr: i
             return 0;
         };
         let ctype = ctype_arg(ctype_ptr);
-        if !ctype_ok(ctype) {
+        if !ctype_ok(&ctype) {
             return 0;
         }
         if !llm_spool::is_spool(spool) {
@@ -396,7 +391,7 @@ pub extern "C" fn store_put_file(st: i64, key_ptr: i64, spool: i64, ctype_ptr: i
                 return 0;
             }
         };
-        match backend.put(key, PutSource::Spool(spool), ctype, crc) {
+        match backend.put(&key, PutSource::Spool(spool), &ctype, crc) {
             Ok(()) => {
                 rt::clear_error();
                 1
@@ -419,16 +414,15 @@ pub extern "C" fn store_put_bytes(st: i64, key_ptr: i64, data: i64, ctype_ptr: i
             return 0;
         };
         let ctype = ctype_arg(ctype_ptr);
-        if !ctype_ok(ctype) {
+        if !ctype_ok(&ctype) {
             return 0;
         }
-        // SAFETY: `data` is a live argument for this FFI call.
-        let Some(bytes) = (unsafe { rt::arg_bytes(data) }) else {
+        let Some(bytes) = rt::arg_bytes_vec(data) else {
             rt::set_error(400, "store put_bytes: data must be a string or Bytes");
             return 0;
         };
-        let crc = crc32c::crc32c(0, bytes);
-        match backend.put(key, PutSource::Bytes(bytes), ctype, crc) {
+        let crc = crc32c::crc32c(0, &bytes);
+        match backend.put(&key, PutSource::Bytes(&bytes), &ctype, crc) {
             Ok(()) => {
                 rt::clear_error();
                 1
@@ -463,7 +457,7 @@ pub extern "C" fn store_get_bytes(st: i64, key_ptr: i64, max: i64) -> i64 {
         let Some(key) = key_ok(str_arg(key_ptr), "key") else {
             return 0;
         };
-        match backend.get(key, 0, -1, max_download(max), None) {
+        match backend.get(&key, 0, -1, max_download(max), None) {
             Ok(bytes) => rt::new_bytes(&bytes),
             Err(e) => {
                 report_err(e);
@@ -486,7 +480,7 @@ pub extern "C" fn store_get_range(st: i64, key_ptr: i64, offset: i64, len: i64) 
             rt::set_error(400, "store get_range: offset must be >= 0 and len > 0");
             return 0;
         }
-        match backend.get(key, offset, len, max_download(len), None) {
+        match backend.get(&key, offset, len, max_download(len), None) {
             Ok(bytes) => rt::new_bytes(&bytes),
             Err(e) => {
                 report_err(e);
@@ -496,7 +490,7 @@ pub extern "C" fn store_get_range(st: i64, key_ptr: i64, offset: i64, len: i64) 
     })
 }
 
-fn gen_arg<'a>(v: i64) -> Option<&'a str> {
+fn gen_arg(v: i64) -> Option<String> {
     str_arg(v).filter(|s| !s.is_empty())
 }
 
@@ -522,7 +516,8 @@ pub extern "C" fn store_get_range_at(
             );
             return 0;
         }
-        match backend.get(key, offset, len, max_download(len), gen_arg(gen_ptr)) {
+        let gen = gen_arg(gen_ptr);
+        match backend.get(&key, offset, len, max_download(len), gen.as_deref()) {
             Ok(bytes) => rt::new_bytes(&bytes),
             Err(e) => {
                 report_err(e);
@@ -561,7 +556,7 @@ pub extern "C" fn store_reader(st: i64, key_ptr: i64) -> i64 {
         let Some(key) = key_ok(str_arg(key_ptr), "key") else {
             return 0;
         };
-        let meta_str = match backend.stat(key) {
+        let meta_str = match backend.stat(&key) {
             Ok(s) => s,
             Err(e) => {
                 report_err(e);
@@ -592,7 +587,7 @@ pub extern "C" fn store_reader(st: i64, key_ptr: i64) -> i64 {
         };
         let reader = StoreReader {
             backend,
-            key: key.to_string(),
+            key,
             generation: gen,
             size,
             pos: AtomicI64::new(0),
@@ -710,7 +705,7 @@ pub extern "C" fn store_get_file(st: i64, key_ptr: i64) -> i64 {
         let Some(key) = key_ok(str_arg(key_ptr), "key") else {
             return 0;
         };
-        let bytes = match backend.get(key, 0, -1, max_download(0), None) {
+        let bytes = match backend.get(&key, 0, -1, max_download(0), None) {
             Ok(b) => b,
             Err(e) => {
                 report_err(e);
@@ -738,7 +733,7 @@ pub extern "C" fn store_stat(st: i64, key_ptr: i64) -> i64 {
         let Some(key) = key_ok(str_arg(key_ptr), "key") else {
             return 0;
         };
-        match backend.stat(key) {
+        match backend.stat(&key) {
             Ok(s) => rt::new_string(&s),
             Err(e) => {
                 report_err(e);
@@ -754,8 +749,8 @@ pub extern "C" fn store_list(st: i64, prefix_ptr: i64, token_ptr: i64) -> i64 {
         let Some(backend) = get_backend(st) else {
             return 0;
         };
-        let prefix = str_arg(prefix_ptr).unwrap_or("");
-        let token = str_arg(token_ptr).unwrap_or("");
+        let prefix = str_arg(prefix_ptr).unwrap_or_default();
+        let token = str_arg(token_ptr).unwrap_or_default();
         if !prefix.is_empty() {
             let bytes = prefix.as_bytes();
             if bytes.iter().any(|&b| b < 0x20 || b == b'\\') {
@@ -772,7 +767,7 @@ pub extern "C" fn store_list(st: i64, prefix_ptr: i64, token_ptr: i64) -> i64 {
             .and_then(|v| v.parse::<i64>().ok())
             .filter(|&n| n > 0 && n < 1000)
             .unwrap_or(1000);
-        match backend.list(prefix, token, max) {
+        match backend.list(&prefix, &token, max) {
             Ok(s) => rt::new_string(&s),
             Err(e) => {
                 report_err(e);
@@ -791,7 +786,7 @@ pub extern "C" fn store_delete(st: i64, key_ptr: i64) -> i64 {
         let Some(key) = key_ok(str_arg(key_ptr), "key") else {
             return 0;
         };
-        match backend.delete(key) {
+        match backend.delete(&key) {
             Ok(()) => {
                 rt::clear_error();
                 1
@@ -822,7 +817,7 @@ pub extern "C" fn store_signed_url(
             rt::set_error(400, "store signed_url: method must be GET, PUT or HEAD");
             return 0;
         };
-        if !matches!(method, "GET" | "PUT" | "HEAD") {
+        if !matches!(method.as_str(), "GET" | "PUT" | "HEAD") {
             rt::set_error(400, "store signed_url: method must be GET, PUT or HEAD");
             return 0;
         }
@@ -833,7 +828,7 @@ pub extern "C" fn store_signed_url(
             );
             return 0;
         }
-        match backend.signed_url(key, method, expires_s) {
+        match backend.signed_url(&key, &method, expires_s) {
             Ok(url) => rt::new_string(&url),
             Err(e) => {
                 report_err(e);

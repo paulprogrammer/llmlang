@@ -35,22 +35,21 @@ fn parse_plan(plan: &str) -> Vec<PlanCol> {
     out
 }
 
-#[derive(Clone, Copy)]
-enum JKey<'a> {
+#[derive(Clone)]
+enum JKey {
     Null,
     Int(i64),
-    Text(&'a [u8]),
+    Text(Vec<u8>),
 }
 
-impl<'a> JKey<'a> {
+impl JKey {
     fn of(v: c_long) -> Self {
         let kind = rt::db_param_kind(v as i64);
         if kind == rt::DB_PARAM_NULL {
             return JKey::Null;
         }
         if kind == rt::DB_PARAM_TEXT || kind == rt::DB_PARAM_BYTES {
-            // SAFETY: `v` is a live text or Bytes cell inside the input SoA instance.
-            if let Some(bytes) = unsafe { rt::arg_bytes(v as i64) } {
+            if let Some(bytes) = rt::arg_bytes_vec(v as i64) {
                 return JKey::Text(bytes);
             }
         }
@@ -66,7 +65,7 @@ impl<'a> JKey<'a> {
         let mut h: u64 = 1469598103934665603;
         match self {
             JKey::Text(bytes) => {
-                for &b in *bytes {
+                for &b in bytes {
                     h = (h ^ (b as u64)).wrapping_mul(1099511628211);
                 }
                 h ^ 0x5bd1e995
@@ -91,22 +90,6 @@ impl<'a> JKey<'a> {
     }
 }
 
-#[inline]
-unsafe fn soa_len(inst: c_long) -> usize {
-    if rt::maybe_ptr(inst as i64) {
-        (*(inst as *const c_long)).max(0) as usize
-    } else {
-        0
-    }
-}
-
-#[inline]
-unsafe fn soa_cell(inst: c_long, col: usize, row: usize) -> c_long {
-    let base = inst as *const c_long;
-    let col_ptr = *base.add(col + 1) as *const c_long;
-    *col_ptr.add(row)
-}
-
 #[no_mangle]
 pub extern "C" fn llm_shape_join(
     left: c_long,
@@ -115,13 +98,13 @@ pub extern "C" fn llm_shape_join(
     rkey: c_long,
     plan_ptr: c_long,
 ) -> c_long {
-    // SAFETY: `plan_ptr` is null or a valid NUL-terminated C string.
-    let plan_str = unsafe { rt::arg_cstr_str(plan_ptr as i64) }.unwrap_or("");
-    let plan = parse_plan(plan_str);
+    let plan = rt::with_arg_cstr_str(plan_ptr as i64, parse_plan).unwrap_or_default();
     let ncols = plan.len();
 
     // SAFETY: `left` and `right` are SoA shape instances (or 0/null).
-    let (nl, nr) = unsafe { (soa_len(left), soa_len(right)) };
+    let left_soa = unsafe { rt::SoaView::from_raw(left as i64) };
+    let right_soa = unsafe { rt::SoaView::from_raw(right as i64) };
+    let nr = right_soa.map_or(0, |s| s.len());
     let lkey_col = lkey as usize;
     let rkey_col = rkey as usize;
 
@@ -135,37 +118,45 @@ pub extern "C" fn llm_shape_join(
     let mut tail = vec![-1isize; nb];
     let mut next = vec![-1isize; nr];
     let mut rk = Vec::with_capacity(nr);
-    for r in 0..nr {
-        // SAFETY: `r < nr` and `rkey_col` is validated by the compiler for `right`.
-        let k = JKey::of(unsafe { soa_cell(right, rkey_col, r) });
-        rk.push(k);
-        if k.is_null() {
-            continue;
+    if let Some(rsoa) = right_soa {
+        // SAFETY: `rkey_col` is validated by the compiler for `right`.
+        let rcol = unsafe { rsoa.col(rkey_col) };
+        for (r, &cell) in rcol.iter().enumerate() {
+            let k = JKey::of(cell);
+            let is_null = k.is_null();
+            let h = k.hash();
+            rk.push(k);
+            if is_null {
+                continue;
+            }
+            let b = (h as usize) & mask;
+            if tail[b] < 0 {
+                head[b] = r as isize;
+            } else {
+                next[tail[b] as usize] = r as isize;
+            }
+            tail[b] = r as isize;
         }
-        let b = (k.hash() as usize) & mask;
-        if tail[b] < 0 {
-            head[b] = r as isize;
-        } else {
-            next[tail[b] as usize] = r as isize;
-        }
-        tail[b] = r as isize;
     }
 
     // Collect matching (left, right) pairs in left order, then right order.
     let mut pairs: Vec<(usize, usize)> = Vec::new();
-    for l in 0..nl {
-        // SAFETY: `l < nl` and `lkey_col` is validated by the compiler for `left`.
-        let k = JKey::of(unsafe { soa_cell(left, lkey_col, l) });
-        if k.is_null() {
-            continue;
-        }
-        let mut r = head[(k.hash() as usize) & mask];
-        while r >= 0 {
-            let ru = r as usize;
-            if k.eq_key(&rk[ru]) {
-                pairs.push((l, ru));
+    if let Some(lsoa) = left_soa {
+        // SAFETY: `lkey_col` is validated by the compiler for `left`.
+        let lcol = unsafe { lsoa.col(lkey_col) };
+        for (l, &cell) in lcol.iter().enumerate() {
+            let k = JKey::of(cell);
+            if k.is_null() {
+                continue;
             }
-            r = next[ru];
+            let mut r = head[(k.hash() as usize) & mask];
+            while r >= 0 {
+                let ru = r as usize;
+                if k.eq_key(&rk[ru]) {
+                    pairs.push((l, ru));
+                }
+                r = next[ru];
+            }
         }
     }
 
@@ -174,11 +165,14 @@ pub extern "C" fn llm_shape_join(
     };
     let mut owned: Vec<c_long> = Vec::new();
     for (c, spec) in plan.iter().enumerate() {
-        let src = if spec.is_right { right } else { left };
+        let Some(src) = (if spec.is_right { right_soa } else { left_soa }) else {
+            continue;
+        };
+        // SAFETY: `spec.col` comes from the compiler-emitted join plan.
+        let src_col = unsafe { src.col(spec.col) };
         for (i, &(l, r)) in pairs.iter().enumerate() {
             let row = if spec.is_right { r } else { l };
-            // SAFETY: `row < nl`/`nr` and `spec.col` comes from the compiler-emitted join plan.
-            let mut v = unsafe { soa_cell(src, spec.col, row) };
+            let mut v = src_col[row];
             let kind = rt::db_param_kind(v as i64);
             if kind == rt::DB_PARAM_TEXT || kind == rt::DB_PARAM_BYTES {
                 v = rt::dup_value(v as i64) as c_long;
@@ -207,8 +201,8 @@ mod tests {
 
     #[test]
     fn key_equality_and_hashing() {
-        let a = JKey::Text(b"INV-100");
-        let b = JKey::Text(b"INV-100");
+        let a = JKey::Text(b"INV-100".to_vec());
+        let b = JKey::Text(b"INV-100".to_vec());
         let c = JKey::Int(100);
         assert!(a.eq_key(&b));
         assert_eq!(a.hash(), b.hash());

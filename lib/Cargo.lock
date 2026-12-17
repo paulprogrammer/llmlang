@@ -178,7 +178,6 @@ name = "llm-memory"
 version = "0.1.0"
 dependencies = [
  "libc",
- "llm-rt-sys",
 ]
 
 [[package]]
@@ -208,6 +207,7 @@ name = "llm-rt-sys"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "llm-memory",
 ]
 
 [[package]]
