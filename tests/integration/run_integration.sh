@@ -100,14 +100,14 @@ run_suite multipart tests/integration/multipart/vendor_onboarding.llm VENDOR_APP
 run_suite store tests/integration/store/invoice_archive.llm INVOICE_APP_BIN tests/integration/test_store.py
 run_suite guards tests/integration/guards/expense_api.llm EXPENSE_API_BIN tests/integration/test_guards.py
 
-# pg needs libpq headers to build and a local Homebrew postgres on macOS (or
-# podman/docker with postgres:17-alpine elsewhere) to run; the suite skips
-# itself when no backend is available.
-if pkg-config --exists libpq 2>/dev/null; then
+# pg uses pure-Rust postgres-protocol + OpenSSL and needs a local Homebrew
+# postgres on macOS (or podman/docker with postgres:17-alpine elsewhere) to
+# run; the suite skips itself when no backend is available.
+if pkg-config --exists openssl 2>/dev/null; then
     run_suite pg tests/integration/pg/ap_ledger.llm AP_LEDGER_BIN tests/integration/test_pg.py
     run_suite e2e_payables tests/integration/e2e/payables.llm PAYABLES_BIN tests/integration/test_e2e_payables.py
 else
-    wanted pg && echo "[SKIP] pg (libpq development files not found by pkg-config; install libpq-dev or set PKG_CONFIG_PATH)"
+    wanted pg && echo "[SKIP] pg (OpenSSL development files not found by pkg-config; install libssl-dev or set PKG_CONFIG_PATH)"
     wanted e2e_payables && echo "[SKIP] e2e_payables (needs pg)"
 fi
 

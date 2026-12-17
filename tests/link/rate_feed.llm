@@ -1,4 +1,4 @@
-// Pulls an FX rate feed with the http expression: links fetch (libcurl).
+// Pulls an FX rate feed with the http expression: links fetch (OpenSSL, no libcurl).
 : main
     L feed http "GET" env "RATE_URL" ""
     ? = $ feed 0

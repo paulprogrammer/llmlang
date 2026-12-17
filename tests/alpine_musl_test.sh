@@ -20,7 +20,9 @@ RUN apk add --no-cache \
     clang-dev \
     clang \
     musl-dev \
-    curl-dev \
+    openssl-dev \
+    pkgconf \
+    curl \
     mbedtls2-dev \
     sqlite-dev \
     bash \
