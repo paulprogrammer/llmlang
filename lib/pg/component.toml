@@ -1,8 +1,8 @@
-# PostgreSQL driver for `I db connect "postgresql" url`: libpq async API on
-# the task reactor, a process-wide pool per URL (its size is the database
-# concurrency limit), and pinned transactions. TLS is libpq + OpenSSL 3,
+# PostgreSQL driver for `I db connect "postgresql" url`: pure-Rust
+# postgres-protocol v3 + OpenSSL 3 on the task reactor, a process-wide pool
+# per URL (its size is the database concurrency limit), and pinned transactions.
 # FIPS-capable when OpenSSL runs with the FIPS provider.
 name = "pg"
 rust = true
-pkg_config = ["libpq"]
+pkg_config = ["openssl"]
 init = "pg_register"

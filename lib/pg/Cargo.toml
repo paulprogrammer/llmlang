@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "llmlang pg component: async PostgreSQL driver over libpq on the task reactor"
+description = "llmlang pg component: pure-Rust async PostgreSQL driver over postgres-protocol + OpenSSL on the task reactor"
 
 [lib]
 name = "llm_pg"
@@ -12,10 +12,12 @@ path = "src/lib.rs"
 
 [dependencies]
 llm-rt-sys.workspace = true
-llm-bytes.workspace = true
-libc.workspace = true
+llm-db.workspace = true
+openssl.workspace = true
+postgres-protocol.workspace = true
+bytes.workspace = true
+fallible-iterator.workspace = true
 
 [dev-dependencies]
 llm-rt-sys = { workspace = true, features = ["stubs"] }
-llm-db.workspace = true
 llm-memory = { workspace = true, features = ["stubs"] }

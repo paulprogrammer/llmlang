@@ -1,10 +1,9 @@
-//! pg: PostgreSQL driver (database driver v2) over libpq's asynchronous API.
+//! pg: pure-Rust PostgreSQL driver (database driver v2) speaking the v3 wire
+//! protocol (`postgres-protocol`) over `rt::net::TaskStream` + OpenSSL 3.
 //!
-//! Every libpq socket wait goes through `llm_wait_fd`, so a slow query parks
-//! only its own task. The one blocking step libpq would otherwise take (DNS in
-//! `PQconnectStart`) runs on the blocking pool: we resolve the host ourselves
-//! and pass the address as `hostaddr`, which keeps TLS certificate checks
-//! against the original host name.
+//! Every socket read/write/connect and TLS handshake parks only its own
+//! llmlang task on `rt::wait_fd`, and DNS resolution runs on `rt::blocking`,
+//! so carrier threads never block on database I/O.
 //!
 //! Pools are process-wide and keyed by connection URL, because llmlang
 //! handlers connect per request. `PG_POOL_SIZE` is therefore the database
@@ -15,481 +14,289 @@
 //! statement. `I pg begin` pins one connection to a transaction handle;
 //! dropping the handle without commit rolls back.
 
+use bytes::BytesMut;
+use fallible_iterator::FallibleIterator;
+use llm_db::{
+    count_csv_fields, register_rust_driver, with_rust_conn, wrap_rust_conn, DbConn, DbDriver,
+    DbError, DbParam, DbParams, RowsBuilder,
+};
 use llm_rt_sys as rt;
-use llm_rt_sys::raw::{DatabaseDriver, LlmDbView, SyncDatabaseDriver};
-
-#[cfg(test)]
-extern crate llm_db;
-#[cfg(test)]
-extern crate llm_memory;
-use std::ffi::{c_char, c_int, c_long, c_uint, CStr, CString};
-use std::net::{IpAddr, ToSocketAddrs};
+use llm_rt_sys::net::{TaskStream, TaskTcpStream, TaskUnixStream};
+use openssl::hash::MessageDigest;
+use openssl::nid::Nid;
+use openssl::ssl::{HandshakeError, SslConnector, SslFiletype, SslMethod, SslStream, SslVerifyMode};
+use openssl::x509::X509VerifyResult;
+use postgres_protocol::authentication::md5_hash;
+use postgres_protocol::authentication::sasl::{
+    ChannelBinding, ScramSha256, SCRAM_SHA_256, SCRAM_SHA_256_PLUS,
+};
+use postgres_protocol::message::backend::{ErrorResponseBody, Message};
+use postgres_protocol::message::frontend;
+use postgres_protocol::IsNull;
+use std::any::Any;
+use std::io::{self, Read, Write};
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
-type Oid = c_uint;
+#[cfg(test)]
+extern crate llm_memory;
 
-const BOOLOID: Oid = 16;
-const BYTEAOID: Oid = 17;
-const INT8OID: Oid = 20;
-const INT2OID: Oid = 21;
-const INT4OID: Oid = 23;
-const TEXTOID: Oid = 25;
-const OIDOID: Oid = 26;
-
-const CONNECTION_OK: c_int = 0;
-const CONNECTION_BAD: c_int = 1;
-
-const PGRES_POLLING_FAILED: c_int = 0;
-const PGRES_POLLING_READING: c_int = 1;
-const PGRES_POLLING_WRITING: c_int = 2;
-const PGRES_POLLING_OK: c_int = 3;
-
-const PQTRANS_IDLE: c_int = 0;
-const PQTRANS_INTRANS: c_int = 2;
-const PQTRANS_INERROR: c_int = 3;
-
-const PGRES_COPY_OUT: c_int = 3;
-const PGRES_COPY_IN: c_int = 4;
-const PGRES_BAD_RESPONSE: c_int = 5;
-const PGRES_NONFATAL_ERROR: c_int = 6;
-const PGRES_FATAL_ERROR: c_int = 7;
-const PGRES_COPY_BOTH: c_int = 8;
-
-const PG_DIAG_SQLSTATE: c_int = b'C' as c_int;
+const BOOLOID: u32 = 16;
+const BYTEAOID: u32 = 17;
+const INT8OID: u32 = 20;
+const INT2OID: u32 = 21;
+const INT4OID: u32 = 23;
+const TEXTOID: u32 = 25;
+const OIDOID: u32 = 26;
 
 const PG_USED_CAP: usize = 256;
 
-/// Encapsulated RAII wrappers over libpq's asynchronous C API.
-#[allow(non_snake_case)]
-#[cfg_attr(test, allow(unused_unsafe))]
-mod pq {
-    use super::*;
-    use std::ffi::c_void;
+// --- URL & config parsing ---------------------------------------------------
 
-    #[repr(C)]
-    struct PGconn {
-        _private: [u8; 0],
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SslMode {
+    Disable,
+    Allow,
+    Prefer,
+    Require,
+    VerifyCa,
+    VerifyFull,
+}
 
-    #[repr(C)]
-    struct PGresult {
-        _private: [u8; 0],
-    }
-
-    #[repr(C)]
-    struct PQconninfoOption {
-        keyword: *mut c_char,
-        envvar: *mut c_char,
-        compiled: *mut c_char,
-        val: *mut c_char,
-        label: *mut c_char,
-        dispchar: *mut c_char,
-        dispsize: c_int,
-    }
-
-    #[cfg(not(test))]
-    extern "C" {
-        fn PQconninfoParse(conninfo: *const c_char, errmsg: *mut *mut c_char) -> *mut PQconninfoOption;
-        fn PQconninfoFree(conn_options: *mut PQconninfoOption);
-        fn PQfreemem(ptr: *mut c_void);
-        fn PQconnectStartParams(
-            keywords: *const *const c_char,
-            values: *const *const c_char,
-            expand_dbname: c_int,
-        ) -> *mut PGconn;
-        fn PQconnectPoll(conn: *mut PGconn) -> c_int;
-        fn PQstatus(conn: *const PGconn) -> c_int;
-        fn PQtransactionStatus(conn: *const PGconn) -> c_int;
-        fn PQsocket(conn: *const PGconn) -> c_int;
-        fn PQsetnonblocking(conn: *mut PGconn, arg: c_int) -> c_int;
-        fn PQerrorMessage(conn: *const PGconn) -> *const c_char;
-        fn PQfinish(conn: *mut PGconn);
-        fn PQsendQueryParams(
-            conn: *mut PGconn,
-            command: *const c_char,
-            n_params: c_int,
-            param_types: *const Oid,
-            param_values: *const *const c_char,
-            param_lengths: *const c_int,
-            param_formats: *const c_int,
-            result_format: c_int,
-        ) -> c_int;
-        fn PQflush(conn: *mut PGconn) -> c_int;
-        fn PQconsumeInput(conn: *mut PGconn) -> c_int;
-        fn PQisBusy(conn: *mut PGconn) -> c_int;
-        fn PQgetResult(conn: *mut PGconn) -> *mut PGresult;
-        fn PQresultStatus(res: *const PGresult) -> c_int;
-        fn PQresultErrorField(res: *const PGresult, fieldcode: c_int) -> *const c_char;
-        fn PQresultErrorMessage(res: *const PGresult) -> *const c_char;
-        fn PQclear(res: *mut PGresult);
-        fn PQntuples(res: *const PGresult) -> c_int;
-        fn PQnfields(res: *const PGresult) -> c_int;
-        fn PQftype(res: *const PGresult, column_number: c_int) -> Oid;
-        fn PQgetisnull(res: *const PGresult, row_number: c_int, column_number: c_int) -> c_int;
-        fn PQgetvalue(res: *const PGresult, row_number: c_int, column_number: c_int) -> *const c_char;
-        fn PQunescapeBytea(from: *const u8, to_length: *mut usize) -> *mut u8;
-        fn PQcmdTuples(res: *mut PGresult) -> *const c_char;
-        fn PQcmdStatus(res: *mut PGresult) -> *const c_char;
-    }
-
-    #[cfg(test)]
-    mod stubs {
-        use super::*;
-        pub fn PQconninfoParse(_: *const c_char, _: *mut *mut c_char) -> *mut PQconninfoOption { panic!("libpq stub") }
-        pub fn PQconninfoFree(_: *mut PQconninfoOption) { panic!("libpq stub") }
-        pub fn PQfreemem(_: *mut c_void) { panic!("libpq stub") }
-        pub fn PQconnectStartParams(_: *const *const c_char, _: *const *const c_char, _: c_int) -> *mut PGconn { panic!("libpq stub") }
-        pub fn PQconnectPoll(_: *mut PGconn) -> c_int { panic!("libpq stub") }
-        pub fn PQstatus(_: *const PGconn) -> c_int { panic!("libpq stub") }
-        pub fn PQtransactionStatus(_: *const PGconn) -> c_int { panic!("libpq stub") }
-        pub fn PQsocket(_: *const PGconn) -> c_int { panic!("libpq stub") }
-        pub fn PQsetnonblocking(_: *mut PGconn, _: c_int) -> c_int { panic!("libpq stub") }
-        pub fn PQerrorMessage(_: *const PGconn) -> *const c_char { panic!("libpq stub") }
-        pub fn PQfinish(_: *mut PGconn) { panic!("libpq stub") }
-        pub fn PQsendQueryParams(_: *mut PGconn, _: *const c_char, _: c_int, _: *const Oid, _: *const *const c_char, _: *const c_int, _: *const c_int, _: c_int) -> c_int { panic!("libpq stub") }
-        pub fn PQflush(_: *mut PGconn) -> c_int { panic!("libpq stub") }
-        pub fn PQconsumeInput(_: *mut PGconn) -> c_int { panic!("libpq stub") }
-        pub fn PQisBusy(_: *mut PGconn) -> c_int { panic!("libpq stub") }
-        pub fn PQgetResult(_: *mut PGconn) -> *mut PGresult { panic!("libpq stub") }
-        pub fn PQresultStatus(_: *const PGresult) -> c_int { panic!("libpq stub") }
-        pub fn PQresultErrorField(_: *const PGresult, _: c_int) -> *const c_char { panic!("libpq stub") }
-        pub fn PQresultErrorMessage(_: *const PGresult) -> *const c_char { panic!("libpq stub") }
-        pub fn PQclear(_: *mut PGresult) { panic!("libpq stub") }
-        pub fn PQntuples(_: *const PGresult) -> c_int { panic!("libpq stub") }
-        pub fn PQnfields(_: *const PGresult) -> c_int { panic!("libpq stub") }
-        pub fn PQftype(_: *const PGresult, _: c_int) -> Oid { panic!("libpq stub") }
-        pub fn PQgetisnull(_: *const PGresult, _: c_int, _: c_int) -> c_int { panic!("libpq stub") }
-        pub fn PQgetvalue(_: *const PGresult, _: c_int, _: c_int) -> *const c_char { panic!("libpq stub") }
-        pub fn PQunescapeBytea(_: *const u8, _: *mut usize) -> *mut u8 { panic!("libpq stub") }
-        pub fn PQcmdTuples(_: *mut PGresult) -> *const c_char { panic!("libpq stub") }
-        pub fn PQcmdStatus(_: *mut PGresult) -> *const c_char { panic!("libpq stub") }
-    }
-    #[cfg(test)]
-    use stubs::*;
-
-    pub struct PqConnInfo(*mut PQconninfoOption);
-
-    impl PqConnInfo {
-        pub fn parse(url: &CStr) -> Result<Self, String> {
-            let mut perr: *mut c_char = std::ptr::null_mut();
-            // SAFETY: `url` is NUL-terminated; libpq allocates `opts` or `perr`.
-            let opts = unsafe { PQconninfoParse(url.as_ptr(), &mut perr) };
-            if opts.is_null() {
-                let msg = if perr.is_null() {
-                    "parse error".to_string()
-                } else {
-                    // SAFETY: `perr` was allocated by libpq and is freed via `PQfreemem`.
-                    let s = unsafe { rt::cstr_lossy(perr) };
-                    unsafe { PQfreemem(perr as *mut c_void) };
-                    s
-                };
-                return Err(msg);
-            }
-            Ok(PqConnInfo(opts))
+impl SslMode {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "disable" => Ok(SslMode::Disable),
+            "allow" => Ok(SslMode::Allow),
+            "prefer" => Ok(SslMode::Prefer),
+            "require" => Ok(SslMode::Require),
+            "verify-ca" => Ok(SslMode::VerifyCa),
+            "verify-full" => Ok(SslMode::VerifyFull),
+            other => Err(format!("invalid sslmode '{}'", other)),
         }
+    }
+}
 
-        /// Returns `(keyword, value)` pairs for all non-null options (up to `limit`).
-        pub fn entries(&self, limit: usize) -> Vec<(&CStr, &CStr)> {
-            let mut out = Vec::new();
-            let mut i = 0usize;
-            loop {
-                // SAFETY: `PQconninfoParse` returns a sentinel-terminated array (null `keyword`).
-                let o = unsafe { &*self.0.add(i) };
-                if o.keyword.is_null() || out.len() >= limit {
-                    break;
+#[derive(Debug, Clone)]
+struct PgConfig {
+    host: String,
+    hostaddr: Option<String>,
+    port: u16,
+    user: String,
+    password: String,
+    dbname: String,
+    sslmode: SslMode,
+    sslrootcert: Option<String>,
+    sslcert: Option<String>,
+    sslkey: Option<String>,
+    options: Option<String>,
+    application_name: String,
+    connect_timeout_ms: Option<i64>,
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_pg_url(url: &str) -> Result<PgConfig, String> {
+    let rest = url
+        .strip_prefix("postgresql://")
+        .or_else(|| url.strip_prefix("postgres://"))
+        .ok_or_else(|| "pg: URL must start with postgresql:// or postgres://".to_string())?;
+
+    let (before_q, query) = match rest.split_once('?') {
+        Some((a, b)) => (a, Some(b)),
+        None => (rest, None),
+    };
+    let (authority, path_db) = match before_q.split_once('/') {
+        Some((a, b)) => (a, Some(b)),
+        None => (before_q, None),
+    };
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((u, h)) => (Some(u), h),
+        None => (None, authority),
+    };
+
+    let mut user = std::env::var("PGUSER")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "postgres".to_string());
+    let mut password = std::env::var("PGPASSWORD").unwrap_or_default();
+    if let Some(ui) = userinfo {
+        match ui.split_once(':') {
+            Some((u, p)) => {
+                if !u.is_empty() {
+                    user = percent_decode(u);
                 }
-                i += 1;
-                if o.val.is_null() {
-                    continue;
+                password = percent_decode(p);
+            }
+            None => {
+                if !ui.is_empty() {
+                    user = percent_decode(ui);
                 }
-                // SAFETY: both `keyword` and `val` are NUL-terminated strings alive for `&self`.
-                let k = unsafe { CStr::from_ptr(o.keyword) };
-                let v = unsafe { CStr::from_ptr(o.val) };
-                out.push((k, v));
-            }
-            out
-        }
-    }
-
-    impl Drop for PqConnInfo {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` was allocated by `PQconninfoParse`.
-                unsafe { PQconninfoFree(self.0) };
             }
         }
     }
 
-    pub struct PqConn(*mut PGconn);
-    // SAFETY: A `PqConn` is moved between threads only while idle in the pool (synchronized).
-    unsafe impl Send for PqConn {}
-
-    impl PqConn {
-        pub fn connect_start_params(kw: &[*const c_char], val: &[*const c_char]) -> Option<Self> {
-            debug_assert!(kw.last() == Some(&std::ptr::null()) && val.last() == Some(&std::ptr::null()));
-            // SAFETY: both arrays are null-terminated and contain valid C strings.
-            let c = unsafe { PQconnectStartParams(kw.as_ptr(), val.as_ptr(), 0) };
-            if c.is_null() { None } else { Some(PqConn(c)) }
-        }
-
-        pub fn status(&self) -> c_int {
-            // SAFETY: `self.0` is a live `PGconn`.
-            unsafe { PQstatus(self.0) }
-        }
-
-        pub fn transaction_status(&self) -> c_int {
-            // SAFETY: `self.0` is a live `PGconn`.
-            unsafe { PQtransactionStatus(self.0) }
-        }
-
-        pub fn socket(&self) -> c_int {
-            // SAFETY: `self.0` is a live `PGconn`.
-            unsafe { PQsocket(self.0) }
-        }
-
-        pub fn set_nonblocking(&mut self, nb: bool) {
-            // SAFETY: `self.0` is a live `PGconn`.
-            unsafe { PQsetnonblocking(self.0, c_int::from(nb)) };
-        }
-
-        pub fn error_message(&self) -> String {
-            // SAFETY: `self.0` is a live `PGconn`.
-            unsafe { rt::cstr_lossy(PQerrorMessage(self.0)) }
-        }
-
-        pub fn connect_poll(&mut self) -> c_int {
-            // SAFETY: `self.0` is a live `PGconn`.
-            unsafe { PQconnectPoll(self.0) }
-        }
-
-        pub fn is_alive(&self) -> bool {
-            if self.status() != CONNECTION_OK {
-                return false;
-            }
-            let mut p = libc::pollfd {
-                fd: self.socket(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: `p` is a valid 1-element `pollfd` array.
-            unsafe { libc::poll(&mut p, 1, 0) == 0 }
-        }
-
-        pub fn send_query_params(
-            &mut self,
-            sql: &CStr,
-            types: &[Oid],
-            values: &[*const c_char],
-            lengths: &[c_int],
-            formats: &[c_int],
-        ) -> bool {
-            let n = values.len();
-            // SAFETY: `self.0` is live; arrays all have length `n` (or null when `n == 0`).
-            unsafe {
-                PQsendQueryParams(
-                    self.0,
-                    sql.as_ptr(),
-                    n as c_int,
-                    if n == 0 { std::ptr::null() } else { types.as_ptr() },
-                    if n == 0 { std::ptr::null() } else { values.as_ptr() },
-                    if n == 0 { std::ptr::null() } else { lengths.as_ptr() },
-                    if n == 0 { std::ptr::null() } else { formats.as_ptr() },
-                    0,
-                ) != 0
-            }
-        }
-
-        pub fn flush(&mut self) -> c_int {
-            // SAFETY: `self.0` is live.
-            unsafe { PQflush(self.0) }
-        }
-
-        pub fn consume_input(&mut self) -> bool {
-            // SAFETY: `self.0` is live.
-            unsafe { PQconsumeInput(self.0) != 0 }
-        }
-
-        pub fn is_busy(&self) -> bool {
-            // SAFETY: `self.0` is live.
-            unsafe { PQisBusy(self.0) != 0 }
-        }
-
-        pub fn get_result(&mut self) -> Option<PqResult> {
-            // SAFETY: `self.0` is live; returned result is owned until `PQclear`.
-            let r = unsafe { PQgetResult(self.0) };
-            if r.is_null() { None } else { Some(PqResult(r)) }
-        }
-    }
-
-    impl Drop for PqConn {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` is owned exclusively by `PqConn`.
-                unsafe { PQfinish(self.0) };
-            }
-        }
-    }
-
-    pub struct PqResult(*mut PGresult);
-
-    impl PqResult {
-        pub fn status(&self) -> c_int {
-            // SAFETY: `self.0` is a live `PGresult`.
-            unsafe { PQresultStatus(self.0) }
-        }
-
-        pub fn sqlstate(&self) -> String {
-            // SAFETY: `self.0` is live.
-            let s = unsafe { rt::cstr_lossy(PQresultErrorField(self.0, PG_DIAG_SQLSTATE)) };
-            if s.is_empty() { "?????".to_string() } else { s }
-        }
-
-        pub fn error_message(&self) -> String {
-            // SAFETY: `self.0` is live.
-            unsafe { rt::cstr_lossy(PQresultErrorMessage(self.0)) }
-        }
-
-        pub fn ntuples(&self) -> c_int {
-            // SAFETY: `self.0` is live.
-            unsafe { PQntuples(self.0) }
-        }
-
-        pub fn nfields(&self) -> c_int {
-            // SAFETY: `self.0` is live.
-            unsafe { PQnfields(self.0) }
-        }
-
-        pub fn ftype(&self, col: c_int) -> Oid {
-            // SAFETY: `self.0` is live.
-            unsafe { PQftype(self.0, col) }
-        }
-
-        pub fn is_null(&self, row: c_int, col: c_int) -> bool {
-            // SAFETY: `self.0` is live.
-            unsafe { PQgetisnull(self.0, row, col) != 0 }
-        }
-
-        pub fn value_bytes(&self, row: c_int, col: c_int) -> &[u8] {
-            // SAFETY: `PQgetvalue` returns a NUL-terminated text representation alive for `&self`.
-            unsafe { rt::cstr_bytes(PQgetvalue(self.0, row, col)).unwrap_or(&[]) }
-        }
-
-        pub fn unescape_bytea(&self, row: c_int, col: c_int) -> i64 {
-            // SAFETY: `PQgetvalue` is NUL-terminated; `PQunescapeBytea` result is freed with `PQfreemem`.
-            unsafe {
-                let v = PQgetvalue(self.0, row, col) as *const u8;
-                let mut len = 0usize;
-                let raw_bytes = PQunescapeBytea(v, &mut len);
-                if raw_bytes.is_null() {
-                    return rt::new_bytes(&[]);
-                }
-                let slice = std::slice::from_raw_parts(raw_bytes, len);
-                let out = rt::new_bytes(slice);
-                PQfreemem(raw_bytes as *mut c_void);
-                out
-            }
-        }
-
-        pub fn cmd_tuples(&mut self) -> i64 {
-            // SAFETY: `self.0` is live.
-            let s = unsafe { rt::cstr_str(PQcmdTuples(self.0)) }.unwrap_or("");
-            s.parse::<i64>().unwrap_or(0)
-        }
-
-        pub fn cmd_status(&mut self) -> String {
-            // SAFETY: `self.0` is live.
-            unsafe { rt::cstr_lossy(PQcmdStatus(self.0)) }
-        }
-    }
-
-    impl Drop for PqResult {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` is owned exclusively by `PqResult`.
-                unsafe { PQclear(self.0) };
-            }
-        }
-    }
-}
-
-use pq::{PqConn, PqConnInfo, PqResult};
-
-struct PgConn {
-    pg: PqConn,
-    pool: Arc<PgPool>,
-    idle_since_ns: i64,
-    broken: bool,
-}
-
-struct PoolState {
-    idle: Vec<PgConn>,
-    open: c_int,
-    in_use: c_int,
-    waiting: c_int,
-    created: i64,
-    timeouts: i64,
-}
-
-struct PgPool {
-    url: CString,
-    state: rt::TaskMutex<PoolState>,
-    waiters: rt::TaskWaitQueue,
-    max: c_int,
-    acquire_timeout_ms: i64,
-    connect_timeout_ms: i64,
-    statement_timeout_ms: i64,
-    idle_timeout_ns: i64,
-    max_rows: i64,
-}
-
-fn pools() -> &'static Mutex<Vec<Arc<PgPool>>> {
-    static POOLS: OnceLock<Mutex<Vec<Arc<PgPool>>>> = OnceLock::new();
-    POOLS.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-struct PgHandle {
-    pool: Option<Arc<PgPool>>,
-    lease: Option<PgConn>,
-    tx_open: bool,
-    err_code: c_int,
-    err: Option<CString>,
-}
-
-impl Drop for PgHandle {
-    fn drop(&mut self) {
-        if let Some(mut lease) = self.lease.take() {
-            if self.tx_open && !lease.broken {
-                let _ = run_stmt(self, &mut lease, "ROLLBACK", 0);
-            }
-            pool_release(lease);
-        }
-    }
-}
-
-impl PgHandle {
-    fn set_err(&mut self, code: c_int, msg: &str) {
-        let trimmed = msg.trim_end_matches(|c| c == '\n' || c == ' ');
-        let clean = trimmed.replace('\0', " ");
-        self.err = Some(CString::new(clean).unwrap());
-        self.err_code = code;
-    }
-
-    fn err_str(&self) -> &str {
-        self.err.as_ref().and_then(|s| s.to_str().ok()).unwrap_or("")
-    }
-}
-
-fn env_long(name: &str, dflt: i64, lo: i64, hi: i64) -> i64 {
-    std::env::var(name)
+    let mut host = std::env::var("PGHOST").unwrap_or_else(|_| "localhost".to_string());
+    let mut port: u16 = std::env::var("PGPORT")
         .ok()
-        .and_then(|v| v.parse::<i64>().ok())
-        .filter(|&n| n >= lo && n <= hi)
-        .unwrap_or(dflt)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5432);
+
+    if !hostport.is_empty() {
+        if let Some(after_bracket) = hostport.strip_prefix('[') {
+            let (h, tail) = after_bracket
+                .split_once(']')
+                .ok_or_else(|| "pg: invalid IPv6 host in URL".to_string())?;
+            host = percent_decode(h);
+            if let Some(p_str) = tail.strip_prefix(':') {
+                if !p_str.is_empty() {
+                    port = p_str
+                        .parse()
+                        .map_err(|_| format!("pg: invalid port '{}'", p_str))?;
+                }
+            }
+        } else if let Some((h, p_str)) = hostport.rsplit_once(':') {
+            if !h.is_empty() {
+                host = percent_decode(h);
+            }
+            if !p_str.is_empty() {
+                port = p_str
+                    .parse()
+                    .map_err(|_| format!("pg: invalid port '{}'", p_str))?;
+            }
+        } else {
+            host = percent_decode(hostport);
+        }
+    }
+
+    let mut dbname = path_db
+        .filter(|s| !s.is_empty())
+        .map(percent_decode)
+        .or_else(|| std::env::var("PGDATABASE").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| user.clone());
+
+    let mut sslmode = std::env::var("PGSSLMODE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|s| SslMode::parse(&s))
+        .transpose()?
+        .unwrap_or(SslMode::Prefer);
+    let mut sslrootcert = std::env::var("PGSSLROOTCERT")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let mut sslcert = std::env::var("PGSSLCERT").ok().filter(|s| !s.is_empty());
+    let mut sslkey = std::env::var("PGSSLKEY").ok().filter(|s| !s.is_empty());
+    let mut hostaddr: Option<String> = None;
+    let mut options: Option<String> = None;
+    let mut application_name = "llmlang".to_string();
+    let mut connect_timeout_ms: Option<i64> = None;
+
+    if let Some(q) = query {
+        for pair in q.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (k, v) = match pair.split_once('=') {
+                Some((k, v)) => (k, percent_decode(v)),
+                None => (pair, String::new()),
+            };
+            match k {
+                "host" => host = v,
+                "hostaddr" => {
+                    if !v.is_empty() {
+                        hostaddr = Some(v);
+                    }
+                }
+                "port" => {
+                    if !v.is_empty() {
+                        port = v.parse().map_err(|_| format!("pg: invalid port '{}'", v))?;
+                    }
+                }
+                "user" => user = v,
+                "password" => password = v,
+                "dbname" => dbname = v,
+                "sslmode" => sslmode = SslMode::parse(&v)?,
+                "sslrootcert" => {
+                    if !v.is_empty() {
+                        sslrootcert = Some(v);
+                    }
+                }
+                "sslcert" => {
+                    if !v.is_empty() {
+                        sslcert = Some(v);
+                    }
+                }
+                "sslkey" => {
+                    if !v.is_empty() {
+                        sslkey = Some(v);
+                    }
+                }
+                "options" => {
+                    if !v.is_empty() {
+                        options = Some(v);
+                    }
+                }
+                "application_name" => {
+                    if !v.is_empty() {
+                        application_name = v;
+                    }
+                }
+                "connect_timeout" => {
+                    if let Ok(sec) = v.parse::<i64>() {
+                        if sec > 0 {
+                            connect_timeout_ms = Some(sec.saturating_mul(1000));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(PgConfig {
+        host,
+        hostaddr,
+        port,
+        user,
+        password,
+        dbname,
+        sslmode,
+        sslrootcert,
+        sslcert,
+        sslkey,
+        options,
+        application_name,
+        connect_timeout_ms,
+    })
 }
 
 // --- SQLSTATE to HTTP-style code --------------------------------------------
 
-fn map_sqlstate(st: &str) -> c_int {
+fn map_sqlstate(st: &str) -> i32 {
     if st.len() != 5 {
         return 500;
     }
@@ -520,161 +327,559 @@ fn map_sqlstate(st: &str) -> c_int {
     500
 }
 
-// --- connecting -------------------------------------------------------------
+// --- wire stream & TLS ------------------------------------------------------
 
-fn resolve_host_sync(host: &str) -> Result<(CString, CString), String> {
-    let mut addrs: Vec<String> = Vec::new();
-    for sa in (host, 0u16).to_socket_addrs().map_err(|e| e.to_string())? {
-        let one = sa.ip().to_string();
-        if !addrs.contains(&one) {
-            addrs.push(one);
-            if addrs.len() == 4 {
-                break;
-            }
-        }
-    }
-    if addrs.is_empty() {
-        return Err("no addresses resolved".to_string());
-    }
-    let hosts_joined = vec![host; addrs.len()].join(",");
-    let addrs_joined = addrs.join(",");
-    Ok((
-        CString::new(hosts_joined).unwrap(),
-        CString::new(addrs_joined).unwrap(),
-    ))
+enum PgStream {
+    Plain(TaskStream),
+    Tls(SslStream<TaskStream>),
 }
 
-fn pg_open(pool: &PgPool, h: &mut PgHandle) -> Option<PqConn> {
-    let opts = match PqConnInfo::parse(&pool.url) {
-        Ok(o) => o,
-        Err(msg) => {
-            h.set_err(400, &format!("pg: invalid connection URL: {}", msg));
-            return None;
+impl PgStream {
+    fn set_deadline(&self, deadline_ns: i64) {
+        match self {
+            PgStream::Plain(s) => s.set_deadline(deadline_ns),
+            PgStream::Tls(ssl) => ssl.get_ref().set_deadline(deadline_ns),
         }
-    };
-
-    let entries = opts.entries(58);
-    let mut kw: Vec<*const c_char> = Vec::with_capacity(64);
-    let mut val: Vec<*const c_char> = Vec::with_capacity(64);
-    let mut host: Option<String> = None;
-    let mut host_idx: Option<usize> = None;
-    let mut has_hostaddr = false;
-    let mut has_options = false;
-    let mut has_appname = false;
-    let mut has_gss = false;
-
-    for (k, v) in &entries {
-        let kb = k.to_bytes();
-        if kb == b"host" {
-            host = Some(v.to_string_lossy().into_owned());
-            host_idx = Some(kw.len());
-        } else if kb == b"hostaddr" {
-            has_hostaddr = true;
-        } else if kb == b"options" {
-            has_options = true;
-        } else if kb == b"application_name" {
-            has_appname = true;
-        } else if kb == b"gssencmode" {
-            has_gss = true;
-        }
-        kw.push(k.as_ptr());
-        val.push(v.as_ptr());
     }
 
-    let mut owned_hosts: Option<CString> = None;
-    let mut owned_addrs: Option<CString> = None;
-    if let Some(ref host_s) = host {
-        if !has_hostaddr
-            && !host_s.starts_with('/')
-            && !host_s.contains(',')
-            && host_s.parse::<IpAddr>().is_err()
-            && host_s.len() < 256
-        {
-            let host_owned = host_s.clone();
-            match rt::blocking(move || resolve_host_sync(&host_owned)) {
-                Ok((hosts_c, addrs_c)) => {
-                    if let Some(idx) = host_idx {
-                        val[idx] = hosts_c.as_ptr();
-                    }
-                    kw.push(c"hostaddr".as_ptr());
-                    val.push(addrs_c.as_ptr());
-                    owned_hosts = Some(hosts_c);
-                    owned_addrs = Some(addrs_c);
+    fn is_open(&self) -> bool {
+        match self {
+            PgStream::Plain(s) => s.is_open(),
+            PgStream::Tls(ssl) => ssl.ssl().pending() == 0 && ssl.get_ref().is_open(),
+        }
+    }
+}
+
+impl Read for PgStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            PgStream::Plain(s) => s.read(buf),
+            PgStream::Tls(ssl) => ssl.read(buf),
+        }
+    }
+}
+
+impl Write for PgStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            PgStream::Plain(s) => s.write(buf),
+            PgStream::Tls(ssl) => ssl.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            PgStream::Plain(s) => s.flush(),
+            PgStream::Tls(ssl) => ssl.flush(),
+        }
+    }
+}
+
+fn tls_server_end_point(ssl: &SslStream<TaskStream>) -> Option<Vec<u8>> {
+    let cert = ssl.ssl().peer_certificate()?;
+    let nid = cert.signature_algorithm().object().nid();
+    let md = match nid {
+        Nid::SHA384WITHRSAENCRYPTION | Nid::ECDSA_WITH_SHA384 => MessageDigest::sha384(),
+        Nid::SHA512WITHRSAENCRYPTION | Nid::ECDSA_WITH_SHA512 => MessageDigest::sha512(),
+        _ => MessageDigest::sha256(),
+    };
+    cert.digest(md).ok().map(|d| d.to_vec())
+}
+
+fn parse_error_body(body: &ErrorResponseBody) -> (String, String) {
+    let mut sqlstate = String::new();
+    let mut message = String::new();
+    let mut fields = body.fields();
+    while let Ok(Some(field)) = fields.next() {
+        match field.type_() {
+            b'C' => sqlstate = String::from_utf8_lossy(field.value_bytes()).into_owned(),
+            b'M' => message = String::from_utf8_lossy(field.value_bytes()).into_owned(),
+            _ => {}
+        }
+    }
+    if sqlstate.is_empty() {
+        sqlstate = "?????".to_string();
+    }
+    (sqlstate, message)
+}
+
+fn decode_pg_bytea(raw: &[u8]) -> Vec<u8> {
+    if let Some(hex) = raw.strip_prefix(b"\\x") {
+        let mut out = Vec::with_capacity(hex.len() / 2);
+        let mut i = 0;
+        while i + 1 < hex.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(hex[i]), hex_val(hex[i + 1])) {
+                out.push((hi << 4) | lo);
+            }
+            i += 2;
+        }
+        return out;
+    }
+    // Legacy escape format (`\\` or `\ooo` octal).
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'\\' && i + 1 < raw.len() {
+            if raw[i + 1] == b'\\' {
+                out.push(b'\\');
+                i += 2;
+                continue;
+            }
+            if i + 3 < raw.len()
+                && (b'0'..=b'3').contains(&raw[i + 1])
+                && (b'0'..=b'7').contains(&raw[i + 2])
+                && (b'0'..=b'7').contains(&raw[i + 3])
+            {
+                let v = ((raw[i + 1] - b'0') << 6)
+                    | ((raw[i + 2] - b'0') << 3)
+                    | (raw[i + 3] - b'0');
+                out.push(v);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    out
+}
+
+fn parse_cmd_tuples(tag: &str) -> i64 {
+    let mut parts = tag.split_whitespace();
+    let Some(cmd) = parts.next() else {
+        return 0;
+    };
+    match cmd {
+        "INSERT" | "UPDATE" | "DELETE" | "MOVE" | "FETCH" | "COPY" | "MERGE" => parts
+            .last()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+struct PgWireConn {
+    stream: PgStream,
+    read_buf: BytesMut,
+    tx_status: u8, // b'I' idle, b'T' in-tx, b'E' failed-tx
+    broken: bool,
+}
+
+impl PgWireConn {
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        self.stream.write_all(data)?;
+        self.stream.flush()
+    }
+
+    fn next_message(&mut self) -> io::Result<Message> {
+        loop {
+            if let Some(msg) = Message::parse(&mut self.read_buf)? {
+                return Ok(msg);
+            }
+            let mut tmp = [0u8; 16384];
+            let n = self.stream.read(&mut tmp)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "server closed the connection unexpectedly",
+                ));
+            }
+            self.read_buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+
+    fn connect(cfg: &PgConfig, pool: &PgPool) -> Result<Self, DbError> {
+        let timeout_ms = cfg.connect_timeout_ms.unwrap_or(pool.connect_timeout_ms);
+        let deadline = rt::monotonic_ns() + timeout_ms.saturating_mul(1_000_000);
+
+        let mut base_stream = if cfg.host.starts_with('/') {
+            let sock_path = format!("{}/.s.PGSQL.{}", cfg.host.trim_end_matches('/'), cfg.port);
+            let u = TaskUnixStream::connect(Path::new(&sock_path), deadline).map_err(|e| {
+                if e.kind() == io::ErrorKind::TimedOut {
+                    DbError::new(503, format!("pg: connect timed out after {} ms", timeout_ms))
+                } else {
+                    DbError::new(503, format!("pg: connection failed: {}", e))
                 }
-                Err(msg) => {
-                    h.set_err(503, &format!("pg: cannot resolve host '{}': {}", host_s, msg));
-                    return None;
+            })?;
+            TaskStream::Unix(u)
+        } else {
+            let lookup_host = cfg.hostaddr.as_deref().unwrap_or(&cfg.host);
+            let addrs = rt::net::resolve_blocking(lookup_host, cfg.port).map_err(|e| {
+                DbError::new(
+                    503,
+                    format!("pg: cannot resolve host '{}': {}", lookup_host, e),
+                )
+            })?;
+            if addrs.is_empty() {
+                return Err(DbError::new(
+                    503,
+                    format!("pg: cannot resolve host '{}': no addresses", lookup_host),
+                ));
+            }
+            let mut last_err: Option<io::Error> = None;
+            let mut tcp: Option<TaskTcpStream> = None;
+            for addr in addrs {
+                match TaskTcpStream::connect(addr, deadline) {
+                    Ok(s) => {
+                        tcp = Some(s);
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            match tcp {
+                Some(s) => TaskStream::Tcp(s),
+                None => {
+                    let e = last_err.unwrap_or_else(|| {
+                        io::Error::new(io::ErrorKind::ConnectionRefused, "connection refused")
+                    });
+                    if e.kind() == io::ErrorKind::TimedOut {
+                        return Err(DbError::new(
+                            503,
+                            format!("pg: connect timed out after {} ms", timeout_ms),
+                        ));
+                    }
+                    return Err(DbError::new(503, format!("pg: connection failed: {}", e)));
+                }
+            }
+        };
+
+        // Negotiate TLS on TCP connections when sslmode != disable.
+        let mut tls_cb: Option<Vec<u8>> = None;
+        let stream = if matches!(base_stream, TaskStream::Tcp(_)) && cfg.sslmode != SslMode::Disable
+        {
+            base_stream.set_deadline(deadline);
+            let mut req = BytesMut::with_capacity(8);
+            frontend::ssl_request(&mut req);
+            base_stream
+                .write_all(&req)
+                .map_err(|e| DbError::new(503, format!("pg: connection failed: {}", e)))?;
+            let mut reply = [0u8; 1];
+            base_stream
+                .read_exact(&mut reply)
+                .map_err(|e| DbError::new(503, format!("pg: connection failed: {}", e)))?;
+            match reply[0] {
+                b'S' => {
+                    let ssl = upgrade_tls(base_stream, cfg, deadline)?;
+                    tls_cb = tls_server_end_point(&ssl);
+                    PgStream::Tls(ssl)
+                }
+                b'N' => {
+                    if matches!(
+                        cfg.sslmode,
+                        SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull
+                    ) {
+                        return Err(DbError::new(
+                            503,
+                            "pg: connection failed: server does not support SSL",
+                        ));
+                    }
+                    PgStream::Plain(base_stream)
+                }
+                other => {
+                    return Err(DbError::new(
+                        503,
+                        format!("pg: connection failed: unexpected SSL response 0x{:02x}", other),
+                    ));
+                }
+            }
+        } else {
+            PgStream::Plain(base_stream)
+        };
+
+        let mut conn = PgWireConn {
+            stream,
+            read_buf: BytesMut::with_capacity(8192),
+            tx_status: b'I',
+            broken: false,
+        };
+        conn.stream.set_deadline(deadline);
+
+        let default_opts = if cfg.options.is_none() && pool.statement_timeout_ms > 0 {
+            Some(format!("-c statement_timeout={}", pool.statement_timeout_ms))
+        } else {
+            None
+        };
+        let mut params: Vec<(&str, &str)> = vec![
+            ("user", &cfg.user),
+            ("database", &cfg.dbname),
+            ("client_encoding", "UTF8"),
+            ("application_name", &cfg.application_name),
+        ];
+        if let Some(ref o) = cfg.options {
+            params.push(("options", o.as_str()));
+        } else if let Some(ref o) = default_opts {
+            params.push(("options", o.as_str()));
+        }
+
+        let mut out = BytesMut::with_capacity(128);
+        frontend::startup_message(params, &mut out)
+            .map_err(|e| DbError::new(400, format!("pg: invalid startup parameter: {}", e)))?;
+        conn.write_all(&out).map_err(|e| map_conn_io(e, timeout_ms))?;
+
+        let mut scram: Option<ScramSha256> = None;
+        loop {
+            let msg = conn.next_message().map_err(|e| map_conn_io(e, timeout_ms))?;
+            match msg {
+                Message::AuthenticationOk => {}
+                Message::AuthenticationCleartextPassword => {
+                    let mut pbuf = BytesMut::new();
+                    frontend::password_message(cfg.password.as_bytes(), &mut pbuf)
+                        .map_err(|e| DbError::new(400, format!("pg: invalid password: {}", e)))?;
+                    conn.write_all(&pbuf)
+                        .map_err(|e| map_conn_io(e, timeout_ms))?;
+                }
+                Message::AuthenticationMd5Password(body) => {
+                    let hashed = md5_hash(
+                        cfg.user.as_bytes(),
+                        cfg.password.as_bytes(),
+                        body.salt(),
+                    );
+                    let mut pbuf = BytesMut::new();
+                    frontend::password_message(hashed.as_bytes(), &mut pbuf)
+                        .map_err(|e| DbError::new(400, format!("pg: invalid password: {}", e)))?;
+                    conn.write_all(&pbuf)
+                        .map_err(|e| map_conn_io(e, timeout_ms))?;
+                }
+                Message::AuthenticationSasl(body) => {
+                    let mut has_plus = false;
+                    let mut has_plain = false;
+                    let mut mechs = body.mechanisms();
+                    while let Ok(Some(m)) = mechs.next() {
+                        if m == SCRAM_SHA_256_PLUS {
+                            has_plus = true;
+                        } else if m == SCRAM_SHA_256 {
+                            has_plain = true;
+                        }
+                    }
+                    let (mech, cb) = if has_plus && tls_cb.is_some() {
+                        (
+                            SCRAM_SHA_256_PLUS,
+                            ChannelBinding::tls_server_end_point(tls_cb.clone().unwrap()),
+                        )
+                    } else if has_plain {
+                        let cb = if has_plus {
+                            ChannelBinding::unsupported()
+                        } else {
+                            ChannelBinding::unrequested()
+                        };
+                        (SCRAM_SHA_256, cb)
+                    } else {
+                        return Err(DbError::new(
+                            503,
+                            "pg: connection failed: no supported SASL mechanism",
+                        ));
+                    };
+                    let state = ScramSha256::new(cfg.password.as_bytes(), cb);
+                    let mut pbuf = BytesMut::new();
+                    frontend::sasl_initial_response(mech, state.message(), &mut pbuf)
+                        .map_err(|e| DbError::new(503, format!("pg: SASL error: {}", e)))?;
+                    conn.write_all(&pbuf)
+                        .map_err(|e| map_conn_io(e, timeout_ms))?;
+                    scram = Some(state);
+                }
+                Message::AuthenticationSaslContinue(body) => {
+                    let Some(ref mut state) = scram else {
+                        return Err(DbError::new(503, "pg: unexpected SASL continue"));
+                    };
+                    state
+                        .update(body.data())
+                        .map_err(|e| DbError::new(503, format!("pg: SASL auth failed: {}", e)))?;
+                    let mut pbuf = BytesMut::new();
+                    frontend::sasl_response(state.message(), &mut pbuf)
+                        .map_err(|e| DbError::new(503, format!("pg: SASL error: {}", e)))?;
+                    conn.write_all(&pbuf)
+                        .map_err(|e| map_conn_io(e, timeout_ms))?;
+                }
+                Message::AuthenticationSaslFinal(body) => {
+                    let Some(ref mut state) = scram else {
+                        return Err(DbError::new(503, "pg: unexpected SASL final"));
+                    };
+                    state
+                        .finish(body.data())
+                        .map_err(|e| DbError::new(503, format!("pg: SASL verify failed: {}", e)))?;
+                }
+                Message::ErrorResponse(err) => {
+                    let (sqlstate, message) = parse_error_body(&err);
+                    return Err(DbError::new(
+                        503,
+                        format!("pg: connection failed: {}: {}", sqlstate, message),
+                    ));
+                }
+                Message::ReadyForQuery(rfq) => {
+                    conn.tx_status = rfq.status();
+                    return Ok(conn);
+                }
+                Message::ParameterStatus(_)
+                | Message::BackendKeyData(_)
+                | Message::NoticeResponse(_)
+                | Message::NotificationResponse(_) => {}
+                _ => {
+                    return Err(DbError::new(
+                        503,
+                        "pg: connection failed: unsupported authentication method",
+                    ));
                 }
             }
         }
     }
 
-    let opt_cstr = if !has_options && pool.statement_timeout_ms > 0 {
-        let s = CString::new(format!("-c statement_timeout={}", pool.statement_timeout_ms)).unwrap();
-        kw.push(c"options".as_ptr());
-        val.push(s.as_ptr());
-        Some(s)
+    fn is_alive(&self) -> bool {
+        !self.broken && self.stream.is_open()
+    }
+}
+
+impl Drop for PgWireConn {
+    fn drop(&mut self) {
+        if !self.broken {
+            let mut out = BytesMut::with_capacity(8);
+            frontend::terminate(&mut out);
+            self.stream.set_deadline(rt::monotonic_ns() + 100_000_000);
+            let _ = self.stream.write_all(&out);
+        }
+    }
+}
+
+fn map_conn_io(e: io::Error, timeout_ms: i64) -> DbError {
+    if e.kind() == io::ErrorKind::TimedOut {
+        DbError::new(503, format!("pg: connect timed out after {} ms", timeout_ms))
     } else {
-        None
-    };
-    if !has_appname {
-        kw.push(c"application_name".as_ptr());
-        val.push(c"llmlang".as_ptr());
+        DbError::new(503, format!("pg: connection failed: {}", e))
     }
-    // GSSAPI negotiation can block in Kerberos library calls; opt in only.
-    if !has_gss {
-        kw.push(c"gssencmode".as_ptr());
-        val.push(c"disable".as_ptr());
-    }
-    kw.push(std::ptr::null());
-    val.push(std::ptr::null());
+}
 
-    let mut conn = match PqConn::connect_start_params(&kw, &val) {
-        Some(c) => c,
-        None => {
-            h.set_err(503, "pg: out of memory");
-            return None;
-        }
-    };
-    drop((opt_cstr, owned_hosts, owned_addrs, entries));
-    drop(opts);
+fn upgrade_tls(
+    stream: TaskStream,
+    cfg: &PgConfig,
+    deadline: i64,
+) -> Result<SslStream<TaskStream>, DbError> {
+    let mut builder = SslConnector::builder(SslMethod::tls_client())
+        .map_err(|e| DbError::new(503, format!("pg: TLS init failed: {}", e)))?;
 
-    let deadline = rt::monotonic_ns() + pool.connect_timeout_ms.saturating_mul(1_000_000);
-    let mut st = PGRES_POLLING_WRITING;
-    while conn.status() != CONNECTION_BAD {
-        if st == PGRES_POLLING_OK {
-            break;
+    match cfg.sslmode {
+        SslMode::VerifyCa | SslMode::VerifyFull => {
+            builder.set_verify(SslVerifyMode::PEER);
+            if let Some(ref ca) = cfg.sslrootcert {
+                if ca == "system" {
+                    builder
+                        .set_default_verify_paths()
+                        .map_err(|e| DbError::new(503, format!("pg: TLS CA store failed: {}", e)))?;
+                } else {
+                    builder.set_ca_file(ca).map_err(|e| {
+                        DbError::new(503, format!("pg: TLS sslrootcert '{}' failed: {}", ca, e))
+                    })?;
+                }
+            } else {
+                builder
+                    .set_default_verify_paths()
+                    .map_err(|e| DbError::new(503, format!("pg: TLS CA store failed: {}", e)))?;
+            }
         }
-        let ev = if st == PGRES_POLLING_READING { rt::LLM_WAIT_READ } else { rt::LLM_WAIT_WRITE };
-        if rt::wait_fd(conn.socket(), ev, deadline) == 0 {
-            h.set_err(503, &format!("pg: connect timed out after {} ms", pool.connect_timeout_ms));
-            return None;
-        }
-        st = conn.connect_poll();
-        if st == PGRES_POLLING_FAILED {
-            break;
+        _ => {
+            builder.set_verify(SslVerifyMode::NONE);
         }
     }
-    if conn.status() != CONNECTION_OK {
-        let msg = conn.error_message();
-        h.set_err(503, &format!("pg: connection failed: {}", msg));
-        return None;
+
+    if let (Some(ref cert), Some(ref key)) = (&cfg.sslcert, &cfg.sslkey) {
+        builder
+            .set_certificate_chain_file(cert)
+            .map_err(|e| DbError::new(503, format!("pg: TLS sslcert failed: {}", e)))?;
+        builder
+            .set_private_key_file(key, SslFiletype::PEM)
+            .map_err(|e| DbError::new(503, format!("pg: TLS sslkey failed: {}", e)))?;
     }
-    conn.set_nonblocking(true);
-    Some(conn)
+
+    let connector = builder.build();
+    let mut ssl_cfg = connector
+        .configure()
+        .map_err(|e| DbError::new(503, format!("pg: TLS configure failed: {}", e)))?;
+    ssl_cfg.set_use_server_name_indication(true);
+    ssl_cfg.set_verify_hostname(cfg.sslmode == SslMode::VerifyFull);
+
+    stream.set_deadline(deadline);
+    match ssl_cfg.connect(&cfg.host, stream) {
+        Ok(s) => Ok(s),
+        Err(HandshakeError::Failure(mid)) => {
+            let vres = mid.ssl().verify_result();
+            if vres != X509VerifyResult::OK {
+                Err(DbError::new(
+                    503,
+                    format!(
+                        "pg: connection failed: certificate verify failed ({})",
+                        vres.error_string()
+                    ),
+                ))
+            } else {
+                Err(DbError::new(
+                    503,
+                    format!("pg: connection failed: TLS handshake failed: {}", mid.error()),
+                ))
+            }
+        }
+        Err(HandshakeError::SetupFailure(stack)) => Err(DbError::new(
+            503,
+            format!("pg: connection failed: TLS setup failed: {}", stack),
+        )),
+        Err(HandshakeError::WouldBlock(_)) => Err(DbError::new(
+            503,
+            "pg: connection failed: TLS handshake timed out",
+        )),
+    }
 }
 
 // --- pool -------------------------------------------------------------------
 
-fn pool_get(url: &CStr) -> Arc<PgPool> {
+struct PgConn {
+    wire: PgWireConn,
+    pool: Arc<PgPool>,
+    idle_since_ns: i64,
+}
+
+struct PoolState {
+    idle: Vec<PgConn>,
+    open: i32,
+    in_use: i32,
+    waiting: i32,
+    created: i64,
+    timeouts: i64,
+}
+
+struct PgPool {
+    url: String,
+    cfg: PgConfig,
+    state: rt::TaskMutex<PoolState>,
+    waiters: rt::TaskWaitQueue,
+    max: i32,
+    acquire_timeout_ms: i64,
+    connect_timeout_ms: i64,
+    statement_timeout_ms: i64,
+    idle_timeout_ns: i64,
+    max_rows: i64,
+}
+
+fn pools() -> &'static Mutex<Vec<Arc<PgPool>>> {
+    static POOLS: OnceLock<Mutex<Vec<Arc<PgPool>>>> = OnceLock::new();
+    POOLS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn env_long(name: &str, dflt: i64, lo: i64, hi: i64) -> i64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|&n| n >= lo && n <= hi)
+        .unwrap_or(dflt)
+}
+
+fn pool_get(url: &str, cfg: PgConfig) -> Arc<PgPool> {
     let mut guard = pools().lock().unwrap_or_else(|e| e.into_inner());
     for p in guard.iter() {
-        if p.url.as_c_str() == url {
+        if p.url == url {
             return Arc::clone(p);
         }
     }
     let pool = Arc::new(PgPool {
-        url: url.to_owned(),
+        url: url.to_string(),
+        cfg,
         state: rt::TaskMutex::new(PoolState {
             idle: Vec::new(),
             open: 0,
@@ -684,7 +889,7 @@ fn pool_get(url: &CStr) -> Arc<PgPool> {
             timeouts: 0,
         }),
         waiters: rt::TaskWaitQueue::new(),
-        max: env_long("PG_POOL_SIZE", 10, 1, 10000) as c_int,
+        max: env_long("PG_POOL_SIZE", 10, 1, 10000) as i32,
         acquire_timeout_ms: env_long("PG_ACQUIRE_TIMEOUT_MS", 5000, 0, 600000),
         connect_timeout_ms: env_long("PG_CONNECT_TIMEOUT_MS", 5000, 100, 600000),
         statement_timeout_ms: env_long("PG_STATEMENT_TIMEOUT_MS", 30000, 0, 86400000),
@@ -695,13 +900,13 @@ fn pool_get(url: &CStr) -> Arc<PgPool> {
     pool
 }
 
-fn pool_acquire(pool: &Arc<PgPool>, h: &mut PgHandle) -> Option<PgConn> {
+fn pool_acquire(pool: &Arc<PgPool>) -> Result<PgConn, DbError> {
     let deadline = rt::monotonic_ns() + pool.acquire_timeout_ms.saturating_mul(1_000_000);
     let mut st = pool.state.lock();
     loop {
         while let Some(c) = st.idle.pop() {
             let now = rt::monotonic_ns();
-            if now - c.idle_since_ns > pool.idle_timeout_ns || !c.pg.is_alive() {
+            if now - c.idle_since_ns > pool.idle_timeout_ns || !c.wire.is_alive() {
                 st.open -= 1;
                 drop(st);
                 drop(c); // closes outside the pool lock
@@ -709,27 +914,30 @@ fn pool_acquire(pool: &Arc<PgPool>, h: &mut PgHandle) -> Option<PgConn> {
                 continue;
             }
             st.in_use += 1;
-            return Some(c);
+            return Ok(c);
         }
         if st.open < pool.max {
             st.open += 1;
             st.in_use += 1;
             drop(st);
-            let pg = pg_open(pool, h);
+            let res = PgWireConn::connect(&pool.cfg, pool);
             let mut st = pool.state.lock();
-            let Some(pg) = pg else {
-                st.open -= 1;
-                st.in_use -= 1;
-                pool.waiters.signal(&st);
-                return None;
-            };
-            st.created += 1;
-            return Some(PgConn {
-                pg,
-                pool: Arc::clone(pool),
-                idle_since_ns: 0,
-                broken: false,
-            });
+            match res {
+                Ok(wire) => {
+                    st.created += 1;
+                    return Ok(PgConn {
+                        wire,
+                        pool: Arc::clone(pool),
+                        idle_since_ns: 0,
+                    });
+                }
+                Err(e) => {
+                    st.open -= 1;
+                    st.in_use -= 1;
+                    pool.waiters.signal(&st);
+                    return Err(e);
+                }
+            }
         }
         st.waiting += 1;
         let ok = pool.waiters.wait(&mut st, deadline);
@@ -737,23 +945,20 @@ fn pool_acquire(pool: &Arc<PgPool>, h: &mut PgHandle) -> Option<PgConn> {
         if !ok && rt::monotonic_ns() >= deadline {
             st.timeouts += 1;
             drop(st);
-            h.set_err(
+            return Err(DbError::new(
                 503,
-                &format!(
+                format!(
                     "pg: pool exhausted: all {} connections busy for {} ms (PG_POOL_SIZE)",
                     pool.max, pool.acquire_timeout_ms
                 ),
-            );
-            return None;
+            ));
         }
     }
 }
 
 fn pool_release(mut c: PgConn) {
     let pool = Arc::clone(&c.pool);
-    let healthy = !c.broken
-        && c.pg.status() == CONNECTION_OK
-        && c.pg.transaction_status() == PQTRANS_IDLE;
+    let healthy = !c.wire.broken && c.wire.tx_status == b'I';
     let mut st = pool.state.lock();
     st.in_use -= 1;
     let dead = if healthy {
@@ -769,7 +974,7 @@ fn pool_release(mut c: PgConn) {
     drop(dead); // closes outside the pool lock
 }
 
-// --- placeholders and parameters ---------------------------------------------
+// --- placeholders and parameters --------------------------------------------
 
 /// Rewrites SQLite-style `?` placeholders to `$n` (outside literals, quoted
 /// identifiers, comments and dollar quotes) so the same SQL runs on both
@@ -886,393 +1091,418 @@ fn scan_sql(sql: &str) -> (String, usize, [bool; PG_USED_CAP]) {
     (out, q_numbered.max(q), used)
 }
 
-struct PgParams {
-    values: Vec<*const c_char>,
-    lengths: Vec<c_int>,
-    formats: Vec<c_int>,
-    types: Vec<Oid>,
-    _owned: Vec<CString>,
+// --- executing statements ---------------------------------------------------
+
+struct StmtResult {
+    col_oids: Vec<u32>,
+    rows: Vec<Vec<Option<Vec<u8>>>>,
+    cmd_tag: String,
+    cmd_tuples: i64,
 }
 
-fn build_params(params_soa: i64, n: usize, used: &[bool; PG_USED_CAP]) -> PgParams {
-    let mut values = vec![std::ptr::null(); n];
-    let mut lengths = vec![0 as c_int; n];
-    let mut formats = vec![0 as c_int; n];
-    let mut types = vec![0 as Oid; n];
-    let mut owned: Vec<CString> = Vec::new();
-
-    for i in 0..n {
-        let v = rt::db_param(params_soa, i as i32);
-        match rt::db_param_kind(v) {
-            rt::DB_PARAM_NULL => {}
-            rt::DB_PARAM_BYTES => {
-                // SAFETY: `v` is a live Bytes parameter from the caller's SoA.
-                let bytes = unsafe { rt::arg_bytes(v) }.unwrap_or(&[]);
-                values[i] = bytes.as_ptr() as *const c_char;
-                lengths[i] = bytes.len() as c_int;
-                formats[i] = 1;
-                types[i] = BYTEAOID;
-            }
-            rt::DB_PARAM_TEXT => {
-                values[i] = v as *const c_char;
-            }
-            _ => {
-                let s = CString::new(v.to_string()).unwrap();
-                values[i] = s.as_ptr();
-                owned.push(s);
-            }
-        }
-    }
-
-    // Named parameters number by field position, so a statement may skip some
-    // ($2 without $1). Send skipped slots as NULL text so the server can infer.
-    let numbered = (0..n.min(PG_USED_CAP)).any(|i| used[i]);
-    if numbered {
-        for i in 0..n.min(PG_USED_CAP) {
-            if !used[i] {
-                values[i] = std::ptr::null();
-                lengths[i] = 0;
-                formats[i] = 0;
-                types[i] = TEXTOID;
-            }
-        }
-    }
-
-    PgParams { values, lengths, formats, types, _owned: owned }
-}
-
-// --- running a statement ----------------------------------------------------
-
-fn run_stmt(h: &mut PgHandle, c: &mut PgConn, sql: &str, params_soa: i64) -> Option<PqResult> {
+fn run_stmt(
+    c: &mut PgConn,
+    sql: &str,
+    params: &DbParams<'_>,
+    collect_rows: bool,
+) -> Result<StmtResult, DbError> {
     let (rewritten, n, used) = scan_sql(sql);
-    if n > 0 && params_soa == 0 {
-        h.set_err(
+    if n > 0 && params.is_absent() {
+        return Err(DbError::new(
             400,
-            &format!(
+            format!(
                 "pg: statement has {} parameters but no parameter shape was passed",
                 n
             ),
-        );
-        return None;
+        ));
     }
-    let Ok(c_text) = CString::new(rewritten) else {
-        h.set_err(400, "pg: SQL contains NUL byte");
-        return None;
-    };
-    let pp = build_params(params_soa, n, &used);
-    let sent = c
-        .pg
-        .send_query_params(&c_text, &pp.types, &pp.values, &pp.lengths, &pp.formats);
-    drop((pp, c_text));
 
-    let st = c.pool.statement_timeout_ms;
-    let deadline = if st > 0 {
-        rt::monotonic_ns() + (st + 10_000).saturating_mul(1_000_000)
+    let numbered = (0..n.min(PG_USED_CAP)).any(|i| used[i]);
+    let mut param_oids: Vec<u32> = Vec::with_capacity(n);
+    let mut param_formats: Vec<i16> = Vec::with_capacity(n);
+    let mut param_vals: Vec<Option<Vec<u8>>> = Vec::with_capacity(n);
+
+    for i in 0..n {
+        if numbered && i < PG_USED_CAP && !used[i] {
+            param_oids.push(TEXTOID);
+            param_formats.push(0);
+            param_vals.push(None);
+            continue;
+        }
+        match params.get(i) {
+            DbParam::Null => {
+                param_oids.push(0);
+                param_formats.push(0);
+                param_vals.push(None);
+            }
+            DbParam::Bytes(b) => {
+                param_oids.push(BYTEAOID);
+                param_formats.push(1);
+                param_vals.push(Some(b));
+            }
+            DbParam::Text(s) => {
+                param_oids.push(0);
+                param_formats.push(0);
+                param_vals.push(Some(s.into_bytes()));
+            }
+            DbParam::Int(v) => {
+                param_oids.push(0);
+                param_formats.push(0);
+                param_vals.push(Some(v.to_string().into_bytes()));
+            }
+        }
+    }
+
+    let mut out = BytesMut::with_capacity(256);
+    frontend::parse("", &rewritten, param_oids.iter().copied(), &mut out)
+        .map_err(|_| DbError::new(400, "pg: SQL contains NUL byte"))?;
+    frontend::bind(
+        "",
+        "",
+        param_formats.iter().copied(),
+        param_vals.iter(),
+        |val, buf| match val {
+            None => Ok(IsNull::Yes),
+            Some(bytes) => {
+                buf.extend_from_slice(bytes);
+                Ok(IsNull::No)
+            }
+        },
+        [0i16],
+        &mut out,
+    )
+    .map_err(|_| DbError::new(400, "pg: failed to encode query parameters"))?;
+    frontend::describe(b'P', "", &mut out)
+        .map_err(|e| DbError::new(500, format!("pg: describe encode failed: {}", e)))?;
+    frontend::execute("", 0, &mut out)
+        .map_err(|e| DbError::new(500, format!("pg: execute encode failed: {}", e)))?;
+    frontend::sync(&mut out);
+
+    let st_ms = c.pool.statement_timeout_ms;
+    let deadline = if st_ms > 0 {
+        rt::monotonic_ns() + (st_ms + 10_000).saturating_mul(1_000_000)
     } else {
         0
     };
+    c.wire.stream.set_deadline(deadline);
 
-    let transport_err = |h: &mut PgHandle, c: &PgConn| -> Option<PqResult> {
-        h.set_err(503, &format!("pg: connection lost: {}", c.pg.error_message()));
-        None
-    };
-    let timeout_err = |h: &mut PgHandle, c: &mut PgConn| -> Option<PqResult> {
-        h.set_err(504, &format!("pg: no response from the server within {} ms", st + 10_000));
-        c.broken = true;
-        None
+    let map_io = |e: io::Error, wire: &mut PgWireConn| -> DbError {
+        wire.broken = true;
+        if e.kind() == io::ErrorKind::TimedOut {
+            DbError::new(
+                504,
+                format!("pg: no response from the server within {} ms", st_ms + 10_000),
+            )
+        } else {
+            DbError::new(503, format!("pg: connection lost: {}", e))
+        }
     };
 
-    if !sent {
-        return transport_err(h, c);
-    }
-    loop {
-        let f = c.pg.flush();
-        if f == 0 {
-            break;
-        }
-        if f < 0 {
-            return transport_err(h, c);
-        }
-        let w = rt::wait_fd(c.pg.socket(), rt::LLM_WAIT_READ | rt::LLM_WAIT_WRITE, deadline);
-        if w == 0 {
-            return timeout_err(h, c);
-        }
-        if (w & rt::LLM_WAIT_READ) != 0 && !c.pg.consume_input() {
-            return transport_err(h, c);
-        }
+    if let Err(e) = c.wire.write_all(&out) {
+        return Err(map_io(e, &mut c.wire));
     }
 
-    let mut keep: Option<PqResult> = None;
+    let max_rows = c.pool.max_rows;
+    let mut col_oids: Vec<u32> = Vec::new();
+    let mut rows: Vec<Vec<Option<Vec<u8>>>> = Vec::new();
+    let mut row_count: i64 = 0;
+    let mut rows_overflow = false;
+    let mut cmd_tag = String::new();
+    let mut cmd_tuples: i64 = 0;
+    let mut server_err: Option<DbError> = None;
+
     loop {
-        while c.pg.is_busy() {
-            let w = rt::wait_fd(c.pg.socket(), rt::LLM_WAIT_READ, deadline);
-            if w == 0 {
-                return timeout_err(h, c);
-            }
-            if !c.pg.consume_input() {
-                return transport_err(h, c);
-            }
-        }
-        let Some(r) = c.pg.get_result() else {
-            break;
+        let msg = match c.wire.next_message() {
+            Ok(m) => m,
+            Err(e) => return Err(map_io(e, &mut c.wire)),
         };
-        let s = r.status();
-        let is_err = s == PGRES_FATAL_ERROR || s == PGRES_BAD_RESPONSE;
-        match keep {
-            None => keep = Some(r),
-            Some(ref existing) if is_err && existing.status() != PGRES_FATAL_ERROR => keep = Some(r),
-            _ => {} // `r` is dropped (`PQclear`)
+        match msg {
+            Message::ParseComplete
+            | Message::BindComplete
+            | Message::NoData
+            | Message::EmptyQueryResponse
+            | Message::ParameterStatus(_)
+            | Message::NoticeResponse(_)
+            | Message::NotificationResponse(_) => {}
+            Message::RowDescription(desc) => {
+                col_oids.clear();
+                let mut fields = desc.fields();
+                while let Ok(Some(f)) = fields.next() {
+                    col_oids.push(f.type_oid());
+                }
+            }
+            Message::DataRow(row) => {
+                row_count += 1;
+                if collect_rows {
+                    if row_count > max_rows {
+                        rows_overflow = true;
+                        rows.clear();
+                    } else if !rows_overflow {
+                        let buf = row.buffer();
+                        let mut cols = Vec::with_capacity(col_oids.len());
+                        let mut ranges = row.ranges();
+                        while let Ok(Some(range)) = ranges.next() {
+                            cols.push(range.map(|r| buf[r].to_vec()));
+                        }
+                        rows.push(cols);
+                    }
+                }
+            }
+            Message::CommandComplete(cc) => {
+                if let Ok(tag) = cc.tag() {
+                    cmd_tuples = parse_cmd_tuples(tag);
+                    cmd_tag = tag.to_string();
+                }
+            }
+            Message::ErrorResponse(err) => {
+                if server_err.is_none() {
+                    let (sqlstate, msg) = parse_error_body(&err);
+                    server_err = Some(DbError::new(
+                        map_sqlstate(&sqlstate),
+                        format!("pg: {}: {}", sqlstate, msg),
+                    ));
+                }
+            }
+            Message::CopyInResponse(_) | Message::CopyOutResponse(_) => {
+                c.wire.broken = true;
+                return Err(DbError::new(400, "pg: COPY is not supported"));
+            }
+            Message::ReadyForQuery(rfq) => {
+                c.wire.tx_status = rfq.status();
+                break;
+            }
+            _ => {}
         }
     }
 
-    let Some(keep) = keep else {
-        h.set_err(500, "pg: no result");
-        return None;
-    };
-    let s = keep.status();
-    if s == PGRES_FATAL_ERROR || s == PGRES_BAD_RESPONSE || s == PGRES_NONFATAL_ERROR {
-        let state = keep.sqlstate();
-        let emsg = keep.error_message();
-        h.set_err(map_sqlstate(&state), &format!("pg: {}: {}", state, emsg));
-        return None;
+    if let Some(err) = server_err {
+        return Err(err);
     }
-    if s == PGRES_COPY_IN || s == PGRES_COPY_OUT || s == PGRES_COPY_BOTH {
-        h.set_err(400, "pg: COPY is not supported");
-        c.broken = true;
-        return None;
+    if rows_overflow {
+        return Err(DbError::new(
+            413,
+            format!(
+                "pg: {} rows exceed PG_MAX_ROWS={}; add LIMIT/OFFSET",
+                row_count, max_rows
+            ),
+        ));
     }
-    Some(keep)
+    Ok(StmtResult {
+        col_oids,
+        rows,
+        cmd_tag,
+        cmd_tuples,
+    })
 }
 
-fn run_leased(h: &mut PgHandle, sql: &str, params_soa: i64) -> Option<PqResult> {
-    let pool = h.pool.as_ref().map(Arc::clone)?;
-    if let Some(mut lease) = h.lease.take() {
-        if !h.tx_open {
-            h.lease = Some(lease);
-            h.set_err(409, "pg: transaction already committed or rolled back");
-            return None;
+fn build_soa(res: &StmtResult, fields_csv: &str) -> i64 {
+    let nfields = count_csv_fields(fields_csv);
+    let ncols = res.col_oids.len();
+    let mut builder = RowsBuilder::new(nfields);
+    for row in &res.rows {
+        for c in 0..nfields {
+            if c >= ncols || c >= row.len() {
+                builder.push_null();
+                continue;
+            }
+            let Some(ref raw) = row[c] else {
+                builder.push_null();
+                continue;
+            };
+            match res.col_oids[c] {
+                INT2OID | INT4OID | INT8OID | OIDOID => {
+                    let s = std::str::from_utf8(raw).unwrap_or("");
+                    builder.push_int(s.trim().parse::<i64>().unwrap_or(0));
+                }
+                BOOLOID => {
+                    builder.push_int(i64::from(raw.first() == Some(&b't')));
+                }
+                BYTEAOID => {
+                    let decoded = decode_pg_bytea(raw);
+                    builder.push_bytes(&decoded);
+                }
+                _ => {
+                    builder.push_text_bytes(raw);
+                }
+            }
         }
-        let r = run_stmt(h, &mut lease, sql, params_soa);
-        h.lease = Some(lease);
-        return r;
+        builder.end_row();
     }
+    builder.finish()
+}
 
-    let mut c = pool_acquire(&pool, h)?;
-    let mut r = run_stmt(h, &mut c, sql, params_soa);
-    if !c.broken {
-        let ts = c.pg.transaction_status();
-        if ts == PQTRANS_INTRANS || ts == PQTRANS_INERROR {
-            r = None;
-            let _ = run_stmt(h, &mut c, "ROLLBACK", 0);
-            h.set_err(
+// --- DbConn handles (pool + pinned transaction) -----------------------------
+
+struct PgPoolHandle {
+    pool: Result<Arc<PgPool>, DbError>,
+}
+
+impl PgPoolHandle {
+    fn run(&self, sql: &str, params: &DbParams<'_>, collect_rows: bool) -> Result<StmtResult, DbError> {
+        let pool = self.pool.as_ref().map_err(Clone::clone)?;
+        let mut c = pool_acquire(pool)?;
+        let res = run_stmt(&mut c, sql, params, collect_rows);
+        if !c.wire.broken && (c.wire.tx_status == b'T' || c.wire.tx_status == b'E') {
+            let empty = DbParams::from_slice(&[]);
+            let _ = run_stmt(&mut c, "ROLLBACK", &empty, false);
+            pool_release(c);
+            return Err(DbError::new(
                 400,
                 "pg: transaction control outside a transaction handle; use I pg begin",
-            );
+            ));
         }
-    }
-    pool_release(c);
-    r
-}
-
-fn cell_is_int(r: &PqResult, col: c_int) -> bool {
-    matches!(r.ftype(col), INT2OID | INT4OID | INT8OID | OIDOID | BOOLOID)
-}
-
-fn cell_value(r: &PqResult, row: c_int, col: c_int) -> c_long {
-    if r.is_null(row, col) {
-        return rt::db_null() as c_long;
-    }
-    match r.ftype(col) {
-        INT2OID | INT4OID | INT8OID | OIDOID => {
-            let s = std::str::from_utf8(r.value_bytes(row, col)).unwrap_or("");
-            s.trim().parse::<i64>().unwrap_or(0) as c_long
-        }
-        BOOLOID => i64::from(r.value_bytes(row, col).first() == Some(&b't')) as c_long,
-        BYTEAOID => r.unescape_bytea(row, col) as c_long,
-        _ => rt::new_string_bytes(r.value_bytes(row, col)) as c_long,
+        pool_release(c);
+        res
     }
 }
 
-// --- driver entry points --------------------------------------------------
+impl DbConn for PgPoolHandle {
+    fn query(&self, sql: &str, fields_csv: &str, params: &DbParams<'_>) -> Result<i64, DbError> {
+        let res = self.run(sql, params, true)?;
+        Ok(build_soa(&res, fields_csv))
+    }
 
-extern "C" fn pg_connect_impl(url: *const c_char) -> c_long {
-    rt::guard("pg_connect", 0, || {
-        let mut h = Box::new(PgHandle {
-            pool: None,
-            lease: None,
-            tx_open: false,
-            err_code: 0,
-            err: None,
-        });
-        // SAFETY: `url` is checked for null.
-        let url_cstr = unsafe {
-            if url.is_null() { c"" } else { CStr::from_ptr(url) }
-        };
-        let b = url_cstr.to_bytes();
-        if !b.starts_with(b"postgresql://") && !b.starts_with(b"postgres://") {
-            h.set_err(400, "pg: URL must start with postgresql:// or postgres://");
-            return Box::into_raw(h) as i64;
-        }
-        h.pool = Some(pool_get(url_cstr));
-        Box::into_raw(h) as i64
-    }) as c_long
+    fn exec(&self, sql: &str, params: &DbParams<'_>) -> Result<i64, DbError> {
+        let res = self.run(sql, params, false)?;
+        Ok(res.cmd_tuples)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
 }
 
-extern "C" fn pg_query_impl(
-    hv: c_long,
-    sql: *const c_char,
-    fields_csv: *const c_char,
-    params_soa: c_long,
-) -> c_long {
-    rt::guard("pg_query", 0, || {
-        if hv == 0 || sql.is_null() {
-            return 0;
-        }
-        // SAFETY: `hv`, `sql`, and `fields_csv` are provided by `llm-db`.
-        let (h, sql_s, csv) = unsafe {
-            (
-                &mut *(hv as *mut PgHandle),
-                rt::cstr_str(sql).unwrap_or(""),
-                rt::cstr_str(fields_csv).unwrap_or(""),
-            )
-        };
-        let Some(r) = run_leased(h, sql_s, params_soa as i64) else {
-            return 0;
-        };
-        let nfields = if csv.is_empty() {
-            0
-        } else {
-            csv.bytes().filter(|&b| b == b',').count() + 1
-        };
-        let rows = r.ntuples() as i64;
-        let max_rows = h.pool.as_ref().map(|p| p.max_rows).unwrap_or(100000);
-        if rows > max_rows {
-            h.set_err(
-                413,
-                &format!("pg: {} rows exceed PG_MAX_ROWS={}; add LIMIT/OFFSET", rows, max_rows),
-            );
-            return 0;
-        }
-        let ncols = r.nfields();
-        let mut out = rt::DbRowsBuilder::new(nfields as i32);
-        let mut row = vec![0 as c_long; nfields];
-        let mut owned = vec![0u8; nfields];
-        for i in 0..(rows as c_int) {
-            for c in 0..nfields {
-                let ci = c as c_int;
-                row[c] = if ci < ncols {
-                    cell_value(&r, i, ci)
-                } else {
-                    rt::db_null() as c_long
-                };
-                owned[c] = u8::from(!(ci < ncols && !r.is_null(i, ci) && cell_is_int(&r, ci)));
+struct TxState {
+    lease: Option<PgConn>,
+    open: bool,
+}
+
+struct PgTxHandle {
+    pool: Arc<PgPool>,
+    state: rt::TaskMutex<TxState>,
+}
+
+impl PgTxHandle {
+    fn run(&self, sql: &str, params: &DbParams<'_>, collect_rows: bool) -> Result<StmtResult, DbError> {
+        let mut lease = {
+            let mut st = self.state.lock();
+            if !st.open {
+                return Err(DbError::new(
+                    409,
+                    "pg: transaction already committed or rolled back",
+                ));
             }
-            out.push_row(&row, &owned);
-        }
-        out.finish()
-    }) as c_long
-}
-
-extern "C" fn pg_exec_impl(hv: c_long, sql: *const c_char, params_soa: c_long) -> c_long {
-    rt::guard("pg_exec", -1, || {
-        if hv == 0 || sql.is_null() {
-            return -1;
-        }
-        // SAFETY: `hv` and `sql` are provided by `llm-db`.
-        let (h, sql_s) = unsafe { (&mut *(hv as *mut PgHandle), rt::cstr_str(sql).unwrap_or("")) };
-        let Some(mut r) = run_leased(h, sql_s, params_soa as i64) else {
-            return -1;
+            st.lease.take().ok_or_else(|| {
+                DbError::new(409, "pg: transaction already committed or rolled back")
+            })?
         };
-        r.cmd_tuples()
-    }) as c_long
-}
-
-extern "C" fn pg_close_impl(hv: c_long) {
-    if hv == 0 {
-        return;
+        let res = run_stmt(&mut lease, sql, params, collect_rows);
+        {
+            let mut st = self.state.lock();
+            st.lease = Some(lease);
+        }
+        res
     }
-    // SAFETY: `hv` was allocated by `pg_connect_impl` or `pg_begin` via `Box::into_raw`.
-    let _ = std::panic::catch_unwind(|| drop(unsafe { Box::from_raw(hv as *mut PgHandle) }));
-}
 
-extern "C" fn pg_error_impl(hv: c_long) -> *const c_char {
-    if hv == 0 {
-        return c"".as_ptr();
+    fn finish(&self, is_commit: bool, verb: &str) -> Result<(), DbError> {
+        let mut lease = {
+            let mut st = self.state.lock();
+            if !st.open {
+                return Err(DbError::new(
+                    409,
+                    format!("pg {}: transaction already finished", verb),
+                ));
+            }
+            st.open = false;
+            st.lease
+                .take()
+                .ok_or_else(|| DbError::new(409, format!("pg {}: transaction already finished", verb)))?
+        };
+        let empty = DbParams::from_slice(&[]);
+        let res = run_stmt(
+            &mut lease,
+            if is_commit { "COMMIT" } else { "ROLLBACK" },
+            &empty,
+            false,
+        );
+        pool_release(lease);
+        let r = res?;
+        // COMMIT of a transaction that hit an error reports ROLLBACK.
+        if is_commit && r.cmd_tag == "ROLLBACK" {
+            return Err(DbError::new(
+                409,
+                "pg commit: transaction had failed and was rolled back",
+            ));
+        }
+        Ok(())
     }
-    // SAFETY: `hv` is a live `PgHandle`.
-    let h = unsafe { &*(hv as *const PgHandle) };
-    h.err.as_ref().map(|s| s.as_ptr()).unwrap_or(c"".as_ptr())
 }
 
-extern "C" fn pg_error_code_impl(hv: c_long) -> c_int {
-    if hv == 0 {
-        return 500;
+impl Drop for PgTxHandle {
+    fn drop(&mut self) {
+        let mut st = self.state.lock();
+        let open = st.open;
+        st.open = false;
+        let lease = st.lease.take();
+        drop(st);
+        if let Some(mut c) = lease {
+            if open && !c.wire.broken {
+                let empty = DbParams::from_slice(&[]);
+                let _ = run_stmt(&mut c, "ROLLBACK", &empty, false);
+            }
+            pool_release(c);
+        }
     }
-    // SAFETY: `hv` is a live `PgHandle`.
-    let h = unsafe { &*(hv as *const PgHandle) };
-    if h.err_code != 0 { h.err_code } else { 500 }
 }
 
-static PG_DRIVER: SyncDatabaseDriver = SyncDatabaseDriver::new(DatabaseDriver {
-    name: c"postgresql".as_ptr(),
-    connect: Some(pg_connect_impl),
-    query: Some(pg_query_impl),
-    exec: Some(pg_exec_impl),
-    close: Some(pg_close_impl),
-    get_error: Some(pg_error_impl),
-    error_code: Some(pg_error_code_impl),
-    next: std::ptr::null_mut(),
-});
+impl DbConn for PgTxHandle {
+    fn query(&self, sql: &str, fields_csv: &str, params: &DbParams<'_>) -> Result<i64, DbError> {
+        let res = self.run(sql, params, true)?;
+        Ok(build_soa(&res, fields_csv))
+    }
 
-static PG_ALIAS_DRIVER: SyncDatabaseDriver = SyncDatabaseDriver::new(DatabaseDriver {
-    name: c"postgres".as_ptr(),
-    connect: Some(pg_connect_impl),
-    query: Some(pg_query_impl),
-    exec: Some(pg_exec_impl),
-    close: Some(pg_close_impl),
-    get_error: Some(pg_error_impl),
-    error_code: Some(pg_error_code_impl),
-    next: std::ptr::null_mut(),
-});
+    fn exec(&self, sql: &str, params: &DbParams<'_>) -> Result<i64, DbError> {
+        let res = self.run(sql, params, false)?;
+        Ok(res.cmd_tuples)
+    }
 
-static PG_TX_DRIVER: SyncDatabaseDriver = SyncDatabaseDriver::new(DatabaseDriver {
-    name: c"postgresql-tx".as_ptr(),
-    connect: None,
-    query: Some(pg_query_impl),
-    exec: Some(pg_exec_impl),
-    close: Some(pg_close_impl),
-    get_error: Some(pg_error_impl),
-    error_code: Some(pg_error_code_impl),
-    next: std::ptr::null_mut(),
-});
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+// --- DbDriver registration --------------------------------------------------
+
+struct PgDriver(&'static str);
+
+impl DbDriver for PgDriver {
+    fn name(&self) -> &'static str {
+        self.0
+    }
+
+    fn connect(&self, conn_str: &str) -> Result<Arc<dyn DbConn>, DbError> {
+        let pool = match parse_pg_url(conn_str) {
+            Ok(cfg) => Ok(pool_get(conn_str, cfg)),
+            Err(e) => Err(DbError::new(400, e)),
+        };
+        Ok(Arc::new(PgPoolHandle { pool }))
+    }
+}
+
+static PG_DRIVER: PgDriver = PgDriver("postgresql");
+static PG_ALIAS_DRIVER: PgDriver = PgDriver("postgres");
 
 #[no_mangle]
 pub extern "C" fn pg_register() {
-    rt::register_db_driver(&PG_DRIVER);
-    rt::register_db_driver(&PG_ALIAS_DRIVER);
+    register_rust_driver(&PG_DRIVER);
+    register_rust_driver(&PG_ALIAS_DRIVER);
 }
 
-// --- llmlang interface (pg.llmi) -----------------------------------------
+// --- llmlang interface (pg.llmi) --------------------------------------------
 
 #[no_mangle]
 pub extern "C" fn pg_enabled() -> i64 {
     1
-}
-
-unsafe fn handle_of<'a>(db: i64, want_tx: bool) -> Option<&'a mut PgHandle> {
-    if !rt::is_type(db, rt::RT_TYPE_DB) {
-        return None;
-    }
-    let view = &*(db as *const LlmDbView);
-    let matches = if want_tx {
-        view.driver == PG_TX_DRIVER.as_mut_ptr()
-    } else {
-        view.driver == PG_DRIVER.as_mut_ptr() || view.driver == PG_ALIAS_DRIVER.as_mut_ptr()
-    };
-    if !matches || view.conn == 0 {
-        return None;
-    }
-    Some(&mut *(view.conn as *mut PgHandle))
 }
 
 #[no_mangle]
@@ -1281,92 +1511,83 @@ pub extern "C" fn pg_begin(db: i64) -> i64 {
         if db == 0 && rt::error_code() != 0 {
             return 0;
         }
-        // SAFETY: `db` is validated by `handle_of`.
-        let Some(pool_h) = (unsafe { handle_of(db, false) }) else {
+        let Some(pool_res) = with_rust_conn::<PgPoolHandle, _>(db, |h| h.pool.clone()) else {
             rt::set_error(400, "pg begin: expected a postgresql connection from db connect");
             return 0;
         };
-        let Some(pool) = pool_h.pool.as_ref().map(Arc::clone) else {
-            rt::set_error(pool_h.err_code, pool_h.err_str());
-            return 0;
+        let pool = match pool_res {
+            Ok(p) => p,
+            Err(e) => {
+                rt::set_error(e.code, &e.msg);
+                return 0;
+            }
         };
-        let mut h = Box::new(PgHandle {
-            pool: Some(Arc::clone(&pool)),
-            lease: None,
-            tx_open: false,
-            err_code: 0,
-            err: None,
-        });
-        let Some(mut lease) = pool_acquire(&pool, &mut h) else {
-            rt::set_error(h.err_code, h.err_str());
-            return 0;
+        let mut lease = match pool_acquire(&pool) {
+            Ok(c) => c,
+            Err(e) => {
+                rt::set_error(e.code, &e.msg);
+                return 0;
+            }
         };
-        if run_stmt(&mut h, &mut lease, "BEGIN", 0).is_none() {
-            rt::set_error(h.err_code, h.err_str());
+        let empty = DbParams::from_slice(&[]);
+        if let Err(e) = run_stmt(&mut lease, "BEGIN", &empty, false) {
+            rt::set_error(e.code, &e.msg);
             pool_release(lease);
             return 0;
         }
-        h.lease = Some(lease);
-        h.tx_open = true;
         rt::clear_error();
-        rt::wrap_db_conn(&PG_TX_DRIVER, Box::into_raw(h) as i64)
+        wrap_rust_conn(Arc::new(PgTxHandle {
+            pool,
+            state: rt::TaskMutex::new(TxState {
+                lease: Some(lease),
+                open: true,
+            }),
+        }))
     })
 }
 
-fn finish_tx(tx: i64, verb: &str) -> i64 {
-    // SAFETY: `tx` is validated by `handle_of`.
-    let Some(h) = (unsafe { handle_of(tx, true) }) else {
+fn finish_tx(tx: i64, is_commit: bool, verb: &str) -> i64 {
+    let Some(res) = with_rust_conn::<PgTxHandle, _>(tx, |h| h.finish(is_commit, verb)) else {
         rt::set_error(400, &format!("pg {}: expected a transaction from pg begin", verb));
         return 0;
     };
-    if !h.tx_open {
-        rt::set_error(409, &format!("pg {}: transaction already finished", verb));
-        return 0;
+    match res {
+        Ok(()) => {
+            rt::clear_error();
+            1
+        }
+        Err(e) => {
+            rt::set_error(e.code, &e.msg);
+            0
+        }
     }
-    h.tx_open = false;
-    let is_commit = verb.starts_with('c');
-    let Some(mut lease) = h.lease.take() else {
-        rt::set_error(409, &format!("pg {}: transaction already finished", verb));
-        return 0;
-    };
-    let res = run_stmt(h, &mut lease, if is_commit { "COMMIT" } else { "ROLLBACK" }, 0);
-    h.lease = Some(lease);
-    let Some(mut r) = res else {
-        rt::set_error(h.err_code, h.err_str());
-        return 0;
-    };
-    // COMMIT of a transaction that hit an error reports ROLLBACK.
-    let rolled_back = is_commit && r.cmd_status() == "ROLLBACK";
-    if rolled_back {
-        rt::set_error(409, "pg commit: transaction had failed and was rolled back");
-        return 0;
-    }
-    rt::clear_error();
-    1
 }
 
 #[no_mangle]
 pub extern "C" fn pg_commit(tx: i64) -> i64 {
-    rt::guard("pg_commit", 0, || finish_tx(tx, "commit"))
+    rt::guard("pg_commit", 0, || finish_tx(tx, true, "commit"))
 }
 
 #[no_mangle]
 pub extern "C" fn pg_rollback(tx: i64) -> i64 {
-    rt::guard("pg_rollback", 0, || finish_tx(tx, "rollback"))
+    rt::guard("pg_rollback", 0, || finish_tx(tx, false, "rollback"))
 }
 
 #[no_mangle]
 pub extern "C" fn pg_stats(db: i64) -> i64 {
     rt::guard("pg_stats", 0, || {
-        // SAFETY: `db` is validated by `handle_of`.
-        let h = unsafe { handle_of(db, false).or_else(|| handle_of(db, true)) };
-        let Some(h) = h else {
+        let pool_res = with_rust_conn::<PgPoolHandle, _>(db, |h| h.pool.clone())
+            .or_else(|| with_rust_conn::<PgTxHandle, _>(db, |h| Ok(Arc::clone(&h.pool))));
+        let Some(pool_res) = pool_res else {
             rt::set_error(400, "pg stats: expected a postgresql connection");
             return 0;
         };
-        let Some(pool) = h.pool.as_ref() else {
-            rt::set_error(h.err_code, h.err_str());
-            return 0;
+        let pool = match pool_res {
+            Ok(p) => p,
+            Err(e) => {
+                rt::set_error(e.code, &e.msg);
+                return 0;
+            }
         };
         let st = pool.state.lock();
         let json = format!(
@@ -1416,5 +1637,28 @@ mod tests {
         assert_eq!(out, sql);
         assert_eq!(n, 1);
         assert!(used[0]);
+    }
+
+    #[test]
+    fn url_parsing_and_bytea_decoding() {
+        let cfg = parse_pg_url(
+            "postgresql://ap:s3cret%2Fwith%40odd%3Achars@localhost:15432/ledger?sslmode=verify-full&sslrootcert=/tmp/ca.crt",
+        )
+        .unwrap();
+        assert_eq!(cfg.user, "ap");
+        assert_eq!(cfg.password, "s3cret/with@odd:chars");
+        assert_eq!(cfg.host, "localhost");
+        assert_eq!(cfg.port, 15432);
+        assert_eq!(cfg.dbname, "ledger");
+        assert_eq!(cfg.sslmode, SslMode::VerifyFull);
+        assert_eq!(cfg.sslrootcert.as_deref(), Some("/tmp/ca.crt"));
+
+        assert!(parse_pg_url("mysql://ap@localhost/ledger").is_err());
+
+        assert_eq!(decode_pg_bytea(b"\\x2550444600ff"), b"%PDF\x00\xff");
+        assert_eq!(decode_pg_bytea(b"a\\000b\\\\c"), b"a\x00b\\c");
+        assert_eq!(parse_cmd_tuples("INSERT 0 1"), 1);
+        assert_eq!(parse_cmd_tuples("UPDATE 12"), 12);
+        assert_eq!(parse_cmd_tuples("CREATE TABLE"), 0);
     }
 }

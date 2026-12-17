@@ -80,6 +80,10 @@ impl<'a> DbParams<'a> {
         DbParams(DbParamsInner::Slice(slice))
     }
 
+    pub fn is_absent(&self) -> bool {
+        matches!(self.0, DbParamsInner::Soa(0))
+    }
+
     pub fn get(&self, i: usize) -> DbParam {
         let v = match self.0 {
             DbParamsInner::Soa(soa) => db_param(soa as c_long, i as c_int),
