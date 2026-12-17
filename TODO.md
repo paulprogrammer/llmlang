@@ -11,15 +11,13 @@ Items discussed and agreed or proposed, not yet built. Ordered by priority withi
 
 ## Memory model
 
-- **Tag runtime values.** Carry each value's kind in the object header so the runtime never guesses whether an integer is a pointer. That removes the pointer-floor heuristic in `llm_drop`/`llm_dup` and the memory-reading probes (`db_param_kind`, `llm_rt_probe`). Touches nearly every runtime file, so do it together with the Rust port below.
 - **Make typed parameters the norm.** Soft path first: warn on any parameter whose ownership comes from inference rather than a declared type, then require types once the warnings are gone (about 150 functions across tests and libraries). Add declared or inferred return types so a function result is never "unknown" at the next call.
 
 ## Rust-first runtime
 
-New runtime code is Rust unless a C dependency forces otherwise. Remaining C runtime/component code to port in order (Phase 1 — `store`, `store_file`, `crc32c`, `spool`, `join`, `bytes` — and Phase 2 — `pg`, `duckdb`, `sqlite`, `fetch` — ported into `lib/llm-components`):
+New runtime code is Rust unless a C dependency forces otherwise. Core runtime and component ports are complete (`bytes`, `join`, `spool`, `store`, `sqlite`, `fetch`, `pg`, `duckdb`, `json`, `db`, `memory`, `http`, `tasks` in `lib/llm-components`). Remaining C to delete or replace later:
 
-1. **Core, together with value tagging:** reference counting and memory, `json` (serde_json replaces cJSON), the database dispatcher, `http_server`, `tasks`.
-2. **Stays in C or is deleted:** the OpenCL loader (until the GPU component replaces it) and the unused Redis and Mongo stub drivers.
+- The OpenCL loader (until the GPU component replaces it) and the unused Redis and Mongo stub drivers.
 
 ## GPU compute
 
