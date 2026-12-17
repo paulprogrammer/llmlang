@@ -11,10 +11,9 @@ name = "llm_sqlite"
 path = "src/lib.rs"
 
 [dependencies]
-llm-rt-sys.workspace = true
-llm-bytes.workspace = true
+llm-db.workspace = true
+rusqlite.workspace = true
 
 [dev-dependencies]
 llm-rt-sys = { workspace = true, features = ["stubs"] }
-llm-db.workspace = true
 llm-memory = { workspace = true, features = ["stubs"] }
