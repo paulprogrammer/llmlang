@@ -1,11 +1,11 @@
 //! OTel per-task/per-thread span context and asynchronous telemetry emission queue.
 
-use crate::{current_task_otel_stack, llm_monotonic_ns};
+use crate::{llm_monotonic_ns, with_current_task_otel_stack};
 use llm_rt_sys as rt;
 use llm_rt_sys::raw;
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::ffi::{c_char, c_long};
+use std::ffi::c_long;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -78,10 +78,7 @@ fn otel_set_ids(trace_id: c_long, span_id: c_long) {
 pub extern "C" fn llm_otel_enter_span() -> c_long {
     let (mut trace_id, span_id) = otel_get_ids();
 
-    // SAFETY: `current_task_otel_stack` returns the current carrier task's stack, exclusively owned on this thread.
-    if let Some(stack) = unsafe { current_task_otel_stack() } {
-        stack.push(trace_id, span_id);
-    } else {
+    if with_current_task_otel_stack(|stack| stack.push(trace_id, span_id)).is_none() {
         THREAD_OTEL_STACK.with(|s| s.borrow_mut().push(trace_id, span_id));
     }
 
@@ -101,11 +98,9 @@ pub extern "C" fn llm_otel_enter_span() -> c_long {
 
 #[no_mangle]
 pub extern "C" fn llm_otel_exit_span() {
-    // SAFETY: `current_task_otel_stack` returns the current carrier task's stack on this thread.
-    let prev = if let Some(stack) = unsafe { current_task_otel_stack() } {
-        stack.pop()
-    } else {
-        THREAD_OTEL_STACK.with(|s| s.borrow_mut().pop())
+    let prev = match with_current_task_otel_stack(|stack| stack.pop()) {
+        Some(frame) => frame,
+        None => THREAD_OTEL_STACK.with(|s| s.borrow_mut().pop()),
     };
     let (trace_id, span_id) = match prev {
         Some(f) => (f.trace_id, f.span_id),
@@ -162,12 +157,11 @@ fn run_emission_task(task: EmissionTask) {
                 );
             }
             if task.arg3 != 0 {
-                // SAFETY: `task.arg3` is an owned runtime NUL-terminated string.
-                if let Some(bytes) = unsafe { rt::cstr_bytes(task.arg3 as *const c_char) } {
+                rt::with_arg_cstr_bytes(task.arg3 as i64, |bytes| {
                     let mut out = std::io::stdout().lock();
                     let _ = out.write_all(bytes);
                     let _ = out.write_all(b"\n");
-                }
+                });
             }
             0
         };
@@ -179,27 +173,24 @@ fn run_emission_task(task: EmissionTask) {
         }
     } else if task.ty == 2 {
         if task.arg1 != 0 {
-            // SAFETY: `task.arg1` is an owned runtime NUL-terminated string.
-            if let Some(bytes) = unsafe { rt::cstr_bytes(task.arg1 as *const c_char) } {
+            rt::with_arg_cstr_bytes(task.arg1 as i64, |bytes| {
                 let mut out = std::io::stdout().lock();
                 let _ = out.write_all(bytes);
                 let _ = out.write_all(b"\n");
                 let _ = out.flush();
-            }
+            });
             rt::drop_value(task.arg1 as i64);
         }
     } else if task.ty == 4 {
         if task.arg1 != 0 && task.arg2 != 0 {
-            // SAFETY: `task.arg1` and `task.arg2` are owned runtime NUL-terminated strings.
-            if let (Some(path), Some(msg)) = (
-                unsafe { rt::cstr_str(task.arg1 as *const c_char) },
-                unsafe { rt::cstr_bytes(task.arg2 as *const c_char) },
-            ) {
-                if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-                    let _ = f.write_all(msg);
-                    let _ = f.write_all(b"\n");
-                }
-            }
+            rt::with_arg_cstr_str(task.arg1 as i64, |path| {
+                rt::with_arg_cstr_bytes(task.arg2 as i64, |msg| {
+                    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+                        let _ = f.write_all(msg);
+                        let _ = f.write_all(b"\n");
+                    }
+                });
+            });
             rt::drop_value(task.arg1 as i64);
             rt::drop_value(task.arg2 as i64);
         }
@@ -260,9 +251,7 @@ pub extern "C" fn llm_emit_wait_all() {
 #[no_mangle]
 pub extern "C" fn llm_otel_emit_span(name_ptr: c_long, start: c_long, end: c_long) {
     let (trace_id, span_id) = otel_get_ids();
-    // SAFETY: `name_ptr` is an llmlang string argument (or integer/null).
-    let name = unsafe { rt::arg_cstr_bytes(name_ptr as i64) }
-        .map(String::from_utf8_lossy)
+    let name = rt::with_arg_cstr_bytes(name_ptr as i64, |b| String::from_utf8_lossy(b).into_owned())
         .unwrap_or_default();
     let json = format!(
         "{{\"trace_id\":\"{}\",\"span_id\":\"{}\",\"name\":\"{}\",\"start_time\":{},\"end_time\":{}}}",

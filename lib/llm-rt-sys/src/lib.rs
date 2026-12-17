@@ -36,20 +36,6 @@ pub mod raw {
         pub next: *mut DatabaseDriver,
     }
 
-    /// Wrapper so a `static` `DatabaseDriver` (whose `next` pointer is mutated
-    /// by `db_register_driver`) can live safely in writable static storage.
-    pub struct SyncDatabaseDriver(pub std::cell::UnsafeCell<DatabaseDriver>);
-    unsafe impl Sync for SyncDatabaseDriver {}
-
-    impl SyncDatabaseDriver {
-        pub const fn new(d: DatabaseDriver) -> Self {
-            SyncDatabaseDriver(std::cell::UnsafeCell::new(d))
-        }
-        pub fn as_mut_ptr(&self) -> *mut DatabaseDriver {
-            self.0.get()
-        }
-    }
-
     #[repr(C)]
     pub struct DbRows {
         pub nfields: c_int,
@@ -59,13 +45,6 @@ pub mod raw {
         pub owned_vals: *mut c_long,
         pub n_owned: c_long,
         pub cap_owned: c_long,
-    }
-
-    #[repr(C)]
-    pub struct LlmDbView {
-        pub ty: c_int,
-        pub driver: *mut DatabaseDriver,
-        pub conn: c_long,
     }
 
     #[repr(C)]
@@ -143,16 +122,7 @@ pub mod raw {
         pub fn llm_http_req_body_read(req: c_long, buf: *mut u8, cap: usize) -> c_long;
         pub fn llm_http_req_header(req: c_long, name: *const c_char) -> *const c_char;
         pub fn llm_http_req_max_body(req: c_long) -> c_long;
-        pub fn db_register_driver(driver: *mut DatabaseDriver);
-        pub fn llm_db_null() -> c_long;
-        pub fn llm_db_is_null(v: c_long) -> c_int;
-        pub fn llm_db_wrap(driver: *mut DatabaseDriver, raw: c_long) -> c_long;
-        pub fn db_param(params_soa: c_long, i: c_int) -> c_long;
         pub fn db_param_kind(v: c_long) -> c_int;
-        pub fn db_rows_init(r: *mut DbRows, nfields: c_int);
-        pub fn db_rows_add(r: *mut DbRows, row: *const c_long, owned: *const u8);
-        pub fn db_rows_finish(r: *mut DbRows) -> c_long;
-        pub fn db_rows_abort(r: *mut DbRows);
         pub fn free(p: *mut c_void);
     }
 }
@@ -253,65 +223,25 @@ pub unsafe fn arg_cstr_bytes<'a>(v: i64) -> Option<&'a [u8]> {
     }
 }
 
-/// Borrow an llmlang string argument as UTF-8 (`None` for integers/null/non-UTF-8).
-///
-/// # Safety
-/// As for [`arg_cstr_bytes`].
-#[inline]
-pub unsafe fn arg_cstr_str<'a>(v: i64) -> Option<&'a str> {
-    arg_cstr_bytes(v).and_then(|b| std::str::from_utf8(b).ok())
-}
-
-/// Borrows the bytes of a string or Bytes argument. `None` for integers.
-///
-/// # Safety
-/// `v` must be a live llmlang value for the duration of the borrow, which
-/// holds for the arguments of an `@ffi` call (the caller keeps them alive).
-pub unsafe fn arg_bytes<'a>(v: i64) -> Option<&'a [u8]> {
-    if !maybe_ptr(v) {
-        return None;
-    }
-    if is_bytes(v) {
-        let p = v as *const u8;
-        let len = (p as *const usize).read_unaligned();
-        return Some(std::slice::from_raw_parts(p.add(BYTES_HDR_SIZE), len));
-    }
-    cstr_bytes(v as *const c_char)
-}
-
-/// Borrows a string argument as UTF-8 (lossy conversion is not done: invalid
-/// UTF-8 yields `None`).
-///
-/// # Safety
-/// As for [`arg_bytes`].
-pub unsafe fn arg_str<'a>(v: i64) -> Option<&'a str> {
-    arg_bytes(v).and_then(|b| std::str::from_utf8(b).ok())
-}
-
-/// Safely borrows the bytes of a runtime `Bytes`, runtime `String`, or
-/// compiler-registered static string argument, holding a refcount guard for
-/// heap values so `v` cannot be freed during `f`. Returns `None` for integers,
-/// other runtime handle types, or unregistered addresses.
-pub fn with_arg_bytes<R>(v: i64, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+fn with_arg_slice<R>(v: i64, allow_bytes: bool, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
     if let Some((ty, owned)) = llm_memory::rt_probe_and_dup(v as c_long) {
         let _guard = if owned { Some(RtVal::from_raw(v)) } else { None };
-        return match ty {
-            RT_TYPE_BYTES => {
+        let slice = match ty {
+            RT_TYPE_BYTES if allow_bytes => {
                 // SAFETY: `v` is a live `RT_TYPE_BYTES` payload `[len: usize][data]` pinned by `_guard`.
-                let slice = unsafe {
+                unsafe {
                     let p = v as *const u8;
                     let len = (p as *const usize).read_unaligned();
                     std::slice::from_raw_parts(p.add(BYTES_HDR_SIZE), len)
-                };
-                Some(f(slice))
+                }
             }
             RT_TYPE_STRING => {
                 // SAFETY: `v` is a live NUL-terminated `RT_TYPE_STRING` pinned by `_guard`.
-                let slice = unsafe { CStr::from_ptr(v as *const c_char).to_bytes() };
-                Some(f(slice))
+                unsafe { CStr::from_ptr(v as *const c_char).to_bytes() }
             }
-            _ => None,
+            _ => return None,
         };
+        return Some(f(slice));
     }
     if llm_memory::rt_is_static_str(v as c_long) {
         // SAFETY: `v` is a compiler-registered static NUL-terminated string literal.
@@ -319,6 +249,14 @@ pub fn with_arg_bytes<R>(v: i64, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         return Some(f(slice));
     }
     None
+}
+
+/// Safely borrows the bytes of a runtime `Bytes`, runtime `String`, or
+/// compiler-registered static string argument, holding a refcount guard for
+/// heap values so `v` cannot be freed during `f`. Returns `None` for integers,
+/// other runtime handle types, or unregistered addresses.
+pub fn with_arg_bytes<R>(v: i64, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    with_arg_slice(v, true, f)
 }
 
 /// Safely borrows a runtime `Bytes`, runtime `String`, or static string as UTF-8.
@@ -328,21 +266,7 @@ pub fn with_arg_str<R>(v: i64, f: impl FnOnce(&str) -> R) -> Option<R> {
 
 /// Safely borrows a runtime `String` or static string as bytes (rejects `Bytes`).
 pub fn with_arg_cstr_bytes<R>(v: i64, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
-    if let Some((ty, owned)) = llm_memory::rt_probe_and_dup(v as c_long) {
-        let _guard = if owned { Some(RtVal::from_raw(v)) } else { None };
-        if ty == RT_TYPE_STRING {
-            // SAFETY: `v` is a live NUL-terminated `RT_TYPE_STRING` pinned by `_guard`.
-            let slice = unsafe { CStr::from_ptr(v as *const c_char).to_bytes() };
-            return Some(f(slice));
-        }
-        return None;
-    }
-    if llm_memory::rt_is_static_str(v as c_long) {
-        // SAFETY: `v` is a compiler-registered static NUL-terminated string literal.
-        let slice = unsafe { CStr::from_ptr(v as *const c_char).to_bytes() };
-        return Some(f(slice));
-    }
-    None
+    with_arg_slice(v, false, f)
 }
 
 /// Safely borrows a runtime `String` or static string as UTF-8 (rejects `Bytes`).
@@ -498,31 +422,6 @@ pub fn db_param_kind(v: i64) -> i32 {
     unsafe { raw::db_param_kind(v as c_long) as i32 }
 }
 
-#[inline]
-pub fn db_null() -> i64 {
-    unsafe { raw::llm_db_null() as i64 }
-}
-
-#[inline]
-pub fn db_is_null(v: i64) -> bool {
-    unsafe { raw::llm_db_is_null(v as c_long) != 0 }
-}
-
-#[inline]
-pub fn db_param(params_soa: i64, i: i32) -> i64 {
-    unsafe { raw::db_param(params_soa as c_long, i as c_int) as i64 }
-}
-
-#[inline]
-pub fn register_db_driver(driver: &'static raw::SyncDatabaseDriver) {
-    unsafe { raw::db_register_driver(driver.as_mut_ptr()) }
-}
-
-#[inline]
-pub fn wrap_db_conn(driver: &'static raw::SyncDatabaseDriver, raw_conn: i64) -> i64 {
-    unsafe { raw::llm_db_wrap(driver.as_mut_ptr(), raw_conn as c_long) as i64 }
-}
-
 /// RAII wrapper for an owned runtime value: calls `llm_drop` unless transferred
 /// with [`RtVal::into_raw`].
 pub struct RtVal(i64);
@@ -548,52 +447,6 @@ impl Drop for RtVal {
     fn drop(&mut self) {
         if self.0 != 0 {
             drop_value(self.0);
-        }
-    }
-}
-
-/// RAII wrapper for `raw::DbRows`: calls `db_rows_abort` on drop unless
-/// finalized via [`DbRowsBuilder::finish`].
-pub struct DbRowsBuilder {
-    raw: raw::DbRows,
-    finished: bool,
-}
-
-impl DbRowsBuilder {
-    pub fn new(nfields: i32) -> Self {
-        let mut r = raw::DbRows {
-            nfields: 0,
-            count: 0,
-            cap: 0,
-            cells: std::ptr::null_mut(),
-            owned_vals: std::ptr::null_mut(),
-            n_owned: 0,
-            cap_owned: 0,
-        };
-        // SAFETY: `r` is valid stack storage for `db_rows_init`.
-        unsafe { raw::db_rows_init(&mut r, nfields as c_int) };
-        DbRowsBuilder { raw: r, finished: false }
-    }
-
-    pub fn push_row(&mut self, vals: &[c_long], owned: &[u8]) {
-        debug_assert!(vals.len() >= self.raw.nfields as usize);
-        debug_assert!(owned.len() >= self.raw.nfields as usize);
-        // SAFETY: both slices have at least `nfields` elements.
-        unsafe { raw::db_rows_add(&mut self.raw, vals.as_ptr(), owned.as_ptr()) };
-    }
-
-    pub fn finish(mut self) -> i64 {
-        self.finished = true;
-        // SAFETY: `self.raw` was initialized by `db_rows_init` and is consumed once.
-        unsafe { raw::db_rows_finish(&mut self.raw) as i64 }
-    }
-}
-
-impl Drop for DbRowsBuilder {
-    fn drop(&mut self) {
-        if !self.finished {
-            // SAFETY: `self.raw` was initialized and not yet finished.
-            unsafe { raw::db_rows_abort(&mut self.raw) };
         }
     }
 }
@@ -752,8 +605,9 @@ pub fn error_code() -> i32 {
     unsafe { raw::llm_error_code() as i32 }
 }
 
-pub fn error_msg_cstr() -> *const c_char {
-    unsafe { raw::llm_error_msg() }
+pub fn error_msg() -> String {
+    // SAFETY: `llm_error_msg` returns a valid NUL-terminated C string in thread-local storage.
+    unsafe { cstr_lossy(raw::llm_error_msg()) }
 }
 
 // ---------------------------------------------------------------- errors
@@ -1028,8 +882,7 @@ impl<T: 'static> HandleType<T> {
         }
         // SAFETY: `ty == self.id` guarantees `v` is a live `HandleType<T>` payload,
         // and `_guard` keeps its refcount >= 1 until `f` returns.
-        let ptr = unsafe { (v as *const *const T).read_unaligned() };
-        let r = unsafe { ptr.as_ref()? };
+        let r = unsafe { (v as *const *const T).read_unaligned().as_ref()? };
         Some(f(r))
     }
 }
@@ -1143,11 +996,12 @@ impl BodyReader {
 
     pub fn header(&self, name: &str) -> Option<String> {
         let c = CString::new(name).ok()?;
-        let p = unsafe { raw::llm_http_req_header(self.req as c_long, c.as_ptr()) };
-        if p.is_null() {
-            return None;
+        // SAFETY: `llm_http_req_header` returns null or a valid NUL-terminated C string
+        // borrowed from `self.req` for the duration of this call.
+        unsafe {
+            let p = raw::llm_http_req_header(self.req as c_long, c.as_ptr());
+            if p.is_null() { None } else { Some(CStr::from_ptr(p).to_string_lossy().into_owned()) }
         }
-        Some(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
     }
 
     pub fn max_body(&self) -> i64 {

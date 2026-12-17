@@ -17,15 +17,13 @@
 //! `LIST`, ...) is returned as DuckDB's own text form via a `SELECT #1,
 //! CAST(#2 AS VARCHAR), ... FROM (<sql>)` wrapper when possible.
 
+use llm_db::{count_csv_fields, DbConn, DbDriver, DbError, DbParam, DbParams, RowsBuilder};
 use llm_rt_sys as rt;
-use llm_rt_sys::raw::{DatabaseDriver, SyncDatabaseDriver};
 
-#[cfg(test)]
-extern crate llm_db;
 #[cfg(test)]
 extern crate llm_memory;
 use std::collections::HashMap;
-use std::ffi::{c_char, c_int, c_long, c_void, CString};
+use std::ffi::{c_char, c_int, c_void, CString};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -523,19 +521,19 @@ mod duck {
             unsafe { duckdb_validity_row_is_valid(self.validity, row as IdxT) }
         }
 
-        pub fn read_cell(&self, ty: c_int, row: usize) -> c_long {
+        pub fn push_cell(&self, ty: c_int, row: usize, out: &mut RowsBuilder) {
             assert!(row < self.len);
             // SAFETY: `self.data` holds `self.len` elements matching `ty` for the chunk's lifetime.
             unsafe {
                 match ty {
-                    DUCKDB_TYPE_BOOLEAN => i64::from(*(self.data as *const bool).add(row)) as c_long,
-                    DUCKDB_TYPE_TINYINT => (*(self.data as *const i8).add(row)) as c_long,
-                    DUCKDB_TYPE_SMALLINT => (*(self.data as *const i16).add(row)) as c_long,
-                    DUCKDB_TYPE_INTEGER => (*(self.data as *const i32).add(row)) as c_long,
-                    DUCKDB_TYPE_BIGINT => (*(self.data as *const i64).add(row)) as c_long,
-                    DUCKDB_TYPE_UTINYINT => (*(self.data as *const u8).add(row)) as c_long,
-                    DUCKDB_TYPE_USMALLINT => (*(self.data as *const u16).add(row)) as c_long,
-                    DUCKDB_TYPE_UINTEGER => (*(self.data as *const u32).add(row)) as c_long,
+                    DUCKDB_TYPE_BOOLEAN => out.push_int(i64::from(*(self.data as *const bool).add(row))),
+                    DUCKDB_TYPE_TINYINT => out.push_int((*(self.data as *const i8).add(row)) as i64),
+                    DUCKDB_TYPE_SMALLINT => out.push_int((*(self.data as *const i16).add(row)) as i64),
+                    DUCKDB_TYPE_INTEGER => out.push_int((*(self.data as *const i32).add(row)) as i64),
+                    DUCKDB_TYPE_BIGINT => out.push_int(*(self.data as *const i64).add(row)),
+                    DUCKDB_TYPE_UTINYINT => out.push_int((*(self.data as *const u8).add(row)) as i64),
+                    DUCKDB_TYPE_USMALLINT => out.push_int((*(self.data as *const u16).add(row)) as i64),
+                    DUCKDB_TYPE_UINTEGER => out.push_int((*(self.data as *const u32).add(row)) as i64),
                     DUCKDB_TYPE_BLOB | DUCKDB_TYPE_VARCHAR | _ => {
                         let s = (self.data as *mut DuckdbStringT).add(row);
                         let len = (*s).inlined.length as usize;
@@ -546,9 +544,9 @@ mod duck {
                             std::slice::from_raw_parts(ptr, len)
                         };
                         if ty == DUCKDB_TYPE_BLOB {
-                            rt::new_bytes(slice) as c_long
+                            out.push_bytes(slice);
                         } else {
-                            rt::new_string_bytes(slice) as c_long
+                            out.push_text_bytes(slice);
                         }
                     }
                 }
@@ -573,29 +571,11 @@ fn open_dbs() -> &'static Mutex<HashMap<String, Arc<DuckDb>>> {
     DBS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-struct DuckErr {
-    msg: Option<CString>,
-    code: c_int,
-}
-
-impl DuckErr {
-    fn set(&mut self, code: c_int, msg: &str) {
-        self.msg = Some(CString::new(msg.replace('\0', " ")).unwrap());
-        self.code = code;
-    }
-
-    fn clear(&mut self) {
-        self.msg = None;
-        self.code = 0;
-    }
-}
-
 struct DuckHandle {
-    conn: Option<Arc<DuckConn>>,
-    exec_mu: Arc<Mutex<()>>,
+    conn: Result<Arc<DuckConn>, DbError>,
+    exec_mu: Mutex<()>,
     max_rows: i64,
     timeout_ms: i64,
-    err: Mutex<DuckErr>,
 }
 
 fn env_long(name: &str, def: i64, lo: i64, hi: i64) -> i64 {
@@ -681,36 +661,6 @@ fn get_db(conn_str: &str) -> Result<Arc<DuckDb>, String> {
     }
     guard.insert(conn_str.to_string(), Arc::clone(&db));
     Ok(db)
-}
-
-extern "C" fn duck_connect_impl(conn_str: *const c_char) -> c_long {
-    rt::guard("duck_connect", 0, || {
-        // SAFETY: `conn_str` is checked for null by `cstr_str`.
-        let cs = unsafe { rt::cstr_str(conn_str) }.unwrap_or("");
-        let mut err = DuckErr { msg: None, code: 0 };
-        let conn = match get_db(cs) {
-            Ok(db) => match db.connect() {
-                Some(c) => Some(Arc::new(c)),
-                None => {
-                    err.set(503, "duckdb: cannot create a connection");
-                    None
-                }
-            },
-            Err(msg) => {
-                let code = if msg.contains("option") { 400 } else { 503 };
-                err.set(code, &msg);
-                None
-            }
-        };
-        let h = Box::new(DuckHandle {
-            conn,
-            exec_mu: Arc::new(Mutex::new(())),
-            max_rows: env_long("DUCKDB_MAX_ROWS", 100000, 1, 100000000),
-            timeout_ms: env_long("DUCKDB_STATEMENT_TIMEOUT_MS", 30000, 0, 86400000),
-            err: Mutex::new(err),
-        });
-        Box::into_raw(h) as i64
-    }) as c_long
 }
 
 // --- statements --------------------------------------------------------------
@@ -847,7 +797,7 @@ fn prepare_stmt(conn: &DuckConn, sql: &str, is_query: bool) -> Result<DuckStmt, 
     Ok(st)
 }
 
-fn bind_params(st: &mut DuckStmt, params: i64, fields: &[i32]) -> Result<(), (c_int, String)> {
+fn bind_params(st: &mut DuckStmt, params: &DbParams<'_>, fields: &[i32]) -> Result<(), DbError> {
     let n = st.nparams();
     for i in 1..=n {
         let field = if !fields.is_empty() && (i as usize) <= fields.len() {
@@ -855,38 +805,25 @@ fn bind_params(st: &mut DuckStmt, params: i64, fields: &[i32]) -> Result<(), (c_
         } else {
             i as i32
         };
-        let v = rt::db_param(params, field - 1);
-        let ok = match rt::db_param_kind(v) {
-            rt::DB_PARAM_NULL => st.bind_null(i),
-            rt::DB_PARAM_BYTES => {
-                // SAFETY: `v` is a live Bytes parameter from the caller's SoA.
-                let bytes = unsafe { rt::arg_bytes(v) }.unwrap_or(&[]);
-                st.bind_blob(i, bytes)
+        let ok = if field <= 0 {
+            st.bind_int64(i, 0)
+        } else {
+            match params.get((field - 1) as usize) {
+                DbParam::Null => st.bind_null(i),
+                DbParam::Bytes(b) => st.bind_blob(i, &b),
+                DbParam::Text(s) => st.bind_varchar(i, s.as_bytes()),
+                DbParam::Int(v) => st.bind_int64(i, v),
             }
-            rt::DB_PARAM_TEXT => {
-                // SAFETY: `v` is a live string parameter from the caller's SoA.
-                let bytes = unsafe { rt::arg_cstr_bytes(v) }.unwrap_or(&[]);
-                st.bind_varchar(i, bytes)
-            }
-            _ => st.bind_int64(i, v),
         };
         if !ok {
-            return Err((400, format!("duckdb: cannot bind parameter {}", field)));
+            return Err(DbError::new(400, format!("duckdb: cannot bind parameter {}", field)));
         }
     }
     Ok(())
 }
 
-fn read_rows(
-    res: &mut DuckResult,
-    fields_csv: &str,
-    max_rows: i64,
-) -> Result<c_long, (c_int, String)> {
-    let nfields = if fields_csv.is_empty() {
-        0
-    } else {
-        fields_csv.bytes().filter(|&b| b == b',').count() + 1
-    };
+fn read_rows(res: &mut DuckResult, fields_csv: &str, max_rows: i64) -> Result<i64, DbError> {
+    let nfields = count_csv_fields(fields_csv);
     let ncols = res.column_count();
     let mut types = vec![0 as c_int; ncols as usize];
     for c in 0..ncols {
@@ -894,7 +831,7 @@ fn read_rows(
         types[c as usize] = t;
         if (c as usize) < nfields && !is_native(t) {
             let cname = res.column_name(c);
-            return Err((
+            return Err(DbError::new(
                 400,
                 format!(
                     "duckdb: column {} ({}) needs CAST(... AS VARCHAR) in this statement",
@@ -905,16 +842,14 @@ fn read_rows(
         }
     }
 
-    let mut out = rt::DbRowsBuilder::new(nfields as i32);
-    let mut row = vec![0 as c_long; nfields];
-    let mut owned = vec![0u8; nfields];
+    let mut out = RowsBuilder::new(nfields);
     let mut total: i64 = 0;
 
     while let Some(chunk) = res.fetch_chunk() {
         let n = chunk.size();
         total += n as i64;
         if total > max_rows {
-            return Err((
+            return Err(DbError::new(
                 413,
                 format!(
                     "duckdb: more than DUCKDB_MAX_ROWS={} rows; aggregate or add LIMIT/OFFSET",
@@ -927,34 +862,32 @@ fn read_rows(
         for r in 0..n {
             for c in 0..nfields {
                 if c >= used || !vectors[c].is_valid(r) {
-                    row[c] = rt::db_null() as c_long;
-                    owned[c] = 1;
+                    out.push_null();
                 } else {
-                    row[c] = vectors[c].read_cell(types[c], r);
-                    owned[c] = u8::from(!is_int_type(types[c]));
+                    vectors[c].push_cell(types[c], r, &mut out);
                 }
             }
-            out.push_row(&row, &owned);
+            out.end_row();
         }
     }
 
-    Ok(out.finish() as c_long)
+    Ok(out.finish())
 }
 
 fn stmt_sync(
     conn: &Arc<DuckConn>,
     sql: &str,
     fields_csv: Option<&str>,
-    params: i64,
+    params: &DbParams<'_>,
     max_rows: i64,
     timeout_ms: i64,
-) -> Result<c_long, (c_int, String)> {
+) -> Result<i64, DbError> {
     let is_query = fields_csv.is_some();
     let trimmed = trim_sql(sql);
     let (dense, fields) = renumber(trimmed);
     let effective = dense.as_deref().unwrap_or(trimmed);
 
-    let mut st = prepare_stmt(conn, effective, is_query)?;
+    let mut st = prepare_stmt(conn, effective, is_query).map_err(|(c, m)| DbError::new(c, m))?;
     bind_params(&mut st, params, &fields)?;
 
     let watchdog = if timeout_ms > 0 {
@@ -992,7 +925,7 @@ fn stmt_sync(
         Ok(r) => r,
         Err((t, emsg)) => {
             if t == DUCKDB_ERROR_INTERRUPT {
-                return Err((
+                return Err(DbError::new(
                     504,
                     format!(
                         "duckdb: statement exceeded DUCKDB_STATEMENT_TIMEOUT_MS={}",
@@ -1000,10 +933,10 @@ fn stmt_sync(
                     ),
                 ));
             } else if t == DUCKDB_ERROR_IO && emsg.contains("No files found") {
-                return Err((404, format!("duckdb: {}", emsg)));
+                return Err(DbError::new(404, format!("duckdb: {}", emsg)));
             } else {
                 let m = if emsg.is_empty() { "statement failed".to_string() } else { emsg };
-                return Err((map_error(t), format!("duckdb: {}", m)));
+                return Err(DbError::new(map_error(t), format!("duckdb: {}", m)));
             }
         }
     };
@@ -1011,105 +944,76 @@ fn stmt_sync(
     if let Some(csv) = fields_csv {
         read_rows(&mut res, csv, max_rows)
     } else {
-        Ok(res.rows_changed() as c_long)
+        Ok(res.rows_changed())
     }
 }
 
-fn run_stmt(hv: c_long, sql: *const c_char, fields_csv: Option<&str>, params: c_long) -> c_long {
-    let fail_val: c_long = if fields_csv.is_some() { 0 } else { -1 };
-    if hv == 0 {
-        return fail_val;
-    }
-    // SAFETY: `hv` is a live `DuckHandle` owned by `llm-db`.
-    let h = unsafe { &*(hv as *const DuckHandle) };
-    let Some(conn) = h.conn.as_ref().map(Arc::clone) else {
-        let mut e = h.err.lock().unwrap_or_else(|x| x.into_inner());
-        if e.msg.is_none() {
-            e.set(503, "duckdb: not connected");
-        }
-        return fail_val;
-    };
-    h.err.lock().unwrap_or_else(|x| x.into_inner()).clear();
-
-    // SAFETY: `sql` is checked for null by `cstr_str`.
-    let sql_s = unsafe { rt::cstr_str(sql) }.unwrap_or("").to_string();
-    let csv_owned = fields_csv.map(|s| s.to_string());
-    let max_rows = h.max_rows;
-    let timeout_ms = h.timeout_ms;
-
-    let exec_mu = Arc::clone(&h.exec_mu);
-    let res = rt::blocking(move || {
-        let _guard = exec_mu.lock().unwrap_or_else(|x| x.into_inner());
-        stmt_sync(&conn, &sql_s, csv_owned.as_deref(), params as i64, max_rows, timeout_ms)
-    });
-    match res {
-        Ok(v) => v,
-        Err((code, msg)) => {
-            h.err.lock().unwrap_or_else(|x| x.into_inner()).set(code, &msg);
-            fail_val
-        }
+impl DuckHandle {
+    fn run_stmt(
+        &self,
+        sql: &str,
+        fields_csv: Option<&str>,
+        params: &DbParams<'_>,
+    ) -> Result<i64, DbError> {
+        let conn = match &self.conn {
+            Ok(c) => c,
+            Err(e) => return Err(e.clone()),
+        };
+        let max_rows = self.max_rows;
+        let timeout_ms = self.timeout_ms;
+        rt::blocking(|| {
+            let _guard = self.exec_mu.lock().unwrap_or_else(|x| x.into_inner());
+            stmt_sync(conn, sql, fields_csv, params, max_rows, timeout_ms)
+        })
     }
 }
 
-extern "C" fn duck_query_impl(
-    hv: c_long,
-    sql: *const c_char,
-    fields_csv: *const c_char,
-    params: c_long,
-) -> c_long {
-    rt::guard("duck_query", 0, || {
-        // SAFETY: `fields_csv` is checked for null by `cstr_str`.
-        let csv = unsafe { rt::cstr_str(fields_csv) }.unwrap_or("");
-        run_stmt(hv, sql, Some(csv), params) as i64
-    }) as c_long
-}
-
-extern "C" fn duck_exec_impl(hv: c_long, sql: *const c_char, params: c_long) -> c_long {
-    rt::guard("duck_exec", -1, || run_stmt(hv, sql, None, params) as i64) as c_long
-}
-
-extern "C" fn duck_close_impl(hv: c_long) {
-    if hv == 0 {
-        return;
+impl DbConn for DuckHandle {
+    fn query(&self, sql: &str, fields_csv: &str, params: &DbParams<'_>) -> Result<i64, DbError> {
+        self.run_stmt(sql, Some(fields_csv), params)
     }
-    // SAFETY: `hv` was allocated by `duck_connect_impl` via `Box::into_raw`.
-    let _ = std::panic::catch_unwind(|| drop(unsafe { Box::from_raw(hv as *mut DuckHandle) }));
-}
 
-extern "C" fn duck_error_impl(hv: c_long) -> *const c_char {
-    if hv == 0 {
-        return c"".as_ptr();
+    fn exec(&self, sql: &str, params: &DbParams<'_>) -> Result<i64, DbError> {
+        self.run_stmt(sql, None, params)
     }
-    // SAFETY: `hv` is a live `DuckHandle`; `CString` buffer stays pinned until the next call.
-    let h = unsafe { &*(hv as *const DuckHandle) };
-    let e = h.err.lock().unwrap_or_else(|x| x.into_inner());
-    e.msg.as_ref().map(|s| s.as_ptr()).unwrap_or(c"".as_ptr())
-}
 
-extern "C" fn duck_error_code_impl(hv: c_long) -> c_int {
-    if hv == 0 {
-        return 500;
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
     }
-    // SAFETY: `hv` is a live `DuckHandle`.
-    let h = unsafe { &*(hv as *const DuckHandle) };
-    let code = h.err.lock().unwrap_or_else(|x| x.into_inner()).code;
-    if code != 0 { code } else { 500 }
 }
 
-static DUCK_DRIVER: SyncDatabaseDriver = SyncDatabaseDriver::new(DatabaseDriver {
-    name: c"duckdb".as_ptr(),
-    connect: Some(duck_connect_impl),
-    query: Some(duck_query_impl),
-    exec: Some(duck_exec_impl),
-    close: Some(duck_close_impl),
-    get_error: Some(duck_error_impl),
-    error_code: Some(duck_error_code_impl),
-    next: std::ptr::null_mut(),
-});
+struct DuckDriver;
+
+impl DbDriver for DuckDriver {
+    fn name(&self) -> &'static str {
+        "duckdb"
+    }
+
+    fn connect(&self, conn_str: &str) -> Result<Arc<dyn DbConn>, DbError> {
+        let conn = match get_db(conn_str) {
+            Ok(db) => match db.connect() {
+                Some(c) => Ok(Arc::new(c)),
+                None => Err(DbError::new(503, "duckdb: cannot create a connection")),
+            },
+            Err(msg) => {
+                let code = if msg.contains("option") { 400 } else { 503 };
+                Err(DbError::new(code, msg))
+            }
+        };
+        Ok(Arc::new(DuckHandle {
+            conn,
+            exec_mu: Mutex::new(()),
+            max_rows: env_long("DUCKDB_MAX_ROWS", 100000, 1, 100000000),
+            timeout_ms: env_long("DUCKDB_STATEMENT_TIMEOUT_MS", 30000, 0, 86400000),
+        }))
+    }
+}
+
+static DUCK_DRIVER: DuckDriver = DuckDriver;
 
 #[no_mangle]
 pub extern "C" fn duckdb_component_register() {
-    rt::register_db_driver(&DUCK_DRIVER);
+    llm_db::register_rust_driver(&DUCK_DRIVER);
 }
 
 #[no_mangle]

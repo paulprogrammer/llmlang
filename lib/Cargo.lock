@@ -295,7 +295,6 @@ dependencies = [
 name = "llm-duckdb"
 version = "0.1.0"
 dependencies = [
- "llm-bytes",
  "llm-db",
  "llm-memory",
  "llm-rt-sys",

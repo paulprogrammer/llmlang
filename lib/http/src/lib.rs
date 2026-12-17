@@ -16,11 +16,13 @@ use llm_rt_sys as rt;
 use llm_rt_sys::raw;
 use parse::{parse_request, ParseStatus};
 use std::ffi::{c_char, c_int, c_long, c_void};
-use std::io::Write;
+use std::io::{ErrorKind, Read, Write};
 use std::mem::size_of;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[cfg(test)]
@@ -32,11 +34,6 @@ extern crate llm_memory;
 const fn ms(x: i64) -> i64 {
     x.saturating_mul(1_000_000)
 }
-
-#[cfg(target_os = "linux")]
-const SEND_FLAGS: c_int = libc::MSG_NOSIGNAL;
-#[cfg(not(target_os = "linux"))]
-const SEND_FLAGS: c_int = 0;
 
 // ---------------------------------------------------------------------------
 // Opt-in component hooks (TLS + outbound HTTP client)
@@ -103,250 +100,87 @@ pub extern "C" fn llm_http_client(
 }
 
 // ---------------------------------------------------------------------------
-// Low-level POSIX socket & signal primitives
+// TCP listener / accept helpers and stop signal setup
 // ---------------------------------------------------------------------------
 
-mod sys {
-    use super::*;
-
-    #[inline]
-    pub fn last_errno() -> c_int {
-        std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-    }
-
-    pub fn close_fd(fd: c_int) {
-        if fd >= 0 {
-            // SAFETY: caller transfers ownership of a valid open file descriptor.
-            unsafe { libc::close(fd) };
+fn listen_tcp(port: u16) -> Option<(TcpListener, i32)> {
+    let listener = match TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("listen: {}", e);
+            return None;
         }
+    };
+    if let Err(e) = listener.set_nonblocking(true) {
+        eprintln!("nonblocking: {}", e);
+        return None;
     }
+    let local_port = listener.local_addr().map(|a| a.port() as i32).unwrap_or(port as i32);
+    Some((listener, local_port))
+}
 
-    pub fn set_nonblocking(fd: c_int) {
-        // SAFETY: `fd` is an open socket descriptor.
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFL, 0);
-            if flags >= 0 {
-                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+/// Accepts one connection on `listener`, waiting up to `deadline` (0 = forever).
+/// Returns `Ok((stream, peer_ip, peer_port))`, `Err(-2)` on deadline, or `Err(-1)` on error.
+fn accept_conn(listener: &TcpListener, deadline: i64) -> Result<(TcpStream, String, i32), c_int> {
+    let sfd = listener.as_raw_fd();
+    loop {
+        match listener.accept() {
+            Ok((stream, peer)) => {
+                let _ = stream.set_nonblocking(true);
+                let _ = stream.set_nodelay(true);
+                return Ok((stream, peer.ip().to_string(), peer.port() as i32));
             }
-        }
-    }
-
-    pub fn set_tcp_nodelay(fd: c_int) {
-        let one: c_int = 1;
-        // SAFETY: `fd` is an open TCP socket and `&one` is a valid `c_int`.
-        unsafe {
-            libc::setsockopt(
-                fd,
-                libc::IPPROTO_TCP,
-                libc::TCP_NODELAY,
-                &one as *const c_int as *const c_void,
-                size_of::<c_int>() as libc::socklen_t,
-            );
-        }
-    }
-
-    pub fn read_fd(fd: c_int, buf: &mut [u8]) -> isize {
-        // SAFETY: `buf` is valid writable memory for `buf.len()` bytes.
-        unsafe { libc::read(fd, buf.as_mut_ptr() as *mut c_void, buf.len()) }
-    }
-
-    pub fn send_fd(fd: c_int, data: &[u8]) -> isize {
-        // SAFETY: `data` is valid readable memory for `data.len()` bytes.
-        unsafe { libc::send(fd, data.as_ptr() as *const c_void, data.len(), SEND_FLAGS) }
-    }
-
-    pub fn shutdown_write(fd: c_int) {
-        if fd >= 0 {
-            // SAFETY: `fd` is an open socket descriptor.
-            unsafe { libc::shutdown(fd, libc::SHUT_WR) };
-        }
-    }
-
-    pub fn listen_tcp(port: u16) -> Option<(c_int, i32)> {
-        // SAFETY: standard POSIX socket/setsockopt/bind/listen/getsockname sequence.
-        unsafe {
-            #[cfg(target_os = "linux")]
-            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
-            #[cfg(not(target_os = "linux"))]
-            let fd = {
-                let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
-                if fd >= 0 {
-                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-                }
-                fd
-            };
-            if fd < 0 {
-                eprintln!("socket: {}", std::io::Error::last_os_error());
-                return None;
-            }
-            let opt: c_int = 1;
-            if libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_REUSEADDR,
-                &opt as *const c_int as *const c_void,
-                size_of::<c_int>() as libc::socklen_t,
-            ) < 0
+            Err(e)
+                if e.kind() == ErrorKind::Interrupted
+                    || e.kind() == ErrorKind::ConnectionAborted =>
             {
-                eprintln!("setsockopt: {}", std::io::Error::last_os_error());
-                libc::close(fd);
-                return None;
-            }
-            let mut addr: libc::sockaddr_in = std::mem::zeroed();
-            addr.sin_family = libc::AF_INET as libc::sa_family_t;
-            addr.sin_addr.s_addr = libc::INADDR_ANY.to_be();
-            addr.sin_port = port.to_be();
-            if libc::bind(
-                fd,
-                &addr as *const libc::sockaddr_in as *const libc::sockaddr,
-                size_of::<libc::sockaddr_in>() as libc::socklen_t,
-            ) < 0
-            {
-                eprintln!("bind: {}", std::io::Error::last_os_error());
-                libc::close(fd);
-                return None;
-            }
-            if libc::listen(fd, 1024) < 0 {
-                eprintln!("listen: {}", std::io::Error::last_os_error());
-                libc::close(fd);
-                return None;
-            }
-            let mut bound: libc::sockaddr_in = std::mem::zeroed();
-            let mut blen = size_of::<libc::sockaddr_in>() as libc::socklen_t;
-            let local_port = if libc::getsockname(
-                fd,
-                &mut bound as *mut libc::sockaddr_in as *mut libc::sockaddr,
-                &mut blen,
-            ) == 0
-            {
-                u16::from_be(bound.sin_port) as i32
-            } else {
-                port as i32
-            };
-            Some((fd, local_port))
-        }
-    }
-
-    fn format_peer(peer: &libc::sockaddr_storage, peer_len: libc::socklen_t) -> (String, i32) {
-        if peer_len == 0 {
-            return (String::new(), 0);
-        }
-        let family = peer.ss_family as c_int;
-        // SAFETY: `peer_len` bounds-checks the concrete sockaddr variant matching `ss_family`.
-        unsafe {
-            if family == libc::AF_INET && (peer_len as usize) >= size_of::<libc::sockaddr_in>() {
-                let addr = &*(peer as *const libc::sockaddr_storage as *const libc::sockaddr_in);
-                let ip = Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr)).to_string();
-                let port = u16::from_be(addr.sin_port) as i32;
-                return (ip, port);
-            }
-            if family == libc::AF_INET6 && (peer_len as usize) >= size_of::<libc::sockaddr_in6>() {
-                let addr6 = &*(peer as *const libc::sockaddr_storage as *const libc::sockaddr_in6);
-                let ip = Ipv6Addr::from(addr6.sin6_addr.s6_addr).to_string();
-                let port = u16::from_be(addr6.sin6_port) as i32;
-                return (ip, port);
-            }
-        }
-        (String::new(), 0)
-    }
-
-    /// Accepts one connection on `sfd`, waiting up to `deadline` (0 = forever).
-    /// Returns `Ok((fd, peer_ip, peer_port))`, `Err(-2)` on deadline, or `Err(-1)` on error.
-    pub fn accept_fd(sfd: c_int, deadline: i64) -> Result<(c_int, String, i32), c_int> {
-        if sfd < 0 {
-            return Err(-1);
-        }
-        loop {
-            // SAFETY: `peer` is valid zeroed storage of `peer_len` bytes for `accept`/`accept4`.
-            let (fd, peer, peer_len) = unsafe {
-                let mut peer: libc::sockaddr_storage = std::mem::zeroed();
-                let mut peer_len = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-                #[cfg(target_os = "linux")]
-                let fd = libc::accept4(
-                    sfd,
-                    &mut peer as *mut libc::sockaddr_storage as *mut libc::sockaddr,
-                    &mut peer_len,
-                    libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                );
-                #[cfg(not(target_os = "linux"))]
-                let fd = {
-                    let fd = libc::accept(
-                        sfd,
-                        &mut peer as *mut libc::sockaddr_storage as *mut libc::sockaddr,
-                        &mut peer_len,
-                    );
-                    if fd >= 0 {
-                        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-                        let fl = libc::fcntl(fd, libc::F_GETFL, 0);
-                        if fl >= 0 {
-                            libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
-                        }
-                        #[cfg(target_os = "macos")]
-                        {
-                            let one: c_int = 1;
-                            libc::setsockopt(
-                                fd,
-                                libc::SOL_SOCKET,
-                                libc::SO_NOSIGPIPE,
-                                &one as *const c_int as *const c_void,
-                                size_of::<c_int>() as libc::socklen_t,
-                            );
-                        }
-                    }
-                    fd
-                };
-                (fd, peer, peer_len)
-            };
-            if fd >= 0 {
-                let (ip, port) = format_peer(&peer, peer_len);
-                return Ok((fd, ip, port));
-            }
-            let err = last_errno();
-            if err == libc::EINTR || err == libc::ECONNABORTED {
                 continue;
             }
-            if err != libc::EAGAIN && err != libc::EWOULDBLOCK {
-                return Err(-1);
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if rt::wait_fd(sfd, rt::LLM_WAIT_READ, deadline) <= 0 {
+                    return Err(-2);
+                }
             }
-            if rt::wait_fd(sfd, rt::LLM_WAIT_READ, deadline) <= 0 {
-                return Err(-2);
-            }
-        }
-    }
-
-    pub fn install_stop_signals(handler: extern "C" fn(c_int)) {
-        // SAFETY: installs async-signal-safe `handler` for SIGTERM/SIGINT and ignores SIGPIPE.
-        unsafe {
-            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-            let mut sa: libc::sigaction = std::mem::zeroed();
-            sa.sa_sigaction = handler as *const () as usize;
-            libc::sigemptyset(&mut sa.sa_mask);
-            libc::sigaction(libc::SIGTERM, &sa, null_mut());
-            libc::sigaction(libc::SIGINT, &sa, null_mut());
+            Err(_) => return Err(-1),
         }
     }
 }
 
+fn install_stop_signals(handler: extern "C" fn(c_int)) {
+    // SAFETY: installs async-signal-safe `handler` for SIGTERM/SIGINT and ignores SIGPIPE.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handler as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGTERM, &sa, null_mut());
+        libc::sigaction(libc::SIGINT, &sa, null_mut());
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Owned runtime string helper (NUL-terminated RT_TYPE_STRING with RAII Drop)
+// Owned NUL-terminated byte string helper for parsed HTTP head fields
 // ---------------------------------------------------------------------------
 
-struct RtString(rt::RtVal);
+struct CBytes(Vec<u8>);
 
-impl RtString {
+impl CBytes {
     fn from_bytes(bytes: &[u8]) -> Self {
-        RtString(rt::RtVal::from_raw(rt::new_string_bytes(bytes)))
+        let cut = memchr::memchr(0, bytes).unwrap_or(bytes.len());
+        let mut v = Vec::with_capacity(cut + 1);
+        v.extend_from_slice(&bytes[..cut]);
+        v.push(0);
+        CBytes(v)
     }
 
     #[inline]
     fn as_c_ptr(&self) -> *const c_char {
-        self.0.raw() as *const c_char
+        self.0.as_ptr() as *const c_char
     }
 
     #[inline]
     fn as_bytes(&self) -> &[u8] {
-        // SAFETY: `self.0` holds 0 or a live NUL-terminated `RT_TYPE_STRING` owned by `self`.
-        unsafe { rt::cstr_bytes(self.as_c_ptr()) }.unwrap_or(&[])
+        &self.0[..self.0.len() - 1]
     }
 
     #[inline]
@@ -355,12 +189,8 @@ impl RtString {
     }
 
     #[inline]
-    fn dup_raw(&self) -> c_long {
-        if self.0.raw() == 0 {
-            rt::empty_string() as c_long
-        } else {
-            rt::dup_value(self.0.raw()) as c_long
-        }
+    fn to_rt_string(&self) -> c_long {
+        rt::new_string_bytes(self.as_bytes()) as c_long
     }
 }
 
@@ -381,7 +211,7 @@ type DispatchFn = extern "C-unwind" fn(c_long) -> c_long;
 type GuardDenyFn = extern "C-unwind" fn(c_long) -> c_long;
 
 struct HttpServer {
-    fd: AtomicI32,
+    listener: Mutex<Option<Arc<TcpListener>>>,
     local_port: i32,
     tls_config: AtomicPtr<c_void>,
     max_body: AtomicI64,
@@ -400,9 +230,9 @@ struct HttpServer {
 }
 
 impl HttpServer {
-    fn new(fd: c_int, local_port: i32) -> Self {
+    fn new(listener: TcpListener, local_port: i32) -> Self {
         HttpServer {
-            fd: AtomicI32::new(fd),
+            listener: Mutex::new(Some(Arc::new(listener))),
             local_port,
             tls_config: AtomicPtr::new(null_mut()),
             max_body: AtomicI64::new(env_ms("LLM_HTTP_MAX_BODY", 10 * 1024 * 1024)),
@@ -421,9 +251,12 @@ impl HttpServer {
         }
     }
 
+    fn listener(&self) -> Option<Arc<TcpListener>> {
+        self.listener.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     fn close_listener(&self) {
-        let fd = self.fd.swap(-1, Ordering::AcqRel);
-        sys::close_fd(fd);
+        *self.listener.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -439,6 +272,7 @@ impl Drop for HttpServer {
 
 /// Heap-pinned connection state (`&mut (*c).fd` is stored by mbedTLS BIO callbacks).
 struct HttpConn {
+    stream: TcpStream,
     fd: c_int,
     tls_ctx: *mut c_void,
     buf: Vec<u8>,
@@ -454,6 +288,25 @@ struct HttpConn {
 }
 
 impl HttpConn {
+    fn new(stream: TcpStream, server: &HttpServer, peer_ip: String, peer_port: i32) -> Box<Self> {
+        let fd = stream.as_raw_fd();
+        Box::new(HttpConn {
+            stream,
+            fd,
+            tls_ctx: null_mut(),
+            buf: Vec::with_capacity(8192),
+            server: server as *const HttpServer,
+            close_after: false,
+            responded: false,
+            requests: 0,
+            current: 0,
+            peer_ip,
+            peer_port,
+            local_port: server.local_port,
+            protocol_major: 1,
+        })
+    }
+
     #[inline]
     fn server(&self) -> Option<&HttpServer> {
         // SAFETY: `self.server` points to the live `HttpServer` owning this connection.
@@ -467,8 +320,8 @@ impl Drop for HttpConn {
             rt::drop_value(self.tls_ctx as i64);
             self.tls_ctx = null_mut();
         }
-        sys::close_fd(self.fd);
         self.fd = -1;
+        // `self.stream` drops automatically after `Drop::drop`, closing the fd.
     }
 }
 
@@ -479,10 +332,10 @@ struct CtxEntry {
 }
 
 struct HttpRequest {
-    method: RtString,
-    path: RtString,
-    body: Option<RtString>,
-    headers: Vec<(RtString, RtString)>,
+    method: CBytes,
+    path: CBytes,
+    body: Option<CBytes>,
+    headers: Vec<(CBytes, CBytes)>,
     conn: *mut HttpConn,
     owns_conn: bool,
     minor_version: i32,
@@ -518,8 +371,8 @@ impl HttpRequest {
 impl Drop for HttpRequest {
     fn drop(&mut self) {
         if self.owns_conn && !self.conn.is_null() {
-            // SAFETY: `owns_conn` means this `HttpRequest` uniquely owns the heap-pinned `HttpConn`.
-            unsafe { conn_free(self.conn) };
+            // SAFETY: `owns_conn` means this `HttpRequest` uniquely owns the boxed `HttpConn`.
+            unsafe { drop(Box::from_raw(self.conn)) };
         }
         self.conn = null_mut();
     }
@@ -615,100 +468,41 @@ pub extern "C" fn llm_drop_socket(s: c_long) {
 // Connection I/O
 // ---------------------------------------------------------------------------
 
-/// Heap-pinned owning pointer to `HttpConn` (`&mut c.fd` stays fixed for mbedTLS BIO).
-struct OwnedConn(*mut HttpConn);
-
-impl OwnedConn {
-    fn new(fd: c_int, server: &HttpServer, peer_ip: String, peer_port: i32) -> Self {
-        sys::set_nonblocking(fd);
-        sys::set_tcp_nodelay(fd);
-        OwnedConn(Box::into_raw(Box::new(HttpConn {
-            fd,
-            tls_ctx: null_mut(),
-            buf: Vec::with_capacity(8192),
-            server: server as *const HttpServer,
-            close_after: false,
-            responded: false,
-            requests: 0,
-            current: 0,
-            peer_ip,
-            peer_port,
-            local_port: server.local_port,
-            protocol_major: 1,
-        })))
-    }
-
-    /// # Safety
-    /// `raw` must have been produced by `OwnedConn::into_raw` and not yet reclaimed.
-    unsafe fn from_raw(raw: *mut HttpConn) -> Self {
-        OwnedConn(raw)
-    }
-
-    fn into_raw(self) -> *mut HttpConn {
-        let p = self.0;
-        std::mem::forget(self);
-        p
-    }
-}
-
-impl std::ops::Deref for OwnedConn {
-    type Target = HttpConn;
-    fn deref(&self) -> &HttpConn {
-        // SAFETY: `self.0` is valid and non-null for the lifetime of `OwnedConn`.
-        unsafe { &*self.0 }
-    }
-}
-
-impl std::ops::DerefMut for OwnedConn {
-    fn deref_mut(&mut self) -> &mut HttpConn {
-        // SAFETY: `OwnedConn` holds unique ownership of `self.0`.
-        unsafe { &mut *self.0 }
-    }
-}
-
-impl Drop for OwnedConn {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` was allocated by `Box::into_raw` and is uniquely owned here.
-            unsafe { drop(Box::from_raw(self.0)) };
-        }
-    }
-}
-
-/// # Safety
-/// `c` must have been allocated by `OwnedConn::new` and not yet freed.
-unsafe fn conn_free(c: *mut HttpConn) {
-    if !c.is_null() {
-        drop(OwnedConn::from_raw(c));
-    }
-}
-
 /// Reads more bytes into the connection buffer. Returns bytes read, 0 on EOF,
 /// -1 on error and -2 on deadline.
 fn conn_fill(c: &mut HttpConn, deadline: i64) -> c_long {
     let mut tmp = [0u8; 16384];
     loop {
-        let n: isize = if !c.tls_ctx.is_null() {
-            match tls_ops() {
+        if !c.tls_ctx.is_null() {
+            let n = match tls_ops() {
                 Some(ops) => (ops.read)(c.tls_ctx, tmp.as_mut_ptr(), tmp.len()),
                 None => return -1,
+            };
+            if n > 0 {
+                c.buf.extend_from_slice(&tmp[..n as usize]);
+                return n as c_long;
+            }
+            if n == 0 {
+                return 0;
+            }
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err == libc::EINTR {
+                continue;
+            }
+            if err != libc::EAGAIN && err != libc::EWOULDBLOCK {
+                return -1;
             }
         } else {
-            sys::read_fd(c.fd, &mut tmp)
-        };
-        if n > 0 {
-            c.buf.extend_from_slice(&tmp[..n as usize]);
-            return n as c_long;
-        }
-        if n == 0 {
-            return 0;
-        }
-        let err = sys::last_errno();
-        if err == libc::EINTR {
-            continue;
-        }
-        if err != libc::EAGAIN && err != libc::EWOULDBLOCK {
-            return -1;
+            match (&c.stream).read(&mut tmp) {
+                Ok(0) => return 0,
+                Ok(n) => {
+                    c.buf.extend_from_slice(&tmp[..n]);
+                    return n as c_long;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(_) => return -1,
+            }
         }
         let r = rt::wait_fd(c.fd, rt::LLM_WAIT_READ, deadline);
         if r == 0 {
@@ -727,31 +521,39 @@ fn conn_write_all(c: &HttpConn, mut data: &[u8]) -> bool {
         .unwrap_or(30_000);
     let deadline = rt::monotonic_ns() + ms(timeout_ms);
     while !data.is_empty() {
-        let n: isize = if !c.tls_ctx.is_null() {
-            match tls_ops() {
+        if !c.tls_ctx.is_null() {
+            let n = match tls_ops() {
                 Some(ops) => (ops.write)(c.tls_ctx, data.as_ptr(), data.len()),
                 None => return false,
+            };
+            if n > 0 {
+                data = &data[n as usize..];
+                continue;
             }
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if n < 0 && err == libc::EINTR {
+                continue;
+            }
+            if n < 0 && (err == libc::EAGAIN || err == libc::EWOULDBLOCK) {
+                if rt::wait_fd(c.fd, rt::LLM_WAIT_WRITE | rt::LLM_WAIT_READ, deadline) <= 0 {
+                    return false;
+                }
+                continue;
+            }
+            return false;
         } else {
-            sys::send_fd(c.fd, data)
-        };
-        if n > 0 {
-            data = &data[n as usize..];
-            continue;
-        }
-        let err = sys::last_errno();
-        if n < 0 && err == libc::EINTR {
-            continue;
-        }
-        if n < 0 && (err == libc::EAGAIN || err == libc::EWOULDBLOCK) {
-            let mask =
-                rt::LLM_WAIT_WRITE | if !c.tls_ctx.is_null() { rt::LLM_WAIT_READ } else { 0 };
-            if rt::wait_fd(c.fd, mask, deadline) <= 0 {
-                return false;
+            match (&c.stream).write(data) {
+                Ok(0) => return false,
+                Ok(n) => data = &data[n..],
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if rt::wait_fd(c.fd, rt::LLM_WAIT_WRITE, deadline) <= 0 {
+                        return false;
+                    }
+                }
+                Err(_) => return false,
             }
-            continue;
         }
-        return false;
     }
     true
 }
@@ -912,31 +714,21 @@ pub extern "C" fn llm_http_req_reply(
 /// Lingering close: half-close, then discard unread client input for a bounded
 /// time and volume so the kernel does not RST the client before it reads our error.
 fn conn_linger(c: &HttpConn) {
-    if c.fd < 0 {
-        return;
-    }
-    sys::shutdown_write(c.fd);
+    let _ = c.stream.shutdown(Shutdown::Write);
     let deadline = rt::monotonic_ns() + ms(1000);
     let mut discarded = 0usize;
     let mut sink = [0u8; 16384];
     while discarded < (4usize << 20) {
-        let n = sys::read_fd(c.fd, &mut sink);
-        if n > 0 {
-            discarded += n as usize;
-            continue;
-        }
-        if n == 0 {
-            break;
-        }
-        let err = sys::last_errno();
-        if err == libc::EINTR {
-            continue;
-        }
-        if err != libc::EAGAIN && err != libc::EWOULDBLOCK {
-            break;
-        }
-        if rt::wait_fd(c.fd, rt::LLM_WAIT_READ, deadline) <= 0 {
-            break;
+        match (&c.stream).read(&mut sink) {
+            Ok(0) => break,
+            Ok(n) => discarded += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if rt::wait_fd(c.fd, rt::LLM_WAIT_READ, deadline) <= 0 {
+                    break;
+                }
+            }
+            Err(_) => break,
         }
     }
 }
@@ -1057,11 +849,11 @@ fn conn_read_request(c: &mut HttpConn, idle_deadline: i64, status: &mut c_int) -
                         *status = 431;
                         return 0;
                     }
-                    let method = RtString::from_bytes(parsed.method);
-                    let path = RtString::from_bytes(parsed.path);
+                    let method = CBytes::from_bytes(parsed.method);
+                    let path = CBytes::from_bytes(parsed.path);
                     let mut headers = Vec::with_capacity(parsed.headers.len());
                     for h in &parsed.headers {
-                        headers.push((RtString::from_bytes(h.name), RtString::from_bytes(h.value)));
+                        headers.push((CBytes::from_bytes(h.name), CBytes::from_bytes(h.value)));
                     }
                     let consumed = parsed.consumed;
                     let minor_version = parsed.minor_version;
@@ -1511,10 +1303,10 @@ fn parse_port(s: Option<&[u8]>) -> u16 {
 
 fn listen_server(port_bytes: Option<&[u8]>) -> c_long {
     let port = parse_port(port_bytes);
-    let Some((fd, local_port)) = sys::listen_tcp(port) else {
+    let Some((listener, local_port)) = listen_tcp(port) else {
         return 0;
     };
-    alloc_socket_handle(SOCKET_SUB_SERVER, HttpServer::new(fd, local_port))
+    alloc_socket_handle(SOCKET_SUB_SERVER, HttpServer::new(listener, local_port))
 }
 
 #[no_mangle]
@@ -1572,15 +1364,14 @@ pub extern "C" fn llm_http_server_accept(server_ptr: c_long) -> c_long {
     let Some(server) = as_server(server_ptr) else {
         return 0;
     };
-    let sfd = server.fd.load(Ordering::Acquire);
-    if sfd < 0 {
+    let Some(listener) = server.listener() else {
         return 0;
-    }
+    };
     loop {
-        let Ok((fd, peer_ip, peer_port)) = sys::accept_fd(sfd, 0) else {
+        let Ok((stream, peer_ip, peer_port)) = accept_conn(&listener, 0) else {
             return 0;
         };
-        let mut conn = OwnedConn::new(fd, server, peer_ip, peer_port);
+        let mut conn = HttpConn::new(stream, server, peer_ip, peer_port);
         conn.close_after = true;
         if !conn_start_tls(&mut conn) {
             continue;
@@ -1596,7 +1387,7 @@ pub extern "C" fn llm_http_server_accept(server_ptr: c_long) -> c_long {
         }
         let req = as_request(req_handle).unwrap();
         req.owns_conn = true;
-        let _ = conn.into_raw(); // ownership transferred to `HttpRequest`
+        let _ = Box::into_raw(conn); // ownership transferred to `HttpRequest`
         let bad = request_prepare(req);
         if bad != 0 {
             if let Some(c) = req.conn_mut() {
@@ -1637,7 +1428,7 @@ pub extern "C" fn llm_http_server(op: c_long, arg: c_long) -> c_long {
                 return rt::empty_string() as c_long;
             };
             let cut = memchr::memchr(0, &raw_bytes).unwrap_or(raw_bytes.len());
-            req.body = Some(RtString::from_bytes(&raw_bytes[..cut]));
+            req.body = Some(CBytes::from_bytes(&raw_bytes[..cut]));
         }
         return rt::new_string_bytes(req.body.as_ref().unwrap().as_bytes()) as c_long;
     }
@@ -1679,7 +1470,7 @@ extern "C" fn connection_panic_hook(t: *mut c_void, _msg: *const c_char) {
     }
     // SAFETY: `c_ptr` is uniquely owned by this task; `s` remains alive until `active` hits 0.
     unsafe {
-        conn_free(c_ptr);
+        drop(Box::from_raw(c_ptr));
         if let Some(srv) = s.as_ref() {
             connection_closed(srv);
         }
@@ -1771,7 +1562,7 @@ extern "C-unwind" fn connection_task(arg: *mut c_void) {
     // SAFETY: clears task data pointer before freeing `c_ptr`.
     unsafe {
         raw::llm_task_set_data(raw::llm_task_current(), null_mut());
-        conn_free(c_ptr);
+        drop(Box::from_raw(c_ptr));
     }
     connection_closed(s);
 }
@@ -1779,7 +1570,6 @@ extern "C-unwind" fn connection_task(arg: *mut c_void) {
 extern "C-unwind" fn acceptor_task(arg: *mut c_void) {
     let server_ptr = arg as c_long;
     let s = as_server(server_ptr).unwrap();
-    let sfd = s.fd.load(Ordering::Acquire);
     let mut next: u32 = 0;
     let ncar = rt::carrier_count().max(1) as u32;
     while !s.shutting_down.load(Ordering::SeqCst) {
@@ -1795,15 +1585,19 @@ extern "C-unwind" fn acceptor_task(arg: *mut c_void) {
         if s.shutting_down.load(Ordering::SeqCst) {
             break;
         }
-        let (fd, peer_ip, peer_port) = match sys::accept_fd(sfd, rt::monotonic_ns() + ms(250)) {
-            Ok(conn) => conn,
-            Err(-2) => continue,
-            Err(_) => {
-                rt::sleep_ns(ms(10)); // EMFILE and friends: back off
-                continue;
-            }
+        let Some(listener) = s.listener() else {
+            break;
         };
-        let c_ptr = OwnedConn::new(fd, s, peer_ip, peer_port).into_raw();
+        let (stream, peer_ip, peer_port) =
+            match accept_conn(&listener, rt::monotonic_ns() + ms(250)) {
+                Ok(conn) => conn,
+                Err(-2) => continue,
+                Err(_) => {
+                    rt::sleep_ns(ms(10)); // EMFILE and friends: back off
+                    continue;
+                }
+            };
+        let c_ptr = Box::into_raw(HttpConn::new(stream, s, peer_ip, peer_port));
         s.active.fetch_add(1, Ordering::SeqCst);
         let carrier = (next % ncar) as c_int;
         next = next.wrapping_add(1);
@@ -1811,7 +1605,7 @@ extern "C-unwind" fn acceptor_task(arg: *mut c_void) {
         let spawned = unsafe { raw::llm_task_spawn_on(carrier, connection_task, c_ptr as *mut c_void) };
         if spawned.is_null() {
             // SAFETY: spawn failed, so `c_ptr` is still uniquely owned here.
-            let mut conn = unsafe { OwnedConn::from_raw(c_ptr) };
+            let mut conn = unsafe { Box::from_raw(c_ptr) };
             reply_error(&mut conn, 503, "Service Unavailable");
             drop(conn);
             connection_closed(s);
@@ -1832,16 +1626,11 @@ pub extern "C" fn http_serve_rt(server_ptr: c_long, dispatch_ptr: c_long) -> c_l
     let Some(s) = as_server(server_ptr) else {
         return -1;
     };
-    if dispatch_ptr == 0 {
-        return -1;
-    }
-    let sfd = s.fd.load(Ordering::Acquire);
-    if sfd < 0 {
+    if dispatch_ptr == 0 || s.listener().is_none() {
         return -1;
     }
     s.dispatch.store(dispatch_ptr as usize, Ordering::Release);
-    sys::set_nonblocking(sfd);
-    sys::install_stop_signals(on_stop_signal);
+    install_stop_signals(on_stop_signal);
     // SAFETY: registers `connection_panic_hook` and spawns `acceptor_task` with dup'd server handle.
     let spawned = unsafe {
         raw::llm_task_set_panic_hook(connection_panic_hook);
@@ -2024,9 +1813,7 @@ pub extern "C" fn http_set_guard_deny(fn_ptr: c_long) -> c_long {
 
 fn guard_deny_problem_json(req: &mut HttpRequest) -> c_long {
     let mut code = rt::error_code();
-    let raw_msg = rt::error_msg_cstr();
-    // SAFETY: `raw_msg` is null or points to the current task's NUL-terminated error message.
-    let detail_owned = unsafe { rt::cstr_lossy(raw_msg) };
+    let detail_owned = rt::error_msg();
     let detail: &str = if !(400..=599).contains(&code) {
         code = 403;
         "forbidden"
@@ -2202,7 +1989,7 @@ pub extern "C" fn llm_http_get_header(req_ptr: c_long, name_ptr: c_long) -> c_lo
     rt::with_arg_cstr_bytes(name_ptr as i64, |target| {
         for (k, v) in &req.headers {
             if k.as_bytes().eq_ignore_ascii_case(target) {
-                return v.dup_raw();
+                return v.to_rt_string();
             }
         }
         rt::empty_string() as c_long
