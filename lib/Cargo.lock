@@ -81,6 +81,7 @@ dependencies = [
  "llm-db",
  "llm-duckdb",
  "llm-fetch",
+ "llm-http",
  "llm-join",
  "llm-jose",
  "llm-json",
@@ -120,6 +121,19 @@ dependencies = [
  "llm-bytes",
  "llm-memory",
  "llm-rt-sys",
+]
+
+[[package]]
+name = "llm-http"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "llm-bytes",
+ "llm-db",
+ "llm-json",
+ "llm-memory",
+ "llm-rt-sys",
+ "memchr",
 ]
 
 [[package]]

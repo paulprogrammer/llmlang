@@ -11,6 +11,7 @@ members = [
     "json",
     "db",
     "memory",
+    "http",
     "spool",
     "store",
     "sqlite",
@@ -34,6 +35,7 @@ llm-join = { path = "join" }
 llm-json = { path = "json" }
 llm-db = { path = "db" }
 llm-memory = { path = "memory" }
+llm-http = { path = "http" }
 llm-spool = { path = "spool" }
 llm-store = { path = "store" }
 llm-sqlite = { path = "sqlite" }

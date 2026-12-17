@@ -36,10 +36,10 @@ done
 rm -f "$OUT/libllm_rt_test.a"
 ar rcs "$OUT/libllm_rt_test.a" "$OUT"/obj/*.o
 
-# Build the always-linked Rust runtime components (bytes, join, json, db, memory)
+# Build the always-linked Rust runtime components (bytes, join, json, db, memory, http)
 # into the shared component cache so C runtime tests link cleanly.
 RUST_ROOT="$ROOT/target/components/rust"
-RUST_OUT="$RUST_ROOT/bytes+join+json+db+memory"
+RUST_OUT="$RUST_ROOT/bytes+join+json+db+memory+http"
 RUST_MANIFEST="$ROOT/lib/llm-components/Cargo.toml"
 mkdir -p "$RUST_OUT"
 (
@@ -62,7 +62,7 @@ mkdir -p "$RUST_OUT"
         fi
         log="$RUST_OUT/cargo.log"
         if ! CARGO_TERM_COLOR=never cargo rustc --color never --release --quiet --lib --manifest-path "$RUST_MANIFEST" --no-default-features \
-                --features "bytes,join,json,db,memory" --target-dir "$RUST_ROOT/target" -- --print native-static-libs > "$log" 2>&1; then
+                --features "bytes,join,json,db,memory,http" --target-dir "$RUST_ROOT/target" -- --print native-static-libs > "$log" 2>&1; then
             cat "$log"; exit 1
         fi
         native="$(sed -n 's/.*native-static-libs: //p' "$log" | tail -1)"

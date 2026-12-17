@@ -13,6 +13,8 @@ pub use llm_json;
 pub use llm_db;
 #[cfg(feature = "memory")]
 pub use llm_memory;
+#[cfg(feature = "http")]
+pub use llm_http;
 #[cfg(feature = "spool")]
 pub use llm_spool;
 #[cfg(feature = "store")]

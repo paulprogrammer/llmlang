@@ -93,6 +93,8 @@ pub mod raw {
 
     pub type DropFn = extern "C" fn(obj: c_long);
     pub type HttpClientHookFn = extern "C" fn(c_long, c_long, c_long) -> c_long;
+    pub type TaskFn = extern "C-unwind" fn(*mut c_void);
+    pub type TaskPanicHookFn = extern "C" fn(*mut c_void, *const c_char);
 
     extern "C" {
         pub static llm_ptr_floor: c_ulong;
@@ -113,12 +115,19 @@ pub mod raw {
         pub fn llm_set_error(code: c_int, fmt: *const c_char, ...);
         pub fn llm_clear_error();
         pub fn llm_error_code() -> c_int;
+        pub fn llm_error_msg() -> *const c_char;
         pub fn llm_fetch(req: *const LlmFetch, res: *mut LlmFetchResult) -> c_int;
         pub fn llm_fetch_header(res: *const LlmFetchResult, name: *const c_char) -> *mut c_char;
         pub fn llm_fetch_free(res: *mut LlmFetchResult);
         pub fn llm_task_sleep_ns(ns: c_long);
         pub fn llm_monotonic_ns() -> c_long;
         pub fn llm_in_task() -> c_int;
+        pub fn llm_task_spawn_on(carrier: c_int, fn_: TaskFn, arg: *mut c_void) -> *mut c_void;
+        pub fn llm_task_current() -> *mut c_void;
+        pub fn llm_task_carrier_count() -> c_int;
+        pub fn llm_task_set_panic_hook(hook: TaskPanicHookFn);
+        pub fn llm_task_get_data(t: *mut c_void) -> *mut c_void;
+        pub fn llm_task_set_data(t: *mut c_void, data: *mut c_void);
         pub fn llm_wait_fd(fd: c_int, events: c_int, deadline_ns: c_long) -> c_int;
         pub fn llm_wait_fds(fds: *mut libc::pollfd, n: c_int, deadline_ns: c_long) -> c_int;
         pub fn llm_waitq_wait(q: *mut LlmWaitQueue, m: *mut libc::pthread_mutex_t, deadline_ns: c_long) -> c_int;
@@ -129,6 +138,7 @@ pub mod raw {
         pub fn llm_http_req_body_read(req: c_long, buf: *mut u8, cap: usize) -> c_long;
         pub fn llm_http_req_header(req: c_long, name: *const c_char) -> *const c_char;
         pub fn llm_http_req_max_body(req: c_long) -> c_long;
+        pub fn llm_json_problem_details(code: c_int, title: *const c_char, detail: *const c_char, instance: *const c_char) -> *mut c_char;
         pub fn db_register_driver(driver: *mut DatabaseDriver);
         pub fn llm_db_null() -> c_long;
         pub fn llm_db_is_null(v: c_long) -> c_int;
@@ -148,6 +158,7 @@ pub mod raw {
 /// RT_TYPE_* constants from common.h.
 pub const RT_TYPE_STRING: c_uint = 1;
 pub const RT_TYPE_JSON: c_uint = 2;
+pub const RT_TYPE_SOCKET: c_uint = 3;
 pub const RT_TYPE_DB: c_uint = 4;
 pub const RT_TYPE_BYTES: c_uint = 9;
 
@@ -506,8 +517,6 @@ mod tests {
 #[cfg(feature = "stubs")]
 pub mod stubs {
     use std::ffi::{c_char, c_int, c_long, c_void};
-    #[no_mangle]
-    pub static mut llm_http_client_hook: Option<super::raw::HttpClientHookFn> = None;
     macro_rules! stub {
         ($($name:ident ( $($a:ident : $t:ty),* ) -> $r:ty;)*) => {
             $(#[no_mangle] pub extern "C" fn $name($(_: $t),*) -> $r { panic!(concat!("C runtime stub called: ", stringify!($name))) })*
@@ -517,19 +526,21 @@ pub mod stubs {
         llm_set_error(a: c_int, b: *const c_char, c: *const c_char) -> ();
         llm_clear_error() -> ();
         llm_error_code() -> c_int;
+        llm_error_msg() -> *const c_char;
         llm_task_sleep_ns(a: c_long) -> ();
         llm_monotonic_ns() -> c_long;
         llm_in_task() -> c_int;
+        llm_task_spawn_on(a: c_int, b: super::raw::TaskFn, c: *mut c_void) -> *mut c_void;
+        llm_task_current() -> *mut c_void;
+        llm_task_carrier_count() -> c_int;
+        llm_task_set_panic_hook(a: super::raw::TaskPanicHookFn) -> ();
+        llm_task_get_data(a: *mut c_void) -> *mut c_void;
+        llm_task_set_data(a: *mut c_void, b: *mut c_void) -> ();
         llm_wait_fd(a: c_int, b: c_int, c: c_long) -> c_int;
         llm_wait_fds(a: *mut libc::pollfd, b: c_int, c: c_long) -> c_int;
         llm_waitq_wait(a: *mut super::raw::LlmWaitQueue, b: *mut libc::pthread_mutex_t, c: c_long) -> c_int;
         llm_waitq_signal(a: *mut super::raw::LlmWaitQueue) -> c_int;
         llm_waitq_broadcast(a: *mut super::raw::LlmWaitQueue) -> ();
         llm_rt_blocking(a: extern "C" fn(*mut c_void) -> c_long, b: *mut c_void) -> c_long;
-        llm_is_http_request(a: c_long) -> c_int;
-        llm_http_req_body_read(a: c_long, b: *mut u8, c: usize) -> c_long;
-        llm_http_req_header(a: c_long, b: *const c_char) -> *const c_char;
-        llm_http_req_max_body(a: c_long) -> c_long;
-        http_body_error(a: c_long) -> c_long;
     }
 }
