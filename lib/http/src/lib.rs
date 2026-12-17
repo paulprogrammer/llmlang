@@ -2159,28 +2159,10 @@ pub extern "C" fn http_read_body(req_ptr: c_long, mut max: c_long) -> c_long {
     if max <= 0 || max > (16 << 20) {
         max = 64 * 1024;
     }
-    let cap = max as usize;
-    let b = llm_bytes::llm_bytes_new(cap);
-    if b.is_null() {
-        return 0;
-    }
-    // SAFETY: `llm_bytes_new(cap)` allocates `cap + 1` writable bytes after the length prefix.
-    let n = unsafe {
-        let data = llm_bytes::bytes_data_mut(b);
-        let slice = std::slice::from_raw_parts_mut(data, cap);
-        req_body_read(req, slice)
-    };
-    if n < 0 {
-        rt::drop_value(b as i64);
-        return 0;
-    }
-    // SAFETY: updates the `Bytes` length prefix and trailing NUL byte to the bytes actually read.
-    unsafe {
-        let data = llm_bytes::bytes_data_mut(b);
-        (b as *mut usize).write_unaligned(n as usize);
-        *data.add(n as usize) = 0;
-    }
-    b as c_long
+    llm_bytes::new_bytes_with(max as usize, |buf| {
+        let n = req_body_read(req, buf);
+        if n < 0 { None } else { Some(n as usize) }
+    }) as c_long
 }
 
 /// `http body_error req`: the HTTP status describing why reading the body failed

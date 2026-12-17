@@ -7,14 +7,12 @@
 //! the inputs (`llm_dup`) and adopted by the output instance.
 
 use llm_rt_sys as rt;
-use llm_rt_sys::raw;
 
 #[cfg(test)]
 extern crate llm_db;
 #[cfg(test)]
 extern crate llm_memory;
-use std::ffi::{c_char, c_long, c_void, CStr};
-use std::mem::size_of;
+use std::ffi::c_long;
 
 #[derive(Clone, Copy)]
 struct PlanCol {
@@ -45,20 +43,16 @@ enum JKey<'a> {
 }
 
 impl<'a> JKey<'a> {
-    unsafe fn of(v: c_long) -> Self {
-        let kind = raw::db_param_kind(v);
+    fn of(v: c_long) -> Self {
+        let kind = rt::db_param_kind(v as i64);
         if kind == rt::DB_PARAM_NULL {
             return JKey::Null;
         }
-        if kind == rt::DB_PARAM_TEXT {
-            let bytes = CStr::from_ptr(v as *const c_char).to_bytes();
-            return JKey::Text(bytes);
-        }
-        if kind == rt::DB_PARAM_BYTES {
-            let p = v as *const u8;
-            let len = (p as *const usize).read_unaligned();
-            let data = p.add(size_of::<usize>());
-            return JKey::Text(std::slice::from_raw_parts(data, len));
+        if kind == rt::DB_PARAM_TEXT || kind == rt::DB_PARAM_BYTES {
+            // SAFETY: `v` is a live text or Bytes cell inside the input SoA instance.
+            if let Some(bytes) = unsafe { rt::arg_bytes(v as i64) } {
+                return JKey::Text(bytes);
+            }
         }
         let n = v as i64;
         if n == 0 { JKey::Null } else { JKey::Int(n) }
@@ -98,6 +92,15 @@ impl<'a> JKey<'a> {
 }
 
 #[inline]
+unsafe fn soa_len(inst: c_long) -> usize {
+    if rt::maybe_ptr(inst as i64) {
+        (*(inst as *const c_long)).max(0) as usize
+    } else {
+        0
+    }
+}
+
+#[inline]
 unsafe fn soa_cell(inst: c_long, col: usize, row: usize) -> c_long {
     let base = inst as *const c_long;
     let col_ptr = *base.add(col + 1) as *const c_long;
@@ -112,94 +115,79 @@ pub extern "C" fn llm_shape_join(
     rkey: c_long,
     plan_ptr: c_long,
 ) -> c_long {
-    unsafe {
-        let plan_str = if plan_ptr == 0 {
-            ""
-        } else {
-            CStr::from_ptr(plan_ptr as *const c_char).to_str().unwrap_or("")
-        };
-        let plan = parse_plan(plan_str);
-        let ncols = plan.len();
+    // SAFETY: `plan_ptr` is null or a valid NUL-terminated C string.
+    let plan_str = unsafe { rt::arg_cstr_str(plan_ptr as i64) }.unwrap_or("");
+    let plan = parse_plan(plan_str);
+    let ncols = plan.len();
 
-        let nl = if rt::maybe_ptr(left as i64) {
-            (*(left as *const c_long)).max(0) as usize
-        } else {
-            0
-        };
-        let nr = if rt::maybe_ptr(right as i64) {
-            (*(right as *const c_long)).max(0) as usize
-        } else {
-            0
-        };
+    // SAFETY: `left` and `right` are SoA shape instances (or 0/null).
+    let (nl, nr) = unsafe { (soa_len(left), soa_len(right)) };
+    let lkey_col = lkey as usize;
+    let rkey_col = rkey as usize;
 
-        let lkey_col = lkey as usize;
-        let rkey_col = rkey as usize;
-
-        // Hash the right side: head/tail chains preserve right-side order.
-        let mut nb: usize = 16;
-        while nb < nr.saturating_mul(2) {
-            nb <<= 1;
-        }
-        let mask = nb - 1;
-        let mut head = vec![-1isize; nb];
-        let mut tail = vec![-1isize; nb];
-        let mut next = vec![-1isize; nr];
-        let mut rk = Vec::with_capacity(nr);
-        for r in 0..nr {
-            let k = JKey::of(soa_cell(right, rkey_col, r));
-            rk.push(k);
-            if k.is_null() {
-                continue;
-            }
-            let b = (k.hash() as usize) & mask;
-            if tail[b] < 0 {
-                head[b] = r as isize;
-            } else {
-                next[tail[b] as usize] = r as isize;
-            }
-            tail[b] = r as isize;
-        }
-
-        // Collect matching (left, right) pairs in left order, then right order.
-        let mut pairs: Vec<(usize, usize)> = Vec::new();
-        for l in 0..nl {
-            let k = JKey::of(soa_cell(left, lkey_col, l));
-            if k.is_null() {
-                continue;
-            }
-            let mut r = head[(k.hash() as usize) & mask];
-            while r >= 0 {
-                let ru = r as usize;
-                if k.eq_key(&rk[ru]) {
-                    pairs.push((l, ru));
-                }
-                r = next[ru];
-            }
-        }
-
-        let n = pairs.len();
-        // Output SoA struct and column arrays are freed by C `free()` in `llm_drop_soa`.
-        let out = libc::malloc((ncols + 1) * size_of::<c_long>()) as *mut c_long;
-        *out = n as c_long;
-        let mut owned: Vec<c_long> = Vec::new();
-        for (c, spec) in plan.iter().enumerate() {
-            let col = libc::malloc(n.max(1) * size_of::<c_long>()) as *mut c_long;
-            let src = if spec.is_right { right } else { left };
-            for (i, &(l, r)) in pairs.iter().enumerate() {
-                let row = if spec.is_right { r } else { l };
-                let mut v = soa_cell(src, spec.col, row);
-                let kind = raw::db_param_kind(v);
-                if kind == rt::DB_PARAM_TEXT || kind == rt::DB_PARAM_BYTES {
-                    v = raw::llm_dup(v);
-                    owned.push(v);
-                }
-                *col.add(i) = v;
-            }
-            *out.add(c + 1) = col as c_long;
-        }
-        raw::llm_soa_adopt_cells(out as *mut c_void, owned.as_ptr(), owned.len() as c_long);
-        out as c_long
+    // Hash the right side: head/tail chains preserve right-side order.
+    let mut nb: usize = 16;
+    while nb < nr.saturating_mul(2) {
+        nb <<= 1;
     }
+    let mask = nb - 1;
+    let mut head = vec![-1isize; nb];
+    let mut tail = vec![-1isize; nb];
+    let mut next = vec![-1isize; nr];
+    let mut rk = Vec::with_capacity(nr);
+    for r in 0..nr {
+        // SAFETY: `r < nr` and `rkey_col` is validated by the compiler for `right`.
+        let k = JKey::of(unsafe { soa_cell(right, rkey_col, r) });
+        rk.push(k);
+        if k.is_null() {
+            continue;
+        }
+        let b = (k.hash() as usize) & mask;
+        if tail[b] < 0 {
+            head[b] = r as isize;
+        } else {
+            next[tail[b] as usize] = r as isize;
+        }
+        tail[b] = r as isize;
+    }
+
+    // Collect matching (left, right) pairs in left order, then right order.
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for l in 0..nl {
+        // SAFETY: `l < nl` and `lkey_col` is validated by the compiler for `left`.
+        let k = JKey::of(unsafe { soa_cell(left, lkey_col, l) });
+        if k.is_null() {
+            continue;
+        }
+        let mut r = head[(k.hash() as usize) & mask];
+        while r >= 0 {
+            let ru = r as usize;
+            if k.eq_key(&rk[ru]) {
+                pairs.push((l, ru));
+            }
+            r = next[ru];
+        }
+    }
+
+    let Some(mut out) = rt::SoaBuilder::new(ncols, pairs.len()) else {
+        return 0;
+    };
+    let mut owned: Vec<c_long> = Vec::new();
+    for (c, spec) in plan.iter().enumerate() {
+        let src = if spec.is_right { right } else { left };
+        for (i, &(l, r)) in pairs.iter().enumerate() {
+            let row = if spec.is_right { r } else { l };
+            // SAFETY: `row < nl`/`nr` and `spec.col` comes from the compiler-emitted join plan.
+            let mut v = unsafe { soa_cell(src, spec.col, row) };
+            let kind = rt::db_param_kind(v as i64);
+            if kind == rt::DB_PARAM_TEXT || kind == rt::DB_PARAM_BYTES {
+                v = rt::dup_value(v as i64) as c_long;
+                owned.push(v);
+            }
+            out.set(c, i, v);
+        }
+    }
+    out.finish(&owned) as c_long
 }
 
 #[cfg(test)]

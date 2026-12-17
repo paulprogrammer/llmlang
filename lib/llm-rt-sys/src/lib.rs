@@ -550,13 +550,10 @@ impl SoaBuilder {
             }
             *instance = count as c_long;
             let mut cols = Vec::with_capacity(nfields);
+            let alloc_rows = count.max(1);
             for i in 0..nfields {
-                let col = if count > 0 {
-                    libc::calloc(count, std::mem::size_of::<c_long>()) as *mut c_long
-                } else {
-                    std::ptr::null_mut()
-                };
-                if count > 0 && col.is_null() {
+                let col = libc::calloc(alloc_rows, std::mem::size_of::<c_long>()) as *mut c_long;
+                if col.is_null() {
                     for c in cols {
                         libc::free(c as *mut c_void);
                     }
@@ -577,7 +574,7 @@ impl SoaBuilder {
         unsafe { *self.cols[col].add(row) = val };
     }
 
-    pub fn finish(self, adopted: &[c_long]) -> *mut c_long {
+    pub fn finish(mut self, adopted: &[c_long]) -> *mut c_long {
         let inst = self.instance;
         if !adopted.is_empty() {
             // SAFETY: `inst` is a live SoA instance and `adopted` is a valid slice.
@@ -589,13 +586,17 @@ impl SoaBuilder {
                 );
             }
         }
-        std::mem::forget(self);
+        // Clear `instance` so `Drop` releases only `self.cols`'s Vec buffer, not the SoA allocation.
+        self.instance = std::ptr::null_mut();
         inst
     }
 }
 
 impl Drop for SoaBuilder {
     fn drop(&mut self) {
+        if self.instance.is_null() {
+            return;
+        }
         // SAFETY: each column and the instance header were allocated by `calloc`/`malloc`.
         unsafe {
             for &c in &self.cols {
@@ -603,9 +604,7 @@ impl Drop for SoaBuilder {
                     libc::free(c as *mut c_void);
                 }
             }
-            if !self.instance.is_null() {
-                libc::free(self.instance as *mut c_void);
-            }
+            libc::free(self.instance as *mut c_void);
         }
     }
 }

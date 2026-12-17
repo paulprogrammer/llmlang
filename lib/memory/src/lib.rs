@@ -411,20 +411,19 @@ pub extern "C" fn llm_rt_set_builtin_drop(ty: c_uint, name: *const c_char, drop_
         return;
     }
     let mut reg = TYPES.lock().unwrap_or_else(|e| e.into_inner());
-    if !reg.entries[t].has_name && !name.is_null() {
-        let bytes = unsafe { CStr::from_ptr(name) }.to_bytes();
-        reg.entries[t].set_name(bytes);
+    if !reg.entries[t].has_name {
+        // SAFETY: `name` is null or a valid NUL-terminated C string.
+        if let Some(bytes) = unsafe { rt::cstr_bytes(name) } {
+            reg.entries[t].set_name(bytes);
+        }
     }
     reg.entries[t].drop_fn = drop_fn;
 }
 
 #[no_mangle]
 pub extern "C" fn llm_rt_register_type(name: *const c_char, drop_fn: Option<DropFn>) -> c_uint {
-    let bytes = if name.is_null() {
-        &b""[..]
-    } else {
-        unsafe { CStr::from_ptr(name) }.to_bytes()
-    };
+    // SAFETY: `name` is null or a valid NUL-terminated C string.
+    let bytes = unsafe { rt::cstr_bytes(name) }.unwrap_or(&[]);
     let mut reg = TYPES.lock().unwrap_or_else(|e| e.into_inner());
     for t in RT_TYPE_FIRST_DYNAMIC..reg.next_type {
         if reg.entries[t].has_name && reg.entries[t].name_bytes() == bytes {
@@ -498,22 +497,29 @@ pub extern "C" fn llm_rt_is_type(v: c_long, ty: c_uint) -> c_int {
     c_int::from(g.get(addr) == Some(ty))
 }
 
+#[inline]
+fn header_ptr(addr: usize) -> *mut LlmRtHeader {
+    (addr - size_of::<LlmRtHeader>()) as *mut LlmRtHeader
+}
+
 #[no_mangle]
 pub extern "C" fn llm_rt_alloc(size: usize, ty: c_uint) -> *mut c_void {
     let Some(total) = LLM_RT_PREFIX.checked_add(size) else {
         return std::ptr::null_mut();
     };
-    let base = unsafe { libc::malloc(total) as *mut u8 };
-    if base.is_null() {
-        return std::ptr::null_mut();
-    }
-    let payload = unsafe { base.add(LLM_RT_PREFIX) };
-    let header = unsafe { payload.sub(size_of::<LlmRtHeader>()) as *mut LlmRtHeader };
-    unsafe {
+    // SAFETY: allocates `LLM_RT_PREFIX + size` bytes and initializes the `LlmRtHeader` prefix.
+    let payload = unsafe {
+        let base = libc::malloc(total) as *mut u8;
+        if base.is_null() {
+            return std::ptr::null_mut();
+        }
+        let payload = base.add(LLM_RT_PREFIX);
+        let header = header_ptr(payload as usize);
         (*header).magic = LLM_RT_MAGIC;
         (*header).ty = ty;
         (*header).ref_cnt = AtomicU32::new(1);
-    }
+        payload
+    };
     let addr = payload as usize;
     {
         let mut g = shard_of(addr).write().unwrap_or_else(|e| e.into_inner());
@@ -524,36 +530,29 @@ pub extern "C" fn llm_rt_alloc(size: usize, ty: c_uint) -> *mut c_void {
 
 #[no_mangle]
 pub extern "C" fn llm_rt_strdup(s: *const c_char) -> *mut c_char {
-    if s.is_null() {
+    // SAFETY: `s` is null or a valid NUL-terminated C string.
+    let Some(bytes) = (unsafe { rt::cstr_bytes(s) }) else {
         return std::ptr::null_mut();
-    }
-    let bytes = unsafe { CStr::from_ptr(s) }.to_bytes();
-    let copy = llm_rt_alloc(bytes.len() + 1, RT_TYPE_STRING) as *mut u8;
-    if copy.is_null() {
-        return std::ptr::null_mut();
-    }
-    unsafe {
-        if !bytes.is_empty() {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), copy, bytes.len());
-        }
-        *copy.add(bytes.len()) = 0;
-    }
-    copy as *mut c_char
+    };
+    rt::new_string_bytes(bytes) as *mut c_char
 }
 
 #[no_mangle]
 pub extern "C" fn llm_alloc(size: c_long) -> *mut c_void {
     let mut ptr: *mut c_void = std::ptr::null_mut();
     let alloc_sz = if size > 0 { size as usize } else { 1 };
-    if size < 0 || unsafe { libc::posix_memalign(&mut ptr, 64, alloc_sz) } != 0 {
-        eprintln!(
-            "llmlang: out of memory allocating a shape instance ({} bytes)",
-            size
-        );
-        std::process::abort();
-    }
-    if size > 0 {
-        unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, size as usize) };
+    // SAFETY: allocates 64-byte aligned memory and zeroes `size` bytes on success.
+    unsafe {
+        if size < 0 || libc::posix_memalign(&mut ptr, 64, alloc_sz) != 0 {
+            eprintln!(
+                "llmlang: out of memory allocating a shape instance ({} bytes)",
+                size
+            );
+            std::process::abort();
+        }
+        if size > 0 {
+            std::ptr::write_bytes(ptr as *mut u8, 0, size as usize);
+        }
     }
     ptr
 }
@@ -789,13 +788,16 @@ pub extern "C" fn llm_drop_soa(instance: *mut c_long, field_count: c_long) {
         return;
     }
     release_adopted(addr);
-    for i in 0..(field_count.max(0) as usize) {
-        let col = unsafe { *instance.add(i + 1) };
-        if rt::maybe_ptr(col as i64) {
-            unsafe { libc::free(col as *mut c_void) };
+    // SAFETY: `instance` is a live SoA array `[count, col_0..]` whose columns and header were `malloc`'d.
+    unsafe {
+        for i in 0..(field_count.max(0) as usize) {
+            let col = *instance.add(i + 1);
+            if rt::maybe_ptr(col as i64) {
+                libc::free(col as *mut c_void);
+            }
         }
+        libc::free(instance as *mut c_void);
     }
-    unsafe { libc::free(instance as *mut c_void) };
 }
 
 #[cfg(test)]

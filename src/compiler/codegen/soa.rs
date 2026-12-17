@@ -54,11 +54,7 @@ impl<'ctx> CodeGen<'ctx> {
             .build_ptr_to_int(struct_ptr_raw, i64_type, "struct_ptr")
             .unwrap();
         for (i, val) in members.into_iter().enumerate() {
-            let member_ptr = unsafe {
-                self.builder
-                    .build_gep(i64_type, struct_ptr_raw, &[i64_type.const_int(i as u64, false)], "member_ptr")
-                    .unwrap()
-            };
+            let member_ptr = self.build_gep_i64(struct_ptr_raw, i as u64, "member_ptr");
             self.builder.build_store(member_ptr, val).unwrap();
         }
         (struct_ptr_raw, struct_ptr_int)
@@ -101,11 +97,7 @@ impl<'ctx> CodeGen<'ctx> {
         field_idx: u64,
     ) -> (PointerValue<'ctx>, IntValue<'ctx>) {
         let i64_type = self.context.i64_type();
-        let col_ptr_ptr = unsafe {
-            self.builder
-                .build_gep(i64_type, struct_ptr, &[i64_type.const_int(field_idx, false)], "col_ptr_ptr")
-                .unwrap()
-        };
+        let col_ptr_ptr = self.build_gep_i64(struct_ptr, field_idx, "col_ptr_ptr");
         let col_ptr_int_val = self.builder.build_load(i64_type, col_ptr_ptr, "col_ptr_int").unwrap();
         let col_ptr_int = self.as_int(col_ptr_int_val);
         let col_ptr = self
@@ -122,7 +114,7 @@ impl<'ctx> CodeGen<'ctx> {
         col_ptr: PointerValue<'ctx>,
         index: IntValue<'ctx>,
     ) -> BasicValueEnum<'ctx> {
-        let gep = unsafe { self.builder.build_gep(elem_type, col_ptr, &[index], "gep").unwrap() };
+        let gep = self.build_gep_elem(elem_type, col_ptr, index, "gep");
         let loaded = self.builder.build_load(elem_type, gep, "load").unwrap();
         if let Some(inst) = loaded.as_instruction_value() {
             inst.set_alignment(8).unwrap();
@@ -138,7 +130,7 @@ impl<'ctx> CodeGen<'ctx> {
         index: IntValue<'ctx>,
         value: BasicValueEnum<'ctx>,
     ) {
-        let gep = unsafe { self.builder.build_gep(elem_type, col_ptr, &[index], "gep").unwrap() };
+        let gep = self.build_gep_elem(elem_type, col_ptr, index, "gep");
         let store = self.builder.build_store(gep, value).unwrap();
         store.set_alignment(8).unwrap();
     }

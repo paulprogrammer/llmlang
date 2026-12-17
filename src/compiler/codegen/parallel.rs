@@ -25,7 +25,7 @@ impl<'ctx> CodeGen<'ctx> {
         let env_ptr = task_fn.get_nth_param(0).unwrap().into_pointer_value();
         let mut task_stack = Vec::new();
         for (i, (_orig_idx, _val, shape, is_ptr)) in captures.iter().enumerate() {
-            let member_ptr = unsafe { self.builder.build_gep(self.context.i64_type(), env_ptr, &[self.context.i64_type().const_int(i as u64, false)], "cap").unwrap() };
+            let member_ptr = self.build_gep_i64(env_ptr, i as u64, "cap");
             let loaded = self.builder.build_load(self.context.i64_type(), member_ptr, "val").unwrap();
             task_stack.push(StackItem { value: loaded, state: VariableState::Borrowed, shape: shape.clone(), is_ptr: *is_ptr, owned: false });
         }
@@ -43,7 +43,7 @@ impl<'ctx> CodeGen<'ctx> {
 
         let env_alloc = self.builder.build_array_alloca(self.context.i64_type(), self.context.i64_type().const_int(captures.len() as u64, false), "env").unwrap();
         for (i, (_orig_idx, val, _shape, _is_ptr)) in captures.iter().enumerate() {
-            let member_ptr = unsafe { self.builder.build_gep(self.context.i64_type(), env_alloc, &[self.context.i64_type().const_int(i as u64, false)], "cap_store").unwrap() };
+            let member_ptr = self.build_gep_i64(env_alloc, i as u64, "cap_store");
             self.builder.build_store(member_ptr, *val).unwrap();
         }
 
@@ -67,7 +67,7 @@ impl<'ctx> CodeGen<'ctx> {
         let env_ptr = task_fn.get_nth_param(0).unwrap().into_pointer_value();
         let mut task_stack = Vec::new();
         for (i, (_orig_idx, _val, shape, is_ptr)) in captures.iter().enumerate() {
-            let member_ptr = unsafe { self.builder.build_gep(self.context.i64_type(), env_ptr, &[self.context.i64_type().const_int(i as u64, false)], "cap").unwrap() };
+            let member_ptr = self.build_gep_i64(env_ptr, i as u64, "cap");
             let loaded = self.builder.build_load(self.context.i64_type(), member_ptr, "val").unwrap();
             task_stack.push(StackItem { value: loaded, state: VariableState::Borrowed, shape: shape.clone(), is_ptr: *is_ptr, owned: false });
         }

@@ -1,7 +1,8 @@
 use inkwell::context::Context;
 use inkwell::module::Module;
 use inkwell::builder::Builder;
-use inkwell::values::{FunctionValue, BasicValueEnum, IntValue};
+use inkwell::types::BasicTypeEnum;
+use inkwell::values::{FunctionValue, BasicValueEnum, IntValue, PointerValue};
 use crate::compiler::ast::{Expr, Param};
 use std::collections::HashMap;
 use crate::Config;
@@ -340,8 +341,23 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     fn get_call_res(&self, call: inkwell::values::CallSiteValue<'ctx>) -> BasicValueEnum<'ctx> {
-        use inkwell::values::AsValueRef;
-        unsafe { BasicValueEnum::new(call.as_value_ref()) }
+        call.try_as_basic_value().basic().expect("expected non-void call result")
+    }
+
+    fn build_gep_elem(
+        &self,
+        elem_type: BasicTypeEnum<'ctx>,
+        ptr: PointerValue<'ctx>,
+        index: IntValue<'ctx>,
+        name: &str,
+    ) -> PointerValue<'ctx> {
+        // SAFETY: LLVM GEP instruction emission; caller guarantees element type and index validity.
+        unsafe { self.builder.build_gep(elem_type, ptr, &[index], name).unwrap() }
+    }
+
+    fn build_gep_i64(&self, ptr: PointerValue<'ctx>, index: u64, name: &str) -> PointerValue<'ctx> {
+        let i64_type = self.context.i64_type();
+        self.build_gep_elem(i64_type.into(), ptr, i64_type.const_int(index, false), name)
     }
 
     fn as_int(&self, val: BasicValueEnum<'ctx>) -> IntValue<'ctx> {
