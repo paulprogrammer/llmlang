@@ -4,6 +4,6 @@
 # lib/duckdb/fetch_libduckdb.sh and add its pkgconfig directory to
 # PKG_CONFIG_PATH.
 name = "duckdb"
-sources = ["duckdb_driver.c"]
+rust = true
 pkg_config = ["duckdb"]
 init = "duckdb_component_register"

@@ -10,6 +10,10 @@ members = [
     "join",
     "spool",
     "store",
+    "sqlite",
+    "fetch",
+    "pg",
+    "duckdb",
     "jose",
     "multipart",
     "store_gcs",
@@ -26,6 +30,10 @@ llm-bytes = { path = "bytes" }
 llm-join = { path = "join" }
 llm-spool = { path = "spool" }
 llm-store = { path = "store" }
+llm-sqlite = { path = "sqlite" }
+llm-fetch = { path = "fetch" }
+llm-pg = { path = "pg" }
+llm-duckdb = { path = "duckdb" }
 libc = "0.2.191"
 openssl = "0.10.81"
 serde_json = "1.0.151"

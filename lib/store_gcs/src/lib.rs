@@ -32,6 +32,8 @@ extern crate llm_bytes;
 extern crate llm_spool;
 #[cfg(test)]
 extern crate llm_store;
+#[cfg(test)]
+extern crate llm_fetch;
 use serde_json::{json, Value};
 use std::ffi::{c_char, c_int, c_long, c_void, CStr};
 use std::sync::atomic::{AtomicBool, Ordering};

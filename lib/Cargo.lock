@@ -77,12 +77,33 @@ name = "llm-components"
 version = "0.1.0"
 dependencies = [
  "llm-bytes",
+ "llm-duckdb",
+ "llm-fetch",
  "llm-join",
  "llm-jose",
  "llm-multipart",
+ "llm-pg",
  "llm-spool",
+ "llm-sqlite",
  "llm-store",
  "llm-store-gcs",
+]
+
+[[package]]
+name = "llm-duckdb"
+version = "0.1.0"
+dependencies = [
+ "llm-bytes",
+ "llm-rt-sys",
+]
+
+[[package]]
+name = "llm-fetch"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "llm-bytes",
+ "llm-rt-sys",
 ]
 
 [[package]]
@@ -100,6 +121,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "llm-bytes",
+ "llm-fetch",
  "llm-rt-sys",
  "openssl",
  "serde_json",
@@ -116,14 +138,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "llm-pg"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "llm-bytes",
+ "llm-rt-sys",
+]
+
+[[package]]
 name = "llm-rt-sys"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "llm-spool"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "llm-bytes",
+ "llm-rt-sys",
+]
+
+[[package]]
+name = "llm-sqlite"
+version = "0.1.0"
+dependencies = [
  "llm-bytes",
  "llm-rt-sys",
 ]
@@ -145,6 +187,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "llm-bytes",
+ "llm-fetch",
  "llm-jose",
  "llm-rt-sys",
  "llm-spool",

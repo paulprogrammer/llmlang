@@ -22,3 +22,4 @@ llm-rt-sys = { workspace = true, features = ["stubs"] }
 llm-bytes.workspace = true
 llm-spool.workspace = true
 llm-store.workspace = true
+llm-fetch = { workspace = true, features = ["stubs"] }

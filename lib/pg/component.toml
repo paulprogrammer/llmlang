@@ -3,6 +3,6 @@
 # concurrency limit), and pinned transactions. TLS is libpq + OpenSSL 3,
 # FIPS-capable when OpenSSL runs with the FIPS provider.
 name = "pg"
-sources = ["pg.c"]
+rust = true
 pkg_config = ["libpq"]
 init = "pg_register"

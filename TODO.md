@@ -16,11 +16,10 @@ Items discussed and agreed or proposed, not yet built. Ordered by priority withi
 
 ## Rust-first runtime
 
-New runtime code is Rust unless a C dependency forces otherwise. Remaining C runtime/component code to port in order (Phase 1 — `store`, `store_file`, `crc32c`, `spool`, `join`, `bytes` — ported into `lib/llm-components`):
+New runtime code is Rust unless a C dependency forces otherwise. Remaining C runtime/component code to port in order (Phase 1 — `store`, `store_file`, `crc32c`, `spool`, `join`, `bytes` — and Phase 2 — `pg`, `duckdb`, `sqlite`, `fetch` — ported into `lib/llm-components`):
 
-1. **Database and network glue:** `pg`, `duckdb`, `sqlite`, `fetch`, on the same C libraries through Rust bindings (FIPS-capable status unchanged).
-2. **Core, together with value tagging:** reference counting and memory, `json` (serde_json replaces cJSON), the database dispatcher, `http_server`, `tasks`.
-3. **Stays in C or is deleted:** the OpenCL loader (until the GPU component replaces it) and the unused Redis and Mongo stub drivers.
+1. **Core, together with value tagging:** reference counting and memory, `json` (serde_json replaces cJSON), the database dispatcher, `http_server`, `tasks`.
+2. **Stays in C or is deleted:** the OpenCL loader (until the GPU component replaces it) and the unused Redis and Mongo stub drivers.
 
 ## GPU compute
 

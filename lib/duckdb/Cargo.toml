@@ -1,0 +1,18 @@
+[package]
+name = "llm-duckdb"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "llmlang duckdb component: in-process analytical database driver on the blocking pool"
+
+[lib]
+name = "llm_duckdb"
+path = "src/lib.rs"
+
+[dependencies]
+llm-rt-sys.workspace = true
+llm-bytes.workspace = true
+
+[dev-dependencies]
+llm-rt-sys = { workspace = true, features = ["stubs"] }

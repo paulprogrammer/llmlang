@@ -11,6 +11,14 @@ pub use llm_join;
 pub use llm_spool;
 #[cfg(feature = "store")]
 pub use llm_store;
+#[cfg(feature = "sqlite")]
+pub use llm_sqlite;
+#[cfg(feature = "fetch")]
+pub use llm_fetch;
+#[cfg(feature = "pg")]
+pub use llm_pg;
+#[cfg(feature = "duckdb")]
+pub use llm_duckdb;
 #[cfg(feature = "jose")]
 pub use llm_jose;
 #[cfg(feature = "multipart")]

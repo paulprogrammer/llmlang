@@ -41,10 +41,62 @@ pub mod raw {
         pub error: [c_char; 256],
     }
 
+    #[repr(C)]
+    pub struct DatabaseDriver {
+        pub name: *const c_char,
+        pub connect: Option<extern "C" fn(*const c_char) -> c_long>,
+        pub query: Option<extern "C" fn(c_long, *const c_char, *const c_char, c_long) -> c_long>,
+        pub exec: Option<extern "C" fn(c_long, *const c_char, c_long) -> c_long>,
+        pub close: Option<extern "C" fn(c_long)>,
+        pub get_error: Option<extern "C" fn(c_long) -> *const c_char>,
+        pub error_code: Option<extern "C" fn(c_long) -> c_int>,
+        pub next: *mut DatabaseDriver,
+    }
+
+    /// Wrapper so a `static` `DatabaseDriver` (whose `next` pointer is mutated
+    /// by `db_register_driver`) can live safely in writable static storage.
+    pub struct SyncDatabaseDriver(pub std::cell::UnsafeCell<DatabaseDriver>);
+    unsafe impl Sync for SyncDatabaseDriver {}
+
+    impl SyncDatabaseDriver {
+        pub const fn new(d: DatabaseDriver) -> Self {
+            SyncDatabaseDriver(std::cell::UnsafeCell::new(d))
+        }
+        pub fn as_mut_ptr(&self) -> *mut DatabaseDriver {
+            self.0.get()
+        }
+    }
+
+    #[repr(C)]
+    pub struct DbRows {
+        pub nfields: c_int,
+        pub count: c_long,
+        pub cap: c_long,
+        pub cells: *mut c_long,
+        pub owned_vals: *mut c_long,
+        pub n_owned: c_long,
+        pub cap_owned: c_long,
+    }
+
+    #[repr(C)]
+    pub struct LlmDbView {
+        pub ty: c_int,
+        pub driver: *mut DatabaseDriver,
+        pub conn: c_long,
+    }
+
+    #[repr(C)]
+    pub struct LlmWaitQueue {
+        pub head: *mut c_void,
+        pub tail: *mut c_void,
+    }
+
     pub type DropFn = extern "C" fn(obj: c_long);
+    pub type HttpClientHookFn = extern "C" fn(c_long, c_long, c_long) -> c_long;
 
     extern "C" {
         pub static llm_ptr_floor: c_ulong;
+        pub static mut llm_http_client_hook: Option<HttpClientHookFn>;
         pub fn llm_rt_alloc(size: usize, ty: c_uint) -> *mut c_void;
         pub fn llm_rt_register_type(name: *const c_char, drop_fn: Option<DropFn>) -> c_uint;
         pub fn llm_rt_is_type(v: c_long, ty: c_uint) -> c_int;
@@ -64,20 +116,39 @@ pub mod raw {
         pub fn llm_task_sleep_ns(ns: c_long);
         pub fn llm_monotonic_ns() -> c_long;
         pub fn llm_in_task() -> c_int;
+        pub fn llm_wait_fd(fd: c_int, events: c_int, deadline_ns: c_long) -> c_int;
+        pub fn llm_wait_fds(fds: *mut libc::pollfd, n: c_int, deadline_ns: c_long) -> c_int;
+        pub fn llm_waitq_wait(q: *mut LlmWaitQueue, m: *mut libc::pthread_mutex_t, deadline_ns: c_long) -> c_int;
+        pub fn llm_waitq_signal(q: *mut LlmWaitQueue) -> c_int;
+        pub fn llm_waitq_broadcast(q: *mut LlmWaitQueue);
         pub fn llm_rt_blocking(f: extern "C" fn(*mut c_void) -> c_long, arg: *mut c_void) -> c_long;
         pub fn llm_is_http_request(v: c_long) -> c_int;
         pub fn llm_http_req_body_read(req: c_long, buf: *mut u8, cap: usize) -> c_long;
         pub fn llm_http_req_header(req: c_long, name: *const c_char) -> *const c_char;
         pub fn llm_http_req_max_body(req: c_long) -> c_long;
+        pub fn db_register_driver(driver: *mut DatabaseDriver);
+        pub fn llm_db_null() -> c_long;
+        pub fn llm_db_is_null(v: c_long) -> c_int;
+        pub fn llm_db_wrap(driver: *mut DatabaseDriver, raw: c_long) -> c_long;
+        pub fn db_param(params_soa: c_long, i: c_int) -> c_long;
         pub fn db_param_kind(v: c_long) -> c_int;
+        pub fn db_rows_init(r: *mut DbRows, nfields: c_int);
+        pub fn db_rows_add(r: *mut DbRows, row: *const c_long, owned: *const u8);
+        pub fn db_rows_finish(r: *mut DbRows) -> c_long;
+        pub fn db_rows_abort(r: *mut DbRows);
         pub fn llm_soa_adopt_cells(inst: *mut c_void, vals: *const c_long, count: c_long);
         pub fn free(p: *mut c_void);
     }
 }
 
-/// RT_TYPE_STRING and RT_TYPE_BYTES from common.h.
+/// RT_TYPE_* constants from common.h.
 pub const RT_TYPE_STRING: c_uint = 1;
+pub const RT_TYPE_DB: c_uint = 4;
 pub const RT_TYPE_BYTES: c_uint = 9;
+
+/// LLM_WAIT_* masks from common.h.
+pub const LLM_WAIT_READ: c_int = 1;
+pub const LLM_WAIT_WRITE: c_int = 2;
 
 /// DB_PARAM_* constants from db.h.
 pub const DB_PARAM_INT: c_int = 0;
@@ -432,6 +503,8 @@ pub mod stubs {
     use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
     #[no_mangle]
     pub static llm_ptr_floor: c_ulong = 65536;
+    #[no_mangle]
+    pub static mut llm_http_client_hook: Option<super::raw::HttpClientHookFn> = None;
     macro_rules! stub {
         ($($name:ident ( $($a:ident : $t:ty),* ) -> $r:ty;)*) => {
             $(#[no_mangle] pub extern "C" fn $name($(_: $t),*) -> $r { panic!(concat!("C runtime stub called: ", stringify!($name))) })*
@@ -447,19 +520,30 @@ pub mod stubs {
         llm_set_error(a: c_int, b: *const c_char, c: *const c_char) -> ();
         llm_clear_error() -> ();
         llm_error_code() -> c_int;
-        llm_fetch(a: *const super::raw::LlmFetch, b: *mut super::raw::LlmFetchResult) -> c_int;
-        llm_fetch_header(a: *const super::raw::LlmFetchResult, b: *const c_char) -> *mut c_char;
-        llm_fetch_free(a: *mut super::raw::LlmFetchResult) -> ();
         llm_task_sleep_ns(a: c_long) -> ();
         llm_monotonic_ns() -> c_long;
         llm_in_task() -> c_int;
+        llm_wait_fd(a: c_int, b: c_int, c: c_long) -> c_int;
+        llm_wait_fds(a: *mut libc::pollfd, b: c_int, c: c_long) -> c_int;
+        llm_waitq_wait(a: *mut super::raw::LlmWaitQueue, b: *mut libc::pthread_mutex_t, c: c_long) -> c_int;
+        llm_waitq_signal(a: *mut super::raw::LlmWaitQueue) -> c_int;
+        llm_waitq_broadcast(a: *mut super::raw::LlmWaitQueue) -> ();
         llm_rt_blocking(a: extern "C" fn(*mut c_void) -> c_long, b: *mut c_void) -> c_long;
         llm_is_http_request(a: c_long) -> c_int;
         llm_http_req_body_read(a: c_long, b: *mut u8, c: usize) -> c_long;
         llm_http_req_header(a: c_long, b: *const c_char) -> *const c_char;
         llm_http_req_max_body(a: c_long) -> c_long;
         http_body_error(a: c_long) -> c_long;
+        db_register_driver(a: *mut super::raw::DatabaseDriver) -> ();
+        llm_db_null() -> c_long;
+        llm_db_is_null(a: c_long) -> c_int;
+        llm_db_wrap(a: *mut super::raw::DatabaseDriver, b: c_long) -> c_long;
+        db_param(a: c_long, b: c_int) -> c_long;
         db_param_kind(a: c_long) -> c_int;
+        db_rows_init(a: *mut super::raw::DbRows, b: c_int) -> ();
+        db_rows_add(a: *mut super::raw::DbRows, b: *const c_long, c: *const u8) -> ();
+        db_rows_finish(a: *mut super::raw::DbRows) -> c_long;
+        db_rows_abort(a: *mut super::raw::DbRows) -> ();
         llm_soa_adopt_cells(a: *mut c_void, b: *const c_long, c: c_long) -> ();
     }
 }
