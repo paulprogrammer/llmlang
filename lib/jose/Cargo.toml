@@ -19,5 +19,4 @@ base64.workspace = true
 [dev-dependencies]
 llm-rt-sys = { workspace = true, features = ["stubs"] }
 llm-bytes.workspace = true
-llm-fetch = { workspace = true, features = ["stubs"] }
 llm-memory = { workspace = true, features = ["stubs"] }

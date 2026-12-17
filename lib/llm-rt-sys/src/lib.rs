@@ -12,37 +12,17 @@
 //!   [`sleep_ms`], body reads): tasks on one carrier share its thread;
 //! - no `thread_local!` for per-request state (it is per carrier).
 
+pub mod net;
+
 use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr, CString};
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::OnceLock;
 
 pub mod raw {
     use super::*;
-
-    #[repr(C)]
-    pub struct LlmFetch {
-        pub method: *const c_char,
-        pub url: *const c_char,
-        pub headers: *const *const c_char,
-        pub nheaders: c_int,
-        pub body: *const u8,
-        pub body_len: usize,
-        pub upload_fd: c_int,
-        pub upload_offset: c_long,
-        pub upload_len: c_long,
-        pub timeout_ms: c_long,
-        pub max_response: usize,
-    }
-
-    #[repr(C)]
-    pub struct LlmFetchResult {
-        pub status: c_long,
-        pub body: *mut c_void, // LlmBytes*
-        pub headers: *mut c_char,
-        pub error: [c_char; 256],
-    }
 
     #[repr(C)]
     pub struct DatabaseDriver {
@@ -132,9 +112,6 @@ pub mod raw {
         pub fn llm_clear_error();
         pub fn llm_error_code() -> c_int;
         pub fn llm_error_msg() -> *const c_char;
-        pub fn llm_fetch(req: *const LlmFetch, res: *mut LlmFetchResult) -> c_int;
-        pub fn llm_fetch_header(res: *const LlmFetchResult, name: *const c_char) -> *mut c_char;
-        pub fn llm_fetch_free(res: *mut LlmFetchResult);
         pub fn llm_task_sleep_ns(ns: c_long);
         pub fn llm_monotonic_ns() -> c_long;
         pub fn llm_in_task() -> c_int;
@@ -1059,13 +1036,19 @@ impl<T: 'static> HandleType<T> {
 
 // ---------------------------------------------------------------- HTTP client
 
+pub struct UploadRange<'a> {
+    pub file: &'a std::fs::File,
+    pub offset: u64,
+    pub len: u64,
+}
+
 pub struct FetchRequest<'a> {
     pub method: &'a str,
     pub url: &'a str,
     pub headers: Vec<String>,
     pub body: Option<&'a [u8]>,
     /// Stream the body from this file range instead (spooled uploads).
-    pub upload: Option<(i32, i64, i64)>,
+    pub upload: Option<UploadRange<'a>>,
     pub timeout_ms: i64,
     pub max_response: usize,
 }
@@ -1092,6 +1075,10 @@ pub struct FetchResponse {
 }
 
 impl FetchResponse {
+    pub fn new(status: i64, body: Vec<u8>, headers: String) -> Self {
+        FetchResponse { status, body, headers }
+    }
+
     /// Case-insensitive lookup; the last occurrence wins.
     pub fn header(&self, name: &str) -> Option<String> {
         let mut found = None;
@@ -1106,49 +1093,25 @@ impl FetchResponse {
     }
 }
 
-/// Performs an HTTP request through the runtime's task-aware client
-/// (`llm_fetch`): the calling task parks while the transfer runs on the
-/// carrier's reactor. `Err` is a transport failure (no HTTP status).
-pub fn fetch(rq: &FetchRequest) -> Result<FetchResponse, String> {
-    let method = CString::new(rq.method).map_err(|_| "bad method")?;
-    let url = CString::new(rq.url).map_err(|_| "URL contains NUL")?;
-    let hdrs: Vec<CString> = rq
-        .headers
-        .iter()
-        .map(|h| CString::new(h.as_str()).map_err(|_| "header contains NUL".to_string()))
-        .collect::<Result<_, _>>()?;
+pub type FetchHandler = fn(&FetchRequest<'_>) -> Result<FetchResponse, String>;
+
+static FETCH_HANDLER: OnceLock<FetchHandler> = OnceLock::new();
+
+pub fn register_fetch_handler(handler: FetchHandler) {
+    let _ = FETCH_HANDLER.set(handler);
+}
+
+/// Performs an HTTP request through the runtime's task-aware client:
+/// the calling task parks while the transfer runs on the carrier's reactor.
+/// `Err` is a transport failure (no HTTP status).
+pub fn fetch(rq: &FetchRequest<'_>) -> Result<FetchResponse, String> {
     if rq.headers.iter().any(|h| h.contains('\r') || h.contains('\n')) {
         return Err("header contains CR/LF".to_string());
     }
-    let hptrs: Vec<*const c_char> = hdrs.iter().map(|h| h.as_ptr()).collect();
-    let (fd, off, len) = rq.upload.unwrap_or((-1, 0, 0));
-    let req = raw::LlmFetch {
-        method: method.as_ptr(),
-        url: url.as_ptr(),
-        headers: if hptrs.is_empty() { std::ptr::null() } else { hptrs.as_ptr() },
-        nheaders: hptrs.len() as c_int,
-        body: rq.body.map(|b| b.as_ptr()).unwrap_or(std::ptr::null()),
-        body_len: rq.body.map(|b| b.len()).unwrap_or(0),
-        upload_fd: fd,
-        upload_offset: off as c_long,
-        upload_len: len as c_long,
-        timeout_ms: rq.timeout_ms as c_long,
-        max_response: rq.max_response,
+    let Some(handler) = FETCH_HANDLER.get() else {
+        return Err("fetch component is not linked".to_string());
     };
-    let mut res = raw::LlmFetchResult { status: 0, body: std::ptr::null_mut(), headers: std::ptr::null_mut(), error: [0; 256] };
-    let rc = unsafe { raw::llm_fetch(&req, &mut res) };
-    if rc != 0 {
-        let msg = unsafe { CStr::from_ptr(res.error.as_ptr()) }.to_string_lossy().into_owned();
-        return Err(if msg.is_empty() { "transport failure".to_string() } else { msg });
-    }
-    let body = arg_bytes_vec(res.body as i64).unwrap_or_default();
-    let headers = if res.headers.is_null() {
-        String::new()
-    } else {
-        unsafe { CStr::from_ptr(res.headers) }.to_string_lossy().into_owned()
-    };
-    unsafe { raw::llm_fetch_free(&mut res) };
-    Ok(FetchResponse { status: res.status as i64, body, headers })
+    handler(rq)
 }
 
 // ---------------------------------------------------------------- HTTP server requests
@@ -1208,11 +1171,15 @@ fn request_body_error(req: i64) -> i32 {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn fetch_struct_layout_matches_common_h() {
-        // common.h LlmFetch on LP64: 8 pointer/long/size_t fields plus two
-        // ints that pad to 8 each.
-        assert_eq!(std::mem::size_of::<super::raw::LlmFetch>(), 88);
-        assert_eq!(std::mem::size_of::<super::raw::LlmFetchResult>(), 24 + 256);
+    fn fetch_response_header_lookup_last_wins() {
+        let resp = super::FetchResponse::new(
+            200,
+            Vec::new(),
+            "X-Test: first\r\nContent-Type: application/json\r\nx-test: second\r\n".to_string(),
+        );
+        assert_eq!(resp.header("X-Test").as_deref(), Some("second"));
+        assert_eq!(resp.header("content-type").as_deref(), Some("application/json"));
+        assert_eq!(resp.header("missing"), None);
     }
 }
 

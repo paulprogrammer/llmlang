@@ -29,8 +29,6 @@ use llm_rt_sys as rt;
 #[cfg(test)]
 extern crate llm_bytes;
 #[cfg(test)]
-extern crate llm_fetch;
-#[cfg(test)]
 extern crate llm_memory;
 use llm_store::{PutSource, StoreBackend, StoreError};
 use serde_json::{json, Value};
@@ -324,7 +322,7 @@ fn open(location: &str) -> Result<Gcs, Fail> {
 }
 
 enum Content<'a> {
-    Spool { fd: i32, size: i64 },
+    Spool { file: std::fs::File, size: i64 },
     Mem(&'a [u8]),
 }
 
@@ -337,7 +335,13 @@ impl Content<'_> {
     }
     fn attach<'r>(&'r self, mut rq: rt::FetchRequest<'r>, off: i64, len: i64) -> rt::FetchRequest<'r> {
         match self {
-            Content::Spool { fd, .. } => rq.upload = Some((*fd, off, len)),
+            Content::Spool { file, .. } => {
+                rq.upload = Some(rt::UploadRange {
+                    file,
+                    offset: off.max(0) as u64,
+                    len: len.max(0) as u64,
+                });
+            }
             Content::Mem(d) => rq.body = Some(&d[off as usize..(off + len) as usize]),
         }
         rq
@@ -607,10 +611,13 @@ impl StoreBackend for Gcs {
 
     fn put(&self, key: &str, src: PutSource<'_>, ctype: &str, crc: u32) -> Result<(), StoreError> {
         let content = match src {
-            PutSource::Spool(spool) => Content::Spool {
-                fd: llm_spool::fd(spool).unwrap_or(-1),
-                size: llm_spool::size(spool).unwrap_or(-1),
-            },
+            PutSource::Spool(spool) => {
+                let file = llm_spool::try_clone_file(spool)
+                    .map_err(|e| StoreError::new(500, format!("gcs: cannot read spool file: {}", e)))?;
+                let size = llm_spool::size(spool)
+                    .ok_or_else(|| StoreError::new(400, "gcs: invalid spool handle"))?;
+                Content::Spool { file, size }
+            }
             PutSource::Bytes(data) => Content::Mem(data),
         };
         put(self, key, content, ctype, crc).map_err(Into::into)

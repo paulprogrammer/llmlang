@@ -4,20 +4,18 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "llmlang fetch component: outbound HTTP on libcurl multi-socket over task reactor"
+description = "llmlang fetch component: pure-Rust outbound HTTP (ureq + OpenSSL) over task reactor"
 
 [lib]
 name = "llm_fetch"
 path = "src/lib.rs"
 
-[features]
-stubs = []
-
 [dependencies]
 llm-rt-sys.workspace = true
-llm-bytes.workspace = true
-libc.workspace = true
+openssl.workspace = true
+ureq.workspace = true
 
 [dev-dependencies]
 llm-rt-sys = { workspace = true, features = ["stubs"] }
 llm-memory = { workspace = true, features = ["stubs"] }
+llm-tasks.workspace = true

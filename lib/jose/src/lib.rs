@@ -25,8 +25,6 @@ mod legacy;
 #[cfg(test)]
 extern crate llm_bytes;
 #[cfg(test)]
-extern crate llm_fetch;
-#[cfg(test)]
 extern crate llm_memory;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
