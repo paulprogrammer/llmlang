@@ -342,7 +342,7 @@ pub extern "C" fn spool_create() -> i64 {
 #[no_mangle]
 pub extern "C" fn spool_from_body(req: i64) -> i64 {
     rt::guard("spool_from_body", 0, || {
-        let Some(mut reader) = rt::BodyReader::new(req) else {
+        let Some(mut reader) = llm_http::BodyReader::new(req) else {
             rt::set_error(400, "spool from_body: not an HTTP request");
             return 0;
         };

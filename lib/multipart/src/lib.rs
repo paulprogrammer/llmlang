@@ -107,7 +107,7 @@ pub trait Source {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, Failure>;
 }
 
-struct ReqSource(rt::BodyReader);
+struct ReqSource(llm_http::BodyReader);
 
 impl Source for ReqSource {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, Failure> {
@@ -392,7 +392,7 @@ fn with_part<F: FnOnce(&mut Part) -> i64>(form: i64, name: i64, absent: i64, f: 
 #[no_mangle]
 pub extern "C" fn multipart_parse(req: i64) -> i64 {
     rt::guard("multipart_parse", 0, || {
-        let Some(body) = rt::BodyReader::new(req) else {
+        let Some(body) = llm_http::BodyReader::new(req) else {
             rt::set_error(400, "multipart parse: not an HTTP request");
             return 0;
         };

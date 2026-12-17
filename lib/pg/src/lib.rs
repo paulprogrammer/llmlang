@@ -940,7 +940,8 @@ fn pool_acquire(pool: &Arc<PgPool>) -> Result<PgConn, DbError> {
             }
         }
         st.waiting += 1;
-        let ok = pool.waiters.wait(&mut st, deadline);
+        let ok;
+        (st, ok) = pool.waiters.wait(&pool.state, st, deadline);
         st.waiting -= 1;
         if !ok && rt::monotonic_ns() >= deadline {
             st.timeouts += 1;

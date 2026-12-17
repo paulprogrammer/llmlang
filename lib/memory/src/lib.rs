@@ -909,6 +909,68 @@ pub extern "C" fn llm_drop_soa(instance: *mut c_long, field_count: c_long) {
     }
 }
 
+const BYTES_HDR_SIZE: usize = size_of::<usize>();
+
+struct DropGuard(c_long);
+impl Drop for DropGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            drop_val(self.0);
+        }
+    }
+}
+
+fn with_arg_slice<R>(v: i64, allow_bytes: bool, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    if let Some((ty, owned)) = rt_probe_and_dup(v as c_long) {
+        let _guard = if owned { Some(DropGuard(v as c_long)) } else { None };
+        let slice = match ty {
+            RT_TYPE_BYTES if allow_bytes => {
+                // SAFETY: `v` is a live `RT_TYPE_BYTES` payload `[len: usize][data]` pinned by `_guard`.
+                unsafe {
+                    let p = v as *const u8;
+                    let len = (p as *const usize).read_unaligned();
+                    std::slice::from_raw_parts(p.add(BYTES_HDR_SIZE), len)
+                }
+            }
+            RT_TYPE_STRING => {
+                // SAFETY: `v` is a live NUL-terminated `RT_TYPE_STRING` pinned by `_guard`.
+                unsafe { std::ffi::CStr::from_ptr(v as *const c_char).to_bytes() }
+            }
+            _ => return None,
+        };
+        return Some(f(slice));
+    }
+    if rt_is_static_str(v as c_long) {
+        // SAFETY: `v` is a compiler-registered static NUL-terminated string literal.
+        let slice = unsafe { std::ffi::CStr::from_ptr(v as *const c_char).to_bytes() };
+        return Some(f(slice));
+    }
+    None
+}
+
+/// Safely borrows the bytes of a runtime `Bytes`, runtime `String`, or
+/// compiler-registered static string argument, holding a refcount guard for
+/// heap values so `v` cannot be freed during `f`. Returns `None` for integers,
+/// other runtime handle types, or unregistered addresses.
+pub fn with_arg_bytes<R>(v: i64, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    with_arg_slice(v, true, f)
+}
+
+/// Safely borrows a runtime `Bytes`, runtime `String`, or static string as UTF-8.
+pub fn with_arg_str<R>(v: i64, f: impl FnOnce(&str) -> R) -> Option<R> {
+    with_arg_bytes(v, |b| std::str::from_utf8(b).ok().map(f)).flatten()
+}
+
+/// Safely borrows a runtime `String` or static string as bytes (rejects `Bytes`).
+pub fn with_arg_cstr_bytes<R>(v: i64, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    with_arg_slice(v, false, f)
+}
+
+/// Safely borrows a runtime `String` or static string as UTF-8 (rejects `Bytes`).
+pub fn with_arg_cstr_str<R>(v: i64, f: impl FnOnce(&str) -> R) -> Option<R> {
+    with_arg_cstr_bytes(v, |b| std::str::from_utf8(b).ok().map(f)).flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

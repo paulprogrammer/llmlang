@@ -11,11 +11,11 @@ name = "llm_tasks"
 path = "src/lib.rs"
 
 [dependencies]
-llm-rt-sys.workspace = true
+llm-memory.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
-llm-rt-sys = { workspace = true, features = ["stubs"] }
 llm-memory = { workspace = true, features = ["stubs"] }
-llm-db.workspace = true
-llm-http.workspace = true
+
+[features]
+stubs = ["llm-memory/stubs"]

@@ -13,7 +13,7 @@ extern crate llm_db;
 #[cfg(test)]
 extern crate llm_memory;
 use serde_json::Value;
-use std::ffi::{c_char, c_int, c_long};
+use std::ffi::{c_char, c_long};
 use std::mem::size_of;
 
 #[repr(C)]
@@ -308,14 +308,14 @@ pub extern "C" fn llm_pack(instance: *mut c_long, fields_csv: *const c_char) -> 
         if instance.is_null() || fields_csv.is_null() {
             return rt::new_string("{}");
         }
-        // SAFETY: `instance` is a valid SoA layout `[count, col_0..]` and `fields_csv` is a C string.
+        // SAFETY: `instance` is a valid SoA layout `[count, col_0..]`.
         let Some(soa) = (unsafe { rt::SoaView::from_raw(instance as i64) }) else {
             return rt::new_string("{}");
         };
         let count = soa.len();
-        let csv = unsafe { rt::cstr_str(fields_csv) }.unwrap_or("");
+        let csv = rt::arg_cstr_string(fields_csv as i64).unwrap_or_default();
         let adopted = rt::soa_adopted_sorted(instance);
-        let fields = parse_fields(csv);
+        let fields = parse_fields(&csv);
 
         let mut out = String::with_capacity(64 + fields.len() * count * 8);
         out.push('{');
@@ -464,24 +464,18 @@ fn unpack_cell(
 #[no_mangle]
 pub extern "C" fn llm_unpack(json: *const c_char, fields_csv: *const c_char) -> c_long {
     rt::guard("llm_unpack", 0, || {
-        // SAFETY: `json` and `fields_csv` are null or valid NUL-terminated C strings.
-        let Some(json_s) = (unsafe { rt::cstr_str(json) }) else {
-            if !json.is_null() && !fields_csv.is_null() {
+        let Some(csv) = rt::arg_cstr_string(fields_csv as i64) else {
+            return 0;
+        };
+        let Some(root) = rt::with_arg_cstr_str(json as i64, |s| serde_json::from_str::<Value>(s).ok())
+            .flatten()
+        else {
+            if !json.is_null() {
                 rt::set_error(400, "ju: not valid JSON");
             }
             return 0;
         };
-        let Some(csv) = (unsafe { rt::cstr_str(fields_csv) }) else {
-            return 0;
-        };
-        let root: Value = match serde_json::from_str(json_s) {
-            Ok(v) => v,
-            Err(_) => {
-                rt::set_error(400, "ju: not valid JSON");
-                return 0;
-            }
-        };
-        let fields = parse_fields(csv);
+        let fields = parse_fields(&csv);
 
         let count = fields
             .first()
@@ -675,27 +669,6 @@ pub fn problem_details(code: i32, title: &str, detail: &str, instance: &str) -> 
     out
 }
 
-/// Builds an RFC 9457 Problem Details JSON object as a `malloc`'d C string for
-/// `http_server.c`'s `guard_deny_problem_json`.
-#[no_mangle]
-pub extern "C" fn llm_json_problem_details(
-    code: c_int,
-    title: *const c_char,
-    detail: *const c_char,
-    instance: *const c_char,
-) -> *mut c_char {
-    // SAFETY: `title`, `detail`, and `instance` are null or valid NUL-terminated C strings.
-    let (title_s, detail_s, inst_s) = unsafe {
-        (
-            rt::cstr_str(title).unwrap_or(""),
-            rt::cstr_str(detail).unwrap_or(""),
-            rt::cstr_str(instance).unwrap_or(""),
-        )
-    };
-    let out = problem_details(code as i32, title_s, detail_s, inst_s);
-    rt::malloc_cstring(out.as_bytes())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -735,14 +708,7 @@ mod tests {
 
     #[test]
     fn problem_details_strips_query_and_escapes() {
-        let p = llm_json_problem_details(
-            403,
-            c"Forbidden".as_ptr(),
-            c"bad \"quote\"".as_ptr(),
-            c"/invoices/1?token=secret".as_ptr(),
-        );
-        let s = unsafe { rt::cstr_lossy(p) };
-        unsafe { libc::free(p as *mut std::ffi::c_void) };
+        let s = problem_details(403, "Forbidden", "bad \"quote\"", "/invoices/1?token=secret");
         assert_eq!(
             s,
             "{\"type\":\"about:blank\",\"title\":\"Forbidden\",\"status\":403,\"detail\":\"bad \\\"quote\\\"\",\"instance\":\"/invoices/1\"}"

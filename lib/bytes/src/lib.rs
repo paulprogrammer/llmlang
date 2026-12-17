@@ -26,13 +26,11 @@ pub fn new_bytes_with<F: FnOnce(&mut [u8]) -> Option<usize>>(cap: usize, fill: F
 }
 
 #[inline]
-unsafe fn as_bytes_slice<'a>(v: c_long) -> Option<&'a [u8]> {
+fn with_bytes_only<R>(v: c_long, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
     if !rt::is_bytes(v as i64) {
         return None;
     }
-    let p = v as *const u8;
-    let len = (p as *const usize).read_unaligned();
-    Some(std::slice::from_raw_parts(p.add(HDR_SIZE), len))
+    rt::with_arg_bytes(v as i64, f)
 }
 
 #[inline]
@@ -40,8 +38,10 @@ unsafe fn view_slice<'a>(v: c_long) -> Option<&'a [u8]> {
     if !rt::maybe_ptr(v as i64) {
         return None;
     }
-    if let Some(b) = as_bytes_slice(v) {
-        return Some(b);
+    if rt::is_bytes(v as i64) {
+        let p = v as *const u8;
+        let len = (p as *const usize).read_unaligned();
+        return Some(std::slice::from_raw_parts(p.add(HDR_SIZE), len));
     }
     rt::cstr_bytes(v as *const c_char)
 }
@@ -262,14 +262,14 @@ pub extern "C" fn bytes_from_str(s: c_long) -> c_long {
 
 #[no_mangle]
 pub extern "C" fn bytes_to_str(b: c_long) -> c_long {
-    // SAFETY: `b` is a live llmlang argument for the duration of this call.
-    let Some(data) = (unsafe { as_bytes_slice(b) }) else {
-        return 0;
-    };
-    if memchr::memchr(0, data).is_some() {
-        return 0;
-    }
-    rt::new_string_bytes(data) as c_long
+    with_bytes_only(b, |data| {
+        if memchr::memchr(0, data).is_some() {
+            0
+        } else {
+            rt::new_string_bytes(data) as c_long
+        }
+    })
+    .unwrap_or(0)
 }
 
 #[no_mangle]
@@ -283,10 +283,7 @@ pub extern "C" fn bytes_at(b: c_long, idx: c_long) -> c_long {
     if idx < 0 {
         return -1;
     }
-    // SAFETY: `b` is a live llmlang argument for the duration of this call.
-    unsafe { as_bytes_slice(b) }
-        .and_then(|s| s.get(idx as usize))
-        .map(|&byte| byte as c_long)
+    with_bytes_only(b, |s| s.get(idx as usize).map(|&byte| byte as c_long).unwrap_or(-1))
         .unwrap_or(-1)
 }
 
@@ -295,19 +292,15 @@ pub extern "C" fn bytes_slice(b: c_long, off: c_long, len: c_long) -> c_long {
     if off < 0 || len < 0 {
         return 0;
     }
-    // SAFETY: `b` is a live llmlang argument for the duration of this call.
-    let Some(data) = (unsafe { as_bytes_slice(b) }) else {
-        return 0;
-    };
     let o = off as usize;
     let n = len as usize;
     let Some(end) = o.checked_add(n) else {
         return 0;
     };
-    let Some(sub) = data.get(o..end) else {
-        return 0;
-    };
-    llm_bytes_from(sub.as_ptr() as *const c_void, sub.len()) as c_long
+    with_bytes_only(b, |data| {
+        data.get(o..end).map(|sub| rt::new_bytes(sub) as c_long).unwrap_or(0)
+    })
+    .unwrap_or(0)
 }
 
 #[no_mangle]

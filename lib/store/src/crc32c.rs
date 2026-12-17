@@ -3,8 +3,6 @@
 //! Software slicing-by-8 implementation: an integrity check, not a security
 //! primitive, so it sits outside the FIPS boundary.
 
-use std::ffi::{c_char, c_void};
-
 const fn make_table() -> [[u32; 256]; 8] {
     let mut table = [[0u32; 256]; 8];
     let mut i = 0usize;
@@ -77,27 +75,6 @@ pub fn crc32c_b64_string(crc: u32) -> String {
     std::str::from_utf8(&bytes).unwrap().to_string()
 }
 
-#[no_mangle]
-pub extern "C" fn llm_crc32c(crc: u32, data: *const c_void, len: usize) -> u32 {
-    if len == 0 || data.is_null() {
-        return crc;
-    }
-    let slice = unsafe { std::slice::from_raw_parts(data as *const u8, len) };
-    crc32c(crc, slice)
-}
-
-#[no_mangle]
-pub extern "C" fn llm_crc32c_b64(crc: u32, out: *mut c_char) {
-    if out.is_null() {
-        return;
-    }
-    let b = crc32c_b64_bytes(crc);
-    unsafe {
-        std::ptr::copy_nonoverlapping(b.as_ptr(), out as *mut u8, 8);
-        *(out.add(8)) = 0;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,13 +101,5 @@ mod tests {
             step = crc32c(step, &[byte]);
         }
         assert_eq!(whole, step);
-    }
-
-    #[test]
-    fn c_abi_b64_nul_terminated() {
-        let mut out = [0x7fu8 as c_char; 9];
-        llm_crc32c_b64(0xE306_9283, out.as_mut_ptr());
-        let s = unsafe { std::ffi::CStr::from_ptr(out.as_ptr()) };
-        assert_eq!(s.to_str().unwrap(), "4waSgw==");
     }
 }

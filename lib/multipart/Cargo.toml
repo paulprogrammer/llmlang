@@ -12,6 +12,7 @@ path = "src/lib.rs"
 
 [dependencies]
 llm-rt-sys.workspace = true
+llm-http.workspace = true
 llm-spool.workspace = true
 memchr.workspace = true
 

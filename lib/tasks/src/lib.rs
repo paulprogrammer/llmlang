@@ -11,24 +11,91 @@
 
 mod otel;
 
-use llm_rt_sys as rt;
-use llm_rt_sys::raw;
 use otel::OtelStack;
 use std::cell::{Cell, UnsafeCell};
 use std::cmp::{Ordering as CmpOrd, Reverse};
 use std::collections::{BinaryHeap, VecDeque};
-use std::ffi::{c_int, c_long, c_ulong, c_void};
+use std::ffi::{c_char, c_int, c_long, c_ulong, c_void, CStr};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, Once, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::Duration;
 
 #[cfg(test)]
-extern crate llm_db;
-#[cfg(test)]
-extern crate llm_http;
-#[cfg(test)]
 extern crate llm_memory;
+
+/// LLM_WAIT_* masks from common.h.
+pub const LLM_WAIT_READ: c_int = 1;
+pub const LLM_WAIT_WRITE: c_int = 2;
+
+pub type HttpClientHookFn = extern "C" fn(c_long, c_long, c_long) -> c_long;
+
+static HTTP_CLIENT_HOOK: OnceLock<HttpClientHookFn> = OnceLock::new();
+
+#[inline]
+pub fn register_http_client(hook: HttpClientHookFn) {
+    let _ = HTTP_CLIENT_HOOK.set(hook);
+}
+
+#[inline]
+pub fn http_client_hook() -> Option<HttpClientHookFn> {
+    HTTP_CLIENT_HOOK.get().copied()
+}
+
+pub mod raw {
+    use super::*;
+
+    #[repr(C)]
+    pub struct LlmWaitQueue {
+        pub head: *mut c_void,
+        pub tail: *mut c_void,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct LlmTaskTls {
+        pub trap_stack: *mut c_void,
+        pub panic_msg: *mut c_char,
+        pub err_code: c_int,
+        pub err_msg: *mut c_char,
+        pub trace_id: c_long,
+        pub span_id: c_long,
+    }
+
+    impl LlmTaskTls {
+        pub const fn zeroed() -> Self {
+            LlmTaskTls {
+                trap_stack: null_mut(),
+                panic_msg: null_mut(),
+                err_code: 0,
+                err_msg: null_mut(),
+                trace_id: 0,
+                span_id: 0,
+            }
+        }
+    }
+
+    pub type TaskFn = extern "C-unwind" fn(*mut c_void);
+    pub type TaskPanicHookFn = extern "C" fn(*mut c_void, *const c_char);
+    pub type TryBodyFn = extern "C-unwind" fn(*mut c_void) -> c_long;
+    pub type TryFallbackFn = extern "C" fn(*mut c_void) -> c_long;
+
+    extern "C" {
+        pub fn llm_ctx_swap(save: *mut *mut c_void, next: *mut c_void);
+        pub fn llm_ctx_init(base: *mut c_void, size: usize, entry: extern "C" fn()) -> *mut c_void;
+        pub fn llm_try(body: TryBodyFn, arg: *mut c_void, fallback: TryFallbackFn, farg: *mut c_void) -> c_long;
+        pub fn llm_san_start_switch_fiber(fake_stack_save: *mut *mut c_void, bottom: *const c_void, size: usize);
+        pub fn llm_san_finish_switch_fiber(fake_stack_save: *mut c_void, bottom_old: *mut *const c_void, size_old: *mut usize);
+        pub fn llm_san_unpoison_region(addr: *const c_void, size: usize);
+        pub fn llm_task_tls_enter(task_tls: *const LlmTaskTls, saved: *mut LlmTaskTls);
+        pub fn llm_task_tls_leave(task_tls: *mut LlmTaskTls, saved: *const LlmTaskTls);
+        pub fn llm_task_panic_msg_get() -> *const c_char;
+        pub fn llm_otel_get_ids(trace_id: *mut c_long, span_id: *mut c_long);
+        pub fn llm_otel_set_ids(trace_id: c_long, span_id: c_long);
+        pub fn free(p: *mut c_void);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Platform primitives (clock, signals, mmap stacks, epoll/poll reactor)
@@ -599,7 +666,10 @@ extern "C" fn task_panic_fallback(arg: *mut c_void) -> c_long {
     let msg_cstr = unsafe {
         let raw_msg = raw::llm_task_panic_msg_get();
         let msg_cstr = if raw_msg.is_null() { c"Unknown error".as_ptr() } else { raw_msg };
-        eprintln!("PANIC in task (task ended, process continues): {}", rt::cstr_lossy(msg_cstr));
+        eprintln!(
+            "PANIC in task (task ended, process continues): {}",
+            CStr::from_ptr(msg_cstr).to_string_lossy()
+        );
         msg_cstr
     };
     let hook = *G_PANIC_HOOK.lock().unwrap_or_else(|e| e.into_inner());
@@ -951,48 +1021,44 @@ pub extern "C" fn llm_task_sleep_ns(ns: c_long) {
 // fd waits
 // ---------------------------------------------------------------------------
 
-#[no_mangle]
-pub extern "C" fn llm_wait_fds(fds: *mut libc::pollfd, n: c_int, deadline_ns: c_long) -> c_int {
-    if n <= 0 || fds.is_null() {
+pub fn wait_fds(fds: &mut [libc::pollfd], deadline_ns: i64) -> i32 {
+    if fds.is_empty() {
         return 0;
     }
-    let count = n as usize;
-    {
-        // SAFETY: caller provides `count` valid writable `pollfd` entries; dropped before parking.
-        let slice = unsafe { std::slice::from_raw_parts_mut(fds, count) };
-        for p in slice.iter_mut() {
-            p.revents = 0;
-        }
-        if llm_in_task() == 0 {
-            loop {
-                let timeout = if deadline_ns > 0 {
-                    let d = (deadline_ns as i64) - (sys::monotonic_ns() as i64);
-                    if d <= 0 {
-                        return 0;
-                    }
-                    ns_to_poll_timeout(d)
-                } else {
-                    -1
-                };
-                let r = sys::poll_fds(slice, timeout);
-                if r < 0 && sys::last_errno() == libc::EINTR {
-                    continue;
+    let count = fds.len();
+    for p in fds.iter_mut() {
+        p.revents = 0;
+    }
+    if llm_in_task() == 0 {
+        loop {
+            let timeout = if deadline_ns > 0 {
+                let d = deadline_ns - (sys::monotonic_ns() as i64);
+                if d <= 0 {
+                    return 0;
                 }
-                return r;
+                ns_to_poll_timeout(d)
+            } else {
+                -1
+            };
+            let r = sys::poll_fds(fds, timeout);
+            if r < 0 && sys::last_errno() == libc::EINTR {
+                continue;
             }
-        }
-        // Fast path: already ready? Avoids a reactor round trip for buffered sockets.
-        let ready = sys::poll_fds(slice, 0);
-        if ready != 0 {
-            return ready;
+            return r as i32;
         }
     }
-    if deadline_ns > 0 && deadline_ns <= sys::monotonic_ns() {
+    // Fast path: already ready? Avoids a reactor round trip for buffered sockets.
+    let ready = sys::poll_fds(fds, 0);
+    if ready != 0 {
+        return ready as i32;
+    }
+    if deadline_ns > 0 && deadline_ns <= sys::monotonic_ns() as i64 {
         return 0;
     }
 
+    let fds_ptr = fds.as_mut_ptr();
     // SAFETY: executing inside a task on its pinned carrier; `PollSrc` array stays pinned on
-    // this task's stack across `llm_task_park` and is unregistered before returning.
+    // this task's stack across `llm_task_park` and is unregistered before `fds` is read again.
     let woke = unsafe {
         let c = tl_carrier().unwrap();
         let t = (*c.local.get()).current;
@@ -1009,11 +1075,11 @@ pub extern "C" fn llm_wait_fds(fds: *mut libc::pollfd, n: c_int, deadline_ns: c_
             for (i, s) in srcs.iter_mut().enumerate() {
                 s.task = t;
                 s.token = token;
-                s.pfd = fds.add(i);
+                s.pfd = fds_ptr.add(i);
                 loc.reactor.add(s as *mut PollSrc);
             }
         });
-        let woke = llm_task_park(deadline_ns);
+        let woke = llm_task_park(deadline_ns as c_long);
         c.with_local(|loc| {
             for s in srcs.iter_mut() {
                 loc.reactor.del(s as *mut PollSrc);
@@ -1024,38 +1090,188 @@ pub extern "C" fn llm_wait_fds(fds: *mut libc::pollfd, n: c_int, deadline_ns: c_
     if woke == 0 {
         return 0;
     }
-    // SAFETY: all `PollSrc` registrations have been removed, so exclusive access to `fds` is restored.
-    let slice = unsafe { std::slice::from_raw_parts_mut(fds, count) };
-    let ready_cnt = slice.iter().filter(|p| p.revents != 0).count() as c_int;
+    let ready_cnt = fds.iter().filter(|p| p.revents != 0).count() as i32;
     if ready_cnt == 0 {
         // Woken by an event whose revents landed on a sibling registration
         // that has since been removed; re-check readiness directly.
-        return sys::poll_fds(slice, 0);
+        return sys::poll_fds(fds, 0) as i32;
     }
     ready_cnt
 }
 
 #[no_mangle]
+pub extern "C" fn llm_wait_fds(fds: *mut libc::pollfd, n: c_int, deadline_ns: c_long) -> c_int {
+    if n <= 0 || fds.is_null() {
+        return 0;
+    }
+    // SAFETY: caller provides `n` valid writable `pollfd` entries for the duration of this call.
+    let slice = unsafe { std::slice::from_raw_parts_mut(fds, n as usize) };
+    wait_fds(slice, deadline_ns as i64) as c_int
+}
+
+#[no_mangle]
 pub extern "C" fn llm_wait_fd(fd: c_int, events: c_int, deadline_ns: c_long) -> c_int {
-    let mut p = libc::pollfd {
+    let mut p = [libc::pollfd {
         fd,
-        events: ((if (events & rt::LLM_WAIT_READ) != 0 { libc::POLLIN } else { 0 })
-            | (if (events & rt::LLM_WAIT_WRITE) != 0 { libc::POLLOUT } else { 0 }))
+        events: ((if (events & LLM_WAIT_READ) != 0 { libc::POLLIN } else { 0 })
+            | (if (events & LLM_WAIT_WRITE) != 0 { libc::POLLOUT } else { 0 }))
             as libc::c_short,
         revents: 0,
-    };
-    let r = llm_wait_fds(&mut p, 1, deadline_ns);
+    }];
+    let r = wait_fds(&mut p, deadline_ns as i64);
     if r <= 0 {
-        return r;
+        return r as c_int;
     }
     let mut mask: c_int = 0;
-    if (p.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
-        mask |= rt::LLM_WAIT_READ;
+    if (p[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+        mask |= LLM_WAIT_READ;
     }
-    if (p.revents & (libc::POLLOUT | libc::POLLHUP | libc::POLLERR)) != 0 {
-        mask |= rt::LLM_WAIT_WRITE;
+    if (p[0].revents & (libc::POLLOUT | libc::POLLHUP | libc::POLLERR)) != 0 {
+        mask |= LLM_WAIT_WRITE;
     }
-    if mask != 0 { mask } else { rt::LLM_WAIT_READ }
+    if mask != 0 { mask } else { LLM_WAIT_READ }
+}
+
+// ---------------------------------------------------------------------------
+// Safe Rust task-aware Mutex & WaitQueue (zero unsafe)
+// ---------------------------------------------------------------------------
+
+/// Standard mutex wrapper paired with [`TaskWaitQueue`].
+pub struct TaskMutex<T>(Mutex<T>);
+
+impl<T> TaskMutex<T> {
+    pub const fn new(value: T) -> Self {
+        TaskMutex(Mutex::new(value))
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, T> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+enum RustWaiter {
+    Task { task: usize, token: c_ulong },
+    Thread(Arc<(Mutex<bool>, Condvar)>),
+}
+
+/// Safe task-aware FIFO wait queue paired with a [`TaskMutex`].
+pub struct TaskWaitQueue {
+    waiters: Mutex<VecDeque<RustWaiter>>,
+}
+
+impl TaskWaitQueue {
+    pub const fn new() -> Self {
+        TaskWaitQueue { waiters: Mutex::new(VecDeque::new()) }
+    }
+
+    /// Releases `guard` on `lock` while waiting (parking the current task or
+    /// blocking an OS thread) and re-acquires `lock` before returning
+    /// `(guard, signaled)`.
+    pub fn wait<'a, T>(
+        &self,
+        lock: &'a TaskMutex<T>,
+        guard: MutexGuard<'a, T>,
+        deadline_ns: i64,
+    ) -> (MutexGuard<'a, T>, bool) {
+        if llm_in_task() != 0 {
+            let task = llm_task_current() as usize;
+            let token = llm_task_prepare_park();
+            {
+                let mut q = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+                q.push_back(RustWaiter::Task { task, token });
+            }
+            drop(guard);
+            let _ = llm_task_park(deadline_ns as c_long);
+            let guard = lock.lock();
+            let removed = {
+                let mut q = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+                let pos = q
+                    .iter()
+                    .position(|w| matches!(w, RustWaiter::Task { task: t, token: tk } if *t == task && *tk == token));
+                if let Some(i) = pos {
+                    q.remove(i);
+                }
+                if q.is_empty() {
+                    *q = VecDeque::new();
+                }
+                pos.is_some()
+            };
+            return (guard, !removed);
+        }
+
+        let entry = Arc::new((Mutex::new(false), Condvar::new()));
+        {
+            let mut q = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            q.push_back(RustWaiter::Thread(Arc::clone(&entry)));
+        }
+        drop(guard);
+        {
+            let mut sig = entry.0.lock().unwrap_or_else(|e| e.into_inner());
+            while !*sig {
+                if deadline_ns > 0 {
+                    let rem = deadline_ns - (sys::monotonic_ns() as i64);
+                    if rem <= 0 {
+                        break;
+                    }
+                    let (g, _) = entry
+                        .1
+                        .wait_timeout(sig, Duration::from_nanos(rem as u64))
+                        .unwrap_or_else(|e| e.into_inner());
+                    sig = g;
+                } else {
+                    sig = entry.1.wait(sig).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+        let guard = lock.lock();
+        let signaled = *entry.0.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = if signaled {
+            false
+        } else {
+            let mut q = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            let pos = q
+                .iter()
+                .position(|w| matches!(w, RustWaiter::Thread(p) if Arc::ptr_eq(p, &entry)));
+            if let Some(i) = pos {
+                q.remove(i);
+            }
+            if q.is_empty() {
+                *q = VecDeque::new();
+            }
+            pos.is_some()
+        };
+        (guard, signaled || !removed)
+    }
+
+    /// Wakes one waiter (FIFO). Caller must hold the associated [`TaskMutex`].
+    pub fn signal<T>(&self, _guard: &MutexGuard<'_, T>) -> bool {
+        let waiter = {
+            let mut q = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            let w = q.pop_front();
+            if q.is_empty() {
+                *q = VecDeque::new();
+            }
+            w
+        };
+        match waiter {
+            Some(RustWaiter::Task { task, token }) => {
+                llm_task_wake(task as *mut LlmTask, token);
+                true
+            }
+            Some(RustWaiter::Thread(entry)) => {
+                let mut sig = entry.0.lock().unwrap_or_else(|e| e.into_inner());
+                *sig = true;
+                entry.1.notify_one();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Wakes all waiters. Caller must hold the associated [`TaskMutex`].
+    pub fn broadcast<T>(&self, guard: &MutexGuard<'_, T>) {
+        while self.signal(guard) {}
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1185,42 +1401,32 @@ pub extern "C" fn llm_waitq_broadcast(q: *mut raw::LlmWaitQueue) {
 type BlockingFn = extern "C" fn(*mut c_void) -> c_long;
 
 struct BlockingJob {
-    fn_: BlockingFn,
+    run: fn(*mut c_void),
     arg: *mut c_void,
-    result: c_long,
     task: *mut LlmTask,
     token: c_ulong,
 }
 
-struct BlockingJobPtr(*mut BlockingJob);
+// SAFETY: `arg` points to a stack slot pinned on the parked task's stack until the
+// worker invokes `run(arg)` and calls `llm_task_wake`, after which the worker never accesses it.
+unsafe impl Send for BlockingJob {}
 
-// SAFETY: `BlockingJob` stays pinned on the parked task's stack until the worker
-// writes `result` and calls `llm_task_wake`, after which the worker never accesses it.
-unsafe impl Send for BlockingJobPtr {}
-
-static G_BLK_Q: Mutex<VecDeque<BlockingJobPtr>> = Mutex::new(VecDeque::new());
+static G_BLK_Q: Mutex<VecDeque<BlockingJob>> = Mutex::new(VecDeque::new());
 static G_BLK_CV: Condvar = Condvar::new();
 static G_BLK_ONCE: Once = Once::new();
 
 fn blocking_worker() {
     sys::block_async_signals();
     loop {
-        let job_ptr = {
+        let job = {
             let mut q = G_BLK_Q.lock().unwrap_or_else(|e| e.into_inner());
             while q.is_empty() {
                 q = G_BLK_CV.wait(q).unwrap_or_else(|e| e.into_inner());
             }
             q.pop_front().unwrap()
         };
-        // SAFETY: `job_ptr.0` points to the parked task's stack-allocated `BlockingJob`.
-        let (fn_, arg, task, token) = unsafe {
-            let j = &*job_ptr.0;
-            (j.fn_, j.arg, j.task, j.token)
-        };
-        let res = fn_(arg);
-        // SAFETY: the task remains parked until `llm_task_wake` is called below.
-        unsafe { (*job_ptr.0).result = res };
-        llm_task_wake(task, token);
+        (job.run)(job.arg);
+        llm_task_wake(job.task, job.token);
     }
 }
 
@@ -1233,30 +1439,71 @@ fn ensure_blocking_pool() {
     });
 }
 
-#[no_mangle]
-pub extern "C" fn llm_rt_blocking(fn_: BlockingFn, arg: *mut c_void) -> c_long {
+/// Runs `f` on the blocking pool (disk I/O, DNS); inside a task the task parks.
+pub fn blocking<F: FnOnce() -> R, R>(f: F) -> R {
     if llm_in_task() == 0 {
-        return fn_(arg);
+        return f();
     }
     ensure_blocking_pool();
-    let mut j_cell = UnsafeCell::new(BlockingJob {
-        fn_,
-        arg,
-        result: 0,
+    struct Slot<F, R> {
+        f: Option<F>,
+        r: Option<R>,
+        panicked: bool,
+    }
+    fn run_slot<F: FnOnce() -> R, R>(p: *mut c_void) {
+        // SAFETY: `p` points to the parked task's stack-pinned `Slot<F, R>`.
+        let slot = unsafe { &mut *(p as *mut Slot<F, R>) };
+        let f = slot.f.take().unwrap();
+        match catch_unwind(AssertUnwindSafe(f)) {
+            Ok(r) => slot.r = Some(r),
+            Err(_) => slot.panicked = true,
+        }
+    }
+    let mut slot = Slot { f: Some(f), r: None, panicked: false };
+    let job = BlockingJob {
+        run: run_slot::<F, R>,
+        arg: &mut slot as *mut Slot<F, R> as *mut c_void,
         task: llm_task_current(),
         token: llm_task_prepare_park(),
-    });
-    let j = j_cell.get();
+    };
     {
         let mut q = G_BLK_Q.lock().unwrap_or_else(|e| e.into_inner());
-        q.push_back(BlockingJobPtr(j));
+        q.push_back(job);
         G_BLK_CV.notify_one();
     }
     while llm_task_park(0) == 0 {}
-    // SAFETY: worker completed writing `result` before waking this task.
-    let res = unsafe { (*j).result };
-    let _ = &mut j_cell;
-    res
+    if slot.panicked {
+        panic!("blocking operation panicked");
+    }
+    slot.r.unwrap()
+}
+
+#[no_mangle]
+pub extern "C" fn llm_rt_blocking(fn_: BlockingFn, arg: *mut c_void) -> c_long {
+    blocking(|| fn_(arg))
+}
+
+#[cfg(feature = "stubs")]
+pub mod stubs {
+    use std::ffi::{c_char, c_long, c_void};
+    macro_rules! stub {
+        ($($name:ident ( $($a:ident : $t:ty),* ) -> $r:ty;)*) => {
+            $(#[no_mangle] pub extern "C" fn $name($(_: $t),*) -> $r { panic!(concat!("C runtime stub called: ", stringify!($name))) })*
+        };
+    }
+    stub! {
+        llm_ctx_swap(a: *mut *mut c_void, b: *mut c_void) -> ();
+        llm_ctx_init(a: *mut c_void, b: usize, c: extern "C" fn()) -> *mut c_void;
+        llm_try(a: super::raw::TryBodyFn, b: *mut c_void, c: super::raw::TryFallbackFn, d: *mut c_void) -> c_long;
+        llm_san_start_switch_fiber(a: *mut *mut c_void, b: *const c_void, c: usize) -> ();
+        llm_san_finish_switch_fiber(a: *mut c_void, b: *mut *const c_void, c: *mut usize) -> ();
+        llm_san_unpoison_region(a: *const c_void, b: usize) -> ();
+        llm_task_tls_enter(a: *const super::raw::LlmTaskTls, b: *mut super::raw::LlmTaskTls) -> ();
+        llm_task_tls_leave(a: *mut super::raw::LlmTaskTls, b: *const super::raw::LlmTaskTls) -> ();
+        llm_task_panic_msg_get() -> *const c_char;
+        llm_otel_get_ids(a: *mut c_long, b: *mut c_long) -> ();
+        llm_otel_set_ids(a: c_long, b: c_long) -> ();
+    }
 }
 
 #[cfg(test)]
@@ -1282,15 +1529,15 @@ mod tests {
         use std::os::unix::net::UnixStream;
         let (rx, mut tx) = UnixStream::pair().unwrap();
         let dl = llm_monotonic_ns() + 20_000_000;
-        assert_eq!(llm_wait_fd(rx.as_raw_fd(), rt::LLM_WAIT_READ, dl), 0);
+        assert_eq!(llm_wait_fd(rx.as_raw_fd(), LLM_WAIT_READ, dl), 0);
         tx.write_all(b"x").unwrap();
-        let mask = llm_wait_fd(rx.as_raw_fd(), rt::LLM_WAIT_READ, llm_monotonic_ns() + 500_000_000);
-        assert_eq!(mask, rt::LLM_WAIT_READ);
+        let mask = llm_wait_fd(rx.as_raw_fd(), LLM_WAIT_READ, llm_monotonic_ns() + 500_000_000);
+        assert_eq!(mask, LLM_WAIT_READ);
     }
 
     #[test]
     fn waitq_between_os_threads() {
-        let sh = std::sync::Arc::new((rt::TaskMutex::new(false), rt::TaskWaitQueue::new()));
+        let sh = Arc::new((TaskMutex::new(false), TaskWaitQueue::new()));
         let sh2 = sh.clone();
         let th = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
@@ -1301,7 +1548,9 @@ mod tests {
         let mut ready = sh.0.lock();
         let dl = llm_monotonic_ns() as i64 + 2_000_000_000;
         while !*ready {
-            assert!(sh.1.wait(&mut ready, dl));
+            let ok;
+            (ready, ok) = sh.1.wait(&sh.0, ready, dl);
+            assert!(ok);
         }
         drop(ready);
         th.join().unwrap();

@@ -14,10 +14,8 @@
 
 pub mod net;
 
-use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr, CString};
 use std::marker::PhantomData;
-use std::ops::{Deref, DerefMut};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::OnceLock;
 
@@ -47,83 +45,20 @@ pub mod raw {
         pub cap_owned: c_long,
     }
 
-    #[repr(C)]
-    pub struct LlmWaitQueue {
-        pub head: *mut c_void,
-        pub tail: *mut c_void,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub struct LlmTaskTls {
-        pub trap_stack: *mut c_void,
-        pub panic_msg: *mut c_char,
-        pub err_code: c_int,
-        pub err_msg: *mut c_char,
-        pub trace_id: c_long,
-        pub span_id: c_long,
-    }
-
-    impl LlmTaskTls {
-        pub const fn zeroed() -> Self {
-            LlmTaskTls {
-                trap_stack: std::ptr::null_mut(),
-                panic_msg: std::ptr::null_mut(),
-                err_code: 0,
-                err_msg: std::ptr::null_mut(),
-                trace_id: 0,
-                span_id: 0,
-            }
-        }
-    }
-
     pub use llm_memory::DropFn;
-    pub type HttpClientHookFn = extern "C" fn(c_long, c_long, c_long) -> c_long;
-    pub type TaskFn = extern "C-unwind" fn(*mut c_void);
-    pub type TaskPanicHookFn = extern "C" fn(*mut c_void, *const c_char);
-    pub type TryBodyFn = extern "C-unwind" fn(*mut c_void) -> c_long;
-    pub type TryFallbackFn = extern "C" fn(*mut c_void) -> c_long;
+    pub use llm_tasks::raw::{LlmTaskTls, LlmWaitQueue, TaskFn, TaskPanicHookFn};
+    pub use llm_tasks::HttpClientHookFn;
 
     extern "C" {
-        pub fn llm_http_client_register(hook: Option<HttpClientHookFn>);
-        pub fn llm_http_client_available() -> c_int;
         pub fn llm_set_error(code: c_int, fmt: *const c_char, ...);
         pub fn llm_clear_error();
         pub fn llm_error_code() -> c_int;
         pub fn llm_error_msg() -> *const c_char;
-        pub fn llm_task_sleep_ns(ns: c_long);
-        pub fn llm_monotonic_ns() -> c_long;
-        pub fn llm_in_task() -> c_int;
         pub fn llm_task_spawn_on(carrier: c_int, fn_: TaskFn, arg: *mut c_void) -> *mut c_void;
         pub fn llm_task_current() -> *mut c_void;
-        pub fn llm_task_carrier_count() -> c_int;
-        pub fn llm_task_set_panic_hook(hook: TaskPanicHookFn);
         pub fn llm_task_get_data(t: *mut c_void) -> *mut c_void;
         pub fn llm_task_set_data(t: *mut c_void, data: *mut c_void);
-        pub fn llm_wait_fd(fd: c_int, events: c_int, deadline_ns: c_long) -> c_int;
-        pub fn llm_wait_fds(fds: *mut libc::pollfd, n: c_int, deadline_ns: c_long) -> c_int;
-        pub fn llm_waitq_wait(q: *mut LlmWaitQueue, m: *mut libc::pthread_mutex_t, deadline_ns: c_long) -> c_int;
-        pub fn llm_waitq_signal(q: *mut LlmWaitQueue) -> c_int;
-        pub fn llm_waitq_broadcast(q: *mut LlmWaitQueue);
-        pub fn llm_rt_blocking(f: extern "C" fn(*mut c_void) -> c_long, arg: *mut c_void) -> c_long;
-        pub fn llm_ctx_swap(save: *mut *mut c_void, next: *mut c_void);
-        pub fn llm_ctx_init(base: *mut c_void, size: usize, entry: extern "C" fn()) -> *mut c_void;
-        pub fn llm_try(body: TryBodyFn, arg: *mut c_void, fallback: TryFallbackFn, farg: *mut c_void) -> c_long;
-        pub fn llm_san_start_switch_fiber(fake_stack_save: *mut *mut c_void, bottom: *const c_void, size: usize);
-        pub fn llm_san_finish_switch_fiber(fake_stack_save: *mut c_void, bottom_old: *mut *const c_void, size_old: *mut usize);
-        pub fn llm_san_unpoison_region(addr: *const c_void, size: usize);
-        pub fn llm_task_tls_enter(task_tls: *const LlmTaskTls, saved: *mut LlmTaskTls);
-        pub fn llm_task_tls_leave(task_tls: *mut LlmTaskTls, saved: *const LlmTaskTls);
-        pub fn llm_task_panic_msg_get() -> *const c_char;
-        pub fn llm_otel_get_ids(trace_id: *mut c_long, span_id: *mut c_long);
-        pub fn llm_otel_set_ids(trace_id: c_long, span_id: c_long);
-        pub fn llm_http_client(method: c_long, url: c_long, body: c_long) -> c_long;
-        pub fn llm_is_http_request(v: c_long) -> c_int;
-        pub fn llm_http_req_body_read(req: c_long, buf: *mut u8, cap: usize) -> c_long;
-        pub fn llm_http_req_header(req: c_long, name: *const c_char) -> *const c_char;
-        pub fn llm_http_req_max_body(req: c_long) -> c_long;
         pub fn db_param_kind(v: c_long) -> c_int;
-        pub fn free(p: *mut c_void);
     }
 }
 
@@ -135,8 +70,7 @@ pub const RT_TYPE_DB: c_uint = 4;
 pub const RT_TYPE_BYTES: c_uint = 9;
 
 /// LLM_WAIT_* masks from common.h.
-pub const LLM_WAIT_READ: c_int = 1;
-pub const LLM_WAIT_WRITE: c_int = 2;
+pub use llm_tasks::{LLM_WAIT_READ, LLM_WAIT_WRITE};
 
 /// DB_PARAM_* constants from db.h.
 pub const DB_PARAM_INT: c_int = 0;
@@ -223,56 +157,7 @@ pub unsafe fn arg_cstr_bytes<'a>(v: i64) -> Option<&'a [u8]> {
     }
 }
 
-fn with_arg_slice<R>(v: i64, allow_bytes: bool, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
-    if let Some((ty, owned)) = llm_memory::rt_probe_and_dup(v as c_long) {
-        let _guard = if owned { Some(RtVal::from_raw(v)) } else { None };
-        let slice = match ty {
-            RT_TYPE_BYTES if allow_bytes => {
-                // SAFETY: `v` is a live `RT_TYPE_BYTES` payload `[len: usize][data]` pinned by `_guard`.
-                unsafe {
-                    let p = v as *const u8;
-                    let len = (p as *const usize).read_unaligned();
-                    std::slice::from_raw_parts(p.add(BYTES_HDR_SIZE), len)
-                }
-            }
-            RT_TYPE_STRING => {
-                // SAFETY: `v` is a live NUL-terminated `RT_TYPE_STRING` pinned by `_guard`.
-                unsafe { CStr::from_ptr(v as *const c_char).to_bytes() }
-            }
-            _ => return None,
-        };
-        return Some(f(slice));
-    }
-    if llm_memory::rt_is_static_str(v as c_long) {
-        // SAFETY: `v` is a compiler-registered static NUL-terminated string literal.
-        let slice = unsafe { CStr::from_ptr(v as *const c_char).to_bytes() };
-        return Some(f(slice));
-    }
-    None
-}
-
-/// Safely borrows the bytes of a runtime `Bytes`, runtime `String`, or
-/// compiler-registered static string argument, holding a refcount guard for
-/// heap values so `v` cannot be freed during `f`. Returns `None` for integers,
-/// other runtime handle types, or unregistered addresses.
-pub fn with_arg_bytes<R>(v: i64, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
-    with_arg_slice(v, true, f)
-}
-
-/// Safely borrows a runtime `Bytes`, runtime `String`, or static string as UTF-8.
-pub fn with_arg_str<R>(v: i64, f: impl FnOnce(&str) -> R) -> Option<R> {
-    with_arg_bytes(v, |b| std::str::from_utf8(b).ok().map(f)).flatten()
-}
-
-/// Safely borrows a runtime `String` or static string as bytes (rejects `Bytes`).
-pub fn with_arg_cstr_bytes<R>(v: i64, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
-    with_arg_slice(v, false, f)
-}
-
-/// Safely borrows a runtime `String` or static string as UTF-8 (rejects `Bytes`).
-pub fn with_arg_cstr_str<R>(v: i64, f: impl FnOnce(&str) -> R) -> Option<R> {
-    with_arg_cstr_bytes(v, |b| std::str::from_utf8(b).ok().map(f)).flatten()
-}
+pub use llm_memory::{with_arg_bytes, with_arg_cstr_bytes, with_arg_cstr_str, with_arg_str};
 
 /// Clones a runtime `Bytes`, runtime `String`, or static string into an owned `String`.
 pub fn arg_string(v: i64) -> Option<String> {
@@ -306,23 +191,6 @@ pub fn new_string(s: &str) -> i64 {
 #[inline]
 pub fn empty_string() -> i64 {
     new_string_bytes(&[])
-}
-
-/// Allocates a NUL-terminated C-heap (`malloc`) copy of `bytes` (for C callers
-/// that free the returned pointer with `free()`).
-pub fn malloc_cstring(bytes: &[u8]) -> *mut c_char {
-    // SAFETY: `libc::malloc` returns a writable allocation of `bytes.len() + 1` bytes or null.
-    unsafe {
-        let p = libc::malloc(bytes.len() + 1) as *mut u8;
-        if p.is_null() {
-            return std::ptr::null_mut();
-        }
-        if !bytes.is_empty() {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
-        }
-        *p.add(bytes.len()) = 0;
-        p as *mut c_char
-    }
 }
 
 /// Allocates an uninitialized `RT_TYPE_BYTES` buffer of length `len` with its
@@ -642,14 +510,16 @@ pub fn guard<F: FnOnce() -> i64>(export: &str, on_panic: i64, f: F) -> i64 {
 
 // ---------------------------------------------------------------- tasks
 
+pub use llm_tasks::{blocking, TaskMutex, TaskWaitQueue};
+
 #[inline]
 pub fn monotonic_ns() -> i64 {
-    unsafe { raw::llm_monotonic_ns() as i64 }
+    llm_tasks::llm_monotonic_ns() as i64
 }
 
 #[inline]
 pub fn sleep_ns(ns: i64) {
-    unsafe { raw::llm_task_sleep_ns(ns as c_long) }
+    llm_tasks::llm_task_sleep_ns(ns as c_long);
 }
 
 pub fn sleep_ms(ms: u64) {
@@ -662,160 +532,48 @@ pub fn monotonic_ms() -> u64 {
 
 #[inline]
 pub fn in_task() -> bool {
-    unsafe { raw::llm_in_task() != 0 }
+    llm_tasks::llm_in_task() != 0
 }
 
 #[inline]
 pub fn carrier_count() -> i32 {
-    unsafe { raw::llm_task_carrier_count() as i32 }
+    llm_tasks::llm_task_carrier_count() as i32
+}
+
+#[inline]
+pub fn set_task_panic_hook(hook: raw::TaskPanicHookFn) {
+    llm_tasks::llm_task_set_panic_hook(Some(hook));
 }
 
 #[inline]
 pub fn wait_fd(fd: c_int, events: c_int, deadline_ns: i64) -> i32 {
-    unsafe { raw::llm_wait_fd(fd, events, deadline_ns as c_long) as i32 }
+    llm_tasks::llm_wait_fd(fd, events, deadline_ns as c_long) as i32
 }
 
 #[inline]
 pub fn wait_fds(fds: &mut [libc::pollfd], deadline_ns: i64) -> i32 {
-    if fds.is_empty() {
-        return 0;
-    }
-    unsafe { raw::llm_wait_fds(fds.as_mut_ptr(), fds.len() as c_int, deadline_ns as c_long) as i32 }
+    llm_tasks::wait_fds(fds, deadline_ns)
 }
 
 #[inline]
 pub fn register_http_client(hook: raw::HttpClientHookFn) {
-    unsafe { raw::llm_http_client_register(Some(hook)) }
+    llm_tasks::register_http_client(hook);
 }
 
 #[inline]
 pub fn has_http_client() -> bool {
-    unsafe { raw::llm_http_client_available() != 0 }
+    llm_tasks::http_client_hook().is_some()
 }
 
 #[inline]
 pub fn call_http_client(method: i64, url: i64, body: i64) -> i64 {
-    unsafe { raw::llm_http_client(method as c_long, url as c_long, body as c_long) as i64 }
-}
-
-/// Pthread mutex wrapper compatible with [`TaskWaitQueue`] (`llm_waitq_wait`).
-/// Must stay at a fixed address once locked (e.g. `static` or inside `Box`/`Arc`).
-pub struct TaskMutex<T> {
-    mutex: UnsafeCell<libc::pthread_mutex_t>,
-    data: UnsafeCell<T>,
-}
-
-// SAFETY: `TaskMutex<T>` serializes access to `T` via `pthread_mutex_t`.
-unsafe impl<T: Send> Sync for TaskMutex<T> {}
-unsafe impl<T: Send> Send for TaskMutex<T> {}
-
-pub struct TaskMutexGuard<'a, T> {
-    lock: &'a TaskMutex<T>,
-}
-
-impl<T> TaskMutex<T> {
-    pub const fn new(value: T) -> Self {
-        TaskMutex {
-            mutex: UnsafeCell::new(libc::PTHREAD_MUTEX_INITIALIZER),
-            data: UnsafeCell::new(value),
+    match llm_tasks::http_client_hook() {
+        Some(f) => f(method as c_long, url as c_long, body as c_long) as i64,
+        None => {
+            set_error(501, "http: outbound HTTP needs the fetch component");
+            0
         }
     }
-
-    pub fn lock(&self) -> TaskMutexGuard<'_, T> {
-        // SAFETY: `self.mutex` is initialized with `PTHREAD_MUTEX_INITIALIZER`.
-        unsafe { libc::pthread_mutex_lock(self.mutex.get()) };
-        TaskMutexGuard { lock: self }
-    }
-}
-
-impl<T> Deref for TaskMutexGuard<'_, T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        // SAFETY: holding the mutex grants shared access to `data`.
-        unsafe { &*self.lock.data.get() }
-    }
-}
-
-impl<T> DerefMut for TaskMutexGuard<'_, T> {
-    fn deref_mut(&mut self) -> &mut T {
-        // SAFETY: holding the mutex grants exclusive access to `data`.
-        unsafe { &mut *self.lock.data.get() }
-    }
-}
-
-impl<T> Drop for TaskMutexGuard<'_, T> {
-    fn drop(&mut self) {
-        // SAFETY: `self` was created by locking `self.lock.mutex`.
-        unsafe { libc::pthread_mutex_unlock(self.lock.mutex.get()) };
-    }
-}
-
-/// Task-aware wait queue paired with a [`TaskMutex`].
-pub struct TaskWaitQueue {
-    queue: UnsafeCell<raw::LlmWaitQueue>,
-}
-
-// SAFETY: all mutations of `queue` require holding a [`TaskMutexGuard`].
-unsafe impl Sync for TaskWaitQueue {}
-unsafe impl Send for TaskWaitQueue {}
-
-impl TaskWaitQueue {
-    pub const fn new() -> Self {
-        TaskWaitQueue {
-            queue: UnsafeCell::new(raw::LlmWaitQueue {
-                head: std::ptr::null_mut(),
-                tail: std::ptr::null_mut(),
-            }),
-        }
-    }
-
-    /// Releases `guard`'s mutex while parked/waiting and re-acquires it before returning.
-    /// Returns `true` when signaled, `false` on timeout.
-    pub fn wait<T>(&self, guard: &mut TaskMutexGuard<'_, T>, deadline_ns: i64) -> bool {
-        // SAFETY: caller holds `guard`'s mutex; `llm_waitq_wait` unlocks, waits, and relocks.
-        unsafe {
-            raw::llm_waitq_wait(self.queue.get(), guard.lock.mutex.get(), deadline_ns as c_long)
-                != 0
-        }
-    }
-
-    /// Wakes one waiter (FIFO). Caller must hold the associated mutex.
-    pub fn signal<T>(&self, _guard: &TaskMutexGuard<'_, T>) -> bool {
-        // SAFETY: caller holds the mutex protecting `self.queue`.
-        unsafe { raw::llm_waitq_signal(self.queue.get()) != 0 }
-    }
-
-    /// Wakes all waiters. Caller must hold the associated mutex.
-    pub fn broadcast<T>(&self, _guard: &TaskMutexGuard<'_, T>) {
-        // SAFETY: caller holds the mutex protecting `self.queue`.
-        unsafe { raw::llm_waitq_broadcast(self.queue.get()) };
-    }
-}
-
-/// Runs `f` on the blocking pool (disk I/O); inside a task the task parks.
-pub fn blocking<F: FnOnce() -> R, R>(f: F) -> R {
-    struct Slot<F, R> {
-        f: Option<F>,
-        r: Option<R>,
-    }
-    extern "C" fn tramp<F: FnOnce() -> R, R>(p: *mut c_void) -> c_long {
-        let slot = unsafe { &mut *(p as *mut Slot<F, R>) };
-        let f = slot.f.take().unwrap();
-        // A panic must not unwind through the C pool thread.
-        match catch_unwind(AssertUnwindSafe(f)) {
-            Ok(r) => {
-                slot.r = Some(r);
-                0
-            }
-            Err(_) => -1,
-        }
-    }
-    let mut slot = Slot { f: Some(f), r: None };
-    let rc = unsafe { raw::llm_rt_blocking(tramp::<F, R>, &mut slot as *mut _ as *mut c_void) };
-    if rc != 0 {
-        panic!("blocking operation panicked");
-    }
-    slot.r.unwrap()
 }
 
 // ---------------------------------------------------------------- handles
@@ -967,61 +725,6 @@ pub fn fetch(rq: &FetchRequest<'_>) -> Result<FetchResponse, String> {
     handler(rq)
 }
 
-// ---------------------------------------------------------------- HTTP server requests
-
-/// Pull-style reader over a request body (`llm_http_req_body_read`).
-pub struct BodyReader {
-    req: i64,
-}
-
-impl BodyReader {
-    /// `None` when `v` is not an HTTP request.
-    pub fn new(v: i64) -> Option<BodyReader> {
-        if unsafe { raw::llm_is_http_request(v as c_long) } == 0 {
-            return None;
-        }
-        Some(BodyReader { req: v })
-    }
-
-    /// Ok(0) at the end of the body; Err(status) when the transport failed
-    /// (400 malformed, 408 timeout, 413 too large).
-    pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, i32> {
-        let n = unsafe { raw::llm_http_req_body_read(self.req as c_long, buf.as_mut_ptr(), buf.len()) };
-        if n < 0 {
-            // body_error is the first int after the fields read by C; ask C.
-            return Err(request_body_error(self.req));
-        }
-        Ok(n as usize)
-    }
-
-    pub fn header(&self, name: &str) -> Option<String> {
-        let c = CString::new(name).ok()?;
-        // SAFETY: `llm_http_req_header` returns null or a valid NUL-terminated C string
-        // borrowed from `self.req` for the duration of this call.
-        unsafe {
-            let p = raw::llm_http_req_header(self.req as c_long, c.as_ptr());
-            if p.is_null() { None } else { Some(CStr::from_ptr(p).to_string_lossy().into_owned()) }
-        }
-    }
-
-    pub fn max_body(&self) -> i64 {
-        unsafe { raw::llm_http_req_max_body(self.req as c_long) as i64 }
-    }
-}
-
-extern "C" {
-    fn http_body_error(req: c_long) -> c_long;
-}
-
-fn request_body_error(req: i64) -> i32 {
-    let code = unsafe { http_body_error(req as c_long) } as i32;
-    if code == 0 {
-        400
-    } else {
-        code
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1041,7 +744,7 @@ mod tests {
 /// tests must exercise pure logic and never reach the runtime.
 #[cfg(feature = "stubs")]
 pub mod stubs {
-    use std::ffi::{c_char, c_int, c_long, c_void};
+    use std::ffi::{c_char, c_int};
     macro_rules! stub {
         ($($name:ident ( $($a:ident : $t:ty),* ) -> $r:ty;)*) => {
             $(#[no_mangle] pub extern "C" fn $name($(_: $t),*) -> $r { panic!(concat!("C runtime stub called: ", stringify!($name))) })*
@@ -1052,16 +755,5 @@ pub mod stubs {
         llm_clear_error() -> ();
         llm_error_code() -> c_int;
         llm_error_msg() -> *const c_char;
-        llm_ctx_swap(a: *mut *mut c_void, b: *mut c_void) -> ();
-        llm_ctx_init(a: *mut c_void, b: usize, c: extern "C" fn()) -> *mut c_void;
-        llm_try(a: super::raw::TryBodyFn, b: *mut c_void, c: super::raw::TryFallbackFn, d: *mut c_void) -> c_long;
-        llm_san_start_switch_fiber(a: *mut *mut c_void, b: *const c_void, c: usize) -> ();
-        llm_san_finish_switch_fiber(a: *mut c_void, b: *mut *const c_void, c: *mut usize) -> ();
-        llm_san_unpoison_region(a: *const c_void, b: usize) -> ();
-        llm_task_tls_enter(a: *const super::raw::LlmTaskTls, b: *mut super::raw::LlmTaskTls) -> ();
-        llm_task_tls_leave(a: *mut super::raw::LlmTaskTls, b: *const super::raw::LlmTaskTls) -> ();
-        llm_task_panic_msg_get() -> *const c_char;
-        llm_otel_get_ids(a: *mut c_long, b: *mut c_long) -> ();
-        llm_otel_set_ids(a: c_long, b: c_long) -> ();
     }
 }

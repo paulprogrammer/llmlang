@@ -4,11 +4,12 @@
 //! Shared by outbound network components (`lib/fetch`, `lib/pg`) without
 //! pulling TLS libraries into the core runtime.
 
+use socket2::{Domain, Protocol, SockAddr, SockRef, Socket, Type};
 use std::ffi::c_int;
 use std::io::{self, Read, Write};
+use std::mem::MaybeUninit;
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -24,56 +25,28 @@ fn ignore_sigpipe_once() {
     });
 }
 
-fn connect_raw_socket(
-    domain: c_int,
-    addr: *const libc::sockaddr,
-    addrlen: libc::socklen_t,
+fn connect_socket(
+    domain: Domain,
+    protocol: Option<Protocol>,
+    addr: &SockAddr,
     deadline_ns: i64,
-) -> io::Result<OwnedFd> {
+) -> io::Result<Socket> {
     ignore_sigpipe_once();
-    // SAFETY: creates a TCP/Unix stream socket and wraps it immediately in `OwnedFd`.
-    let fd = unsafe {
-        let raw = libc::socket(domain, libc::SOCK_STREAM, 0);
-        if raw < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        OwnedFd::from_raw_fd(raw)
-    };
-    let raw = fd.as_raw_fd();
-    // SAFETY: `raw` is an open socket owned by `fd`.
-    unsafe {
-        let flags = libc::fcntl(raw, libc::F_GETFD, 0);
-        if flags >= 0 {
-            libc::fcntl(raw, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-        }
-        let fl = libc::fcntl(raw, libc::F_GETFL, 0);
-        if fl < 0 || libc::fcntl(raw, libc::F_SETFL, fl | libc::O_NONBLOCK) < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        #[cfg(target_vendor = "apple")]
-        {
-            let one: c_int = 1;
-            libc::setsockopt(
-                raw,
-                libc::SOL_SOCKET,
-                libc::SO_NOSIGPIPE,
-                &one as *const c_int as *const libc::c_void,
-                std::mem::size_of::<c_int>() as libc::socklen_t,
-            );
+    let sock = Socket::new(domain, Type::STREAM, protocol)?;
+    #[cfg(target_vendor = "apple")]
+    let _ = sock.set_nosigpipe(true);
+    sock.set_nonblocking(true)?;
+    match sock.connect(addr) {
+        Ok(()) => return Ok(sock),
+        Err(err) => {
+            let code = err.raw_os_error().unwrap_or(0);
+            if code != libc::EINPROGRESS && code != libc::EWOULDBLOCK && code != libc::EINTR {
+                return Err(err);
+            }
         }
     }
 
-    // SAFETY: `addr` points to a valid `addrlen`-byte socket address matching `domain`.
-    let rc = unsafe { libc::connect(raw, addr, addrlen) };
-    if rc == 0 {
-        return Ok(fd);
-    }
-    let err = io::Error::last_os_error();
-    let code = err.raw_os_error().unwrap_or(0);
-    if code != libc::EINPROGRESS && code != libc::EWOULDBLOCK && code != libc::EINTR {
-        return Err(err);
-    }
-
+    let raw = sock.as_raw_fd();
     loop {
         if deadline_ns > 0 && crate::monotonic_ns() >= deadline_ns {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "connect timed out"));
@@ -85,28 +58,11 @@ fn connect_raw_socket(
         if r < 0 {
             return Err(io::Error::other("connect wait failed"));
         }
-        let mut so_err: c_int = 0;
-        let mut len = std::mem::size_of::<c_int>() as libc::socklen_t;
-        // SAFETY: `raw` is a live socket; `so_err` and `len` are writable.
-        let grc = unsafe {
-            libc::getsockopt(
-                raw,
-                libc::SOL_SOCKET,
-                libc::SO_ERROR,
-                &mut so_err as *mut c_int as *mut libc::c_void,
-                &mut len,
-            )
-        };
-        if grc < 0 {
-            return Err(io::Error::last_os_error());
+        match sock.take_error()? {
+            Some(err) if err.raw_os_error() == Some(libc::EINPROGRESS) => continue,
+            Some(err) => return Err(err),
+            None => return Ok(sock),
         }
-        if so_err == libc::EINPROGRESS {
-            continue;
-        }
-        if so_err != 0 {
-            return Err(io::Error::from_raw_os_error(so_err));
-        }
-        return Ok(fd);
     }
 }
 
@@ -131,49 +87,9 @@ pub struct TaskTcpStream {
 
 impl TaskTcpStream {
     pub fn connect(addr: SocketAddr, deadline_ns: i64) -> io::Result<Self> {
-        let fd = match addr {
-            SocketAddr::V4(v4) => {
-                // SAFETY: zero-initialized `sockaddr_in` populated with IPv4 fields.
-                let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-                #[cfg(target_vendor = "apple")]
-                {
-                    sa.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
-                }
-                sa.sin_family = libc::AF_INET as libc::sa_family_t;
-                sa.sin_port = v4.port().to_be();
-                sa.sin_addr = libc::in_addr {
-                    s_addr: u32::from_ne_bytes(v4.ip().octets()),
-                };
-                connect_raw_socket(
-                    libc::AF_INET,
-                    &sa as *const libc::sockaddr_in as *const libc::sockaddr,
-                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-                    deadline_ns,
-                )?
-            }
-            SocketAddr::V6(v6) => {
-                // SAFETY: zero-initialized `sockaddr_in6` populated with IPv6 fields.
-                let mut sa: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
-                #[cfg(target_vendor = "apple")]
-                {
-                    sa.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
-                }
-                sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-                sa.sin6_port = v6.port().to_be();
-                sa.sin6_flowinfo = v6.flowinfo();
-                sa.sin6_addr = libc::in6_addr {
-                    s6_addr: v6.ip().octets(),
-                };
-                sa.sin6_scope_id = v6.scope_id();
-                connect_raw_socket(
-                    libc::AF_INET6,
-                    &sa as *const libc::sockaddr_in6 as *const libc::sockaddr,
-                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
-                    deadline_ns,
-                )?
-            }
-        };
-        let stream = TcpStream::from(fd);
+        let domain = Domain::for_address(addr);
+        let sock = connect_socket(domain, Some(Protocol::TCP), &SockAddr::from(addr), deadline_ns)?;
+        let stream = TcpStream::from(sock);
         let _ = stream.set_nodelay(true);
         Ok(TaskTcpStream {
             stream: Arc::new(stream),
@@ -287,31 +203,10 @@ pub struct TaskUnixStream {
 
 impl TaskUnixStream {
     pub fn connect(path: &Path, deadline_ns: i64) -> io::Result<Self> {
-        let bytes = path.as_os_str().as_bytes();
-        // SAFETY: zero-initialized `sockaddr_un` populated with path bytes.
-        let mut sa: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-        if bytes.len() >= sa.sun_path.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "unix socket path too long",
-            ));
-        }
-        sa.sun_family = libc::AF_UNIX as libc::sa_family_t;
-        for (i, &b) in bytes.iter().enumerate() {
-            sa.sun_path[i] = b as libc::c_char;
-        }
-        #[cfg(target_vendor = "apple")]
-        {
-            sa.sun_len = std::mem::size_of::<libc::sockaddr_un>() as u8;
-        }
-        let fd = connect_raw_socket(
-            libc::AF_UNIX,
-            &sa as *const libc::sockaddr_un as *const libc::sockaddr,
-            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
-            deadline_ns,
-        )?;
+        let sa = SockAddr::unix(path)?;
+        let sock = connect_socket(Domain::UNIX, None, &sa, deadline_ns)?;
         Ok(TaskUnixStream {
-            stream: UnixStream::from(fd),
+            stream: UnixStream::from(OwnedFd::from(sock)),
             deadline_ns: AtomicI64::new(deadline_ns),
         })
     }
@@ -327,14 +222,15 @@ impl TaskUnixStream {
     }
 
     pub fn is_open(&self) -> bool {
-        let mut pfd = libc::pollfd {
-            fd: self.stream.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `pfd` is a valid 1-element `pollfd` array for a live fd.
-        let r = unsafe { libc::poll(&mut pfd, 1, 0) };
-        r == 0
+        let sock = SockRef::from(&self.stream);
+        let mut buf = [MaybeUninit::uninit(); 1];
+        loop {
+            match sock.peek(&mut buf) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return true,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Ok(_) | Err(_) => return false,
+            }
+        }
     }
 }
 

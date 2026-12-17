@@ -1,8 +1,6 @@
 //! OTel per-task/per-thread span context and asynchronous telemetry emission queue.
 
-use crate::{llm_monotonic_ns, with_current_task_otel_stack};
-use llm_rt_sys as rt;
-use llm_rt_sys::raw;
+use crate::{http_client_hook, llm_monotonic_ns, raw, with_current_task_otel_stack};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::c_long;
@@ -11,6 +9,12 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::thread::JoinHandle;
+
+fn new_rt_string(s: &str) -> c_long {
+    let b = s.as_bytes();
+    let cut = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    llm_memory::alloc_string_bytes(&b[..cut]) as c_long
+}
 
 pub const LLM_OTEL_STACK_DEPTH: usize = 256;
 
@@ -113,7 +117,7 @@ pub extern "C" fn llm_otel_exit_span() {
 pub extern "C" fn llm_otel_get_context() -> c_long {
     let (trace_id, span_id) = otel_get_ids();
     let s = format!("{}:{}", trace_id, span_id);
-    rt::new_string(&s) as c_long
+    new_rt_string(&s)
 }
 
 #[no_mangle]
@@ -148,8 +152,8 @@ static G_OTEL_HTTP_WARNED: AtomicBool = AtomicBool::new(false);
 
 fn run_emission_task(task: EmissionTask) {
     if task.ty == 1 || task.ty == 3 {
-        let res = if rt::has_http_client() {
-            rt::call_http_client(task.arg1 as i64, task.arg2 as i64, task.arg3 as i64)
+        let res = if let Some(client) = http_client_hook() {
+            client(task.arg1, task.arg2, task.arg3)
         } else {
             if !G_OTEL_HTTP_WARNED.swap(true, Ordering::Relaxed) {
                 eprintln!(
@@ -157,7 +161,7 @@ fn run_emission_task(task: EmissionTask) {
                 );
             }
             if task.arg3 != 0 {
-                rt::with_arg_cstr_bytes(task.arg3 as i64, |bytes| {
+                llm_memory::with_arg_cstr_bytes(task.arg3 as i64, |bytes| {
                     let mut out = std::io::stdout().lock();
                     let _ = out.write_all(bytes);
                     let _ = out.write_all(b"\n");
@@ -165,34 +169,34 @@ fn run_emission_task(task: EmissionTask) {
             }
             0
         };
-        rt::drop_value(res);
-        rt::drop_value(task.arg1 as i64);
-        rt::drop_value(task.arg2 as i64);
+        llm_memory::drop_val(res);
+        llm_memory::drop_val(task.arg1);
+        llm_memory::drop_val(task.arg2);
         if task.arg3 != 0 {
-            rt::drop_value(task.arg3 as i64);
+            llm_memory::drop_val(task.arg3);
         }
     } else if task.ty == 2 {
         if task.arg1 != 0 {
-            rt::with_arg_cstr_bytes(task.arg1 as i64, |bytes| {
+            llm_memory::with_arg_cstr_bytes(task.arg1 as i64, |bytes| {
                 let mut out = std::io::stdout().lock();
                 let _ = out.write_all(bytes);
                 let _ = out.write_all(b"\n");
                 let _ = out.flush();
             });
-            rt::drop_value(task.arg1 as i64);
+            llm_memory::drop_val(task.arg1);
         }
     } else if task.ty == 4 {
         if task.arg1 != 0 && task.arg2 != 0 {
-            rt::with_arg_cstr_str(task.arg1 as i64, |path| {
-                rt::with_arg_cstr_bytes(task.arg2 as i64, |msg| {
+            llm_memory::with_arg_cstr_str(task.arg1 as i64, |path| {
+                llm_memory::with_arg_cstr_bytes(task.arg2 as i64, |msg| {
                     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
                         let _ = f.write_all(msg);
                         let _ = f.write_all(b"\n");
                     }
                 });
             });
-            rt::drop_value(task.arg1 as i64);
-            rt::drop_value(task.arg2 as i64);
+            llm_memory::drop_val(task.arg1);
+            llm_memory::drop_val(task.arg2);
         }
     }
 }
@@ -251,21 +255,18 @@ pub extern "C" fn llm_emit_wait_all() {
 #[no_mangle]
 pub extern "C" fn llm_otel_emit_span(name_ptr: c_long, start: c_long, end: c_long) {
     let (trace_id, span_id) = otel_get_ids();
-    let name = rt::with_arg_cstr_bytes(name_ptr as i64, |b| String::from_utf8_lossy(b).into_owned())
-        .unwrap_or_default();
+    let name = llm_memory::with_arg_cstr_bytes(name_ptr as i64, |b| {
+        String::from_utf8_lossy(b).into_owned()
+    })
+    .unwrap_or_default();
     let json = format!(
         "{{\"trace_id\":\"{}\",\"span_id\":\"{}\",\"name\":\"{}\",\"start_time\":{},\"end_time\":{}}}",
         trace_id, span_id, name, start, end
     );
-    let payload = rt::new_string(&json) as c_long;
+    let payload = new_rt_string(&json);
     match std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT") {
         Ok(endpoint) if !endpoint.is_empty() => {
-            llm_emit_async(
-                3,
-                rt::new_string("POST") as c_long,
-                rt::new_string(&endpoint) as c_long,
-                payload,
-            );
+            llm_emit_async(3, new_rt_string("POST"), new_rt_string(&endpoint), payload);
         }
         _ => {
             llm_emit_async(2, payload, 0, 0);
