@@ -342,7 +342,7 @@ class PanicTests(unittest.TestCase):
     LeakSanitizer like the others, so any per-panic leak fails the suite."""
 
     def test_panicking_handler_returns_500_and_server_survives(self):
-        srv = Server({"LLM_CARRIERS": "2"})
+        srv = Server()
         try:
             status, _, _ = srv.get("/panic")
             self.assertEqual(status, 500)
@@ -361,7 +361,7 @@ class PanicTests(unittest.TestCase):
     def test_memory_flat_across_twenty_thousand_panics(self):
         """Resident memory after warm-up stays within 3 % over 20,000
         panicking requests (the runtime before unwinding grew about 9 %)."""
-        srv = Server({"LLM_CARRIERS": "2"})
+        srv = Server()
 
         def rss_kb():
             with open(f"/proc/{srv.proc.pid}/status") as f:
@@ -386,22 +386,26 @@ class PanicTests(unittest.TestCase):
                 t.join()
             self.assertEqual(errors, [])
 
+        idle = []
         try:
+            # Hold idle keep-alive connections open across the burst so parked
+            # timers sit in CarrierLocal::timers; cancelled timers from finished
+            # requests must be removed immediately instead of retaining tasks.
+            for _ in range(4):
+                s = socket.create_connection(("127.0.0.1", srv.port))
+                s.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+                s.recv(4096)
+                idle.append(s)
             burst(10000)  # allocator arenas and cached task stacks settle
-            time.sleep(0.05)
             warm = rss_kb()
             burst(20000)
-            time.sleep(0.05)
             after = rss_kb()
-            # Allow max(3%, 512 kB) for one-time stack-cache/arena page growth
-            # under parallel CI CPU contention (a real leak like pre-unwinding's
-            # 66 B/req grows by ~1,320 kB across 20,000 panics; LSan also checks
-            # exact 0-byte leaks in the sanitizer stage).
-            limit = max(warm * 1.03, warm + 512)
-            self.assertLessEqual(after, limit,
-                                 f"resident memory grew from {warm} kB to {after} kB (limit {limit:.0f} kB)")
+            self.assertLessEqual(after, warm * 1.03,
+                                 f"resident memory grew from {warm} kB to {after} kB")
             self.assertEqual(srv.get("/health")[0], 200)
         finally:
+            for s in idle:
+                s.close()
             srv.stop()
 
 

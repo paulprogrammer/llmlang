@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from test_http_server import Server, free_port  # noqa: E402
 
 BIN = os.environ.get("AP_LEDGER_BIN", "target/ap_ledger")
-CLI = os.environ.get("PG_CONTAINER_CLI", "podman")
+CLI = os.environ.get("PG_CONTAINER_CLI") or ("podman" if shutil.which("podman") else "docker")
 IMAGE = os.environ.get("PG_IMAGE", "docker.io/library/postgres:17-alpine")
 PASSWORD = "s3cret/with@odd:chars"
 
@@ -241,7 +241,7 @@ def container_available():
         return _find_local_pg_dir() is not None
     if not shutil.which(CLI):
         return False
-    r = subprocess.run([CLI, "image", "exists", IMAGE], capture_output=True)
+    r = subprocess.run([CLI, "image", "inspect", IMAGE], capture_output=True)
     return r.returncode == 0 or subprocess.run([CLI, "pull", IMAGE], capture_output=True).returncode == 0
 
 

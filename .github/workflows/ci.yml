@@ -18,7 +18,16 @@ env:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    name: Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
 
     steps:
     - uses: actions/checkout@v4
@@ -42,7 +51,7 @@ jobs:
 
     - name: Install dependencies
       # libssl-dev: fetch, pg, jose, and store_gcs (openssl crate).
-      # podman ships with the runner image; the pg and e2e suites pull
+      # podman/docker ships with the runner image; the pg and e2e suites pull
       # postgres:17-alpine and run it with TLS. libclang-rt-22-dev: the
       # ASan/UBSan runtimes for llm-test's sanitizer stage.
       run: |
@@ -125,3 +134,23 @@ jobs:
 
     - name: Run MCP semantic patch test
       run: python3 tests/run_semantic_patch.py
+
+  alpine-build:
+    name: Alpine musl (x86_64)
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Build and test (Alpine musl)
+      run: |
+        docker run --rm -v ${{ github.workspace }}:/workspace -w /workspace alpine:edge sh -c "
+          apk add --no-cache rust cargo llvm22-dev clang-dev clang musl-dev openssl openssl-dev pkgconf curl mbedtls2-dev sqlite-dev bash zstd-dev libffi-dev gcc g++ make git python3 &&
+          export PATH=\"/usr/lib/llvm22/bin:\$PATH\" &&
+          export LLVM_SYS_221_PREFIX=\"/usr/lib/llvm22\" &&
+          export LLM_TEST_TIME_SCALE=3 &&
+          cargo build --verbose &&
+          cargo test --verbose &&
+          ./llm-test &&
+          python3 tests/run_semantic_patch.py
+        "

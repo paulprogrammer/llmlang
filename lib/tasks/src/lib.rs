@@ -13,8 +13,7 @@ mod otel;
 
 use otel::OtelStack;
 use std::cell::{Cell, UnsafeCell};
-use std::cmp::{Ordering as CmpOrd, Reverse};
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{c_char, c_int, c_long, c_ulong, c_void, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::{null, null_mut};
@@ -377,40 +376,15 @@ pub struct LlmTask {
     data: *mut c_void,
     carrier: &'static LlmCarrier,
     state: c_int,
-    // Timer heap entries still referencing this task. A task can finish while
-    // an entry from an earlier park (woken early by fd readiness) is still
-    // queued, so the struct outlives the task until the last entry is popped.
-    timer_refs: c_int,
+    // Active timer key in `CarrierLocal::timers`, removed immediately when the
+    // task wakes early or finishes so completed tasks are never retained.
+    timer_key: Option<(c_long, u64)>,
     park_token: c_ulong,
     wake_reason: c_int, // 1 woken, 0 timeout
     // Saved per-task C thread-locals (trap stack, panic msg, last error, OTel ids).
     tls: raw::LlmTaskTls,
     otel_stack: OtelStack,
     san_fake: *mut c_void, // ASan fake-stack handle while switched out
-}
-
-#[derive(Clone, Copy)]
-struct TimerEntry {
-    deadline: c_long,
-    task: *mut LlmTask,
-    token: c_ulong,
-}
-
-impl PartialEq for TimerEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.deadline == other.deadline
-    }
-}
-impl Eq for TimerEntry {}
-impl PartialOrd for TimerEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<CmpOrd> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for TimerEntry {
-    fn cmp(&self, other: &Self) -> CmpOrd {
-        self.deadline.cmp(&other.deadline)
-    }
 }
 
 struct CarrierInbox {
@@ -428,7 +402,8 @@ struct CarrierLocal {
     scratch_spawns: VecDeque<*mut LlmTask>,
     scratch_wakes: VecDeque<(*mut LlmTask, c_ulong)>,
     reactor: sys::Reactor,
-    timers: BinaryHeap<Reverse<TimerEntry>>,
+    timers: BTreeMap<(c_long, u64), (*mut LlmTask, c_ulong)>,
+    timer_seq: u64,
     // Stack cache, so short-lived connection tasks do not mmap per request.
     stack_cache: Vec<*mut c_void>,
     // Scheduler stack bounds, learned on the first switch into a task (ASan).
@@ -561,31 +536,23 @@ impl CarrierLocal {
         if (*t).state != T_PARKED || (*t).park_token != token {
             return; // stale
         }
+        self.timer_cancel(t);
         (*t).wake_reason = reason;
         self.enqueue(t);
     }
 
     unsafe fn timer_push(&mut self, deadline: c_long, t: *mut LlmTask, token: c_ulong) {
-        (*t).timer_refs += 1;
-        self.timers.push(Reverse(TimerEntry { deadline, task: t, token }));
+        self.timer_cancel(t);
+        let seq = self.timer_seq;
+        self.timer_seq = self.timer_seq.wrapping_add(1);
+        let key = (deadline, seq);
+        self.timers.insert(key, (t, token));
+        (*t).timer_key = Some(key);
     }
 
-    /// Drops heap entries whose park already ended, so the heap does not grow
-    /// with every request that finished before its deadline.
-    unsafe fn timer_prune_top(&mut self) {
-        while let Some(&Reverse(e)) = self.timers.peek() {
-            if (*e.task).state == T_PARKED && (*e.task).park_token == e.token {
-                break;
-            }
-            let Reverse(dead) = self.timers.pop().unwrap();
-            self.timer_release(dead.task);
-        }
-    }
-
-    unsafe fn timer_release(&mut self, t: *mut LlmTask) {
-        (*t).timer_refs -= 1;
-        if (*t).timer_refs == 0 && (*t).state == T_DONE {
-            self.task_free(t);
+    unsafe fn timer_cancel(&mut self, t: *mut LlmTask) {
+        if let Some(key) = (*t).timer_key.take() {
+            self.timers.remove(&key);
         }
     }
 
@@ -601,6 +568,7 @@ impl CarrierLocal {
     }
 
     unsafe fn task_free(&mut self, t: *mut LlmTask) {
+        self.timer_cancel(t);
         if !(*t).stack_map.is_null() {
             if self.stack_cache.len() < STACK_CACHE_CAP {
                 self.stack_cache.push((*t).stack_map);
@@ -618,9 +586,7 @@ impl CarrierLocal {
             }
             G_LIVE_TASKS.fetch_sub(1, Ordering::SeqCst);
         }
-        if (*t).timer_refs == 0 {
-            drop(Box::from_raw(t));
-        }
+        drop(Box::from_raw(t));
     }
 }
 
@@ -724,7 +690,7 @@ unsafe fn task_new(
         data: null_mut(),
         carrier,
         state: 0,
-        timer_refs: 0,
+        timer_key: None,
         park_token: 0,
         wake_reason: 0,
         tls: raw::LlmTaskTls::zeroed(),
@@ -811,18 +777,21 @@ fn carrier_main(c: &'static LlmCarrier) {
         // SAFETY: polls reactor and fires expired timers on this carrier's own thread.
         unsafe {
             c.with_local(|loc| {
-                loc.timer_prune_top();
-                let timeout_ms: c_int = if let Some(&Reverse(top)) = loc.timers.peek() {
+                let timeout_ms: c_int = if let Some((&(deadline, _), _)) = loc.timers.first_key_value() {
                     let now = sys::monotonic_ns() as i64;
-                    ns_to_poll_timeout((top.deadline as i64) - now)
+                    ns_to_poll_timeout((deadline as i64) - now)
                 } else {
                     -1
                 };
 
                 let run_q = &mut loc.run_queue;
+                let timers = &mut loc.timers;
                 loc.reactor.wait_and_dispatch(timeout_ms, |src, rev| {
                     let task = (*src).task;
                     if (*task).state == T_PARKED && (*task).park_token == (*src).token {
+                        if let Some(key) = (*task).timer_key.take() {
+                            timers.remove(&key);
+                        }
                         (*(*src).pfd).revents = rev;
                         (*task).wake_reason = 1;
                         (*task).state = T_READY;
@@ -831,13 +800,13 @@ fn carrier_main(c: &'static LlmCarrier) {
                 });
 
                 let now = sys::monotonic_ns();
-                while let Some(&Reverse(top)) = loc.timers.peek() {
-                    if top.deadline > now {
+                while let Some((&(deadline, _), _)) = loc.timers.first_key_value() {
+                    if deadline > now {
                         break;
                     }
-                    let Reverse(e) = loc.timers.pop().unwrap();
-                    loc.resume_parked(e.task, e.token, 0);
-                    loc.timer_release(e.task);
+                    let (_, (task, token)) = loc.timers.pop_first().unwrap();
+                    (*task).timer_key = None;
+                    loc.resume_parked(task, token, 0);
                 }
             });
         }
@@ -874,7 +843,8 @@ fn ensure_tasks() -> &'static [LlmCarrier] {
                     scratch_spawns: VecDeque::new(),
                     scratch_wakes: VecDeque::new(),
                     reactor,
-                    timers: BinaryHeap::new(),
+                    timers: BTreeMap::new(),
+                    timer_seq: 0,
                     stack_cache: Vec::with_capacity(STACK_CACHE_CAP),
                     sched_stack_bottom: null(),
                     sched_stack_size: 0,

@@ -25,32 +25,22 @@ pub struct OtelFrame {
 }
 
 pub struct OtelStack {
-    frames: [OtelFrame; LLM_OTEL_STACK_DEPTH],
-    depth: usize,
+    frames: Vec<OtelFrame>,
 }
 
 impl OtelStack {
     pub const fn new() -> Self {
-        OtelStack {
-            frames: [OtelFrame { trace_id: 0, span_id: 0 }; LLM_OTEL_STACK_DEPTH],
-            depth: 0,
-        }
+        OtelStack { frames: Vec::new() }
     }
 
     pub fn push(&mut self, trace_id: c_long, span_id: c_long) {
-        if self.depth < LLM_OTEL_STACK_DEPTH {
-            self.frames[self.depth] = OtelFrame { trace_id, span_id };
-            self.depth += 1;
+        if self.frames.len() < LLM_OTEL_STACK_DEPTH {
+            self.frames.push(OtelFrame { trace_id, span_id });
         }
     }
 
     pub fn pop(&mut self) -> Option<OtelFrame> {
-        if self.depth > 0 {
-            self.depth -= 1;
-            Some(self.frames[self.depth])
-        } else {
-            None
-        }
+        self.frames.pop()
     }
 }
 
