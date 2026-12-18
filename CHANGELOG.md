@@ -2,6 +2,20 @@
 
 All notable changes to llmlang. Versions follow [SemVer](https://semver.org/) (see `RELEASE_GUIDE.md`); entries are grouped by kind, newest release first. Commit hashes point at the change itself.
 
+## [0.6.1] - 2026-12-18
+
+Patch release fixing cross-platform release builds (Linux `arm64`, Alpine `musl`, and `macOS`), hardening task-runtime memory retention under idle keep-alive load, and parallelizing the test suite.
+
+### Fixed
+- **Task runtime timer & frame memory.** Replaced the `BinaryHeap` + lazy-prune timer queue in `lib/tasks` with a `BTreeMap` keyed by `(deadline, id)` for immediate `O(log N)` timer removal on wake/exit (preventing parked tasks behind idle keep-alive sockets from retaining `LlmTask` structs under burst load), and changed `OtelStack` to lazy `Vec<OtelFrame>` allocation, shrinking `LlmTask` ~26x. (`1618868`)
+- **Linux `arm64` target-selection test.** Selected a genuine cross target (`x86_64-unknown-linux-gnu`) in `test_cpu_selection` on `aarch64` hosts. (`1dc4015`)
+- **Alpine `musl` runtime, DuckDB, timing & PostgreSQL.** Used `libc::getrandom` on Linux in `lib/llm-rt-sys` and `libc::time_t` in `lib/tasks` (`1dc4015`); added musl SHA-256 targets (`linux-amd64-musl`, `linux-arm64-musl`) and `.asset` cache tagging to `lib/duckdb/fetch_libduckdb.sh`, bypassed BusyBox `timeout` and added a `python3` fallback in `tests/lib/timing.sh`, and enabled local PostgreSQL fallback (with root-to-`postgres` privilege drop) in `tests/integration/test_pg.py` (`04f1468`).
+- **`macOS` test & runner portability.** Handled loopback `BrokenPipeError`/`ConnectionResetError` on early 413 responses in `Server.raw` (`1dc4015`), guarded empty array expansions under bash 3.2 `set -u` in `tests/lib/timing.sh`, replaced `curl --retry-delay 0.2` with a portable `curl_retry()` loop (`d0e5791`), and supported `docker` alongside `podman` in `test_pg.py` (`1618868`).
+- **Panic-unwind C test race.** Scoped the `OWNED request` block before `mark_done()` in `tests/runtime/panic_unwind_test.c`. (`16deab2`)
+
+### Changed
+- **Parallel test suite & CI coverage.** Added a portable bash 3.2+ worker pool in `tests/lib/timing.sh` and parallelized `./llm-test`, `run_integration.sh`, `run_link_tests.sh`, and `run_c_tests.sh` with concurrency-safe locking in `llm-clang` (`1dc4015`), and added `Linux (arm64)` and `Alpine musl (x86_64)` jobs to `.github/workflows/ci.yml` (`1618868`, `04f1468`).
+
 ## [0.6.0] - 2026-12-18
 
 This release turns llmlang from a single-binary language with a monolithic C runtime into a Rust-first core plus opt-in component libraries, adds strict typing across shapes, parameters, return values, `f64` FFI, and `money`, and hardens memory safety (exact value tracking, panic unwinding, and an 863 → 200 `unsafe` reduction). Programs written for v0.5.0 keep compiling; behavior changes are listed under Changed.
