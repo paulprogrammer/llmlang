@@ -55,6 +55,9 @@ while [ $i -lt ${#args[@]} ]; do
         --sanitize)
             LLM_SANITIZE=1
             ;;
+        --debug-router)
+            compiler_args+=("--debug-router")
+            ;;
         --target|--target=*)
             # Linking needs a runtime and component libraries built for the
             # target, which this script does not cross-build.

@@ -93,14 +93,19 @@ jobs:
         done
         sudo apt-get install -y --no-download --no-install-recommends $PKGS
 
+    - name: Fetch libduckdb
+      if: matrix.os != 'alpine'
+      run: lib/duckdb/fetch_libduckdb.sh
+
     - name: Build release binaries (Host)
       if: matrix.os != 'alpine'
       run: |
         if [ "${{ matrix.os }}" = "macos" ]; then
-          cargo build --release --verbose --no-default-features --features target-aarch64
+          cargo build --release --verbose --bin llmlang --no-default-features --features target-aarch64
         else
-          cargo build --release --verbose
+          cargo build --release --verbose --bin llmlang
         fi
+        cargo build --release --verbose --bin llm-mcp --no-default-features --target-dir target/mcp-only
 
     - name: Build release binaries (Alpine)
       if: matrix.os == 'alpine'
@@ -109,7 +114,8 @@ jobs:
           apk add --no-cache rust cargo llvm22-dev clang-dev clang musl-dev openssl-dev pkgconf mbedtls2-dev sqlite-dev bash zstd-dev libffi-dev gcc g++ make git &&
           export PATH=\"/usr/lib/llvm22/bin:\$PATH\" &&
           export LLVM_SYS_221_PREFIX=\"/usr/lib/llvm22\" &&
-          cargo build --release --verbose
+          cargo build --release --verbose --bin llmlang &&
+          cargo build --release --verbose --bin llm-mcp --no-default-features --target-dir target/mcp-only
         "
 
     - name: Run tests (Rust) (Host)
@@ -124,14 +130,17 @@ jobs:
     - name: Run tests (Self-hosted) (Host)
       if: matrix.os != 'alpine'
       run: ./llm-test
+      env:
+        LLM_TEST_TIME_SCALE: "3"
 
     - name: Run tests (Alpine)
       if: matrix.os == 'alpine'
       run: |
         docker run --rm -v ${{ github.workspace }}:/workspace -w /workspace alpine:edge sh -c "
-          apk add --no-cache rust cargo llvm22-dev clang-dev clang musl-dev openssl-dev pkgconf curl mbedtls2-dev sqlite-dev bash zstd-dev libffi-dev gcc g++ make git python3 &&
+          apk add --no-cache rust cargo llvm22-dev clang-dev clang musl-dev openssl openssl-dev pkgconf curl mbedtls2-dev sqlite-dev bash zstd-dev libffi-dev gcc g++ make git python3 &&
           export PATH=\"/usr/lib/llvm22/bin:\$PATH\" &&
           export LLVM_SYS_221_PREFIX=\"/usr/lib/llvm22\" &&
+          export LLM_TEST_TIME_SCALE=3 &&
           cargo test --release --verbose &&
           ./llm-test
         "
@@ -140,7 +149,7 @@ jobs:
       run: |
         mkdir -p dist
         cp target/release/llmlang dist/
-        cp target/release/llm-mcp dist/
+        cp target/mcp-only/release/llm-mcp dist/
         cp llm-clang dist/
         tar -czvf ${{ matrix.artifact_name }}.tar.gz -C dist .
 

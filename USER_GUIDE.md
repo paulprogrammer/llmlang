@@ -37,17 +37,21 @@ echo $?
 | Flag | Description | Default |
 | :--- | :--- | :--- |
 | `-o <path>` | Set output binary/object path. | `a.out` |
-| `-S, --emit-ir` | Emit LLVM IR instead of binary. | `false` |
+| `-S, --emit-ir` | Emit LLVM IR instead of an object/binary. | `false` |
+| `--emit-sig` | Emit a `.llmi` interface file alongside compilation. | `false` |
+| `-I <path>` | Add a directory to the module and component search path (repeatable). | none |
 | `-c, --config <file>` | Load a JSON config file. | `None` |
 | `--parallel <n>` | Complexity threshold for auto-parallelism. | `50` |
 | `--threads <n>` | Number of worker threads in the pool. | `8` |
 | `--queue <n>` | Work-stealing queue size. | `64` |
 | `--target <triple>` | Emit the object for another 64-bit target, e.g. `aarch64-unknown-linux-gnu` (`llmlang` only; `llm-clang` links for the host). | host |
 | `--cpu <name>` | CPU to generate code for: `x86-64-v3` (default on x86_64), `generic` (default on aarch64/riscv64), `native` (the build machine), or an LLVM CPU name such as `x86-64-v2` or `neoverse-n1`. Also read from `LLM_CPU`; `llm-clang` passes it through. | `x86-64-v3` on x86_64, `generic` elsewhere |
+| `--sanitize` | Instrument generated code with AddressSanitizer (`llm-clang` also builds C runtime/components with ASan + UBSan; equivalent to `LLM_SANITIZE=1`). | `false` |
+| `--debug-router` | Emit `raw_path:` / `path:` / `method:` stdout trace lines in generated `rt` HTTP router dispatchers (also enabled by `LLM_DEBUG_ROUTER=1`; `llm-clang` passes it through). | `false` |
 
 **Choosing a CPU.** By default, x86_64 builds target the `x86-64-v3` datacenter baseline (AVX, AVX2, FMA, BMI1/2 — standard on RHEL 10, AWS/GCP/Azure modern fleets, and GitHub Actions runners) so SoA columnar loops get 256-bit AVX2 vectorization without emitting AVX-512 instructions that crash with SIGILL on servers without AVX-512. Builds for aarch64 and riscv64 default to `generic`. Pass `--cpu native` on a host build to tune exclusively for the build machine, or `--cpu x86-64-v2` for pre-Haswell (2009–2013) x86_64 hardware. `--cpu native` with `--target` is E021.
 
-**Sanitizer builds.** `LLM_SANITIZE=1 ./llm-clang prog.llm -o prog` (or `llm-clang --sanitize`) instruments the generated code with AddressSanitizer and builds the C runtime and components with AddressSanitizer and UndefinedBehaviorSanitizer; LeakSanitizer reports unreleased memory at exit. It keeps the native CPU, so it checks the AVX-512 code valgrind cannot run. Instrumented objects live apart from normal ones (`target/runtime-san`, `target/components-san`); Rust components link uninstrumented. AddressSanitizer's documented typical cost is about 2x the run time and 3x the memory. Run with `ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1` (LeakSanitizer is Linux-only; leave `detect_leaks` out on macOS). `llm-test` runs every program, leak test and integration suite this way as its last stage (`LLM_TEST_SANITIZE=0` skips it; it also skips itself when clang cannot link the sanitizer runtimes).
+**Sanitizer builds.** `LLM_SANITIZE=1 ./llm-clang prog.llm -o prog` (or `llm-clang --sanitize`) instruments the generated code with AddressSanitizer and builds the C runtime shims and C components with AddressSanitizer and UndefinedBehaviorSanitizer; LeakSanitizer reports unreleased memory at exit. Unlike valgrind (which requires `--cpu x86-64-v2` on AVX-512 machines), sanitizer builds check the default `x86-64-v3` (or `--cpu native`) code directly. Instrumented objects live apart from normal ones (`target/runtime-san`, `target/components-san`); the Rust runtime/component staticlib links uninstrumented (with allocations still routed through ASan's allocator). AddressSanitizer's documented typical cost is about 2x the run time and 3x the memory. Run with `ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1` (LeakSanitizer is Linux-only; leave `detect_leaks` out on macOS). `llm-test` runs every program, leak test and integration suite this way as its last stage (`LLM_TEST_SANITIZE=0` skips it; it also skips itself when clang cannot link the sanitizer runtimes).
 
 **Code generation backends.** LLVM is linked into `llmlang` statically, and each backend adds its whole code generator to the binary, so backends are Cargo features: `target-x86` and `target-aarch64` by default, `target-riscv` on request (`cargo build --release --features target-riscv`). `llmlang --version` lists the backends a build contains; asking for a target whose backend is missing fails with E021 and names the feature to enable. Only 64-bit targets are accepted (the runtime assumes 64-bit integers and pointers); WebAssembly is not offered because the runtime needs threads and sockets.
 
@@ -184,7 +188,7 @@ For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://
 
 | Operation | Syntax | Description |
 | :--- | :--- | :--- |
-| **Define** | `: name p1 p2 body` | Define a function. Parameters may be typed: `: late_fee b:Bill days:int memo:str`. |
+| **Define** | `: name[:ret] p1:type ... body` | Define a function with optional return and parameter types (`int`, `money`, `f64`, `bool`, `str`, `bytes`, `handle`, `<Shape>`). |
 | **Export** | `X ...` | Mark a definition for external consumption. |
 | **Apply** | `@<n> func args` | Call a function with `<n>` arguments (defaults to 1). |
 | **Branch** | `? cond t f` | Conditional branch (phi-merge). |
@@ -206,38 +210,40 @@ For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://
 | **Loc** | `sf s pat` | Find index of pattern in string. |
 | **Regex** | `sr s regex` | Match string against regex. |
 | **System** | `( h`, `) h s` | Read/Write to/from file handles. |
-| **Stringify**| `str i64` | Convert integer to string. |
+| **Stringify**| `str int\|f64` | Convert integer or `f64` to string. |
 | **Split** | `sp s d idx` | Field `idx` of `s` split on the literal delimiter `d`; empty fields are skipped. |
-| **JSON** | `jp inst`, `ju json "Shape"` | Serialize to/Deserialize from JSON. |
+| **JSON** | `jp inst`, `ju json "Shape"` | Serialize to/Deserialize from JSON (validated when fields are typed). |
 | **Map** | `map inst "f" func` | Map function over SoA column. |
 | **Filter** | `flt inst func` | Filter SoA instance by predicate. |
-| **Money** | `%+`, `%-`, `%*`, `%/` | Fixed-point precision math. |
-| **MoneyStr**| `%str money` | Format money value to string. |
-| **Panic** | `! message` | Abort execution with error message (also maps to ``` ` ```). |
+| **Join** | `jn l r "key" "Out"` | In-memory inner equi-join of two SoA instances (`"lkey=rkey"` for differing names). |
+| **Money** | `%+`, `%-`, `%*`, `%/` | Exact 4-decimal fixed-point math (rejects raw `f64`). |
+| **MoneyStr**| `%str money` | Format `money` value to string (`"-0.5000"`). |
+| **Panic** | `! message` | Unwind to nearest trap (or abort task/process) with error message. |
 | **Trap**  | `^ try fall` | Catch panic and run fallback (when not a De Bruijn index). |
 | **Time**  | `tn`, `tg`, `ts` | TAI64 and Calendar primitives. |
 | **TimeNano**| `tns` | High-resolution monotonic time (nanoseconds). |
 | **TimeZone**| `tz` | Get local timezone name. |
 | **Env** | `env key` | Access system environment variables. |
-| **HTTP Client**| `http method url body` | Make an HTTP request. |
-| **HTTP Server**| `srv op arg` | HTTP server socket manager operations. |
-| **Metadata** | `M tag val target` | Attach key-value metadata to a definition. |
+| **HTTP Client**| `http method url body` | Make an HTTP request (links `fetch`). |
+| **HTTP Server**| `srv op arg`, `hdr req name` | Low-level HTTP server operations and request header lookup. |
+| **HTTP Router**| `rt port N [m p h]... fb` | Concurrent coroutine HTTP router with `:param` paths (enable trace logging with `--debug-router`). |
+| **Metadata** | `M tag val target` | Attach metadata (`"test"`, `"otel"`, `"guard"`, `"deny"`, etc.) to a definition. |
 | **OtelEmit** | `oe type a1 a2 a3` | Push telemetry payload to async MPSC queue. |
 | **Sequence** | `. e1 e2` | Evaluate e1 then e2, returning e2. |
 
 ## 6. Business Logic Example
 
 ```llm
-# Invoice id amount
+# Bill id:int amount:money
 
-: process_tax inv
-    %* $ inv %1.15  // 15% Tax
+: process_tax:money amt:money
+    %* $ amt %1.15  // 15% Tax
 
 : main
-    L i N Invoice 1
-    . S $ i id 0 101
-    . S $ i amount 0 %1000.00
-    L taxed map > i "amount" process_tax
+    L b N Bill 1
+    . S $ b id 0 101
+    . S $ b amount 0 %1000.00
+    L taxed map > b "amount" process_tax
     L total G $ taxed amount 0
     L msg sc "Total with Tax: " %str > total
     . ) 1 > msg
@@ -331,11 +337,11 @@ The compiler generates equivalent logic to:
 Nested auto-instrumented functions automatically propagate trace context via thread-local storage:
 
 ```llm
-M "otel" "inner" : inner x
+M "otel" "inner" : inner:int x:int
     + $ x 1
 
-M "otel" "outer" : outer x
-    L result @ inner $ x
+M "otel" "outer" : outer:int x:int
+    L result @1 inner $ x
     + > result 10
 ```
 

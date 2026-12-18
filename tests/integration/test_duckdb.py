@@ -35,8 +35,8 @@ class SpendApp:
     def stop(self):
         self.srv.stop()
 
-    def call(self, path, method="GET", body=None, headers=None):
-        status, _, data = self.srv.get(path, method, body, headers)
+    def call(self, path, method="GET", body=None, headers=None, timeout=10):
+        status, _, data = self.srv.get(path, method, body, headers, timeout=timeout)
         return status, data
 
     def setup(self):
@@ -287,7 +287,7 @@ class Concurrency(DuckDBBase):
         result = {}
 
         def heavy():
-            result["work"] = self.app.call("/work/600000000")
+            result["work"] = self.app.call("/work/600000000", timeout=30)
 
         t = threading.Thread(target=heavy)
         t.start()

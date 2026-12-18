@@ -1,6 +1,6 @@
 # Spec: Row Helpers (`db insert`, `db get`) and In-Memory Join (`jn`)
 
-Status: built on branch `claude/guards-and-helpers`. The design discussion behind this feature was not recorded. The recorded direction was one line: "build jn and document the SQL route as an escape hatch." Everything else below, including what `jn` is, was decided during the build and is listed for review in section 9.
+Status: Shipped in v0.6.0. All 11 assumptions in section 9 were reviewed and accepted.
 
 ## 1. Problem
 
@@ -115,8 +115,8 @@ LLM_SUITES=pg tests/integration/run_integration.sh
 | `src/compiler/lexer`, `parser`, `ast` | `jn` token and `Expr::Join`. |
 | `src/compiler/analysis/verify.rs`, `codegen/expr.rs`, `codegen/shape.rs`, `analysis/mod.rs` | Shape inference, E027, code generation. |
 | `src/compiler/parser/mod.rs` | `db insert`/`db get` signatures; E028 for one name from two modules. |
-| `src/runtime/db.c` | `db_insert` (per-row execution through a one-row view), `db_get`. |
-| `src/runtime/join.c` | `llm_shape_join` (hash join; `llm_join` was taken by the thread pool). |
+| `lib/db/src/` *(originally `src/runtime/db.c`)* | `db_insert` (per-row execution through a one-row view), `db_get`. |
+| `lib/join/src/` *(originally `src/runtime/join.c`)* | `llm_shape_join` (hash join; `llm_join` was taken by the thread pool). |
 | `tests/lang/db_helpers_test.llm` | SQLite purchase-order receiving (six scenarios, valgrind-clean). |
 | `tests/lang/leak/join_shared_cells.llm` | Join output outliving both inputs, under valgrind. |
 | `tests/lang/negative/helpers_*.llm`, `jn_*.llm` | Eight E027 cases and the E028 collision. |

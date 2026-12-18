@@ -43,6 +43,8 @@ OPTIONS:
                         Also read from LLM_CPU.
     --sanitize          Instrument the generated code with AddressSanitizer
                         (link with llm-clang under LLM_SANITIZE=1).
+    --debug-router      Log incoming request method/path/raw_path to stdout in
+                        generated HTTP routers (also read from LLM_DEBUG_ROUTER=1).
     -h, --help          Print help information
     -V, --version       Print version information
 ", env!("CARGO_PKG_VERSION"));
@@ -349,6 +351,9 @@ fn main() {
             "--sanitize" => {
                 config.sanitize = true;
             }
+            "--debug-router" => {
+                config.debug_router = true;
+            }
             "--emit-ir" | "-S" => {
                 emit_ir = true;
             }
@@ -382,6 +387,13 @@ fn main() {
         process::exit(1);
     });
 
+    if !config.debug_router
+        && matches!(std::env::var("LLM_DEBUG_ROUTER").as_deref(), Ok("1") | Ok("true"))
+    {
+        config.debug_router = true;
+    }
+    let debug_router = config.debug_router;
+
     let context = Context::create();
     let codegen = CodeGen::new(&context, input_path_str, config);
 
@@ -394,6 +406,7 @@ fn main() {
         }
     };
     parser.import_paths = import_paths;
+    parser.debug_router = debug_router;
     
     let expressions = match parser.parse_module() {
         Ok(exprs) => exprs,

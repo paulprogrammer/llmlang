@@ -36,9 +36,10 @@
   * `ju` : Unpack (Deserialize). `ju json "Shape"` -> inst. JSON numbers become integers, strings become strings owned by the instance, `true`/`false` become 1/0, `null` or a missing value becomes 0.
   * `map` : Map (Iterator). `map inst "field" func` -> new inst.
   * `flt` : Filter (Iterator). `flt inst func` -> new inst.
+  * `jn` : Join (In-memory inner hash join). `jn left right "key" "Out"` (or `"lkey=rkey"`) -> new `Out` inst (§3d).
   * `%` : Money. `%+`, `%-`, `%*`, `%/` (Fixed-point, 4 decimals; rejects `f64`, convert explicitly via `I num to_money` / `to_float`).
   * `% str` : Money to String. `% str money` -> `"X.XXXX"` (or `"-X.XXXX"`).
-  * `!` : Panic. `! message` (Aborts with message).
+  * `!` : Panic. `! message` (Unwinds to nearest trap or aborts task/process).
   * `tn` : Time Now. Returns TAI64 label (`i64`).
   * `tns` : Time Nano. Returns TAI64 nanoseconds (`i64`).
   * `tz` : TimeZone. Returns local timezone name (string).
@@ -47,7 +48,9 @@
   * `env` : Environment. `env key` (Returns string).
   * `http` : HTTP client. `http method url body` (Returns response payload).
   * `srv` : HTTP server. `srv op_code arg` (Manage HTTP socket connection).
-  * `M` : Metadata. `M tag value target` (Attaches key-value metadata to a definition). Tags: `"test"`, `"otel"`, `"guard"` (§3c); others are kept as annotations.
+  * `hdr` : HTTP header lookup. `hdr req name` (Returns header value string).
+  * `rt` : HTTP router. `rt port N [method path handler]... fallback` (Expands to coroutine dispatcher `_rt_dispatch_N`; pass `--debug-router` or `LLM_DEBUG_ROUTER=1` to enable request trace prints).
+  * `M` : Metadata. `M tag value target` (Attaches key-value metadata to a definition). Tags: `"test"`, `"otel"`, `"guard"`, `"deny"` (§3c); others are kept as annotations.
   * `oe` : OtelEmit. `oe type arg1 arg2 arg3` (Push telemetry payload to async MPSC queue).
   * `.` : Sequence. `. expr1 expr2` (Returns expr2).
   * `"` : String Literal. `"text"`
@@ -90,6 +93,14 @@
 * Read `ctx` before replying: `L who @2 ctx $ req "email"` then `@4 reply > req ...`.
 * **Errors:** E026 (see DIAGNOSTICS.md). Full design: SPEC-guards.md.
 
+## 3d. Row Helpers and Joins
+* **Insert:** `@3 insert $ db "table" $ rows` (`I db insert`) inserts every row; columns are the shape's field names. Returns rows inserted, or -1 with the error set ("row N: ..."). Not atomic: wrap in `pg begin`/`commit` (or `exec "BEGIN"`/`"COMMIT"`).
+* **Get:** `@4 get $ db "table" "Out" $ key` (`I db get`) selects `Out`'s fields where every field of the key's shape equals its value (ANDed). Same result as `db query`.
+* **Join:** `jn $ left $ right "key" "Out"` (or `"lkey=rkey"`): in-memory inner equi-join, one `Out` row per matching pair; fields filled by name, left first. Text keys compare by content; 0/NULL never matches. Left order, then right order.
+* The row, key and join inputs need a known shape: from `N`, `ju`, `db query`/`get`, `jn`, a function result, or a shape-typed parameter (`: archive db:handle b:Bill`). An untyped parameter's shape is unknown (E027). Table names are literal identifiers.
+* **Escape hatch:** ordering, ranges, `OR`/`IN`, aggregates, outer joins, upserts, `RETURNING`: use `db query`/`db exec` with `:name` parameters.
+* **Errors:** E027, E028 (see DIAGNOSTICS.md). Full design: SPEC-db-helpers.md.
+
 ## 3e. Typed Parameters, Return Types, and `handle`
 * **Syntax:** `name:type` on parameters and optionally on the function name for the return type, no spaces: `: late_fee:money b:Bill days:int memo:str` or `: archive:int db:handle b:Bill`. Types are the field types (`int`, `money`, `f64`, `bool`, `str`, `bytes`), `handle` (managed component/runtime handles), or a shape name. A backtick follows the type: `n:int\``.
 * **Ownership:** decided by the type, never by inference (section 2, rule 5). `str`, `bytes`, and `handle` are owned/dropped by the callee; `int`/`money`/`f64`/`bool` are plain values; shapes are borrowed. Untyped parameters emit `W002` warnings.
@@ -100,14 +111,6 @@
 * **Errors:** unknown type E022 (`rate:float`); unknown shape E006 (`r:Reciept`); untyped parameter warning W002.
 * **Interfaces:** `.llmi` function lines list `[owned] [-> ret_type]` and `name:type` per parameter: `: late_fee 2 -> money b:Bill i:int`, `: get_float 2 -> f64`, `: wire_ref 1 owned -> str ref:str`. Importers check calls, infer result types/shapes, and match LLVM `f64`/`i64` ABI from them.
 * Example: `: post:money ref:str cents:money` then `@2 post "PAY-1001" 12.50` fails with E024 (use `@1 to_money 12.50`).
-
-## 3d. Row Helpers and Joins
-* **Insert:** `@3 insert $ db "table" $ rows` (`I db insert`) inserts every row; columns are the shape's field names. Returns rows inserted, or -1 with the error set ("row N: ..."). Not atomic: wrap in `pg begin`/`commit` (or `exec "BEGIN"`/`"COMMIT"`).
-* **Get:** `@4 get $ db "table" "Out" $ key` (`I db get`) selects `Out`'s fields where every field of the key's shape equals its value (ANDed). Same result as `db query`.
-* **Join:** `jn $ left $ right "key" "Out"` (or `"lkey=rkey"`): in-memory inner equi-join, one `Out` row per matching pair; fields filled by name, left first. Text keys compare by content; 0/NULL never matches. Left order, then right order.
-* The row, key and join inputs need a known shape: from `N`, `ju`, `db query`/`get`, `jn`, a function result, or a shape-typed parameter (`: archive db b:Bill`). An untyped parameter's shape is unknown (E027). Table names are literal identifiers.
-* **Escape hatch:** ordering, ranges, `OR`/`IN`, aggregates, outer joins, upserts, `RETURNING`: use `db query`/`db exec` with `:name` parameters.
-* **Errors:** E027, E028 (see DIAGNOSTICS.md). Full design: SPEC-db-helpers.md.
 
 ## 4. Examples (Dense)
 - Add: `+ 10 20`

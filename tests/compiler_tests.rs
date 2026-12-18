@@ -1241,3 +1241,28 @@ fn test_user_fn_suffix_not_misclassified_as_ptr() {
     let call_expr = Expr::Apply(Box::new(Expr::Identifier("total_get".into())), vec![Expr::Integer(1)]);
     assert!(!call_expr.returns_ptr_with_stack(&[], &codegen.fn_returns_ptr.borrow()));
 }
+
+#[test]
+fn test_router_debug_prints_gated() {
+    let input = "\
+: ok r:handle
+    0
+: main
+    rt 8080 1 \"GET\" \"/ping\" ok ok
+";
+    // Default: no debug stdout writes emitted into _rt_dispatch_1.
+    let mut parser = new_parser(Lexer::new(input), "router.llm".to_string());
+    let exprs = parser.parse_module().unwrap();
+    let default_dump = format!("{:?}", exprs);
+    assert!(!default_dump.contains("raw_path: "), "unexpected debug print by default: {}", default_dump);
+    assert!(!default_dump.contains("method: "), "unexpected debug print by default: {}", default_dump);
+
+    // Enabled (--debug-router / LLM_DEBUG_ROUTER=1): trace writes are emitted.
+    let mut debug_parser = new_parser(Lexer::new(input), "router.llm".to_string());
+    debug_parser.debug_router = true;
+    let debug_exprs = debug_parser.parse_module().unwrap();
+    let debug_dump = format!("{:?}", debug_exprs);
+    assert!(debug_dump.contains("raw_path: "), "missing raw_path debug print: {}", debug_dump);
+    assert!(debug_dump.contains("path: "), "missing path debug print: {}", debug_dump);
+    assert!(debug_dump.contains("method: "), "missing method debug print: {}", debug_dump);
+}

@@ -2,28 +2,85 @@
 
 ## 1. Prerequisites
 
-1.  **Rust Toolchain:** You need the latest stable version of Rust and Cargo. Install via [rustup.rs](https://rustup.rs/).
-2.  **LLVM 22:** The compiler targets LLVM 22. Ensure you have the LLVM development headers installed on your system.
-    *   **Fedora/RedHat:** `sudo dnf install llvm-devel clang`
-    *   **Note:** If your system uses a different version, you may need to update the `features` in `Cargo.toml`.
+1. **Rust Toolchain:** Stable Rust and Cargo (Rust edition 2024). Install via [rustup.rs](https://rustup.rs/).
+2. **LLVM 22 & Clang:** The compiler targets LLVM 22 (`inkwell` `llvm22-1`) and `llm-clang` uses `clang` to link generated objects with the runtime and component libraries.
+3. **System Libraries (for opt-in components):**
+   - **OpenSSL 3** (`libssl-dev` / `openssl-devel` / `openssl@3`): used by `fetch`, `pg`, `jose`, and `store_gcs`.
+   - **mbedTLS** (`libmbedtls-dev` / `mbedtls-devel` / `mbedtls@3`): used by `tls` (`https_serve`) and `crypto`/`cms`.
+   - **SQLite 3** (`libsqlite3-dev` / `sqlite-devel`): used by `sqlite`.
+   - **pkg-config** (`pkg-config` / `pkgconf`).
+   - *(Optional)* **DuckDB C API**: fetched on demand via `lib/duckdb/fetch_libduckdb.sh` (pinned release, SHA-256 verified).
+
+### Platform Package Commands
+
+* **Ubuntu / Debian:**
+  ```bash
+  # Install LLVM 22
+  wget https://apt.llvm.org/llvm.sh && chmod +x llvm.sh && sudo ./llvm.sh 22
+  export LLVM_SYS_221_PREFIX=/usr/lib/llvm-22
+  export PATH="/usr/lib/llvm-22/bin:$PATH"
+
+  # Runtime & component dependencies (add valgrind and libclang-rt-22-dev for full test stages)
+  sudo apt-get install -y libclang-common-22-dev libpolly-22-dev \
+      libmbedtls-dev libssl-dev libsqlite3-dev pkg-config
+  ```
+* **Fedora / RHEL:**
+  ```bash
+  sudo dnf install llvm-devel clang mbedtls-devel openssl-devel sqlite-devel pkgconf-pkg-config
+  ```
+* **macOS (Apple Silicon / Homebrew):**
+  ```bash
+  brew install llvm mbedtls@3 openssl@3 postgresql@17 pkg-config
+  export LLVM_SYS_221_PREFIX="$(brew --prefix llvm)"
+  export PATH="$(brew --prefix llvm)/bin:$(brew --prefix postgresql@17)/bin:$(brew --prefix openssl@3)/bin:$PATH"
+  export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig"
+  export OPENSSL_DIR="$(brew --prefix openssl@3)"
+  ```
+  *(On macOS, `pg` and `e2e_payables` integration tests run against a local Homebrew `postgresql@17` instance rather than containers.)*
+* **Alpine Linux (`edge`):**
+  ```bash
+  apk add --no-cache rust cargo llvm22-dev clang-dev clang musl-dev \
+      openssl openssl-dev pkgconf mbedtls2-dev sqlite-dev bash zstd-dev libffi-dev gcc g++ make
+  export LLVM_SYS_221_PREFIX=/usr/lib/llvm22
+  export PATH="/usr/lib/llvm22/bin:$PATH"
+  ```
 
 ## 2. Building from Source
 
-To compile the `llmlang` binary and set up the driver:
-
 ```bash
-cargo build --release
-chmod +x ./llm-clang
+# Build the compiler (x86_64 + aarch64 backends by default; add --features target-riscv for RISC-V)
+cargo build --release --bin llmlang
+
+# On macOS arm64, you can build with only the aarch64 backend:
+# cargo build --release --bin llmlang --no-default-features --features target-aarch64
+
+# Build the lightweight MCP server without LLVM (~1 MB)
+cargo build --release --bin llm-mcp --no-default-features --target-dir target/mcp-only
+
+chmod +x ./llm-clang ./llm-test
 ```
 
-The resulting binary will be located at `target/release/llmlang`, and the wrapper `llm-clang` can be used for end-to-end builds.
+The compiler binary is at `target/release/llmlang`, the lightweight MCP server is at `target/mcp-only/release/llm-mcp`, and `./llm-clang` drives end-to-end compilation and linking.
 
 ## 3. Running Tests
 
-To verify the build and run the integrated test suite:
-
 ```bash
+# 1. Compiler & MCP Rust tests
 cargo test
+
+# 2. Rust runtime/component workspace unit tests
+cargo test --manifest-path lib/Cargo.toml --workspace
+
+# 3. Full self-hosted, C runtime, leak, link-closure, integration, and sanitizer suite
+./llm-test
+
+# 4. Run colocated M "test" unit tests in a single .llm file or directory
+target/release/llmlang test tests/harness/pass_suite.llm
+```
+
+To include the DuckDB integration suite, fetch `libduckdb` once before running `./llm-test`:
+```bash
+lib/duckdb/fetch_libduckdb.sh
 ```
 
 ## 4. Installation
@@ -31,58 +88,40 @@ cargo test
 Select the option that best fits your environment.
 
 ### Option 1: Full System Availability
-Installs `llmlang`, `llm-clang` (driver), and `llm-mcp` (server) globally. Ideal for workstations where `llmlang` is a primary tool.
+Installs `llmlang`, `llm-clang` (driver), and `llm-mcp` (server) globally.
 
 ```bash
-# Deploy to standard binary path
 sudo cp target/release/llmlang /usr/local/bin/
-sudo cp target/release/llm-mcp /usr/local/bin/
+sudo cp target/mcp-only/release/llm-mcp /usr/local/bin/
 sudo cp llm-clang /usr/local/bin/
-
-# Set executable permissions
 sudo chmod +x /usr/local/bin/llmlang /usr/local/bin/llm-mcp /usr/local/bin/llm-clang
 ```
 
 ### Option 2: User-Level (Standard PATH)
-Deployment for the current user only. Prevents cluttering system directories and avoids `sudo`. Ensure `~/bin` or `~/.local/bin` is in your `$PATH`.
+Deployment for the current user only (ensure `~/bin` or `~/.local/bin` is in your `$PATH`).
 
 ```bash
-# Create local bin if required
 mkdir -p ~/bin
-
-# Deploy tools
 cp target/release/llmlang ~/bin/
-cp target/release/llm-mcp ~/bin/
+cp target/mcp-only/release/llm-mcp ~/bin/
 cp llm-clang ~/bin/
-
-# Set executable permissions
 chmod +x ~/bin/llmlang ~/bin/llm-mcp ~/bin/llm-clang
-
-# Note: Ensure ~/bin is exported in your .bashrc or .zshrc
 ```
 
 ### Option 3: Local Project Context
-Encapsulates the toolchain within the project directory. Use this for CI pipelines, container builds, or when testing specific compiler versions against local source.
+Encapsulates the toolchain within the project directory for CI pipelines or isolated builds.
 
 ```bash
-# Create project-local bin
 mkdir -p ./bin
-
-# Deploy tools
 cp target/release/llmlang ./bin/
-cp target/release/llm-mcp ./bin/
+cp target/mcp-only/release/llm-mcp ./bin/
 cp llm-clang ./bin/
-
-# Set executable permissions
 chmod +x ./bin/llmlang ./bin/llm-mcp ./bin/llm-clang
-
-# Execution example:
-# ./bin/llm-clang examples/hello.llm
 ```
 
 ## 5. Verification
 
-Confirm the installation was successful by querying the compiler version:
+Confirm the installation by querying the compiler version and built-in backends:
 
 ```bash
 llmlang --version
@@ -90,5 +129,6 @@ llmlang --version
 
 ## 6. Troubleshooting
 
-- **Linking Errors:** If the build fails to find LLVM, ensure `llvm-config` is in your PATH or set the `LLVM_SYS_221_PREFIX` environment variable to point to your LLVM installation.
-- **Dependency Issues:** Run `cargo update` if there are conflicts with the `inkwell` git dependency.
+- **LLVM Linking Errors:** Ensure `llvm-config` (v22) is in your `PATH` and `LLVM_SYS_221_PREFIX` points to your LLVM 22 prefix (e.g. `/usr/lib/llvm-22` on Debian/Ubuntu or `$(brew --prefix llvm)` on macOS). On Debian/Ubuntu, `libpolly-22-dev` is required by `llvm-sys`.
+- **OpenSSL Not Found (macOS):** `openssl@3` is keg-only in Homebrew; export `PKG_CONFIG_PATH` and `OPENSSL_DIR` as shown above.
+- **Test Timeouts on Slower Machines:** Set `LLM_TEST_TIME_SCALE=3` (or `0` to disable ceilings) when running `./llm-test`.

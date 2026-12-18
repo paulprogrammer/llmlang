@@ -200,6 +200,9 @@ pub struct Parser {
     /// Declared or inferred return types of imported functions, from `.llmi`
     /// signatures (shape types rewritten to `module_Name`).
     pub imported_returns: std::collections::HashMap<String, (String, ParamType)>,
+    /// Emit stdout trace lines (`raw_path:`, `path:`, `method:`) in generated
+    /// HTTP router dispatchers (`--debug-router` or `LLM_DEBUG_ROUTER=1`).
+    pub debug_router: bool,
     /// Function bodies being parsed; a `:` inside one is an error.
     body_depth: usize,
 }
@@ -239,6 +242,7 @@ impl Parser {
             imported_params: std::collections::HashMap::new(),
             imported_borrows: std::collections::HashMap::new(),
             imported_returns: std::collections::HashMap::new(),
+            debug_router: false,
         })
     }
 
@@ -952,20 +956,24 @@ impl Parser {
             );
         }
 
-        let log_raw = Expr::Seq(
-            Box::new(Expr::Write(Box::new(Expr::Integer(1)), Box::new(Expr::Cat(Box::new(Expr::String("raw_path: ".to_string())), Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(2)))))))),
-            Box::new(Expr::Write(Box::new(Expr::Integer(1)), Box::new(Expr::String("\n".to_string()))))
-        );
-        let log_path = Expr::Seq(
-            Box::new(Expr::Write(Box::new(Expr::Integer(1)), Box::new(Expr::Cat(Box::new(Expr::String("path: ".to_string())), Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(1)))))))),
-            Box::new(Expr::Write(Box::new(Expr::Integer(1)), Box::new(Expr::String("\n".to_string()))))
-        );
-        let log_method = Expr::Seq(
-            Box::new(Expr::Write(Box::new(Expr::Integer(1)), Box::new(Expr::Cat(Box::new(Expr::String("method: ".to_string())), Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(0)))))))),
-            Box::new(Expr::Write(Box::new(Expr::Integer(1)), Box::new(Expr::String("\n".to_string()))))
-        );
-        let debug_prints = Expr::Seq(Box::new(log_raw), Box::new(Expr::Seq(Box::new(log_path), Box::new(log_method))));
-        let dispatch_tree = Expr::Seq(Box::new(debug_prints), Box::new(dispatch_tree));
+        let dispatch_tree = if self.debug_router {
+            let log_raw = Expr::Seq(
+                Box::new(Expr::Write(Box::new(Expr::Integer(1)), Box::new(Expr::Cat(Box::new(Expr::String("raw_path: ".to_string())), Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(2)))))))),
+                Box::new(Expr::Write(Box::new(Expr::Integer(1)), Box::new(Expr::String("\n".to_string()))))
+            );
+            let log_path = Expr::Seq(
+                Box::new(Expr::Write(Box::new(Expr::Integer(1)), Box::new(Expr::Cat(Box::new(Expr::String("path: ".to_string())), Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(1)))))))),
+                Box::new(Expr::Write(Box::new(Expr::Integer(1)), Box::new(Expr::String("\n".to_string()))))
+            );
+            let log_method = Expr::Seq(
+                Box::new(Expr::Write(Box::new(Expr::Integer(1)), Box::new(Expr::Cat(Box::new(Expr::String("method: ".to_string())), Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(0)))))))),
+                Box::new(Expr::Write(Box::new(Expr::Integer(1)), Box::new(Expr::String("\n".to_string()))))
+            );
+            let debug_prints = Expr::Seq(Box::new(log_raw), Box::new(Expr::Seq(Box::new(log_path), Box::new(log_method))));
+            Expr::Seq(Box::new(debug_prints), Box::new(dispatch_tree))
+        } else {
+            dispatch_tree
+        };
 
         // L method srv 1 $ req (req is DeBruijn(2) before method is bound)
         let method_val = Expr::HttpServer(

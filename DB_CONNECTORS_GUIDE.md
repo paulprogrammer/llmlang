@@ -6,38 +6,44 @@ This guide details the syntax, architectural design, memory lifecycle, and usage
 
 ## 1. Import Signatures
 
-Every source file using database operations must import the `db` library and declare the required FFI signatures.
+Every source file using database operations imports the needed symbols from the built-in `db` module (arity and return types are resolved automatically from the compiler's built-in `db` signature):
 
 ```llm
-I db connect 2
-I db connect_binding 2
-I db query 4
-I db exec 3
-I db error 1
+I db connect
+I db connect_binding
+I db query
+I db exec
+I db insert
+I db get
+I db error
+I db null
+I db is_null
 ```
 
-* **`connect 2`**: Establishes direct driver connection.
-* **`connect_binding 2`**: Resolves connection credentials via Kubernetes Service Bindings.
-* **`query 4`**: Performs parameterized SELECT queries and returns a Struct-of-Arrays (SoA).
-* **`exec 3`**: Runs mutating SQL statements (INSERT, UPDATE, DELETE, CREATE).
-* **`error 1`**: Retrieves the last error message from the connection handle.
+* **`connect` (arity 2)**: Establishes a direct driver connection (returns `handle`).
+* **`connect_binding` (arity 2)**: Resolves connection credentials via Kubernetes Service Bindings (returns `handle`).
+* **`query` (arity 4)**: Performs parameterized `SELECT` queries and returns a Struct-of-Arrays (SoA) instance.
+* **`exec` (arity 3)**: Runs mutating SQL statements (`INSERT`, `UPDATE`, `DELETE`, `CREATE`).
+* **`insert` (arity 3)** / **`get` (arity 4)**: Shape-driven row helpers (see §5 B4).
+* **`error` (arity 1)**: Retrieves the last error message from the connection handle.
+* **`null` (arity 0)** / **`is_null` (arity 1)**: SQL `NULL` sentinel constructor and predicate.
 
 ---
 
 ## 2. Memory Lifecycle and Resource Ownership
 
 1. **Linear Connection Resources**:
-   - Connection handles returned by `connect` and `connect_binding` are tracked as pointer-returning FFI resources (internally assigned type `RT_TYPE_DB` / `4`).
-   - The variable storing the connection (e.g., `L conn ...`) is a **linear resource**.
-   - **No Explicit Close Needed**: The compiler generates an automatic drop (`llm_drop`) for the connection variable when it exits its lexical scope. This automatically invokes the driver's underlying close operation and frees associated structures.
+   - Connection handles returned by `connect` and `connect_binding` are tracked as managed `handle` values (`RT_TYPE_DB`).
+   - The variable storing the connection (e.g., `L conn ...`) is an **affine resource**.
+   - **No Explicit Close Needed**: The compiler generates an automatic drop (`llm_drop`) when the connection variable leaves scope or unwinds on panic, closing the underlying driver handle (and rolling back any uncommitted transaction).
 
 2. **Result Sets Own Their Cells**:
-   - The text, Bytes and NULL cells a `query` returns belong to the result set and are freed with it, when its binding leaves scope.
-   - `G` reads a cell without copying it. Read it as often as needed, and pass it to functions freely (a function that drops its parameter receives its own reference), but do not keep a cell value past the result set's scope: return the value from the function that holds the rows only after copying it (for example with `sc "" G ...`).
+   - The text, `Bytes`, and `NULL` cells a `query` or `get` returns belong to the result set and are freed with it when its binding leaves scope.
+   - `G` reads a cell without copying it. Read it as often as needed and pass it to functions freely (a function that drops its parameter receives its own reference), but copy it (`sc "" G ...`) before returning it past the result set's scope.
 
-3. **Garbage Collection (GC) Compatibility**:
-   - All string outputs returned by queries or errors are registered with the runtime's reference-counted garbage collector.
-   - String literals inside the compiler possess a magic header value of `0` to prevent GC from freeing static memory. The SQLite driver handles both GC-allocated and static compiler literal strings during parameter binding.
+3. **Exact Value Tracking (No Garbage Collector)**:
+   - Strings, `Bytes`, and result sets returned by queries or errors are tracked in the Rust runtime's sharded reference-counted registry (`lib/memory`), while compiler string literals are registered at startup via `@llvm.global_ctors`.
+   - Drivers classify parameters (integers, static literals, heap strings, `Bytes`, `NULL` sentinels) directly against the registry without guessing or dereferencing raw integers.
 
 ---
 
@@ -61,21 +67,21 @@ X # DummyParams val
 ## 4. Connection Rules
 
 ### A. Direct Connection (`connect`)
-* **Syntax**: `L conn @2 db connect <driver: string> <connection_string: string>`
-* **Supported Drivers**: `"sqlite"`, `"redis"`, `"mongodb"`; `"postgresql"` and `"duckdb"` through their components (sections 8 and 8a)
-* **Linking the SQLite driver**: writing the literal `"sqlite"` in the program links it. When the driver name comes from configuration (`connect env "DB_DRIVER" ...`), add `I sqlite enabled`; without it, `connect` fails with 501.
+* **Syntax**: `L conn @2 connect <driver: string> <connection_string: string>`
+* **Supported Drivers**: `"sqlite"`, `"postgresql"` / `"postgres"`, `"duckdb"` (plus legacy `"redis"` / `"mongodb"` stubs); see sections 8 and 8a.
+* **Linking the SQLite driver**: writing the literal `"sqlite"` in the program links it automatically. When the driver name comes from configuration (`connect env "DB_DRIVER" ...`), add `I sqlite enabled`; without it, `connect` fails with 501.
 * **Example**:
   ```llm
-  L conn @2 db connect "sqlite" "sqlite://prod.db"
+  L conn @2 connect "sqlite" "sqlite://prod.db"
   ```
-  *(Note: The sqlite driver skips the `sqlite://` prefix to parse the filepath directly).*
+  *(Note: The sqlite driver strips the `sqlite://` prefix to open the filepath directly).*
 
 ### B. Kubernetes Service Bindings (`connect_binding`)
-* **Syntax**: `L conn @2 db connect_binding <driver: string> <binding_name: string>`
+* **Syntax**: `L conn @2 connect_binding <driver: string> <binding_name: string>`
 * **Behavior**: Reads credentials projected in `/bindings/<binding_name>/` (configurable via `SERVICE_BINDING_ROOT` environment variable).
 * **Example**:
   ```llm
-  L conn @2 db connect_binding "sqlite" "db-primary"
+  L conn @2 connect_binding "sqlite" "db-primary"
   ```
 * **Credential Resolution Rules**:
   - The runtime checks for file keys `url` or `connection-string`. If found, it uses them directly.
@@ -86,29 +92,29 @@ X # DummyParams val
 ## 5. Parameterized Queries and Mutation
 
 ### A. Executing Queries (`query`)
-* **Syntax**: `L results @4 db query $ conn <sql: string> <shape_name: string> $ params_soa`
+* **Syntax**: `L results @4 query $ conn <sql: string> <shape_name: string> $ params_soa`
 * **Rules**:
   1. The 3rd parameter must be the **exact string name of the target shape** (e.g., `"User"`). The compiler matches this shape name at compile time to inject its comma-separated fields.
-  2. The 4th parameter must be a reference to an instance of the parameters shape (`$ params_soa`). Positional parameters in the SQL query (`?`) map directly to the values in the parameters shape.
+  2. The 4th parameter must be a reference to an instance of the parameters shape (`$ params_soa`). Positional parameters (`?`) map in field order, or use `:name` named parameters (see §5 B2).
 * **Return Value**: Returns a Struct-of-Arrays (SoA) layout. Use the index-based retrieval operator `G` to fetch fields.
 * **Example**:
   ```llm
   L qp N QueryParams 1
   . S $ qp min_age 0 30
-  L results @4 db query $ conn "SELECT id, name, age FROM users WHERE age > ?" "User" $ qp
+  L results @4 query $ conn "SELECT id, name, age FROM users WHERE age > :min_age" "User" $ qp
   ```
 
 ### B. Executing Mutations (`exec`)
-* **Syntax**: `L affected @3 db exec $ conn <sql: string> $ params_soa`
+* **Syntax**: `L affected @3 exec $ conn <sql: string> $ params_soa`
 * **Rules**:
-  1. Executes write/command operations (INSERT, UPDATE, DELETE, CREATE).
+  1. Executes write/command operations (`INSERT`, `UPDATE`, `DELETE`, `CREATE`).
   2. Always requires a parameters shape instance. If no parameters are needed, instantiate a `DummyParams` shape with a length of `1` and pass it.
 * **Return Value**: An integer representing rows affected, or `-1` on error.
 * **Example**:
   ```llm
   L dummy N DummyParams 1
   . S $ dummy val 0 0
-  L affected @3 db exec $ conn "DELETE FROM users" $ dummy
+  L affected @3 exec $ conn "DELETE FROM users" $ dummy
   ```
 
 ### B2. Named Parameters (`:name`)
@@ -140,11 +146,11 @@ L got @4 get $ db "remittances" "RemitView" $ k  // SELECT number, paid_cents FR
 `insert` returns the rows inserted or -1 at the first failing row ("row N" in `I err msg`); pass a `pg begin` handle to make the batch atomic. `jn $ lines $ bills "number" "Remittance"` joins rows that do not share a database (a JSON payload against query results). Everything else (ordering, ranges, aggregates, joins inside one database, upserts) stays raw SQL through `query`/`exec`. Details and the assumptions behind them: SPEC-db-helpers.md.
 
 ### C. Error Checking (`error`)
-* **Syntax**: `L err_msg @1 db error $ conn`
-* **Behavior**: Obtains the last driver-specific error. Returns an owned, garbage-collected string (returns empty string `""` if no error occurred).
+* **Syntax**: `L err_msg @1 error $ conn`
+* **Behavior**: Obtains the last driver-specific error. Returns an owned string (returns `""` if no error occurred).
 * **Example**:
   ```llm
-  L err_msg @1 db error $ conn
+  L err_msg @1 error $ conn
   ```
 
 ---
@@ -152,15 +158,15 @@ L got @4 get $ db "remittances" "RemitView" $ k  // SELECT number, paid_cents FR
 ## 6. Critical Syntax Pitfalls for LLMs
 
 * **Use `G` for Retrieving, Never `S`**:
-  When reading query fields, use the `G` (Get) operator. Using `S` (Set) causes the parser to consume the remainder of the file as part of the Set node operand, resulting in nested routing issues.
+  When reading query fields, use the `G` (Get) operator. Using `S` (Set) causes the parser to consume the remainder of the file as part of the Set node operand, resulting in nested syntax issues.
   - **Correct**: `L bob_name G $ results name 0`
   - **Incorrect**: `L bob_name S $ results name 0`
 * **Dummy Parameters Mandatory**:
-  You cannot pass `0` or null values for the parameter argument in FFI. You must always pass an initialized shape instance.
-* **Positional Binding Only**:
-  Query parameters are positionally mapped to the variables in the parameters shape. Ensure shape properties order matches the order of placeholders (`?`) in the SQL query.
-* **FFI Signatures**:
-  Do not prefix runtime library names with `llm_` inside the `llmlang` source code. Prefix resolution is handled automatically by the compiler. Write `db connect`, not `db llm_db_connect`.
+  You cannot pass `0` or null values for the parameter argument in `query`/`exec`. Always pass an initialized shape instance.
+* **Positional (`?`) vs. Named (`:name`) Binding**:
+  With `?`, placeholders bind positionally in shape field order. In literal SQL, prefer `:name` parameters (§5 B2) so the compiler verifies field names against the params shape (E025).
+* **Call Imported Symbols Directly (No Module Prefix or `llm_` Prefix)**:
+  After `I db connect`, call `@2 connect ...` — do not write `@2 db connect` or `llm_db_connect`.
 
 ---
 
@@ -217,7 +223,7 @@ L tx @1 begin $ db
 
 `BEGIN`, `COMMIT` and `ROLLBACK` sent through `exec` on a pooled connection are rejected. Service Bindings with `type: postgresql` resolve through `connect_binding "postgresql" name`; credentials are percent-encoded into the URL.
 
-The full set of `PG_*` settings and error mappings is in [COMPONENTS_GUIDE.md](./COMPONENTS_GUIDE.md#7-pg-postgresql-c-over-libpq).
+The full set of `PG_*` settings and error mappings is in [COMPONENTS_GUIDE.md](./COMPONENTS_GUIDE.md#7-pg-postgresql-rust-over-openssl).
 
 ## 8a. DuckDB
 
@@ -232,7 +238,7 @@ L db @2 connect "duckdb" "/srv/analytics/ap.duckdb?threads=4&memory_limit=2GB"
 * **Cells:** DECIMAL, DOUBLE, DATE, TIMESTAMP, UUID and nested types arrive as DuckDB's own text form (`sum(amount)` over `DECIMAL(14,2)` is `"1250.29"`).
 * **Transactions:** `BEGIN TRANSACTION` / `COMMIT` through `exec` on the same handle. A handle dropped mid-transaction rolls back.
 
-Settings and error mappings are in [COMPONENTS_GUIDE.md](./COMPONENTS_GUIDE.md#8-duckdb-analytics-c-over-the-duckdb-c-api).
+Settings and error mappings are in [COMPONENTS_GUIDE.md](./COMPONENTS_GUIDE.md#8-duckdb-analytics-rust-over-the-duckdb-c-api).
 
 ## 9. Complete Reference Example
 
@@ -240,15 +246,15 @@ The following code demonstrates establishing an SQLite connection, inserting rec
 
 ```llm
 // Import database interface
-I db connect 2
-I db query 4
-I db exec 3
-I db error 1
+I db connect
+I db query
+I db exec
+I db error
 
 // Define Shapes
-X # User id name age
-X # QueryParams min_age
-X # DummyParams val
+X # User id:int name:str age:int
+X # QueryParams min_age:int
+X # DummyParams val:int
 
 : main
     // 1. Establish connection (auto-dropped on scope exit)

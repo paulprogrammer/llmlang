@@ -30,10 +30,8 @@ Later phases: OpenCL component with kernel cache and cost model, then a Vulkan b
 ## Runtime and platform
 
 - **aarch64 BTI/PAC markings** in `ctx_aarch64.S` (`bti c` landing pads and the GNU property note), or hardened builds with `-mbranch-protection` silently lose BTI for the whole binary.
-- **macOS verification** of the `.S` files (Mach-O branches are written, not yet assembled on a Mac; CI only).
 - **Per-task floating-point control state on aarch64 and riscv64.** Only x86-64 saves it per task today (MXCSR, x87 control word); on the others a task that changes the rounding mode changes it for every task on that carrier. Nothing in llmlang changes it today.
 - **HTTP client connection reuse** (maturity finding #18): each request opens a new connection.
-- **Remove the dispatcher debug print.** Every request prints `raw_path:/path:/method:` to stdout (route dispatcher, around `src/compiler/parser/mod.rs:880`).
 - **`store` user metadata.** v1 keeps content type, size and CRC32C only (`COMPONENTS_CAPABILITY_MAP.md`).
 - **Lock check for panic unwinding.** Optional script from `SPEC-panic-unwinding.md`: confirm no runtime lock is held across a call into generated code.
 

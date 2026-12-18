@@ -1,6 +1,6 @@
 # Spec: Route Guards (`M "guard"`) and Request Context (`ctx`)
 
-Status: built on branch `claude/guards-and-helpers`. The design discussion that motivated this feature was not recorded; the design and every assumption below were chosen during the build and are listed for review (section 9).
+Status: Shipped in v0.6.0. Assumptions in section 9 have been reviewed and incorporated (RFC 9457 `problem+json` denials, `M "deny"`, `set_guard_deny`, and lazy read-only `conn.*` context).
 
 ## 1. Problem
 
@@ -141,9 +141,9 @@ LLM_SUITES=e2e_payables tests/integration/run_integration.sh
 | `src/compiler/parser/mod.rs` | `http` builtins `ctx`, `set_ctx`, `guard_reset`, `guard_deny`, `set_guard_deny`; `err fail`; records guard and deny metadata lines. |
 | `src/main.rs`, `src/testing/mod.rs` | Generate functions under any metadata chain (previously an unknown tag dropped the function). |
 | `src/compiler/codegen/expr.rs` | `sl` drops an owned operand. |
-| `src/runtime/http_server.c` | Context list on `HttpRequest`, connection metadata on `HttpConn`, RFC 9457 `guard_deny`, `set_guard_deny`, and the context builtins. |
+| `lib/http/src/` *(originally `src/runtime/http_server.c`)* | Context map on `HttpRequest`, connection metadata on `HttpConn`, RFC 9457 `guard_deny`, `set_guard_deny`, and the context builtins. |
 | `src/runtime/errors.c` | `err_fail`. |
-| `src/runtime/memory.c` | `llm_rt_probe`, a safe header probe used to decide what to reference-count. |
+| `lib/memory/src/` *(originally `src/runtime/memory.c`)* | Exact managed-object registry used to decide what to reference-count. |
 | `tests/integration/guards/expense_api.llm`, `tests/integration/test_guards.py` | Business-case server and tests (14). |
 | `tests/lang/leak/len_of_temporary.llm` | Regression for a leak found while building this: `sl` did not free a fresh string (`sl hdr $ req "x"` in every guard). |
 | `tests/lang/negative/guard_*.llm` | E026 cases. |

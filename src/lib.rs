@@ -38,6 +38,10 @@ pub struct Config {
     /// ASan and UBSan and links their runtimes).
     #[serde(default)]
     pub sanitize: bool,
+    /// Emit `raw_path:` / `path:` / `method:` stdout trace lines in generated
+    /// HTTP router dispatchers (`--debug-router` or `LLM_DEBUG_ROUTER=1`).
+    #[serde(default)]
+    pub debug_router: bool,
 }
 
 impl Default for Config {
@@ -49,6 +53,7 @@ impl Default for Config {
             target: None,
             cpu: None,
             sanitize: false,
+            debug_router: false,
         }
     }
 }

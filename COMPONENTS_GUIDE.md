@@ -15,28 +15,28 @@ A component is a directory `lib/<id>/` with a `component.toml` manifest and a `<
 | `name` | Component id; must match the directory. |
 | `sources` | C sources, compiled with the runtime headers on the include path. |
 | `depends` | Other components; linked in dependency order. |
-| `pkg_config` | System libraries resolved with `pkg-config` (for example `libpq`). |
-| `rust = true` | The component is a Rust crate. All selected Rust components build into one staticlib (one copy of `std`). Requires cargo. |
-| `init = "symbol"` | Registration function called from a generated constructor at startup. Used by plugins (`pg`, `store_gcs`) that nothing calls directly. |
+| `pkg_config` | System libraries resolved with `pkg-config` (for example `openssl`, `sqlite3`, `duckdb`). |
+| `rust = true` | The component is a Rust crate. All selected Rust components build into one staticlib (`lib/llm-components`, one copy of `std`). Requires cargo. |
+| `init = "symbol"` | Registration function called from a generated constructor at startup. Used by plugins (`pg`, `sqlite`, `duckdb`, `store_gcs`) that nothing calls directly. |
 
-Some components exist only to register a plugin. Import their `enabled` symbol to link them: `I pg enabled`, `I store_gcs enabled`.
+Some components exist only to register a plugin. Import their `enabled` symbol to link them: `I pg enabled`, `I sqlite enabled`, `I duckdb enabled`, `I store_gcs enabled`.
 
 ### Builtin modules backed by components
 
-The core runtime links only libc (and libdl, libpthread where separate). libcurl, mbedtls and libsqlite3 live in four components that `llm-clang` adds when a program's code uses them, without an import of the component itself:
+The core runtime links only libc (and libdl, libpthread where separate), plus the core Rust staticlib (`bytes`, `join`, `json`, `db`, `memory`, `http`, `tasks`). Outbound HTTP, TLS, crypto, and SQLite live in four opt-in components that `llm-clang` adds automatically when a program's code uses them:
 
-| Component | Library | Linked when the source has |
+| Component | Backing Library | Linked when the source has |
 |---|---|---|
-| `fetch` | libcurl | `I http get`, `I http post`, `I http fetch`, the `http method url body` expression, `oe`, `I otel`; and as a dependency of `jose` and `store_gcs` |
-| `tls` | mbedtls | `I http https_serve` |
-| `crypto` | mbedtls (crypto, x509) | `I crypto ...`, `I cms ...` |
-| `sqlite` | libsqlite3 | the literal `"sqlite"` (as in `connect "sqlite" path`), or `I sqlite enabled` |
+| `fetch` | Rust (`ureq` + OpenSSL 3) | `I http get`, `I http post`, `I http fetch`, the `http method url body` expression, `oe`, `I otel`; and as a dependency of `jose` and `store_gcs` |
+| `tls` | C (`mbedtls`) | `I http https_serve` |
+| `crypto` | C (`mbedtls`: crypto, x509) | `I crypto ...`, `I cms ...` |
+| `sqlite` | Rust (`rusqlite` + `libsqlite3`) | the literal `"sqlite"` (as in `connect "sqlite" path`), or `I sqlite enabled` |
 
 The core reaches them through hooks the components set at startup. A program that selects the SQLite driver from a runtime value (`connect env "DB_DRIVER" ...`) must import `I sqlite enabled`; otherwise `connect` fails with 501 and a message naming that import. Otel spans with no `fetch` linked are printed to stdout with a one-time warning. `llm-clang` always searches this checkout's `lib/` for these four, and the build plan fails with E019 if one cannot be found.
 
-Effect on a server that uses only PostgreSQL (`tests/integration/pg/ap_ledger.llm`, Fedora 44): direct dependencies drop to libpq and libc, and the shared-library closure from 40 libraries (24.1 MB) to 21 (14.8 MB). What remains is libpq's own closure (OpenSSL, plus Kerberos and LDAP in Fedora's build). `tests/link/run_link_tests.sh`, run by `llm-test`, checks these closures for each component.
+Effect on a server that uses only PostgreSQL (`tests/integration/pg/ap_ledger.llm`): because `pg` is pure Rust over OpenSSL 3 (no `libpq` or `libcurl`), its shared-library closure on Linux is just OpenSSL + libc (**7 libraries, ~10.6 MiB** — down from 40 libraries / 24.1 MB in v0.5.0). `tests/link/run_link_tests.sh`, run by `llm-test`, verifies these closures for each component.
 
-Build requirements: OpenSSL 3 development files for `jose` and `store_gcs`; libpq development files for `pg` (`libpq-dev` on Debian and Ubuntu; on macOS `brew install libpq` and add its `lib/pkgconfig` to `PKG_CONFIG_PATH`).
+Build requirements: OpenSSL 3 development files (`libssl-dev` on Debian/Ubuntu, `openssl-devel` on Fedora/RHEL, `openssl-dev` on Alpine, `brew install openssl@3` on macOS) for `fetch`, `pg`, `jose`, and `store_gcs`; `mbedtls` for `tls`/`crypto`; `libsqlite3` for `sqlite`; and `lib/duckdb/fetch_libduckdb.sh` for `duckdb`. Neither `libcurl` nor `libpq` is required.
 
 ## 2. Errors
 
@@ -65,9 +65,9 @@ I err msg
 | 503 | Dependency unavailable: database down, pool exhausted, GCS outage, JWKS unreachable. Retryable. |
 | 504 | Upstream timeout (PostgreSQL statement timeout). |
 
-The last error is per task, like `errno`. Success paths do not clear it, with one exception: `I num int` clears it on success so that `? @0 code` works immediately after a parse.
+The last error is per task, like `errno`. Success paths do not clear it, with one exception: the `I num` parsers and converters (`int`, `float`, `money`, `to_money`, `to_float`) clear it on success so that `? @0 code` works immediately after a parse or conversion.
 
-`I num int` parses a decimal integer strictly (optional sign, digits only, no whitespace, range-checked). Bad input returns `0` and sets error 400.
+`I num int` parses a decimal integer strictly (optional sign, digits only, no whitespace, range-checked); `I num float` parses a finite IEEE 754 `f64`; `I num money` parses an exact decimal string (up to 4 decimal places) directly to `money`; `I num to_money` / `to_float` convert explicitly between `f64` and `money`. Bad input returns `0` / `0.0` and sets error 400 (see [USER_GUIDE.md](./USER_GUIDE.md#money-and-floating-point-conversions)).
 
 ## 3. `jose`: Token Verification and Signing (Rust)
 
@@ -93,7 +93,7 @@ Keys come from the JWK set and are checked before use: EC keys must be P-256 poi
 
 `lib/jwt.llm` is a deprecated wrapper over `jose` legacy entry points and prints a one-time warning.
 
-## 4. `spool`: Managed Upload Files (C)
+## 4. `spool`: Managed Upload Files (Rust)
 
 ```llm
 I spool from_body      // req -> spool handle holding the raw request body
@@ -126,7 +126,7 @@ I multipart count          // form -> number of parts
 
 The request body limit (`LLM_HTTP_MAX_BODY`, default 10 MiB) applies first: an oversized upload gets 413 before the handler runs.
 
-## 6. `store`: Object Storage (C) and `store_gcs` (Rust)
+## 6. `store`: Object Storage (Rust) and `store_gcs` (Rust)
 
 ```llm
 I store open           // url -> store ("file:///srv/archive", "gs://bucket/prefix")
@@ -171,7 +171,7 @@ Keys are relative paths of at most 1024 bytes: no leading or trailing `/`, no em
 | `STORE_GCS_RETRY_BASE_MS` | 100 | Exponential backoff base. |
 | `STORE_GCS_ENDPOINT` | `https://storage.googleapis.com` | API endpoint (emulators, tests). |
 
-## 7. `pg`: PostgreSQL (C over libpq)
+## 7. `pg`: PostgreSQL (Rust over OpenSSL)
 
 Used through the `db` module (see [DB_CONNECTORS_GUIDE.md](./DB_CONNECTORS_GUIDE.md)) with the driver name `postgresql` or `postgres`:
 
@@ -183,7 +183,7 @@ I pg rollback          // tx -> 1
 I pg stats             // db -> JSON {max, open, idle, in_use, waiting, created, timeouts}
 ```
 
-All socket waits park the calling task; the server keeps serving other requests while a query runs. Hostname lookup runs on the blocking pool and is passed to libpq as `hostaddr`, so TLS still verifies the certificate against the host name. Use `sslmode=verify-full&sslrootcert=<ca.pem>` in the URL; with OpenSSL's FIPS provider enabled, the database link uses FIPS-approved algorithms.
+Implemented in pure Rust (`postgres-protocol` v3 wire protocol + SCRAM-SHA-256 + OpenSSL 3 TLS directly over the task reactor's nonblocking `TaskTcpStream` — no `libpq` dependency). All socket waits park the calling task, so the server keeps serving other requests while a query runs. Hostname lookup runs on the blocking pool, and TLS verifies the certificate against the hostname. Use `sslmode=verify-full&sslrootcert=<ca.pem>` in the URL; with OpenSSL's FIPS provider enabled, SCRAM-SHA-256 and TLS use FIPS-approved algorithms (legacy `md5` password auth is not FIPS-capable).
 
 Pools are process-wide, one per URL. `PG_POOL_SIZE` is therefore the database concurrency limit for the process: request number `PG_POOL_SIZE + 1` waits for a free connection and gets 503 after `PG_ACQUIRE_TIMEOUT_MS`. Idle connections the server has closed (restart, failover) are detected before reuse and replaced, without resending any statement.
 
@@ -200,7 +200,7 @@ Outside a transaction, each statement runs alone on a leased connection. `BEGIN`
 
 Errors carry the SQLSTATE in the message (`pg: 23505: duplicate key value ...`). Class 23 maps to 409, serialization failures and deadlocks to 503 (retry), syntax and data errors to 400.
 
-## 8. `duckdb`: Analytics (C over the DuckDB C API)
+## 8. `duckdb`: Analytics (Rust over the DuckDB C API)
 
 Used through the `db` module with the driver name `duckdb` (see [DB_CONNECTORS_GUIDE.md](./DB_CONNECTORS_GUIDE.md#8a-duckdb)):
 
@@ -233,6 +233,6 @@ Cells follow the driver v2 conventions. Types other than integers, text and BLOB
 These apply to all llmlang code, and most often surface when using components.
 
 - **Reserved initial letters.** `N`, `G`, `S`, `M`, `X`, `L` and `I` are single-character tokens, so an identifier starting with one of them (`InvoiceRow`, `MongoResult`, `SubmitIn`) fails with E002. Choose names that start with another letter.
-- **Parameters bind by shape field order.** A params shape `# BlobIn sku image` binds `sku` to the first placeholder. Declare fields in placeholder order.
+- **Parameters bind by shape field order for `?`, or by name for `:name`.** A params shape `# BlobIn sku image` binds `sku` to the first `?` placeholder. Prefer named parameters (`:sku`, `:image`) in literal SQL so field order cannot silently drift (checked at compile time with E025).
 - **Query result cells live as long as the result set.** `G` returns the cell itself, owned by the result set. Read it any number of times, but copy it (`sc "" G ...`) before returning it from the function that holds the rows.
-- **Unknown shapes are an error.** When `G` or `S` cannot tell a value's shape and the field sits at different positions in different shapes, compilation fails with E020. Values from `N`, `ju`, `db query` and functions returning those are typed.
+- **Unknown shapes are an error.** When `G` or `S` cannot tell a value's shape and the field sits at different positions in different shapes, compilation fails with E020. Values from `N`, `ju`, `db query`, `db get`, `jn`, typed parameters (`b:Bill`), and functions with declared/inferred return types all preserve their shape.

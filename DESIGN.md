@@ -14,42 +14,46 @@
 * **De Bruijn Indices:** Variables are referenced by their relative distance or index in the scope rather than by named identifiers. This saves tokens and eliminates the cognitive load of naming collisions for the LLM.
 
 ## 3. Memory & Ownership
-* **No Garbage Collection:** The language operates without a garbage collector to ensure maximum execution speed.
-* **Affine Typing (Auto-Drop):** Every variable can be consumed at most once. If a variable is unconsumed when its scope ends, the compiler automatically injects a drop call. This ensures memory safety without the manual overhead of a `free` or `drop` operator.
-* **Rust-style Borrowing:** 
+* **No Garbage Collection:** The language operates without a garbage collector to ensure deterministic latency and maximum execution speed.
+* **Affine Typing (Auto-Drop):** Every variable can be consumed at most once. If a variable is unconsumed when its scope ends — or when a panic unwinds through its frame — the compiler automatically injects a drop call. This guarantees memory safety without manual `free` or `drop` calls.
+* **Rust-style Borrowing:**
   * Explicit markers for read-only borrowing (`$`) and mutable borrowing (`~`).
-  * No global state; all state transitions are explicit in the AST.
-* **Strings as Objects:** String literals and dynamic string results are treated as movable objects. Concatenation and other operations allocate from the heap via a small runtime (`rt.c`).
+  * No global mutable language state; all state transitions are explicit in the AST.
+* **Typed Ownership:** Shape fields, function parameters, and return types carry explicit types (`int`, `money`, `f64`, `bool`, `str`, `bytes`, `handle`, or `<Shape>`). `str`, `bytes`, and `handle` parameters are owned by the callee; scalars are plain values; shapes are borrowed.
+* **Exact Value Tracking:** Heap-allocated strings, `Bytes`, shapes, JSON handles, and component objects are managed via atomic reference counting in a sharded Rust registry (`lib/memory`), while compiler string literals are registered at startup via `@llvm.global_ctors` — eliminating raw pointer probing and pointer-floor guessing.
 
 ## 4. Module & Scope Structure
-* **LLM Interface Files (`.llmi`):** The compiler generates high-density "header" files containing only signatures (no bodies). Consuming LLMs and the compiler use these files for cross-module discovery, saving thousands of tokens.
+* **LLM Interface Files (`.llmi`):** The compiler generates high-density interface files containing only signatures (shapes with field types, function arities, `owned`/`@ffi` markers, parameter types `name:type`, and declared/inferred return types `-> type`). Both the compiler and consuming LLMs use `.llmi` files for cross-module type checking and ABI matching without reading implementation bodies.
 
 ## 5. Data Layout (Data-Oriented)
-* **Struct of Arrays (SoA):** The language natively enforces a columnar memory layout. 
-* **Cache Efficiency:** This yields extreme CPU cache utilization and vectorization (SIMD) opportunities.
+* **Struct of Arrays (SoA):** The language natively enforces a columnar memory layout with 64-byte alignment.
+* **Cache & SIMD Efficiency:** Contiguous typed columns yield high CPU cache utilization and enable 256-bit AVX2 vectorization out of the box on `x86-64-v3` (and NEON on `aarch64`).
 
 ## 6. Primitive Operations Syntax
-* **ASCII Symbols for Core Logic:** Base operators use single-character ASCII tokens (e.g., `+`, `>`, `$`, `@`, `?`, `.`). 
-* **Sequence Operator (`.`):** Implements `. expr1 expr2`, allowing multiple statements to be executed in order within a single-expression body.
-* **String Operations:** Native string support using ASCII keywords for length (`sl`), concatenation (`sc`), substring (`ss`), location (`sf`), regex match (`sr`), split (`sp`), and string constructor (`str`).
-* **System I/O:** Explicit handle-based primitives for reading (`(`) and writing (`)`).
-* **Business Primitives:** High-level support for JSON serialize (`jp`) / deserialize (`ju`), iterative field/array processing (`map`, `flt`), and precision fixed-point math (`%`) for financial applications.
-* **Error Handling & Fault Tolerance:** Explicit panic mechanism (`!`) for non-recoverable states and a scoped trap operator (`^`) for catching panics in long-running processes.
-* **Compiler Configuration:** Tunable thresholds for auto-parallelism and thread pool management via CLI flags and JSON configuration.
-* **Environment Access:** System-level configuration access via the `env` keyword.
-* **Temporal Logic:** High-precision TAI64 labels and calendar primitives (`tn` (now), `tns` (nanoseconds), `tg` (get), `ts` (set)) based on the `libtai` baseline, including local timezone resolution (`tz` (timezone)).
+* **ASCII Symbols for Core Logic:** Base operators use single-character ASCII tokens (e.g., `+`, `>`, `$`, `@`, `?`, `.`).
+* **Sequence Operator (`.`):** Implements `. expr1 expr2`, evaluating expressions sequentially within a single-expression body.
+* **String Operations:** Length (`sl`), concatenation (`sc`), substring (`ss`), find (`sf`), regex match (`sr`), literal-delimiter split (`sp`), and stringify (`str` for `int` and `f64`).
+* **System I/O:** Explicit handle-based primitives for reading (`(`) and writing (`)`), with file descriptors tracked as managed handles.
+* **Business & Data Primitives:** Typed JSON serialize (`jp`) and validating deserialize (`ju`), columnar iterators (`map`, `flt`), in-memory inner hash join (`jn`), exact 4-decimal fixed-point `money` arithmetic (`%+`, `%-`, `%*`, `%/`, `% str`), and true IEEE 754 `f64` FFI with explicit `I num to_money`/`to_float` conversions.
+* **Error Handling & Panic Unwinding:** Explicit panic (`!`) with forced Itanium unwinding (`_Unwind_ForcedUnwind`) into scoped traps (`^`) or task roots, releasing every owned local and temporary along the way, plus per-task HTTP-style error codes (`I err code`/`msg`/`clear`/`fail`).
+* **HTTP Routing & Guards:** `rt` expands at parse time into a per-request coroutine dispatcher with dynamic `:param` extraction and opt-in `--debug-router` tracing. `M "guard"` / `M "deny"` attach composable auth/policy checks with RFC 9457 `application/problem+json` denials and request/connection `ctx` (`conn.*`).
+* **Compiler Configuration:** Tunable auto-parallelism, target triples (`--target`), CPU baselines (`--cpu`, defaulting to `x86-64-v3` on `x86_64` and `generic` elsewhere), sanitizers (`--sanitize`), and JSON config files (`-c`).
+* **Environment & Temporal Logic:** Environment access (`env`), plus TAI64 atomic time and calendar primitives (`tn`, `tns`, `tg`, `ts`, `tz`) based on `libtai`.
 
 ## 7. Implementation Details
-* **Implementation Language:** Rust.
-* **Compiler Backend:** LLVM via the `inkwell` crate.
-* **Runtime Support:** A modular C runtime (`src/runtime/`) provides:
-  * A task-based **Thread Pool** with work-stealing joins for automatic parallelism.
-  * Fault-tolerant execution using a thread-local jump-buffer stack.
-  * Heap-allocated string and JSON operations.
-  * POSIX regex support.
-  * TAI64 temporal math and leap-second-agnostic calendar logic.
-  * **MPSC Emission Queue** for serialized async I/O (telemetry, fire-and-forget HTTP).
-  * **Thread-local trace context** for transparent OTEL span propagation.
+* **Implementation Language:** Rust (compiler, MCP server, core runtime, and components).
+* **Compiler Backend:** LLVM 22 via the `inkwell` crate, with modular target features (`target-x86`, `target-aarch64` by default; `target-riscv` opt-in).
+* **Rust-First Runtime (`lib/llm-components`) + Minimal C/Assembly Shims (`src/runtime/`):**
+  * **Core Rust Crates** (linked into every binary via one unified staticlib):
+    * `lib/memory`: sharded managed-object registry, atomic refcounting, open runtime type registry (`llm_drop`), and literal registration.
+    * `lib/tasks`: stackful coroutine scheduler with per-carrier `epoll`/`kqueue` reactors, guarded stacks, blocking offload pool, panic containment, and OTel MPSC telemetry queue + per-task trace context.
+    * `lib/http`: nonblocking HTTP/1.1 server with strict RFC 9112 parsing, keep-alive, timeouts, backpressure, request context, and RFC 9457 `guard_deny`.
+    * `lib/json`: `serde_json`-backed parser/serializer with typed `jp`/`ju` and true `f64` extraction.
+    * `lib/db`, `lib/bytes`, `lib/join`: database driver v2 dispatcher, length-prefixed binary-safe `Bytes`, and O(n+m) hash join.
+  * **Opt-In Components** (`lib/<name>/component.toml`, linked only when imported or implied):
+    * Rust: `fetch` (`ureq` + OpenSSL 3), `pg` (`postgres-protocol` + OpenSSL 3), `sqlite` (`rusqlite`), `duckdb` (DuckDB C API), `jose` (OpenSSL 3 EVP), `multipart`, `spool`, `store`, `store_gcs`.
+    * C: `tls` and `crypto` (`mbedtls`).
+  * **Minimal C/Assembly Platform Shims (`src/runtime/`):** Architecture context switches (`ctx_x86_64.S`, `ctx_aarch64.S`, `ctx_riscv64.S`, `ctx.c`), forced unwinding and I/O (`io.c`), per-task errors (`errors.c`), work-stealing thread pool (`threads.c`), regex/string helpers (`strings.c`), TAI64 clock (`time.c`), strict numeric parsing (`num.c`), and file handles (`file.c`).
 * **Computational Power:** Turing Complete.
 
 ## 8. Observability & Telemetry
