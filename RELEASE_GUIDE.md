@@ -27,12 +27,12 @@ git push origin v0.6.1
 ```
 
 ### Step 3: Automated Assets
-The GitHub Action triggers on the `v*` tag across four targets (`linux-x86_64`, `linux-arm64`, `macos-arm64`, `alpine-x86_64`) and:
+The GitHub Action triggers on the `v*` tag (or manual `workflow_dispatch`) across four targets (`linux-x86_64`, `linux-arm64`, `macos-arm64`, `alpine-x86_64`) and:
 1. Builds `llmlang` (with `target-aarch64` on macOS, `target-x86` + `target-aarch64` on Linux/Alpine).
 2. Builds `llm-mcp` with `--no-default-features` (~1 MB, no LLVM dependency).
 3. Runs `cargo test --release` and `./llm-test` (with `LLM_TEST_TIME_SCALE=3`).
-4. Packages `llmlang`, `llm-mcp`, and `llm-clang` into `llmlang-<platform>.tar.gz`.
-5. Publishes the GitHub Release with generated release notes and attaches all tarballs.
+4. Runs `scripts/package-release.sh` to assemble the distributable `dist/` bundle containing `llmlang`, `llm-mcp`, `llm-clang`, prebuilt static archives under `runtime/` (`libllm_rt.a`, `libllm_components.a`, `components/lib{crypto,tls}.a`, `native-libs`, `manifest.txt`), and client interfaces/manifests under `lib/`.
+5. Verifies the packaged bundle end-to-end with `tests/test_prebuilt_dist.sh` (read-only install, symlinked binaries, zero `cargo`/`rustc` on `PATH`), then archives `llmlang-<platform>.tar.gz` and attaches all tarballs to the GitHub Release.
 
 ## 3. Package Management Integration
 Binary releases on GitHub are the primary distribution method for `llm-pkg`. When a project references a `# Git` dependency, it will prioritize fetching these release assets.

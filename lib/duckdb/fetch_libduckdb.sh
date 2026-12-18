@@ -11,7 +11,13 @@
 set -euo pipefail
 VERSION=2.0.1
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-PREFIX="${DUCKDB_PREFIX:-$ROOT/target/deps/libduckdb-$VERSION}"
+if [ -n "${DUCKDB_PREFIX:-}" ]; then
+    PREFIX="$DUCKDB_PREFIX"
+elif [ -w "$ROOT" ]; then
+    PREFIX="$ROOT/target/deps/libduckdb-$VERSION"
+else
+    PREFIX="${XDG_DATA_HOME:-$HOME/.local/share}/llmlang/libduckdb-$VERSION"
+fi
 
 IS_MUSL=0
 if [ "$(uname -s)" = "Linux" ] && (ldd --version 2>&1 || true) | grep -qi musl; then

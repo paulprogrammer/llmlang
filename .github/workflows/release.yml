@@ -170,6 +170,12 @@ jobs:
       env:
         LLM_TEST_TIME_SCALE: "3"
 
+    - name: Package and verify prebuilt dist (Host)
+      if: matrix.os != 'alpine'
+      run: |
+        scripts/package-release.sh --out dist
+        tests/test_prebuilt_dist.sh dist
+
     - name: Run tests (Alpine)
       if: matrix.os == 'alpine'
       run: |
@@ -180,16 +186,13 @@ jobs:
           export LLM_TEST_TIME_SCALE=3 &&
           lib/duckdb/fetch_libduckdb.sh &&
           cargo test --release --verbose &&
-          ./llm-test
+          ./llm-test &&
+          scripts/package-release.sh --out dist &&
+          tests/test_prebuilt_dist.sh dist
         "
 
     - name: Prepare assets
-      run: |
-        mkdir -p dist
-        cp target/release/llmlang dist/
-        cp target/mcp-only/release/llm-mcp dist/
-        cp llm-clang dist/
-        tar -czvf ${{ matrix.artifact_name }}.tar.gz -C dist .
+      run: tar -czvf ${{ matrix.artifact_name }}.tar.gz -C dist .
 
     - name: Create GitHub Release
       uses: softprops/action-gh-release@v2

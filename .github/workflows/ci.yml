@@ -99,6 +99,11 @@ jobs:
     - name: Run MCP semantic patch test
       run: python3 tests/run_semantic_patch.py
 
+    - name: Package and verify prebuilt dist
+      run: |
+        scripts/package-release.sh --out target/dist --llmlang target/debug/llmlang --mcp target/mcp-only/release/llm-mcp
+        tests/test_prebuilt_dist.sh target/dist
+
   macos-build:
     runs-on: >-
       ${{
@@ -163,6 +168,11 @@ jobs:
     - name: Run MCP semantic patch test
       run: python3 tests/run_semantic_patch.py
 
+    - name: Package and verify prebuilt dist
+      run: |
+        scripts/package-release.sh --out target/dist --llmlang target/debug/llmlang --mcp target/mcp-only/release/llm-mcp
+        tests/test_prebuilt_dist.sh target/dist
+
   alpine-build:
     name: Alpine musl (x86_64)
     runs-on: ubuntu-latest
@@ -181,5 +191,7 @@ jobs:
           cargo build --verbose &&
           cargo test --verbose &&
           ./llm-test &&
-          python3 tests/run_semantic_patch.py
+          python3 tests/run_semantic_patch.py &&
+          scripts/package-release.sh --out target/dist --llmlang target/debug/llmlang --mcp target/mcp-only/release/llm-mcp &&
+          tests/test_prebuilt_dist.sh target/dist
         "

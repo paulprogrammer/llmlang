@@ -5,29 +5,90 @@
 # array ("${arr[@]}") trips `set -u`.
 set -eo pipefail
 
+# Resolve symlinks portably (bash 3.2+ compatible, no GNU readlink -f needed).
+resolve_script_dir() {
+    local src="$1" dir=""
+    while [ -L "$src" ]; do
+        dir="$(cd -P "$(dirname "$src")" && pwd)"
+        src="$(readlink "$src")"
+        case "$src" in
+            /*) ;;
+            *) src="$dir/$src" ;;
+        esac
+    done
+    cd -P "$(dirname "$src")" && pwd
+}
+INSTALL_ROOT="$(resolve_script_dir "$0")"
+
 # Path to the llmlang compiler
-if command -v llmlang >/dev/null 2>&1; then
-    LLMLANG_BIN="llmlang"
+if [ -n "${LLM_BIN:-}" ] && { command -v "$LLM_BIN" >/dev/null 2>&1 || [ -x "$LLM_BIN" ]; }; then
+    LLMLANG_BIN="$LLM_BIN"
+elif [ -x "$INSTALL_ROOT/llmlang" ]; then
+    LLMLANG_BIN="$INSTALL_ROOT/llmlang"
 else
-    REL_BIN="$(dirname "$0")/target/release/llmlang"
-    DEB_BIN="$(dirname "$0")/target/debug/llmlang"
-    
-    if [ -f "$REL_BIN" ] && [ -f "$DEB_BIN" ]; then
+    REL_BIN="$INSTALL_ROOT/target/release/llmlang"
+    DEB_BIN="$INSTALL_ROOT/target/debug/llmlang"
+
+    if [ -x "$REL_BIN" ] && [ -x "$DEB_BIN" ]; then
         if [ "$REL_BIN" -nt "$DEB_BIN" ]; then
             LLMLANG_BIN="$REL_BIN"
         else
             LLMLANG_BIN="$DEB_BIN"
         fi
-    elif [ -f "$REL_BIN" ]; then
+    elif [ -x "$REL_BIN" ]; then
         LLMLANG_BIN="$REL_BIN"
-    else
+    elif [ -x "$DEB_BIN" ]; then
         LLMLANG_BIN="$DEB_BIN"
+    elif command -v llmlang >/dev/null 2>&1; then
+        LLMLANG_BIN="llmlang"
+    else
+        echo "Error: llmlang binary not found in $INSTALL_ROOT, repo build locations, or PATH." >&2
+        exit 1
     fi
 fi
 
-if ! command -v "$LLMLANG_BIN" >/dev/null 2>&1 && [ ! -f "$LLMLANG_BIN" ]; then
-    echo "Error: llmlang binary not found in PATH or at repo build locations."
+# C compiler / linker driver
+CC_BIN=""
+if [ -n "${LLM_CC:-}" ]; then
+    if command -v "$LLM_CC" >/dev/null 2>&1 || [ -x "$LLM_CC" ]; then
+        CC_BIN="$LLM_CC"
+    else
+        echo "Error: LLM_CC='$LLM_CC' not found." >&2
+        exit 1
+    fi
+else
+    for cand in clang cc gcc; do
+        if command -v "$cand" >/dev/null 2>&1; then
+            CC_BIN="$cand"
+            break
+        fi
+    done
+fi
+if [ -z "$CC_BIN" ]; then
+    echo "Error: no C compiler/linker found (tried clang, cc, gcc; set LLM_CC)." >&2
     exit 1
+fi
+
+# Bundled library interfaces & optional prebuilt runtime discovery
+DEFAULT_LIB_DIR=""
+if [ -d "$INSTALL_ROOT/lib" ]; then
+    DEFAULT_LIB_DIR="$INSTALL_ROOT/lib"
+elif [ -d "$INSTALL_ROOT/../lib/llmlang/lib" ]; then
+    DEFAULT_LIB_DIR="$INSTALL_ROOT/../lib/llmlang/lib"
+fi
+
+PREBUILT_DIR=""
+if [ -n "${LLM_RUNTIME_DIR:-}" ]; then
+    if [ -f "$LLM_RUNTIME_DIR/libllm_rt.a" ] && [ -f "$LLM_RUNTIME_DIR/libllm_components.a" ]; then
+        PREBUILT_DIR="$LLM_RUNTIME_DIR"
+    else
+        echo "Error: LLM_RUNTIME_DIR='$LLM_RUNTIME_DIR' missing libllm_rt.a or libllm_components.a" >&2
+        exit 1
+    fi
+elif [ -f "$INSTALL_ROOT/runtime/libllm_rt.a" ] && [ -f "$INSTALL_ROOT/runtime/libllm_components.a" ]; then
+    PREBUILT_DIR="$INSTALL_ROOT/runtime"
+elif [ -f "$INSTALL_ROOT/../lib/llmlang/runtime/libllm_rt.a" ] && [ -f "$INSTALL_ROOT/../lib/llmlang/runtime/libllm_components.a" ]; then
+    PREBUILT_DIR="$INSTALL_ROOT/../lib/llmlang/runtime"
 fi
 
 args=("$@")
@@ -100,16 +161,31 @@ if [ "${LLM_SANITIZE:-0}" = "1" ]; then
     compiler_args+=("--sanitize")
 fi
 
+USE_PREBUILT=0
+if [ -n "$PREBUILT_DIR" ] && [ -z "$SAN_FLAGS" ] && [ -z "${LLM_RT_CFLAGS:-}" ] && [ "${LLM_BUILD_RUNTIME:-0}" != "1" ]; then
+    USE_PREBUILT=1
+fi
+
+if [ "$USE_PREBUILT" = "0" ] && [ ! -d "$INSTALL_ROOT/src/runtime" ]; then
+    echo "Error: building the runtime from source (--sanitize, LLM_RT_CFLAGS, or LLM_BUILD_RUNTIME=1) requires a source checkout (src/runtime not found under $INSTALL_ROOT)." >&2
+    exit 1
+fi
+
+compile_lib_args=()
+if [ -n "$DEFAULT_LIB_DIR" ]; then
+    compile_lib_args=("-I" "$DEFAULT_LIB_DIR")
+fi
+
 if [ "$compile_only" = true ]; then
     if [ ${#llm_files[@]} -eq 1 ] && [ -n "$output_file" ]; then
         # Single file compilation with explicit output object name
-        "$LLMLANG_BIN" "${llm_files[0]}" "${compiler_args[@]}" -o "$output_file"
+        "$LLMLANG_BIN" "${llm_files[0]}" "${compiler_args[@]}" "${compile_lib_args[@]}" -o "$output_file"
         exit $?
     else
         # Multiple files or default output names
         for llm_file in "${llm_files[@]}"; do
             obj="${llm_file%.llm}.o"
-            "$LLMLANG_BIN" "$llm_file" "${compiler_args[@]}" -o "$obj"
+            "$LLMLANG_BIN" "$llm_file" "${compiler_args[@]}" "${compile_lib_args[@]}" -o "$obj"
         done
         exit 0
     fi
@@ -129,7 +205,7 @@ obj_idx=0
 for llm_file in "${llm_files[@]}"; do
     obj="$tmp_dir/${obj_idx}_$(basename "${llm_file%.llm}").o"
     obj_idx=$((obj_idx + 1))
-    if ! "$LLMLANG_BIN" "$llm_file" "${compiler_args[@]}" -o "$obj"; then
+    if ! "$LLMLANG_BIN" "$llm_file" "${compiler_args[@]}" "${compile_lib_args[@]}" -o "$obj"; then
         echo "Error: llmlang failed to compile $llm_file" >&2
         exit 1
     fi
@@ -142,10 +218,9 @@ if [ -n "$output_file" ]; then
 fi
 
 # Path to the runtime
-RT_DIR="$(dirname "$0")/src/runtime"
-RT_OBJ_DIR="$(dirname "$0")/target/runtime"
-[ -n "$SAN_FLAGS" ] && RT_OBJ_DIR="$(dirname "$0")/target/runtime-san"
-mkdir -p "$RT_OBJ_DIR"
+RT_DIR="$INSTALL_ROOT/src/runtime"
+RT_OBJ_DIR="$INSTALL_ROOT/target/runtime"
+[ -n "$SAN_FLAGS" ] && RT_OBJ_DIR="$INSTALL_ROOT/target/runtime-san"
 
 # Determine extra flags for macOS (Homebrew prefixes)
 EXTRA_CFLAGS=""
@@ -164,101 +239,149 @@ if [ "$(uname -s)" = "Darwin" ]; then
     fi
 fi
 
-# Check build mode and compile/archive C runtime under a lock so concurrent
-# llm-clang invocations never race on $RT_OBJ_DIR or libllm_rt.a. Any change to
-# the flags the runtime is compiled with rebuilds it. LLM_RT_CFLAGS adds
-# flags of your own (for example -DLLM_CTX_PORTABLE to use the ucontext
-# context switch instead of the assembly one).
-build_mode="release"
-if [ -n "$debug_flags" ]; then
-    build_mode="debug"
-fi
-build_mode="$build_mode|$UNWIND_FLAGS|$LLM_RT_CFLAGS"
+if [ "$USE_PREBUILT" = "1" ]; then
+    RT_OBJ_DIR="$PREBUILT_DIR"
+else
+    mkdir -p "$RT_OBJ_DIR"
 
-(
-    if command -v flock >/dev/null 2>&1; then
-        flock 9
-    else
-        lock_dir="$RT_OBJ_DIR.lock.d"
-        while ! mkdir "$lock_dir" 2>/dev/null; do sleep 0.05; done
-        trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
+    # Check build mode and compile/archive C runtime under a lock so concurrent
+    # llm-clang invocations never race on $RT_OBJ_DIR or libllm_rt.a. Any change to
+    # the flags the runtime is compiled with rebuilds it. LLM_RT_CFLAGS adds
+    # flags of your own (for example -DLLM_CTX_PORTABLE to use the ucontext
+    # context switch instead of the assembly one).
+    build_mode="release"
+    if [ -n "$debug_flags" ]; then
+        build_mode="debug"
     fi
+    build_mode="$build_mode|$UNWIND_FLAGS|$LLM_RT_CFLAGS"
 
-    if [ -f "$RT_OBJ_DIR/.build_mode" ]; then
-        last_mode=$(cat "$RT_OBJ_DIR/.build_mode")
-    else
-        last_mode=""
-    fi
+    (
+        if command -v flock >/dev/null 2>&1; then
+            flock 9
+        else
+            lock_dir="$RT_OBJ_DIR.lock.d"
+            while ! mkdir "$lock_dir" 2>/dev/null; do sleep 0.05; done
+            trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
+        fi
 
-    rt_rebuilt=0
-    if [ "$build_mode" != "$last_mode" ]; then
-        rm -f "$RT_OBJ_DIR"/*.o "$RT_OBJ_DIR/libllm_rt.a"
-        echo "$build_mode" > "$RT_OBJ_DIR/.build_mode"
-        rt_rebuilt=1
-    fi
+        if [ -f "$RT_OBJ_DIR/.build_mode" ]; then
+            last_mode=$(cat "$RT_OBJ_DIR/.build_mode")
+        else
+            last_mode=""
+        fi
 
-    # Compile all C runtime files. A failed compile must abort the link:
-    # proceeding would silently link a stale object from a previous build.
-    # Assembly (.S, run through the preprocessor) is compiled the same way.
-    newest_h="$(ls -t "$RT_DIR"/*.h | head -1)"
-    case "$(uname -m)" in
-        x86_64|amd64) CTX_ASM="$RT_DIR/ctx_x86_64.S" ;;
-        aarch64|arm64) CTX_ASM="$RT_DIR/ctx_aarch64.S" ;;
-        riscv64) CTX_ASM="$RT_DIR/ctx_riscv64.S" ;;
-        *) CTX_ASM="" ;;
-    esac
-    rt_srcs=("$RT_DIR"/*.c)
-    if [ -n "$CTX_ASM" ]; then rt_srcs+=("$CTX_ASM"); fi
-    for c_file in "${rt_srcs[@]}"; do
-        [ -f "$c_file" ] || continue
-        base="$(basename "$c_file")"
-        obj_file="$RT_OBJ_DIR/${base%.*}.o"
-        if [ ! -f "$obj_file" ] || [ "$c_file" -nt "$obj_file" ] || [ "$newest_h" -nt "$obj_file" ]; then
-            if ! clang $debug_flags $UNWIND_FLAGS $SAN_FLAGS $LLM_RT_CFLAGS -fPIC -c "$c_file" -o "$obj_file" -I"$RT_DIR" $EXTRA_CFLAGS; then
-                echo "Error: failed to compile runtime file $(basename "$c_file")" >&2
+        rt_rebuilt=0
+        if [ "$build_mode" != "$last_mode" ]; then
+            rm -f "$RT_OBJ_DIR"/*.o "$RT_OBJ_DIR/libllm_rt.a"
+            echo "$build_mode" > "$RT_OBJ_DIR/.build_mode"
+            rt_rebuilt=1
+        fi
+
+        # Compile all C runtime files. A failed compile must abort the link:
+        # proceeding would silently link a stale object from a previous build.
+        # Assembly (.S, run through the preprocessor) is compiled the same way.
+        newest_h="$(ls -t "$RT_DIR"/*.h | head -1)"
+        case "$(uname -m)" in
+            x86_64|amd64) CTX_ASM="$RT_DIR/ctx_x86_64.S" ;;
+            aarch64|arm64) CTX_ASM="$RT_DIR/ctx_aarch64.S" ;;
+            riscv64) CTX_ASM="$RT_DIR/ctx_riscv64.S" ;;
+            *) CTX_ASM="" ;;
+        esac
+        rt_srcs=("$RT_DIR"/*.c)
+        if [ -n "$CTX_ASM" ]; then rt_srcs+=("$CTX_ASM"); fi
+        for c_file in "${rt_srcs[@]}"; do
+            [ -f "$c_file" ] || continue
+            base="$(basename "$c_file")"
+            obj_file="$RT_OBJ_DIR/${base%.*}.o"
+            if [ ! -f "$obj_file" ] || [ "$c_file" -nt "$obj_file" ] || [ "$newest_h" -nt "$obj_file" ]; then
+                if ! "$CC_BIN" $debug_flags $UNWIND_FLAGS $SAN_FLAGS $LLM_RT_CFLAGS -fPIC -c "$c_file" -o "$obj_file" -I"$RT_DIR" $EXTRA_CFLAGS; then
+                    echo "Error: failed to compile runtime file $(basename "$c_file")" >&2
+                    rm -f "$obj_file"
+                    exit 1
+                fi
+                rt_rebuilt=1
+            fi
+        done
+
+        # Package runtime objects into a static archive, rebuilt cleanly whenever an
+        # object changes or a moved source leaves a stale member.
+        for obj_file in "$RT_OBJ_DIR"/*.o; do
+            [ -f "$obj_file" ] || continue
+            base="$(basename "$obj_file" .o)"
+            if [ ! -f "$RT_DIR/$base.c" ] && [ "$RT_DIR/$base.S" != "$CTX_ASM" ]; then
                 rm -f "$obj_file"
+                rt_rebuilt=1
+            fi
+        done
+        if [ "$rt_rebuilt" = "1" ] || [ ! -f "$RT_OBJ_DIR/libllm_rt.a" ]; then
+            tmp_ar="$RT_OBJ_DIR/libllm_rt.a.$$"
+            rm -f "$tmp_ar"
+            if ! ar rcs "$tmp_ar" "$RT_OBJ_DIR"/*.o; then
+                echo "Error: failed to archive runtime objects into libllm_rt.a" >&2
+                rm -f "$tmp_ar"
                 exit 1
             fi
-            rt_rebuilt=1
+            mv -f "$tmp_ar" "$RT_OBJ_DIR/libllm_rt.a"
         fi
-    done
 
-    # Package runtime objects into a static archive, rebuilt cleanly whenever an
-    # object changes or a moved source leaves a stale member.
-    for obj_file in "$RT_OBJ_DIR"/*.o; do
-        [ -f "$obj_file" ] || continue
-        base="$(basename "$obj_file" .o)"
-        if [ ! -f "$RT_DIR/$base.c" ] && [ "$RT_DIR/$base.S" != "$CTX_ASM" ]; then
-            rm -f "$obj_file"
-            rt_rebuilt=1
+        # Compile OpenCL dynamic library plugin if present
+        if [ -f "$RT_DIR/driver_src/opencl_driver.c" ]; then
+            if [ ! -f "$RT_OBJ_DIR/libllm_opencl.so" ] || [ "$RT_DIR/driver_src/opencl_driver.c" -nt "$RT_OBJ_DIR/libllm_opencl.so" ]; then
+                tmp_so="$RT_OBJ_DIR/libllm_opencl.so.$$"
+                "$CC_BIN" $debug_flags -fPIC -shared "$RT_DIR/driver_src/opencl_driver.c" -o "$tmp_so" -I"$RT_DIR" -ldl
+                mv -f "$tmp_so" "$RT_OBJ_DIR/libllm_opencl.so"
+            fi
+            # The runtime dlopens this from the working directory; only refresh the
+            # copy when it is missing or stale instead of clobbering it on every link.
+            if [ ! -f ./libllm_opencl.so ] || [ "$RT_OBJ_DIR/libllm_opencl.so" -nt ./libllm_opencl.so ]; then
+                cp -f "$RT_OBJ_DIR/libllm_opencl.so" "./libllm_opencl.so.$$"
+                mv -f "./libllm_opencl.so.$$" ./libllm_opencl.so
+            fi
         fi
-    done
-    if [ "$rt_rebuilt" = "1" ] || [ ! -f "$RT_OBJ_DIR/libllm_rt.a" ]; then
-        tmp_ar="$RT_OBJ_DIR/libllm_rt.a.$$"
-        rm -f "$tmp_ar"
-        if ! ar rcs "$tmp_ar" "$RT_OBJ_DIR"/*.o; then
-            echo "Error: failed to archive runtime objects into libllm_rt.a" >&2
-            rm -f "$tmp_ar"
-            exit 1
-        fi
-        mv -f "$tmp_ar" "$RT_OBJ_DIR/libllm_rt.a"
-    fi
+    ) 9> "$RT_OBJ_DIR.lock" || exit 1
+fi
 
-    # Compile OpenCL dynamic library plugin if present
-    if [ -f "$RT_DIR/driver_src/opencl_driver.c" ]; then
-        if [ ! -f "$RT_OBJ_DIR/libllm_opencl.so" ] || [ "$RT_DIR/driver_src/opencl_driver.c" -nt "$RT_OBJ_DIR/libllm_opencl.so" ]; then
-            tmp_so="$RT_OBJ_DIR/libllm_opencl.so.$$"
-            clang $debug_flags -fPIC -shared "$RT_DIR/driver_src/opencl_driver.c" -o "$tmp_so" -I"$RT_DIR" -ldl
-            mv -f "$tmp_so" "$RT_OBJ_DIR/libllm_opencl.so"
-        fi
-        # The runtime dlopens this from the working directory; only refresh the
-        # copy when it is missing or stale instead of clobbering it on every link.
-        if [ ! -f ./libllm_opencl.so ] || [ "$RT_OBJ_DIR/libllm_opencl.so" -nt ./libllm_opencl.so ]; then
-            cp -f "$RT_OBJ_DIR/libllm_opencl.so" "./libllm_opencl.so.$$"
-            mv -f "./libllm_opencl.so.$$" ./libllm_opencl.so
-        fi
+# Resolve pkg-config link flags for prebuilt / Rust components cleanly without
+# needing header files or C compilation.
+_resolve_pkg_libs() {
+    local pkg="$1" cand pc_path="$PKG_CONFIG_PATH"
+    if [ "$pkg" = "duckdb" ] && { ! command -v pkg-config >/dev/null 2>&1 || ! pkg-config --exists duckdb 2>/dev/null; }; then
+        for cand in \
+            "$INSTALL_ROOT/target/deps/libduckdb-2.0.1/lib/pkgconfig" \
+            "$PWD/target/deps/libduckdb-2.0.1/lib/pkgconfig" \
+            "${XDG_DATA_HOME:-$HOME/.local/share}/llmlang/libduckdb-2.0.1/lib/pkgconfig"; do
+            if [ -f "$cand/duckdb.pc" ]; then
+                pc_path="$cand${pc_path:+:$pc_path}"
+                break
+            fi
+        done
+    elif [ "$pkg" = "openssl" ] && [ "$(uname -s)" = "Darwin" ] && { ! command -v pkg-config >/dev/null 2>&1 || ! pkg-config --exists openssl 2>/dev/null; }; then
+        for cand in /opt/homebrew/opt/openssl@3/lib/pkgconfig /usr/local/opt/openssl@3/lib/pkgconfig; do
+            if [ -f "$cand/openssl.pc" ]; then
+                pc_path="$cand${pc_path:+:$pc_path}"
+                break
+            fi
+        done
     fi
-) 9> "$RT_OBJ_DIR.lock" || exit 1
+    if command -v pkg-config >/dev/null 2>&1 && PKG_CONFIG_PATH="$pc_path" pkg-config --exists "$pkg" 2>/dev/null; then
+        PKG_CONFIG_PATH="$pc_path" pkg-config --libs "$pkg"
+        return 0
+    fi
+    case "$pkg" in
+        openssl)
+            echo "-lssl -lcrypto"
+            return 0
+            ;;
+        duckdb)
+            echo "Error: DuckDB library (duckdb.pc) not found. Fetch it with lib/duckdb/fetch_libduckdb.sh or set PKG_CONFIG_PATH." >&2
+            return 1
+            ;;
+        *)
+            echo "Error: pkg-config failed for component $cur_name ($pkg)" >&2
+            return 1
+            ;;
+    esac
+}
 
 # Component libraries (core-component-abi): build and link only what the
 # program imports. `llmlang components` resolves lib/<name>/component.toml
@@ -269,14 +392,14 @@ for ((j = 0; j < ${#compiler_args[@]}; j++)); do
         import_args+=("-I" "${compiler_args[$((j + 1))]}")
     fi
 done
-COMP_OBJ_ROOT="$(dirname "$0")/target/components"
+COMP_OBJ_ROOT="$INSTALL_ROOT/target/components"
 RUST_OBJ_ROOT="$COMP_OBJ_ROOT"
-[ -n "$SAN_FLAGS" ] && COMP_OBJ_ROOT="$(dirname "$0")/target/components-san"
+[ -n "$SAN_FLAGS" ] && COMP_OBJ_ROOT="$INSTALL_ROOT/target/components-san"
 comp_link=()
 comp_whole=()
 comp_ldflags=()
 rust_feats=("bytes" "join" "json" "db" "memory" "http" "tasks")
-rust_manifest="$(dirname "$0")/lib/llm-components/Cargo.toml"
+rust_manifest="$INSTALL_ROOT/lib/llm-components/Cargo.toml"
 init_syms=()
 # A library object built from a .llm source (lib/jwt.o from lib/jwt.llm)
 # carries that source's component imports into the link.
@@ -287,9 +410,9 @@ for arg in "${processed_args[@]}"; do
     fi
 done
 if [ ${#scan_files[@]} -gt 0 ]; then
-    # This checkout's lib/ comes last: it holds the components behind builtin
+    # Bundled lib/ comes last: it holds the components behind builtin
     # modules (fetch, tls, crypto, sqlite), needed with or without -I lib.
-    plan="$("$LLMLANG_BIN" components "${scan_files[@]}" "${import_args[@]}" -I "$(dirname "$0")/lib")" || exit 1
+    plan="$("$LLMLANG_BIN" components "${scan_files[@]}" "${import_args[@]}" "${compile_lib_args[@]}")" || exit 1
     cur_name=""; cur_whole=0; cur_srcs=(); cur_cflags=(); cur_pkgs=()
     while read -r kind a b c; do
         case "$kind" in
@@ -301,45 +424,62 @@ if [ ${#scan_files[@]} -gt 0 ]; then
             RUST) rust_feats+=("$a"); rust_manifest="$b" ;;
             INIT) init_syms+=("$a") ;;
             END)
-                out_dir="$COMP_OBJ_ROOT/$cur_name"
-                mkdir -p "$out_dir"
-                pkg_cflags=""
-                if [ ${#cur_pkgs[@]} -gt 0 ]; then
-                    pkg_cflags="$(pkg-config --cflags "${cur_pkgs[@]}")" || { echo "Error: pkg-config failed for component $cur_name (${cur_pkgs[*]})"; exit 1; }
-                    comp_ldflags+=($(pkg-config --libs "${cur_pkgs[@]}"))
-                fi
-                if [ ${#cur_srcs[@]} -gt 0 ]; then
-                    (
-                        if command -v flock >/dev/null 2>&1; then
-                            flock 9
+                if [ "$USE_PREBUILT" = "1" ] && { [ ${#cur_srcs[@]} -eq 0 ] || [ -f "$PREBUILT_DIR/components/lib${cur_name}.a" ]; }; then
+                    for pkg in "${cur_pkgs[@]}"; do
+                        pkg_libs="$(_resolve_pkg_libs "$pkg")" || exit 1
+                        comp_ldflags+=($pkg_libs)
+                    done
+                    if [ ${#cur_srcs[@]} -gt 0 ]; then
+                        if [ "$cur_whole" = "1" ]; then
+                            comp_whole+=("$PREBUILT_DIR/components/lib${cur_name}.a")
                         else
-                            lock_dir="$out_dir.lock.d"
-                            while ! mkdir "$lock_dir" 2>/dev/null; do sleep 0.05; done
-                            trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
+                            comp_link+=("$PREBUILT_DIR/components/lib${cur_name}.a")
                         fi
-                        objs=()
-                        comp_rebuilt=0
-                        for src in "${cur_srcs[@]}"; do
-                            obj="$out_dir/$(basename "${src%.c}").o"
-                            if [ ! -f "$obj" ] || [ "$src" -nt "$obj" ] || [ "$RT_DIR/common.h" -nt "$obj" ] || [ "$cur_dir/component.toml" -nt "$obj" ] || \
-                               [ -n "$(find "$cur_dir" -maxdepth 1 -name '*.h' -newer "$obj" 2>/dev/null)" ]; then
-                                clang $debug_flags $UNWIND_FLAGS $SAN_FLAGS -fPIC -c "$src" -o "$obj" -I"$RT_DIR" -I"$cur_dir" -I"$(dirname "$cur_dir")" \
-                                    $pkg_cflags "${cur_cflags[@]}" $EXTRA_CFLAGS $LLM_EXTRA_CFLAGS || exit 1
-                                comp_rebuilt=1
+                    fi
+                else
+                    out_dir="$COMP_OBJ_ROOT/$cur_name"
+                    [ "$USE_PREBUILT" = "1" ] && out_dir="$tmp_dir/comp_${cur_name}"
+                    mkdir -p "$out_dir"
+                    pkg_cflags=""
+                    if [ ${#cur_pkgs[@]} -gt 0 ]; then
+                        if [ ${#cur_srcs[@]} -gt 0 ]; then
+                            pkg_cflags="$(pkg-config --cflags "${cur_pkgs[@]}")" || { echo "Error: pkg-config failed for component $cur_name (${cur_pkgs[*]})"; exit 1; }
+                        fi
+                        comp_ldflags+=($(pkg-config --libs "${cur_pkgs[@]}"))
+                    fi
+                    if [ ${#cur_srcs[@]} -gt 0 ]; then
+                        (
+                            if command -v flock >/dev/null 2>&1; then
+                                flock 9
+                            else
+                                lock_dir="$out_dir.lock.d"
+                                while ! mkdir "$lock_dir" 2>/dev/null; do sleep 0.05; done
+                                trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
                             fi
-                            objs+=("$obj")
-                        done
-                        if [ "$comp_rebuilt" = "1" ] || [ ! -f "$out_dir/lib$cur_name.a" ]; then
-                            tmp_ar="$out_dir/lib$cur_name.a.$$"
-                            rm -f "$tmp_ar"
-                            ar rcs "$tmp_ar" "${objs[@]}" || exit 1
-                            mv -f "$tmp_ar" "$out_dir/lib$cur_name.a"
+                            objs=()
+                            comp_rebuilt=0
+                            for src in "${cur_srcs[@]}"; do
+                                obj="$out_dir/$(basename "${src%.c}").o"
+                                if [ ! -f "$obj" ] || [ "$src" -nt "$obj" ] || [ "$RT_DIR/common.h" -nt "$obj" ] || [ "$cur_dir/component.toml" -nt "$obj" ] || \
+                                   [ -n "$(find "$cur_dir" -maxdepth 1 -name '*.h' -newer "$obj" 2>/dev/null)" ]; then
+                                    "$CC_BIN" $debug_flags $UNWIND_FLAGS $SAN_FLAGS -fPIC -c "$src" -o "$obj" -I"$RT_DIR" -I"$cur_dir" -I"$(dirname "$cur_dir")" \
+                                        $pkg_cflags "${cur_cflags[@]}" $EXTRA_CFLAGS $LLM_EXTRA_CFLAGS || exit 1
+                                    comp_rebuilt=1
+                                fi
+                                objs+=("$obj")
+                            done
+                            if [ "$comp_rebuilt" = "1" ] || [ ! -f "$out_dir/lib$cur_name.a" ]; then
+                                tmp_ar="$out_dir/lib$cur_name.a.$$"
+                                rm -f "$tmp_ar"
+                                ar rcs "$tmp_ar" "${objs[@]}" || exit 1
+                                mv -f "$tmp_ar" "$out_dir/lib$cur_name.a"
+                            fi
+                        ) 9> "$out_dir.lock" || exit 1
+                        if [ "$cur_whole" = "1" ]; then
+                            comp_whole+=("$out_dir/lib$cur_name.a")
+                        else
+                            comp_link+=("$out_dir/lib$cur_name.a")
                         fi
-                    ) 9> "$out_dir.lock" || exit 1
-                    if [ "$cur_whole" = "1" ]; then
-                        comp_whole+=("$out_dir/lib$cur_name.a")
-                    else
-                        comp_link+=("$out_dir/lib$cur_name.a")
                     fi
                 fi
                 ;;
@@ -347,96 +487,115 @@ if [ ${#scan_files[@]} -gt 0 ]; then
     done <<< "$plan"
 fi
 
-# Rust components: one staticlib for all of them (one copy of std). Builds of
-# different feature sets share a cargo target dir; the lock serializes cargo
-# and the copy of the archive into a per-feature-set directory.
+# Rust components: one staticlib for all of them (one copy of std). In binary
+# installs, libllm_components.a + native-libs are prebuilt; otherwise cargo builds
+# a per-feature-set staticlib under flock.
 rust_link=()
 if [ ${#rust_feats[@]} -gt 0 ]; then
-    command -v cargo >/dev/null || { echo "Error: Rust components (${rust_feats[*]}) need cargo"; exit 1; }
-    feats="$(printf '%s\n' "${rust_feats[@]}" | sort -u | paste -sd, -)"
-    rust_root="$RUST_OBJ_ROOT/rust"
-    rust_out="$rust_root/${feats//,/+}"
-    mkdir -p "$rust_out"
-    (
-        if command -v flock >/dev/null 2>&1; then
-            flock 9
-        else
-            lock_dir="$rust_root.lock.d"
-            while ! mkdir "$lock_dir" 2>/dev/null; do sleep 0.1; done
-            trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
-        fi
-        rust_lib_dir="$(dirname "$rust_manifest")/.."
-        need_rust=0
-        if [ ! -f "$rust_out/libllm_components.a" ] || [ ! -f "$rust_out/native-libs" ]; then
-            need_rust=1
-        elif [ -n "$(find "$rust_lib_dir" -name target -prune -o \( -name 'Cargo.toml' -o -name 'Cargo.lock' -o -name '*.rs' \) -newer "$rust_out/libllm_components.a" -print 2>/dev/null)" ]; then
-            need_rust=1
-        fi
-        if [ "$need_rust" = "1" ]; then
-            if [ ! -f "$rust_out/native-libs" ]; then
-                rm -f "$rust_root/target/release/libllm_components.a" "$rust_root/target/release/deps/libllm_components"*.a
-            fi
-            log="$rust_out/cargo.log"
-            if ! CARGO_TERM_COLOR=never cargo rustc --color never --release --quiet --lib --manifest-path "$rust_manifest" --no-default-features \
-                    --features "$feats" --target-dir "$rust_root/target" -- --print native-static-libs > "$log" 2>&1; then
-                cat "$log"; exit 1
-            fi
-            native="$(sed -n 's/.*native-static-libs: //p' "$log" | tail -1)"
-            if [ -n "$native" ]; then echo "$native" > "$rust_out/native-libs.$$" && mv -f "$rust_out/native-libs.$$" "$rust_out/native-libs"; fi
-            cp "$rust_root/target/release/libllm_components.a" "$rust_out/libllm_components.a.$$"
-            mv -f "$rust_out/libllm_components.a.$$" "$rust_out/libllm_components.a"
-        fi
-    ) 9> "$rust_root.lock" || { echo "Error: building Rust components (${feats}) failed"; exit 1; }
     if [ "$(uname -s)" = "Darwin" ]; then
         native_libs="-lSystem -lc -lm"
     else
         native_libs="-lgcc_s -lutil -lrt -lpthread -lm -ldl -lc"
     fi
-    [ -f "$rust_out/native-libs" ] && native_libs="$(cat "$rust_out/native-libs")"
-    rust_link=("$rust_out/libllm_components.a")
-    comp_ldflags+=($native_libs)
+    if [ "$USE_PREBUILT" = "1" ]; then
+        [ -f "$PREBUILT_DIR/native-libs" ] && native_libs="$(cat "$PREBUILT_DIR/native-libs")"
+        rust_link=("$PREBUILT_DIR/libllm_components.a")
+        comp_ldflags+=($native_libs)
+    else
+        command -v cargo >/dev/null || { echo "Error: Rust components (${rust_feats[*]}) need cargo"; exit 1; }
+        feats="$(printf '%s\n' "${rust_feats[@]}" | sort -u | paste -sd, -)"
+        rust_root="$RUST_OBJ_ROOT/rust"
+        rust_out="$rust_root/${feats//,/+}"
+        mkdir -p "$rust_out"
+        (
+            if command -v flock >/dev/null 2>&1; then
+                flock 9
+            else
+                lock_dir="$rust_root.lock.d"
+                while ! mkdir "$lock_dir" 2>/dev/null; do sleep 0.1; done
+                trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
+            fi
+            rust_lib_dir="$(dirname "$rust_manifest")/.."
+            need_rust=0
+            if [ ! -f "$rust_out/libllm_components.a" ] || [ ! -f "$rust_out/native-libs" ]; then
+                need_rust=1
+            elif [ -n "$(find "$rust_lib_dir" -name target -prune -o \( -name 'Cargo.toml' -o -name 'Cargo.lock' -o -name '*.rs' \) -newer "$rust_out/libllm_components.a" -print 2>/dev/null)" ]; then
+                need_rust=1
+            fi
+            if [ "$need_rust" = "1" ]; then
+                if [ ! -f "$rust_out/native-libs" ]; then
+                    rm -f "$rust_root/target/release/libllm_components.a" "$rust_root/target/release/deps/libllm_components"*.a
+                fi
+                log="$rust_out/cargo.log"
+                if ! CARGO_TERM_COLOR=never cargo rustc --color never --release --quiet --lib --manifest-path "$rust_manifest" --no-default-features \
+                        --features "$feats" --target-dir "$rust_root/target" -- --print native-static-libs > "$log" 2>&1; then
+                    cat "$log"; exit 1
+                fi
+                native="$(sed -n 's/.*native-static-libs: //p' "$log" | tail -1)"
+                if [ -n "$native" ]; then echo "$native" > "$rust_out/native-libs.$$" && mv -f "$rust_out/native-libs.$$" "$rust_out/native-libs"; fi
+                cp "$rust_root/target/release/libllm_components.a" "$rust_out/libllm_components.a.$$"
+                mv -f "$rust_out/libllm_components.a.$$" "$rust_out/libllm_components.a"
+            fi
+        ) 9> "$rust_root.lock" || { echo "Error: building Rust components (${feats}) failed"; exit 1; }
+        [ -f "$rust_out/native-libs" ] && native_libs="$(cat "$rust_out/native-libs")"
+        rust_link=("$rust_out/libllm_components.a")
+        comp_ldflags+=($native_libs)
+    fi
 fi
 
 # Component registration: a generated constructor calls each component's
 # init symbol (store backends), so no archive needs whole-archive linking.
 if [ ${#init_syms[@]} -gt 0 ]; then
-    if command -v md5sum >/dev/null 2>&1; then
-        init_hash="$(printf '%s_' "${init_syms[@]}" | md5sum | cut -c1-12)"
-    elif command -v md5 >/dev/null 2>&1; then
-        init_hash="$(printf '%s_' "${init_syms[@]}" | md5 -q | cut -c1-12)"
+    if [ "$USE_PREBUILT" = "1" ]; then
+        init_c="$tmp_dir/init.c"
+        init_o="$tmp_dir/init.o"
+        {
+            echo "// Generated by llm-clang: component registration."
+            for sym in "${init_syms[@]}"; do echo "extern void $sym(void);"; done
+            echo "__attribute__((constructor(200))) static void llm_components_init(void) {"
+            for sym in "${init_syms[@]}"; do echo "    $sym();"; done
+            echo "}"
+        } > "$init_c"
+        "$CC_BIN" -fPIC -c "$init_c" -o "$init_o" || exit 1
     else
-        init_hash="$(printf '%s_' "${init_syms[@]}" | shasum | cut -c1-12)"
-    fi
-    init_c="$COMP_OBJ_ROOT/init_${init_hash}.c"
-    init_o="$COMP_OBJ_ROOT/init_${init_hash}.o"
-    if [ ! -f "$init_o" ]; then
-        mkdir -p "$COMP_OBJ_ROOT"
-        (
-            if command -v flock >/dev/null 2>&1; then
-                flock 9
-            else
-                lock_dir="$COMP_OBJ_ROOT/init_${init_hash}.lock.d"
-                while ! mkdir "$lock_dir" 2>/dev/null; do sleep 0.05; done
-                trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
-            fi
-            if [ ! -f "$init_o" ]; then
-                {
-                    echo "// Generated by llm-clang: component registration."
-                    for sym in "${init_syms[@]}"; do echo "extern void $sym(void);"; done
-                    echo "__attribute__((constructor(200))) static void llm_components_init(void) {"
-                    for sym in "${init_syms[@]}"; do echo "    $sym();"; done
-                    echo "}"
-                } > "$init_c.$$"
-                mv -f "$init_c.$$" "$init_c"
-                clang -fPIC -c "$init_c" -o "$init_o.$$" || exit 1
-                mv -f "$init_o.$$" "$init_o"
-            fi
-        ) 9> "$COMP_OBJ_ROOT/init_${init_hash}.lock" || exit 1
+        if command -v md5sum >/dev/null 2>&1; then
+            init_hash="$(printf '%s_' "${init_syms[@]}" | md5sum | cut -c1-12)"
+        elif command -v md5 >/dev/null 2>&1; then
+            init_hash="$(printf '%s_' "${init_syms[@]}" | md5 -q | cut -c1-12)"
+        else
+            init_hash="$(printf '%s_' "${init_syms[@]}" | shasum | cut -c1-12)"
+        fi
+        init_c="$COMP_OBJ_ROOT/init_${init_hash}.c"
+        init_o="$COMP_OBJ_ROOT/init_${init_hash}.o"
+        if [ ! -f "$init_o" ]; then
+            mkdir -p "$COMP_OBJ_ROOT"
+            (
+                if command -v flock >/dev/null 2>&1; then
+                    flock 9
+                else
+                    lock_dir="$COMP_OBJ_ROOT/init_${init_hash}.lock.d"
+                    while ! mkdir "$lock_dir" 2>/dev/null; do sleep 0.05; done
+                    trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
+                fi
+                if [ ! -f "$init_o" ]; then
+                    {
+                        echo "// Generated by llm-clang: component registration."
+                        for sym in "${init_syms[@]}"; do echo "extern void $sym(void);"; done
+                        echo "__attribute__((constructor(200))) static void llm_components_init(void) {"
+                        for sym in "${init_syms[@]}"; do echo "    $sym();"; done
+                        echo "}"
+                    } > "$init_c.$$"
+                    mv -f "$init_c.$$" "$init_c"
+                    "$CC_BIN" -fPIC -c "$init_c" -o "$init_o.$$" || exit 1
+                    mv -f "$init_o.$$" "$init_o"
+                fi
+            ) 9> "$COMP_OBJ_ROOT/init_${init_hash}.lock" || exit 1
+        fi
     fi
     comp_link=("$init_o" "${comp_link[@]}")
 fi
 
-# Call clang to link the object files including the runtime static archive.
+# Call C compiler/linker to link the object files including the runtime static archive.
 # The status is captured without tripping set -e so temp objects still get
 # cleaned up.
 # -pie: the runtime tells file descriptors from heap pointers by address
@@ -445,13 +604,13 @@ LINK_RET=0
 if [ "$(uname -s)" = "Darwin" ]; then
     force_load=()
     for a in "${comp_whole[@]}"; do force_load+=("-Wl,-force_load,$a"); done
-    clang $SAN_FLAGS "${final_args[@]}" "${force_load[@]}" "${comp_link[@]}" "${rust_link[@]}" -Wl,-force_load,"$RT_OBJ_DIR/libllm_rt.a" -lpthread "${comp_ldflags[@]}" $EXTRA_LDFLAGS $LLM_EXTRA_LDFLAGS || LINK_RET=$?
+    "$CC_BIN" $SAN_FLAGS "${final_args[@]}" "${force_load[@]}" "${comp_link[@]}" "${rust_link[@]}" -Wl,-force_load,"$RT_OBJ_DIR/libllm_rt.a" -lpthread "${comp_ldflags[@]}" $EXTRA_LDFLAGS $LLM_EXTRA_LDFLAGS || LINK_RET=$?
 else
     whole=()
     if [ ${#comp_whole[@]} -gt 0 ]; then
         whole=(-Wl,--whole-archive "${comp_whole[@]}" -Wl,--no-whole-archive)
     fi
-    clang -pie $SAN_FLAGS "${final_args[@]}" "${whole[@]}" -Wl,--gc-sections -Wl,--whole-archive -L"$RT_OBJ_DIR" -lllm_rt -Wl,--no-whole-archive -Wl,--start-group "${comp_link[@]}" "${rust_link[@]}" -Wl,--end-group -Wl,--as-needed -lpthread -ldl "${comp_ldflags[@]}" $LLM_EXTRA_LDFLAGS -Wl,--no-as-needed || LINK_RET=$?
+    "$CC_BIN" -pie $SAN_FLAGS "${final_args[@]}" "${whole[@]}" -Wl,--gc-sections -Wl,--whole-archive "$RT_OBJ_DIR/libllm_rt.a" -Wl,--no-whole-archive -Wl,--start-group "${comp_link[@]}" "${rust_link[@]}" -Wl,--end-group -Wl,--as-needed -lpthread -ldl "${comp_ldflags[@]}" $LLM_EXTRA_LDFLAGS -Wl,--no-as-needed || LINK_RET=$?
 fi
 
 exit $LINK_RET

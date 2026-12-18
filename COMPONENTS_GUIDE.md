@@ -8,7 +8,7 @@ A complete service that uses every component is in `tests/integration/e2e/payabl
 
 ## 1. How Components Are Linked
 
-A component is a directory `lib/<id>/` with a `component.toml` manifest and a `<id>.llmi` interface. Importing any symbol from it (`I pg begin`) makes `llm-clang` compile the component, resolve its dependencies and link it. Programs that import no component link nothing extra.
+A component is a directory `lib/<id>/` with a `component.toml` manifest and a `<id>.llmi` interface. Importing any symbol from it (`I pg begin`) makes `llm-clang` resolve its dependencies and link it. In a release install, `llm-clang` links against the prebuilt static archives shipped in `runtime/` (`libllm_rt.a`, `libllm_components.a`, `components/lib{crypto,tls}.a`) with no `cargo` or C compilation required; in a source checkout without `runtime/`, `llm-clang` compiles and caches component libraries on demand. Either way, programs that import no component link nothing extra.
 
 | Manifest key | Meaning |
 |---|---|

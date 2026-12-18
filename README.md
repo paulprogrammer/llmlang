@@ -117,8 +117,9 @@ Precision math types (`money`) and automatic Struct-of-Arrays (SoA) layout mappi
 `llmlang` uses SemVer. Current version: **v0.6.1**
 
 ## Getting Started
-To compile and link a program in one command:
+From a release tarball (no Rust toolchain required) or a source checkout, compile and link a program in one command:
 ```bash
 ./llm-clang examples/hello.llm -o hello_bin
 ./hello_bin
 ```
+Release archives bundle prebuilt `runtime/` static libraries and `lib/` interfaces alongside `llmlang`, `llm-mcp`, and `llm-clang`; only a host C linker (`clang`/`cc`/`gcc`) and any optional component system libraries you import are needed.
