@@ -9,6 +9,7 @@ per run; the app connects with sslmode=verify-full.
 import concurrent.futures
 import json
 import os
+import pwd
 import shutil
 import signal
 import subprocess
@@ -68,7 +69,7 @@ def openssl(*args, cwd):
 
 
 def _find_local_pg_dir():
-    """Locate Homebrew PostgreSQL binaries on macOS."""
+    """Locate local PostgreSQL binaries (Homebrew, Alpine, or Debian/Ubuntu)."""
     tools = ("initdb", "postgres", "pg_isready", "psql")
     if all(shutil.which(t) for t in tools):
         return os.path.dirname(shutil.which("initdb"))
@@ -81,6 +82,11 @@ def _find_local_pg_dir():
         "/usr/local/opt/postgresql@18/bin",
         "/usr/local/opt/postgresql@16/bin",
         "/usr/local/opt/postgresql/bin",
+        "/usr/libexec/postgresql17",
+        "/usr/libexec/postgresql18",
+        "/usr/libexec/postgresql16",
+        "/usr/lib/postgresql/17/bin",
+        "/usr/lib/postgresql/16/bin",
     ]
     for d in candidates:
         if all(os.path.isfile(os.path.join(d, t)) for t in tools):
@@ -89,7 +95,9 @@ def _find_local_pg_dir():
 
 
 def _use_local_pg():
-    return sys.platform == "darwin"
+    if sys.platform == "darwin" or os.environ.get("PG_USE_LOCAL") == "1":
+        return True
+    return not shutil.which(CLI) and _find_local_pg_dir() is not None
 
 
 def make_ca(d, name):
@@ -141,11 +149,20 @@ class Postgres:
             f.write(PASSWORD + "\n")
         os.chmod(pwfile, 0o600)
         os.chmod(os.path.join(self.dir, "server.key"), 0o600)
-        subprocess.run(
+        run_as = {}
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            pw = pwd.getpwnam("postgres")
+            os.chown(self.dir, pw.pw_uid, pw.pw_gid)
+            for fname in ("pgpass", "server.key", "server.crt"):
+                os.chown(os.path.join(self.dir, fname), pw.pw_uid, pw.pw_gid)
+            run_as = {"user": pw.pw_uid, "group": pw.pw_gid}
+        r = subprocess.run(
             [self._pg_cmd("initdb"), "-D", self.local_data, "-U", "ap",
              "--pwfile", pwfile, "--auth=scram-sha-256", "--encoding=UTF8", "--no-locale"],
-            check=True, capture_output=True, text=True,
+            capture_output=True, text=True, **run_as,
         )
+        if r.returncode != 0:
+            raise RuntimeError(f"local initdb failed ({r.returncode}):\n{r.stdout}\n{r.stderr}")
         os.unlink(pwfile)
         self.port = free_port()
         log_path = os.path.join(self.dir, "pg.log")
@@ -158,7 +175,7 @@ class Postgres:
                  "-c", f"ssl_cert_file={os.path.join(self.dir, 'server.crt')}",
                  "-c", f"ssl_key_file={os.path.join(self.dir, 'server.key')}",
                  "-c", "max_connections=60"],
-                stdin=subprocess.DEVNULL, stdout=log_f, stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL, stdout=log_f, stderr=subprocess.STDOUT, **run_as,
             )
         deadline = time.time() + 60
         while True:

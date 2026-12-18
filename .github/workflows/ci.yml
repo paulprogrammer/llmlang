@@ -145,10 +145,11 @@ jobs:
     - name: Build and test (Alpine musl)
       run: |
         docker run --rm -v ${{ github.workspace }}:/workspace -w /workspace alpine:edge sh -c "
-          apk add --no-cache rust cargo llvm22-dev clang-dev clang musl-dev openssl openssl-dev pkgconf curl mbedtls2-dev sqlite-dev bash zstd-dev libffi-dev gcc g++ make git python3 &&
+          apk add --no-cache rust cargo llvm22-dev clang-dev clang musl-dev openssl openssl-dev pkgconf curl mbedtls2-dev sqlite-dev bash zstd-dev libffi-dev gcc g++ make git python3 postgresql17 postgresql17-client &&
           export PATH=\"/usr/lib/llvm22/bin:\$PATH\" &&
           export LLVM_SYS_221_PREFIX=\"/usr/lib/llvm22\" &&
           export LLM_TEST_TIME_SCALE=3 &&
+          lib/duckdb/fetch_libduckdb.sh &&
           cargo build --verbose &&
           cargo test --verbose &&
           ./llm-test &&

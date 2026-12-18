@@ -13,14 +13,21 @@ VERSION=2.0.1
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 PREFIX="${DUCKDB_PREFIX:-$ROOT/target/deps/libduckdb-$VERSION}"
 
-case "$(uname -s)-$(uname -m)" in
-    Linux-x86_64) ASSET=linux-amd64; SHA=e25502612fed533a243b61f23a2a574daad030e7e88906222a5f0ab30d06769e; LIB=libduckdb.so ;;
-    Linux-aarch64) ASSET=linux-arm64; SHA=811e8b4d0226f5e531f583aadc798070ffb33b350e3823be563a2ebeb2c68593; LIB=libduckdb.so ;;
-    Darwin-*) ASSET=osx-universal; SHA=9a4be5a2a31ad5bb8c92bf37f18d59b9c10a79b392d7848cabd6eb2e05837449; LIB=libduckdb.dylib ;;
+IS_MUSL=0
+if [ "$(uname -s)" = "Linux" ] && (ldd --version 2>&1 || true) | grep -qi musl; then
+    IS_MUSL=1
+fi
+
+case "$(uname -s)-$(uname -m)-$IS_MUSL" in
+    Linux-x86_64-1) ASSET=linux-amd64-musl; SHA=8c6309a332e9839e00eb766ea90e671b1e46b186a94f4aae69d3593ea16709a6; LIB=libduckdb.so ;;
+    Linux-x86_64-0) ASSET=linux-amd64; SHA=e25502612fed533a243b61f23a2a574daad030e7e88906222a5f0ab30d06769e; LIB=libduckdb.so ;;
+    Linux-aarch64-1) ASSET=linux-arm64-musl; SHA=229e78f13ba9ca71c75a537dc950b5908b492b18d0fdc1b894d308b28ea3cc75; LIB=libduckdb.so ;;
+    Linux-aarch64-0) ASSET=linux-arm64; SHA=811e8b4d0226f5e531f583aadc798070ffb33b350e3823be563a2ebeb2c68593; LIB=libduckdb.so ;;
+    Darwin-*-*) ASSET=osx-universal; SHA=9a4be5a2a31ad5bb8c92bf37f18d59b9c10a79b392d7848cabd6eb2e05837449; LIB=libduckdb.dylib ;;
     *) echo "fetch_libduckdb: unsupported platform $(uname -s)-$(uname -m)" >&2; exit 1 ;;
 esac
 
-if [ -f "$PREFIX/lib/$LIB" ] && [ -f "$PREFIX/lib/pkgconfig/duckdb.pc" ]; then
+if [ -f "$PREFIX/lib/$LIB" ] && [ -f "$PREFIX/lib/pkgconfig/duckdb.pc" ] && [ "$(cat "$PREFIX/.asset" 2>/dev/null || true)" = "$ASSET" ]; then
     echo "$PREFIX/lib/pkgconfig"
     exit 0
 fi
@@ -49,4 +56,5 @@ Version: $VERSION
 Cflags: -I\${includedir}
 Libs: -L\${libdir} -Wl,-rpath,\${libdir} -lduckdb
 PC
+printf '%s\n' "$ASSET" > "$PREFIX/.asset"
 echo "$PREFIX/lib/pkgconfig"

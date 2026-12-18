@@ -58,16 +58,53 @@ check "timed records stage, item and duration" \
     "$(awk -F'\t' '$1 == "unit" && $2 == "sample" && $3 >= 0.1 && $3 < 2 { print "ok" }' "$WORK/times.tsv")" ok
 
 # macOS has no timeout(1): the perl fallback must also stop a wedged command.
-mkdir -p "$WORK/bin"
-for tool in perl awk sleep bash sh; do
-    p=$(command -v "$tool") && ln -sf "$p" "$WORK/bin/$tool"
+if command -v perl >/dev/null 2>&1; then
+    mkdir -p "$WORK/bin"
+    for tool in perl awk sleep bash sh; do
+        p=$(command -v "$tool") && ln -sf "$p" "$WORK/bin/$tool"
+    done
+    rc=0
+    PATH="$WORK/bin" run_limited 1 sleep 30 || rc=$?
+    check "perl fallback times out with 124" "$rc" 124
+    rc=0
+    PATH="$WORK/bin" run_limited 5 sh -c 'exit 4' || rc=$?
+    check "perl fallback keeps a failing status" "$rc" 4
+fi
+
+# Minimal environments without timeout or perl fall back to python3.
+mkdir -p "$WORK/bin-py"
+for tool in python3 awk sleep bash sh; do
+    p=$(command -v "$tool") && ln -sf "$p" "$WORK/bin-py/$tool"
 done
 rc=0
-PATH="$WORK/bin" run_limited 1 sleep 30 || rc=$?
-check "perl fallback times out with 124" "$rc" 124
+PATH="$WORK/bin-py" run_limited 1 sleep 30 || rc=$?
+check "python3 fallback times out with 124" "$rc" 124
 rc=0
-PATH="$WORK/bin" run_limited 5 sh -c 'exit 4' || rc=$?
-check "perl fallback keeps a failing status" "$rc" 4
+PATH="$WORK/bin-py" run_limited 1 bash -c "sleep 30 & echo \$! > '$WORK/pychild'; wait" || rc=$?
+sleep 0.3
+if kill -0 "$(cat "$WORK/pychild")" 2>/dev/null; then
+    kill "$(cat "$WORK/pychild")" 2>/dev/null
+    check "python3 fallback stops background child" alive stopped
+else
+    check "python3 fallback stops background child" stopped stopped
+fi
+rc=0
+PATH="$WORK/bin-py" run_limited 5 sh -c 'exit 4' || rc=$?
+check "python3 fallback keeps a failing status" "$rc" 4
+
+# Non-GNU timeout (such as BusyBox) is bypassed in favor of perl/python3.
+mkdir -p "$WORK/bin-bb"
+for tool in python3 perl awk sleep bash sh; do
+    p=$(command -v "$tool" 2>/dev/null) && ln -sf "$p" "$WORK/bin-bb/$tool" || true
+done
+cat > "$WORK/bin-bb/timeout" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod +x "$WORK/bin-bb/timeout"
+rc=0
+PATH="$WORK/bin-bb" run_limited 1 sleep 30 || rc=$?
+check "non-GNU timeout is bypassed" "$rc" 124
 
 # Parallel worker pool saturates slots concurrently, works under set -u,
 # and preserves exact exit codes.

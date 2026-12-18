@@ -20,6 +20,7 @@ RUN apk add --no-cache \
     clang-dev \
     clang \
     musl-dev \
+    openssl \
     openssl-dev \
     pkgconf \
     curl \
@@ -32,7 +33,9 @@ RUN apk add --no-cache \
     g++ \
     make \
     git \
-    python3
+    python3 \
+    postgresql17 \
+    postgresql17-client
 
 # Set environment variables for LLVM 22
 ENV PATH="/usr/lib/llvm22/bin:${PATH}"
@@ -43,6 +46,8 @@ COPY . .
 
 # Ensure no host-built object files or target artifacts are reused
 RUN rm -rf target
+
+RUN lib/duckdb/fetch_libduckdb.sh
 
 # Run cargo test
 RUN cargo test --verbose

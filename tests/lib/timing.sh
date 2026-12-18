@@ -28,8 +28,24 @@ llm_since() {
 }
 
 # run_limited SECONDS COMMAND...: runs COMMAND with a ceiling of SECONDS x
-# LLM_TEST_TIME_SCALE. Exit 124 means it hit the ceiling. Uses timeout(1),
-# gtimeout (Homebrew coreutils) or perl's alarm (macOS ships no timeout).
+# LLM_TEST_TIME_SCALE. Exit 124 means it hit the ceiling. Uses GNU timeout(1),
+# gtimeout (Homebrew coreutils), perl, or python3 (BusyBox timeout does not
+# signal process groups or exit 124).
+_LLM_TIMEOUT_CHECKED=""
+_LLM_TIMEOUT_IS_GNU=1
+_llm_is_gnu_timeout() {
+    local bin="$1" ver
+    if [ "$_LLM_TIMEOUT_CHECKED" != "$bin" ]; then
+        _LLM_TIMEOUT_CHECKED="$bin"
+        ver=$("$bin" --version 2>/dev/null || true)
+        case "$ver" in
+            *GNU*|*gnu*) _LLM_TIMEOUT_IS_GNU=0 ;;
+            *) _LLM_TIMEOUT_IS_GNU=1 ;;
+        esac
+    fi
+    return "$_LLM_TIMEOUT_IS_GNU"
+}
+
 run_limited() {
     local secs="$1"
     shift
@@ -39,12 +55,12 @@ run_limited() {
         return
     fi
     secs=$(awk -v s="$secs" -v k="$scale" 'BEGIN { v = s * k; printf "%d", (v < 1 ? 1 : v + 0.999) }')
-    local rc=0
-    if command -v timeout >/dev/null 2>&1; then
-        timeout "$secs" "$@" || rc=$?
+    local rc=0 tbin=""
+    if tbin=$(command -v timeout 2>/dev/null) && _llm_is_gnu_timeout "$tbin"; then
+        "$tbin" "$secs" "$@" || rc=$?
     elif command -v gtimeout >/dev/null 2>&1; then
         gtimeout "$secs" "$@" || rc=$?
-    else
+    elif command -v perl >/dev/null 2>&1; then
         perl -e '
             my $secs = shift;
             my $pid = fork();
@@ -64,6 +80,31 @@ run_limited() {
             alarm 0;
             exit($? & 127 ? 128 + ($? & 127) : $? >> 8);
         ' "$secs" "$@" || rc=$?
+    else
+        python3 -c '
+import os, signal, subprocess, sys, time
+secs = int(sys.argv[1])
+try:
+    p = subprocess.Popen(sys.argv[2:], start_new_session=True)
+except FileNotFoundError:
+    sys.exit(127)
+try:
+    rc = p.wait(timeout=secs)
+except subprocess.TimeoutExpired:
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(p.pid, sig)
+        except OSError:
+            pass
+        if sig == signal.SIGTERM:
+            time.sleep(0.2)
+    try:
+        p.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        pass
+    sys.exit(124)
+sys.exit(128 - rc if rc < 0 else rc)
+' "$secs" "$@" || rc=$?
     fi
     return $rc
 }
