@@ -2,6 +2,17 @@
 
 All notable changes to llmlang. Versions follow [SemVer](https://semver.org/) (see `RELEASE_GUIDE.md`); entries are grouped by kind, newest release first. Commit hashes point at the change itself.
 
+## [0.6.2] - 2026-12-18
+
+Release tarballs now ship prebuilt runtime and component archives so users can unpack and link immediately with a host C linker (`clang`/`cc`/`gcc`), without Rust/Cargo or compiling runtime C sources.
+
+### Added
+- **Prebuilt runtime & component release bundles.** `scripts/package-release.sh` packages `llmlang`, `llm-mcp`, and `llm-clang` alongside prebuilt `runtime/` archives (`libllm_rt.a`, all-16-features `libllm_components.a`, `components/lib{crypto,tls}.a`, core-only `native-libs`, `manifest.txt`) and `lib/` interfaces/manifests (`component.toml`, `*.llmi`, `jwt.llm`, `otel.llm`, `fetch_libduckdb.sh`), verified end-to-end on all 4 platforms via `tests/test_prebuilt_dist.sh` (read-only install, symlinked binaries, zero `cargo`/`rustc` on `PATH`) while preserving strict opt-in shared-library closures. (`430ceec`)
+- **Opt-in self-hosted macOS ARM64 runner routing.** Added `vars.MACOS_RUNNER` and `workflow_dispatch` overrides (`macos_runner`, plus `tag` and `macos_only` in `.github/workflows/release.yml`), defaulting to `macos-latest` and gating `["self-hosted", "macOS", "ARM64"]` strictly on `github.actor == 'paulprogrammer'`. (`da13ce3`)
+
+### Changed
+- **Standalone `llm-clang` & DuckDB fetcher.** Added portable symlink resolution, sibling binary/runtime discovery (`LLM_BIN`, `LLM_RUNTIME_DIR`, `LLM_CC`), automatic `-I <install>/lib`, temp-dir `init.o` generation so binary installs stay read-only, headerless `pkg-config --libs` resolution, direct `libllm_rt.a` path linking (avoiding `-L runtime/` shadowing system OpenSSL `-lcrypto`), clean `--sanitize` source-checkout guard, and XDG fallback in `lib/duckdb/fetch_libduckdb.sh`. (`430ceec`)
+
 ## [0.6.1] - 2026-12-18
 
 Patch release fixing cross-platform release builds (Linux `arm64`, Alpine `musl`, and `macOS`), hardening task-runtime memory retention under idle keep-alive load, and parallelizing the test suite.

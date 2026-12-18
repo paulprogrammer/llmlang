@@ -114,7 +114,7 @@ Precision math types (`money`) and automatic Struct-of-Arrays (SoA) layout mappi
 - **[License](./LICENSE):** GPLv3 with the `llmlang` Runtime Exception (Free to use, unrestricted output).
 
 ## Versioning
-`llmlang` uses SemVer. Current version: **v0.6.1**
+`llmlang` uses SemVer. Current version: **v0.6.2**
 
 ## Getting Started
 From a release tarball (no Rust toolchain required) or a source checkout, compile and link a program in one command:
