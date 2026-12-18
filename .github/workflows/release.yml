@@ -4,10 +4,30 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to build and attach assets to (e.g. v0.6.1)'
+        required: true
+        type: string
+      macos_runner:
+        description: 'macOS runner to use (default uses vars.MACOS_RUNNER or macos-latest)'
+        required: false
+        default: 'default'
+        type: choice
+        options:
+          - default
+          - macos-latest
+          - self-hosted
+      macos_only:
+        description: 'Only run the macOS arm64 leg'
+        required: false
+        default: false
+        type: boolean
 
 # One release run per tag; never cancel a release mid-publish.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ inputs.tag || github.ref }}
   cancel-in-progress: false
 
 env:
@@ -16,8 +36,19 @@ env:
 
 jobs:
   build-and-release:
+    if: ${{ !inputs.macos_only || matrix.os == 'macos' }}
     name: Build for ${{ matrix.os }} (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
+    runs-on: >-
+      ${{
+        fromJSON(
+          (matrix.os == 'macos' && github.actor == 'paulprogrammer' && (
+            inputs.macos_runner == 'self-hosted' ||
+            ((inputs.macos_runner == '' || inputs.macos_runner == 'default') && vars.MACOS_RUNNER == 'self-hosted')
+          ))
+          && '["self-hosted", "macOS", "ARM64"]'
+          || matrix.runner
+        )
+      }}
     permissions:
       contents: write
     strategy:
@@ -26,23 +57,25 @@ jobs:
         include:
           - os: linux
             arch: x86_64
-            runner: ubuntu-latest
+            runner: '["ubuntu-latest"]'
             artifact_name: llmlang-linux-x86_64
           - os: macos
             arch: arm64
-            runner: macos-latest
+            runner: '["macos-latest"]'
             artifact_name: llmlang-macos-arm64
           - os: linux
             arch: arm64
-            runner: ubuntu-24.04-arm
+            runner: '["ubuntu-24.04-arm"]'
             artifact_name: llmlang-linux-arm64
           - os: alpine
             arch: x86_64
-            runner: ubuntu-latest
+            runner: '["ubuntu-latest"]'
             artifact_name: llmlang-alpine-x86_64
 
     steps:
     - uses: actions/checkout@v4
+      with:
+        ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
     - name: Set up Rust
       uses: dtolnay/rust-toolchain@stable
@@ -68,6 +101,10 @@ jobs:
     - name: Install LLVM and Dependencies (macOS)
       if: matrix.os == 'macos'
       run: |
+        if [ -d /opt/homebrew/bin ]; then
+          export PATH="/opt/homebrew/bin:$PATH"
+          echo "/opt/homebrew/bin" >> $GITHUB_PATH
+        fi
         brew install llvm mbedtls@3 openssl@3 postgresql@17 pkg-config
         PG_PREFIX="$(brew --prefix postgresql@17)"
         echo "LLVM_SYS_221_PREFIX=$(brew --prefix llvm)" >> $GITHUB_ENV
@@ -157,6 +194,7 @@ jobs:
     - name: Create GitHub Release
       uses: softprops/action-gh-release@v2
       with:
+        tag_name: ${{ inputs.tag || github.ref_name }}
         files: |
           llmlang-*.tar.gz
         draft: false

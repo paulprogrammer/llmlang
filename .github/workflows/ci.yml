@@ -6,6 +6,16 @@ on:
   pull_request:
     branches: [ "main" ]
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: 'macOS runner to use (default uses vars.MACOS_RUNNER or macos-latest)'
+        required: false
+        default: 'default'
+        type: choice
+        options:
+          - default
+          - macos-latest
+          - self-hosted
 
 # Supersede in-flight runs when the same branch/PR is pushed again.
 concurrency:
@@ -90,7 +100,21 @@ jobs:
       run: python3 tests/run_semantic_patch.py
 
   macos-build:
-    runs-on: macos-latest
+    runs-on: >-
+      ${{
+        fromJSON(
+          (github.actor == 'paulprogrammer' && (
+            github.event_name == 'push' ||
+            github.event_name == 'workflow_dispatch' ||
+            github.event.pull_request.head.repo.full_name == github.repository
+          )) && (
+            inputs.macos_runner == 'self-hosted' ||
+            ((inputs.macos_runner == '' || inputs.macos_runner == 'default') && vars.MACOS_RUNNER == 'self-hosted')
+          )
+          && '["self-hosted", "macOS", "ARM64"]'
+          || '["macos-latest"]'
+        )
+      }}
 
     steps:
     - uses: actions/checkout@v4
@@ -103,6 +127,10 @@ jobs:
 
     - name: Install LLVM (macOS)
       run: |
+        if [ -d /opt/homebrew/bin ]; then
+          export PATH="/opt/homebrew/bin:$PATH"
+          echo "/opt/homebrew/bin" >> $GITHUB_PATH
+        fi
         brew install llvm mbedtls@3 openssl@3 postgresql@17 pkg-config
         PG_PREFIX="$(brew --prefix postgresql@17)"
         echo "LLVM_SYS_221_PREFIX=$(brew --prefix llvm)" >> $GITHUB_ENV
