@@ -135,6 +135,23 @@ if ! CARGO_TERM_COLOR=never cargo rustc --color never --release --quiet --lib \
 fi
 cp -f "$CARGO_TARGET_DIR/release/libllm_components.a" "$OUT/runtime/libllm_components.a"
 
+if command -v strip >/dev/null 2>&1; then
+    echo "4b. Stripping debug symbols from prebuilt runtime archives (preserving .symtab and .eh_frame)..."
+    for ar_file in \
+        "$OUT/runtime/libllm_rt.a" \
+        "$OUT/runtime/libllm_components.a" \
+        "$OUT/runtime/components/libcrypto.a" \
+        "$OUT/runtime/components/libtls.a"; do
+        [ -f "$ar_file" ] || continue
+        if [ "$(uname -s)" = "Darwin" ]; then
+            strip -S "$ar_file"
+        else
+            strip --strip-debug "$ar_file"
+        fi
+        command -v ranlib >/dev/null 2>&1 && ranlib "$ar_file"
+    done
+fi
+
 echo "5. Copying client library interfaces and stdlib modules..."
 for f in "$ROOT"/lib/*.llm "$ROOT"/lib/*.llmi; do
     [ -f "$f" ] && cp -f "$f" "$OUT/lib/"
