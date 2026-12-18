@@ -2,6 +2,17 @@
 
 All notable changes to llmlang. Versions follow [SemVer](https://semver.org/) (see `RELEASE_GUIDE.md`); entries are grouped by kind, newest release first. Commit hashes point at the change itself.
 
+## [0.6.3] - 2026-12-18
+
+Patch release fixing use-after-free bugs when non-owned or borrowed values flow into owned parameters or containers, making `http ctx` return an owned reference, and stripping DWARF debug info from prebuilt runtime archives.
+
+### Fixed
+- **Missing `llm_dup` for non-owned values passed to owned sinks (#18).** Codegen now emits `llm_dup` whenever a non-owned value that may be a runtime pointer (borrows, shape cells `G` directly or via locals, moves of non-owned locals, and non-`owned` FFI returns) flows into a releasing user-function parameter (`:str`, `:bytes`, `:handle`, or releasing untyped parameter), a shape cell store `S`, or an owned `Let`/`Trap`/function return, while skipping provably scalar expressions (`is_known_non_ptr`); also aligned `Expr::Set` in `returns_ptr_with_stack`, added `maybe_drop_val` cleanup in `BinaryOp`, `If` conditions, and scalar-operand ops so owned temporaries in expressions like `? = @2 ctx $ req "k" 0` cannot leak. (`e9e5350`)
+
+### Changed
+- **Owned `http ctx` return semantics.** `http_ctx` now acquires a reference via `rt::dup_value` and is declared `: ctx 2 owned`, preventing use-after-free across `set_ctx` overwrites or after `reply > req`. (`e9e5350`)
+- **Smaller prebuilt runtime archives.** `scripts/package-release.sh` strips DWARF debug sections (`strip -S` / `strip --strip-debug` + `ranlib`) from bundled `.a` archives while preserving `.symtab` and `.eh_frame`. (`255cdd9`)
+
 ## [0.6.2] - 2026-12-18
 
 Release tarballs now ship prebuilt runtime and component archives so users can unpack and link immediately with a host C linker (`clang`/`cc`/`gcc`), without Rust/Cargo or compiling runtime C sources.
