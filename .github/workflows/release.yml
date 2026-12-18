@@ -35,42 +35,40 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
+  prepare-matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}
+    steps:
+    - id: set
+      env:
+        ACTOR: ${{ github.actor }}
+        INPUT_MACOS_RUNNER: ${{ inputs.macos_runner }}
+        VAR_MACOS_RUNNER: ${{ vars.MACOS_RUNNER }}
+        MACOS_ONLY: ${{ inputs.macos_only }}
+      run: |
+        MACOS_RUNNER='["macos-latest"]'
+        if [ "$ACTOR" = "paulprogrammer" ]; then
+          if [ "$INPUT_MACOS_RUNNER" = "self-hosted" ] || { { [ -z "$INPUT_MACOS_RUNNER" ] || [ "$INPUT_MACOS_RUNNER" = "default" ]; } && [ "$VAR_MACOS_RUNNER" = "self-hosted" ]; }; then
+            MACOS_RUNNER='["self-hosted","macOS","ARM64"]'
+          fi
+        fi
+        if [ "$MACOS_ONLY" = "true" ]; then
+          MATRIX="{\"include\":[{\"os\":\"macos\",\"arch\":\"arm64\",\"runner\":${MACOS_RUNNER},\"artifact_name\":\"llmlang-macos-arm64\"}]}"
+        else
+          MATRIX="{\"include\":[{\"os\":\"linux\",\"arch\":\"x86_64\",\"runner\":[\"ubuntu-latest\"],\"artifact_name\":\"llmlang-linux-x86_64\"},{\"os\":\"macos\",\"arch\":\"arm64\",\"runner\":${MACOS_RUNNER},\"artifact_name\":\"llmlang-macos-arm64\"},{\"os\":\"linux\",\"arch\":\"arm64\",\"runner\":[\"ubuntu-24.04-arm\"],\"artifact_name\":\"llmlang-linux-arm64\"},{\"os\":\"alpine\",\"arch\":\"x86_64\",\"runner\":[\"ubuntu-latest\"],\"artifact_name\":\"llmlang-alpine-x86_64\"}]}"
+        fi
+        echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+
   build-and-release:
-    if: ${{ !inputs.macos_only || matrix.os == 'macos' }}
+    needs: prepare-matrix
     name: Build for ${{ matrix.os }} (${{ matrix.arch }})
-    runs-on: >-
-      ${{
-        fromJSON(
-          (matrix.os == 'macos' && github.actor == 'paulprogrammer' && (
-            inputs.macos_runner == 'self-hosted' ||
-            ((inputs.macos_runner == '' || inputs.macos_runner == 'default') && vars.MACOS_RUNNER == 'self-hosted')
-          ))
-          && '["self-hosted", "macOS", "ARM64"]'
-          || matrix.runner
-        )
-      }}
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: write
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: linux
-            arch: x86_64
-            runner: '["ubuntu-latest"]'
-            artifact_name: llmlang-linux-x86_64
-          - os: macos
-            arch: arm64
-            runner: '["macos-latest"]'
-            artifact_name: llmlang-macos-arm64
-          - os: linux
-            arch: arm64
-            runner: '["ubuntu-24.04-arm"]'
-            artifact_name: llmlang-linux-arm64
-          - os: alpine
-            arch: x86_64
-            runner: '["ubuntu-latest"]'
-            artifact_name: llmlang-alpine-x86_64
+      matrix: ${{ fromJSON(needs.prepare-matrix.outputs.matrix) }}
 
     steps:
     - uses: actions/checkout@v4
