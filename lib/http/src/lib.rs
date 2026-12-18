@@ -1731,20 +1731,20 @@ fn conn_ctx_get(req: &mut HttpRequest, key: &[u8]) -> c_long {
     }
 }
 
-/// `http ctx req key` -> the stored value (borrowed) or 0
+/// `http ctx req key` -> a new reference to the stored value (or 0)
 #[no_mangle]
 pub extern "C" fn http_ctx(req_ptr: c_long, key_ptr: c_long) -> c_long {
     with_request(req_ptr, |req| {
         rt::with_arg_cstr_bytes(key_ptr as i64, |key| {
-            for e in &req.ctx {
-                if e.key.as_slice() == key {
-                    return e.value;
-                }
-            }
-            if key.starts_with(b"conn.") {
-                return conn_ctx_get(req, key);
-            }
-            0
+            let val = if let Some(entry) = req.ctx.iter().find(|e| e.key.as_slice() == key) {
+                entry.value
+            } else if key.starts_with(b"conn.") {
+                conn_ctx_get(req, key)
+            } else {
+                0
+            };
+            rt::dup_value(val as i64);
+            val
         })
         .unwrap_or(0)
     })

@@ -15,7 +15,7 @@ impl SignatureResolver for FsSignatureResolver {
         if module == "http" {
             return Ok(": get 1 -> str\n: post 2 -> str\n: serve 1 -> handle\n: https_serve 4 -> handle\n: accept 1 -> handle\n: respond 2 -> int\n: decode 1 -> str\n: get_header 2 -> str\n\
 : serve_rt 2 -> int\n: set_limit 3 -> int\n: reply 4 -> int\n: body 1 owned -> bytes\n: read_body 2 owned -> bytes\n: body_error 1 -> int\n: fetch 4 owned -> str\n\
-: ctx 2\n: set_ctx 3 -> int\n: guard_reset 0 -> int\n: guard_deny 1 -> int\n: set_guard_deny 1 -> int\n".to_string());
+: ctx 2 owned\n: set_ctx 3 -> int\n: guard_reset 0 -> int\n: guard_deny 1 -> int\n: set_guard_deny 1 -> int\n".to_string());
         }
         if module == "db" {
             return Ok(": connect 2 -> handle\n: connect_binding 2 -> handle\n: query 4\n: exec 3 -> int\n: insert 3 -> int\n: get 4\n: error 1 -> str\n: null 0\n: is_null 1 -> bool\n".to_string());

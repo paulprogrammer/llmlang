@@ -114,10 +114,23 @@ M "guard" "role:approver"
     L msg sc "approved " sc $ id sc " by " sc @2 ctx $ req "caller" sc " for " @2 ctx $ req "tenant"
     @4 reply > req 200 "" > msg
 
+// Typed :str helper exercising borrowed ctx local -> owned param (issue #18).
+: ctx_helper_len:int uid:str
+    sl $ uid
+
 M "guard" "svc"
 : h_whoami req
     L who sc @2 ctx $ req "caller" sc "#" str @2 ctx $ req "caller_id"
     @4 reply > req 200 "" > who
+
+M "guard" "svc"
+: h_ctx_helper req:handle
+    L uid @2 ctx $ req "caller"
+    L n @1 ctx_helper_len $ uid
+    . @3 set_ctx $ req "caller" "overwritten"
+    L has_new ? = @2 ctx $ req "caller" 0 0 1
+    L body sc $ uid sc "|" sc str $ n sc "|" str $ has_new
+    @4 reply > req 200 "" > body
 
 // Unguarded route calling a guarded handler: the guards still run.
 : h_summary req id
@@ -132,13 +145,14 @@ M "guard" "svc"
             @1 set_guard_deny global_deny
             0
         .
-            rt env "APP_PORT" 7
+            rt env "APP_PORT" 8
                 "GET" "/health" h_health
                 "GET" "/conn-info" h_conn
                 "GET" "/custom/:id" h_custom
                 "GET" "/expenses/:id" h_expense
                 "POST" "/expenses/:id/approve" h_approve
                 "GET" "/whoami" h_whoami
+                "GET" "/ctx-helper" h_ctx_helper
                 "GET" "/summary/:id" h_summary
                 h_fallback
             0

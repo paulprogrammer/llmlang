@@ -1,0 +1,68 @@
+// Non-owned (borrowed) values passed to user functions expecting owned
+// parameters or stored into shape cells get their own reference via llm_dup
+// instead of dangling on scope exit (run under valgrind and ASan/LSan by
+// llm-test: no invalid reads/frees, an empty heap at exit).
+# Row name:str
+# Box name
+
+: same s:str want:str
+    ? = sl $ s sl $ want
+        ? = sf $ s $ want 0
+            1
+            0
+        0
+
+// Typed :str param (drops s on return), returns its length.
+: take_str_len:int s:str
+    sl $ s
+
+// Untyped param inferred as pointer via sc (drops s on return).
+: greet s
+    sc "hi " $ s
+
+// Returning $ s from a :str function dup's before dropping s.
+: id_str:str s:str
+    $ s
+
+// Returning $ local from a Let block dup's before dropping local.
+: id_let:str s:str
+    L copy sc "copy-" $ s
+    $ copy
+
+: copy_via_shape:Box src:Row
+    L b N Box 1
+    L cell G $ src name 0
+    . S $ b name 0 $ cell
+    > b
+
+: round i:int hits:int
+    ? lt $ i 200
+        L expected sc "item-" str + 3000 $ i
+        L rows N Row 1
+        . S $ rows name 0 $ expected
+        // Bind borrowed cell from G, pass via $ and via > to typed & untyped callees.
+        L cell G $ rows name 0
+        L n1 @1 take_str_len $ cell
+        L g1 @1 greet > cell
+        // Direct G passed to typed :str.
+        L n2 @1 take_str_len G $ rows name 0
+        // Original cell in `rows` must still be valid and equal to expected.
+        L ok1 @2 same G $ rows name 0 $ expected
+        L ok2 ? = $ n1 $ n2 1 0
+        L ok3 @2 same $ g1 sc "hi " $ expected
+        // Return borrowed parameter and borrowed let-local.
+        L r1 @1 id_str $ expected
+        L r2 @1 id_let $ expected
+        L ok4 @2 same $ r1 $ expected
+        L ok5 @2 same $ r2 sc "copy-" $ expected
+        // Copy cell into Box, drop Row via scope exit, verify Box cell.
+        L boxed @1 copy_via_shape $ rows
+        L ok6 @2 same G $ boxed name 0 $ expected
+        L hit ? = + + + + + $ ok1 $ ok2 $ ok3 $ ok4 $ ok5 $ ok6 6 1 0
+        @2 round + $ i 1 + $ hits $ hit
+        $ hits
+
+: main
+    ? = @2 round 0 0 200
+        0
+        1

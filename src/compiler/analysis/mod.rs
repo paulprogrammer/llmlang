@@ -36,7 +36,7 @@ impl Expr {
             Expr::Seq(_, body) => body.returns_ptr_with_stack(stack_ptrs, fn_returns_ptr),
             Expr::Move(e) | Expr::Borrow(e) | Expr::MutBorrow(e) => e.returns_ptr_with_stack(stack_ptrs, fn_returns_ptr),
             Expr::Trap(t, f) | Expr::If(_, t, f) => t.returns_ptr_with_stack(stack_ptrs, fn_returns_ptr) || f.returns_ptr_with_stack(stack_ptrs, fn_returns_ptr),
-            Expr::Set(_, _, _, v) => v.returns_ptr_with_stack(stack_ptrs, fn_returns_ptr),
+            Expr::Set(..) => false,
             Expr::DeBruijn(idx) => {
                 if *idx < stack_ptrs.len() {
                     stack_ptrs[stack_ptrs.len() - 1 - idx]

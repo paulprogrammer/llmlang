@@ -351,12 +351,13 @@ fn test_positive_import() {
     let input = "I math sin\nX : test x @ sin ^0";
     
     // Create a dummy .llmi file for the test
-    let _ = std::fs::write("math.llmi", ": sin 1\n");
+    let _ = std::fs::write("math.llmi", "@ffi\n: sin 1\n");
     
     let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
     
     let exprs = parser.parse_module().unwrap();
+    codegen.register_component_imports(&parser.owned_imports, &parser.ffi_modules);
     for expr in exprs {
         match expr {
             Expr::Import(m, s, a) => codegen.gen_import(&m, &s, a),
@@ -1270,4 +1271,178 @@ fn test_router_debug_prints_gated() {
     assert!(debug_dump.contains("raw_path: "), "missing raw_path debug print: {}", debug_dump);
     assert!(debug_dump.contains("path: "), "missing path debug print: {}", debug_dump);
     assert!(debug_dump.contains("method: "), "missing method debug print: {}", debug_dump);
+}
+
+fn compile_ir_module(input: &str) -> String {
+    let context = Context::create();
+    let mut parser = new_parser(Lexer::new(input), "issue18.llm".to_string());
+    let exprs = parser.parse_module().unwrap();
+    let imp_params: std::collections::HashMap<_, _> = parser.imported_params.iter().map(|(s, (_, t))| (s.clone(), t.clone())).collect();
+    let imp_returns: std::collections::HashMap<_, _> = parser.imported_returns.iter().map(|(s, (_, t))| (s.clone(), t.clone())).collect();
+    llmlang::compiler::analysis::verify::verify_module_with(&exprs, "issue18.llm", &imp_params, &imp_returns).unwrap();
+    let codegen = CodeGen::new(&context, "issue18.llm", llmlang::Config::default());
+    codegen.register_component_imports(&parser.owned_imports, &parser.ffi_modules);
+    codegen.register_imported_params(&parser.imported_params);
+    codegen.register_imported_borrows(&parser.imported_borrows);
+    codegen.register_imported_returns(&parser.imported_returns);
+    for expr in &exprs {
+        if let Expr::Shape(n, f, exported, t) = expr {
+            codegen.gen_shape(n, f, t, *exported);
+        }
+    }
+    codegen.analyze_module_types(&exprs);
+    for expr in exprs {
+        match expr {
+            Expr::Import(m, s, a) => codegen.gen_import(&m, &s, a),
+            Expr::Define(n, p, b, ex, rt) => { codegen.gen_function_typed(&n, p, &b, ex, rt, None).unwrap(); }
+            _ => {}
+        }
+    }
+    codegen.module.print_to_string().to_string()
+}
+
+fn extract_fn_ir<'a>(ir: &'a str, fn_name: &str) -> &'a str {
+    let needle = format!("{}(", fn_name);
+    let mut offset = 0;
+    let start = loop {
+        let pos = ir[offset..]
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing fn {}: {}", fn_name, ir));
+        let abs = offset + pos;
+        let prev = ir[..abs].chars().next_back();
+        if prev == Some('@') || prev == Some('_') {
+            break abs;
+        }
+        offset = abs + needle.len();
+    };
+    let tail = &ir[start..];
+    let end = tail.find("\n}").map(|i| i + 2).unwrap_or(tail.len());
+    &tail[..end]
+}
+
+#[test]
+fn test_issue_18_http_ctx_to_typed_str_emits_dup_and_drop() {
+    let input = r#"
+I http reply
+I http ctx
+I http set_ctx
+
+: guard_set:int req:handle
+    @3 set_ctx $ req "user_id" sc "u-" "alice"
+
+: helper:int uid:str
+    sl $ uid
+
+M "guard" "guard_set"
+: h_test:int req:handle
+    L uid @2 ctx $ req "user_id"
+    L n @1 helper $ uid
+    @4 reply > req 200 "Content-Type: text/plain" $ uid
+"#;
+    let ir = compile_ir_module(input);
+    let body = extract_fn_ir(&ir, "h_test__guarded");
+    assert!(body.contains("call i64 @llm_dup("), "missing llm_dup at helper call site:\n{}", body);
+    assert!(body.contains("call void @llm_drop("), "missing llm_drop on owned ctx local:\n{}", body);
+}
+
+#[test]
+fn test_borrowed_values_emit_dup_for_owned_params() {
+    let tmp = std::env::temp_dir().join("llmlang_issue18_ffi_test");
+    let _ = std::fs::create_dir_all(&tmp);
+    let _ = std::fs::write(tmp.join("ext.llmi"), "@ffi\n: peek 1 -> str\n: peek_h 1 -> handle\n");
+
+    let input = r#"
+I ext peek
+I ext peek_h
+# Row name
+: take_str:int s:str
+    sl $ s
+: take_bytes:int b:bytes
+    0
+: take_handle:int h:handle
+    0
+: take_untyped s
+    sl $ s
+: caller:int r:Row arg:int
+    L b G $ r name 0
+    L f @1 peek_h $ arg
+    . @1 take_str $ b
+    . @1 take_str G $ r name 0
+    . @1 take_bytes > b
+    . @1 take_handle > f
+    @1 take_untyped @1 peek $ arg
+"#;
+    let context = Context::create();
+    let mut parser = new_parser(Lexer::new(input), "borrow_test.llm".to_string());
+    parser.import_paths.push(tmp.to_string_lossy().into_owned());
+    let exprs = parser.parse_module().unwrap();
+    let imp_params: std::collections::HashMap<_, _> = parser.imported_params.iter().map(|(s, (_, t))| (s.clone(), t.clone())).collect();
+    let imp_returns: std::collections::HashMap<_, _> = parser.imported_returns.iter().map(|(s, (_, t))| (s.clone(), t.clone())).collect();
+    llmlang::compiler::analysis::verify::verify_module_with(&exprs, "borrow_test.llm", &imp_params, &imp_returns).unwrap();
+    let codegen = CodeGen::new(&context, "borrow_test.llm", llmlang::Config::default());
+    codegen.register_component_imports(&parser.owned_imports, &parser.ffi_modules);
+    codegen.register_imported_params(&parser.imported_params);
+    codegen.register_imported_borrows(&parser.imported_borrows);
+    codegen.register_imported_returns(&parser.imported_returns);
+    for expr in &exprs {
+        if let Expr::Shape(n, f, exported, t) = expr {
+            codegen.gen_shape(n, f, t, *exported);
+        }
+    }
+    codegen.analyze_module_types(&exprs);
+    for expr in exprs {
+        match expr {
+            Expr::Import(m, s, a) => codegen.gen_import(&m, &s, a),
+            Expr::Define(n, p, b, ex, rt) => { codegen.gen_function_typed(&n, p, &b, ex, rt, None).unwrap(); }
+            _ => {}
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    let ir = codegen.module.print_to_string().to_string();
+    let caller_ir = extract_fn_ir(&ir, "caller");
+    let dup_count = caller_ir.matches("call i64 @llm_dup(").count();
+    assert_eq!(dup_count, 5, "expected 5 llm_dup calls in caller, got {}:\n{}", dup_count, caller_ir);
+}
+
+#[test]
+fn test_scalars_skip_llm_dup_for_owned_params() {
+    let input = r#"
+: drop_str:int s:str
+    0
+: drop_handle:int h:handle
+    0
+: drop_untyped x
+    ? = $ x 0 0 1
+: ret_int:int
+    7
+: caller:int n:int m:money f:f64
+    . @1 drop_handle 0
+    . @1 drop_untyped 42
+    . @1 drop_untyped $ n
+    . @1 drop_untyped $ m
+    . @1 drop_untyped $ f
+    . @1 drop_untyped + $ n 1
+    @1 drop_untyped @0 ret_int
+"#;
+    let ir = compile_ir_module(input);
+    let caller_ir = extract_fn_ir(&ir, "caller");
+    assert!(!caller_ir.contains("llm_dup"), "unexpected llm_dup for provably scalar args:\n{}", caller_ir);
+}
+
+#[test]
+fn test_soa_store_borrowed_cell_emits_dup_and_adopt() {
+    let input = r#"
+# Box name
+: copy_cells:int src:Box dst:Box
+    L cell G $ src name 0
+    . S $ dst name 0 $ cell
+    . S $ dst name 0 G $ src name 0
+    0
+"#;
+    let ir = compile_ir_module(input);
+    let fn_ir = extract_fn_ir(&ir, "copy_cells");
+    let dup_count = fn_ir.matches("call i64 @llm_dup(").count();
+    let adopt_count = fn_ir.matches("call void @llm_soa_adopt(").count();
+    assert_eq!(dup_count, 2, "expected 2 llm_dup calls for cell stores:\n{}", fn_ir);
+    assert_eq!(adopt_count, 2, "expected 2 llm_soa_adopt calls for cell stores:\n{}", fn_ir);
 }

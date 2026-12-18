@@ -50,6 +50,10 @@ class Guards(unittest.TestCase):
         self.assertEqual(self.call("/whoami", **{"x-api-key": KEY, "x-caller": "ap-bot", "x-caller-id": "4471"})[:2],
                          (200, "ap-bot#4471"))
 
+    def test_ctx_local_survives_typed_str_helper_and_overwrite(self):
+        status, body, _ = self.call("/ctx-helper", **{"x-api-key": KEY, "x-caller": "alice-42"})
+        self.assertEqual((status, body), (200, "alice-42|8|1"))
+
     def test_guard_with_argument_allows_listed_role(self):
         status, body, _ = self.call("/expenses/EXP-7/approve", "POST", **OK, **{"x-roles": "clerk,approver"})
         self.assertEqual((status, body), (200, "approved EXP-7 by payroll-sync for acme"))

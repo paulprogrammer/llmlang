@@ -50,9 +50,12 @@ impl<'ctx> CodeGen<'ctx> {
                 } else {
                     self.gen_expr(left, stack, expand_map)
                 };
+                let operand_hold = self.hold_depth();
+                self.hold_operand(left, lhs_val, stack);
                 let rhs_val = self.gen_expr(right, stack, expand_map);
+                self.release_hold(operand_hold);
 
-                if lhs_val.is_float_value() || rhs_val.is_float_value() {
+                let res: BasicValueEnum<'ctx> = if lhs_val.is_float_value() || rhs_val.is_float_value() {
                     let lhs = if lhs_val.is_int_value() {
                         self.builder.build_signed_int_to_float(lhs_val.into_int_value(), self.context.f64_type(), "fpromote").unwrap()
                     } else {
@@ -108,7 +111,10 @@ impl<'ctx> CodeGen<'ctx> {
                         Token::BitXor => self.builder.build_xor(lhs, rhs, "xor").unwrap().into(),
                         _ => panic!("E008"),
                     }
-                }
+                };
+                self.maybe_drop_val(left, lhs_val, stack);
+                self.maybe_drop_val(right, rhs_val, stack);
+                res
             }
             Expr::Move(inner) => {
                 if let Expr::DeBruijn(index) = **inner {
@@ -168,6 +174,7 @@ impl<'ctx> CodeGen<'ctx> {
                 let (col_ptr, _) = self.gen_soa_col_ptr(struct_ptr, field_idx);
                 let loaded = self.gen_soa_elem_load(llvm_field_type, col_ptr, index);
                 self.maybe_drop_val(instance_expr, struct_ptr_val, stack);
+                self.maybe_drop_val(index_expr, index_val, stack);
                 loaded
             }
             Expr::Set(instance_expr, field_name, index_expr, value_expr) => {
@@ -199,22 +206,19 @@ impl<'ctx> CodeGen<'ctx> {
                 };
                 let (col_ptr, _) = self.gen_soa_col_ptr(struct_ptr, field_idx);
                 // The instance owns what S stores when it is a runtime
-                // string or buffer: a fresh or moved value is handed over, a
-                // borrowed one ($ x, a G cell) gets a reference of its own.
-                // Without this a computed value stored in a cell leaked, and
-                // a borrowed one dangled once its binding was dropped.
+                // string or buffer: a fresh or moved owned value is handed
+                // over, while any non-owned value that may be a runtime pointer
+                // (borrow, G cell, non-owned FFI call) gets a reference of its own.
                 // Numeric-typed fields and nested instances are never adopted.
                 let field_kind = self.field_type_at(inferred.as_deref(), field_idx as usize);
                 let numeric_field = matches!(field_kind, Some(FieldType::Int | FieldType::Money | FieldType::F64 | FieldType::Bool));
-                let stack_ptrs: Vec<bool> = stack.iter().map(|item| item.is_ptr).collect();
-                let value_is_ptr = value.is_int_value()
-                    && value_expr.returns_ptr_with_stack(&stack_ptrs, &self.fn_returns_ptr.borrow())
+                let value_may_be_ptr = value.is_int_value()
+                    && !self.is_known_non_ptr(value_expr, stack)
                     && self.infer_shape(value_expr, stack).is_none();
                 let mut stored = value;
-                if value_is_ptr && !numeric_field {
+                if value_may_be_ptr && !numeric_field {
                     let i64_type = self.context.i64_type();
-                    let borrowed = matches!(&**value_expr, Expr::Borrow(_) | Expr::MutBorrow(_) | Expr::Get(..) | Expr::DeBruijn(_));
-                    if borrowed {
+                    if !self.is_owned_ptr(value_expr, stack) {
                         let dup_fn = self.get_or_add_external_fn("llm_dup", i64_type.fn_type(&[i64_type.into()], false));
                         let call = self.builder.build_call(dup_fn, &[value.into()], "cell_ref").unwrap();
                         stored = self.get_call_res(call);
@@ -227,6 +231,7 @@ impl<'ctx> CodeGen<'ctx> {
                 }
                 self.gen_soa_elem_store(llvm_field_type, col_ptr, index, stored);
                 self.maybe_drop_val(instance_expr, struct_ptr_val, stack);
+                self.maybe_drop_val(index_expr, index_val, stack);
                 value
             }
             Expr::If(cond_expr, true_expr, false_expr) => {
@@ -237,12 +242,13 @@ impl<'ctx> CodeGen<'ctx> {
                 let whole_owned = self.is_owned_ptr(expr, stack);
                 let cond_val = self.gen_expr(cond_expr, stack, expand_map);
                 let cond = self.as_int(cond_val);
+                let zero = self.context.i64_type().const_int(0, false);
+                let cond_bool = self.builder.build_int_compare(inkwell::IntPredicate::NE, cond, zero, "ifcond").unwrap();
+                self.maybe_drop_val(cond_expr, cond_val, stack);
                 let parent_func = self.builder.get_insert_block().unwrap().get_parent().unwrap();
                 let true_bb = self.context.append_basic_block(parent_func, "then");
                 let false_bb = self.context.append_basic_block(parent_func, "else");
                 let merge_bb = self.context.append_basic_block(parent_func, "ifcont");
-                let zero = self.context.i64_type().const_int(0, false);
-                let cond_bool = self.builder.build_int_compare(inkwell::IntPredicate::NE, cond, zero, "ifcond").unwrap();
                 self.builder.build_conditional_branch(cond_bool, true_bb, false_bb).unwrap();
                 let initial_stack_state: Vec<VariableState> = stack.iter().map(|item| item.state).collect();
                 let initial_shapes: Vec<Option<String>> = stack.iter().map(|item| item.shape.clone()).collect();
@@ -409,12 +415,20 @@ impl<'ctx> CodeGen<'ctx> {
                         let initial_stack_len = stack.len();
                         let mut new_expand_map = HashMap::new();
                         let mut is_owned = Vec::new();
-                        for (param, (val, arg_expr)) in params.iter().zip(args_vals.into_iter().zip(args.iter())) {
-                            let stack_ptrs: Vec<bool> = stack.iter().map(|item| item.is_ptr).collect();
-                            let is_ptr = arg_expr.returns_ptr_with_stack(&stack_ptrs, &self.fn_returns_ptr.borrow());
-                            stack.push(StackItem { value: val, state: VariableState::Available, shape: self.infer_shape(arg_expr, stack), is_ptr, owned: false });
-                            let owned = self.is_owned_ptr(arg_expr, stack);
-                            stack.last_mut().unwrap().owned = owned;
+                        let prepared: Vec<_> = params
+                            .iter()
+                            .zip(args_vals.into_iter().zip(args.iter()))
+                            .map(|(param, (val, arg_expr))| {
+                                let stack_ptrs: Vec<bool> = stack.iter().map(|item| item.is_ptr).collect();
+                                let is_ptr = arg_expr.returns_ptr_with_stack(&stack_ptrs, &self.fn_returns_ptr.borrow());
+                                let shape = self.infer_shape(arg_expr, stack);
+                                let owned = self.is_owned_ptr(arg_expr, stack);
+                                let known_non_ptr = self.is_known_non_ptr(arg_expr, stack);
+                                (param, val, shape, is_ptr, owned, known_non_ptr)
+                            })
+                            .collect();
+                        for (param, val, shape, is_ptr, owned, known_non_ptr) in prepared {
+                            stack.push(StackItem { value: val, state: VariableState::Available, shape, is_ptr, owned, known_non_ptr });
                             is_owned.push(owned);
                             if param.expand {
                                 new_expand_map.insert(param.name.clone(), stack.len() - 1);
@@ -474,10 +488,6 @@ impl<'ctx> CodeGen<'ctx> {
                         let mut release_after: Vec<usize> = Vec::new();
                         for (i, (arg, val)) in args.iter().zip(args_vals.clone().into_iter()).enumerate() {
                             let mut final_val = val;
-                            // A shape cell read with G stays owned by its instance.
-                            // For an unanalyzed callee it is not duplicated: a cell
-                            // can be an integer above the pointer floor.
-                            let is_cell = matches!(arg, Expr::Get(_, _, _));
                             let import_decl = if callee_drops.is_none() {
                                 let d = self.import_param_decl.borrow();
                                 d.get(&final_func_name).or_else(|| d.get(name)).and_then(|v| v.get(i).cloned()).flatten()
@@ -491,26 +501,29 @@ impl<'ctx> CodeGen<'ctx> {
                                 (None, None) => {
                                     let b = self.import_param_borrowed.borrow();
                                     let borrowed = b.get(&final_func_name).or_else(|| b.get(name)).and_then(|v| v.get(i).copied()).unwrap_or(false);
-                                    !borrowed && !is_cell
+                                    !borrowed
                                 }
                             };
                             // The callee drops this parameter: give it a reference
                             // of its own unless the caller hands over one it owns
-                            // (a moved binding or a fresh temporary). Borrows and
-                            // shape cells (`G`) stay owned by the caller.
-                            let caller_keeps = matches!(arg, Expr::Borrow(_) | Expr::MutBorrow(_)) || is_cell;
+                            // (a moved owned binding or a fresh owned temporary)
+                            // or the argument is provably not a pointer. Instances
+                            // are left alone, since the callee does not drop them.
                             let is_instance = self.infer_shape(arg, stack).is_some();
-                            if is_user_defined && !param_dropped && !is_cell && !is_instance {
+                            if is_user_defined && !param_dropped && !is_instance {
                                 release_after.push(i);
                             }
-                            if is_user_defined && param_dropped && caller_keeps && !is_instance {
-                                let stack_ptrs: Vec<bool> = stack.iter().map(|item| item.is_ptr).collect();
-                                if is_cell || arg.returns_ptr_with_stack(&stack_ptrs, &self.fn_returns_ptr.borrow()) {
-                                    let dup_fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into()], false);
-                                    let dup_fn = self.get_or_add_external_fn("llm_dup", dup_fn_type);
-                                    let call = self.builder.build_call(dup_fn, &[val.into()], "dup_val").unwrap();
-                                    final_val = self.get_call_res(call);
-                                }
+                            if is_user_defined
+                                && param_dropped
+                                && !is_instance
+                                && val.is_int_value()
+                                && !self.is_owned_ptr(arg, stack)
+                                && !self.is_known_non_ptr(arg, stack)
+                            {
+                                let dup_fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into()], false);
+                                let dup_fn = self.get_or_add_external_fn("llm_dup", dup_fn_type);
+                                let call = self.builder.build_call(dup_fn, &[val.into()], "dup_val").unwrap();
+                                final_val = self.get_call_res(call);
                             }
                             // Coerce argument to match the callee's LLVM ABI parameter type
                             // (f64 vs i64, plus function pointers to i64 for FFI callbacks).
@@ -573,8 +586,22 @@ impl<'ctx> CodeGen<'ctx> {
                 let shape = self.infer_shape(val_expr, stack);
                 let stack_ptrs: Vec<bool> = stack.iter().map(|item| item.is_ptr).collect();
                 let is_ptr = val_expr.returns_ptr_with_stack(&stack_ptrs, &self.fn_returns_ptr.borrow());
-                stack.push(StackItem { value: val, state: VariableState::Available, shape, is_ptr, owned: true });
-                let res = self.gen_expr(body_expr, stack, expand_map);
+                let known_non_ptr = self.is_known_non_ptr(val_expr, stack);
+                stack.push(StackItem { value: val, state: VariableState::Available, shape, is_ptr, owned: true, known_non_ptr });
+                let mut res = self.gen_expr(body_expr, stack, expand_map);
+                let mut body_stack_ptrs = stack_ptrs;
+                body_stack_ptrs.push(is_ptr);
+                if res.is_int_value()
+                    && body_expr.returns_ptr_with_stack(&body_stack_ptrs, &self.fn_returns_ptr.borrow())
+                    && self.infer_shape(body_expr, stack).is_none()
+                    && !self.is_owned_ptr(body_expr, stack)
+                    && !self.is_known_non_ptr(body_expr, stack)
+                {
+                    let dup_fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into()], false);
+                    let dup_fn = self.get_or_add_external_fn("llm_dup", dup_fn_type);
+                    let call = self.builder.build_call(dup_fn, &[res.into()], "let_ref").unwrap();
+                    res = self.get_call_res(call);
+                }
                 let item = stack.pop().unwrap();
                 if item.state == VariableState::Available {
                     self.emit_auto_drop(item.value, item.shape.as_deref(), item.is_ptr);
@@ -632,6 +659,8 @@ impl<'ctx> CodeGen<'ctx> {
                 let call = self.builder.build_call(func, &[s_val.into(), b_val.into(), l_val.into()], "sub").unwrap();
                 let res = self.get_call_res(call);
                 self.maybe_drop_val(s, s_val, stack);
+                self.maybe_drop_val(b, b_val, stack);
+                self.maybe_drop_val(l, l_val, stack);
                 res
             }
             Expr::Loc(s, p) => {
@@ -723,6 +752,7 @@ impl<'ctx> CodeGen<'ctx> {
                 let res = self.get_call_res(call);
                 self.maybe_drop_val(s, s_val, stack);
                 self.maybe_drop_val(d, d_val, stack);
+                self.maybe_drop_val(i, i_val, stack);
                 res
             }
             Expr::TimeNow => {
@@ -750,6 +780,7 @@ impl<'ctx> CodeGen<'ctx> {
                 let call = self.builder.build_call(func, &[t_val.into(), i_val.into()], "get").unwrap();
                 let res = self.get_call_res(call);
                 self.maybe_drop_val(t, t_val, stack);
+                self.maybe_drop_val(i, i_val, stack);
                 res
             }
             Expr::TimeSet(y, m, d, h, mn, s) => {
@@ -1240,7 +1271,7 @@ impl<'ctx> CodeGen<'ctx> {
                 let lhs = self.as_int(lhs_val);
                 let rhs = self.as_int(rhs_val);
                 let scale = self.context.i64_type().const_int(crate::compiler::codegen::MONEY_SCALE, false);
-                match op {
+                let res: BasicValueEnum<'ctx> = match op {
                     Token::Add => self.builder.build_int_add(lhs, rhs, "money_add").unwrap().into(),
                     Token::Sub => self.builder.build_int_sub(lhs, rhs, "money_sub").unwrap().into(),
                     Token::Mul => {
@@ -1252,14 +1283,19 @@ impl<'ctx> CodeGen<'ctx> {
                         self.builder.build_int_signed_div(scaled_lhs, rhs, "money_div").unwrap().into()
                     }
                     _ => panic!("E008"),
-                }
+                };
+                self.maybe_drop_val(left, lhs_val, stack);
+                self.maybe_drop_val(right, rhs_val, stack);
+                res
             }
             Expr::MoneyStr(e) => {
                 let val = self.gen_expr(e, stack, expand_map);
                 let fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into()], false);
                 let func = self.get_or_add_external_fn("llm_money_format", fn_type);
                 let call = self.builder.build_call(func, &[val.into()], "mstr").unwrap();
-                self.get_call_res(call)
+                let res = self.get_call_res(call);
+                self.maybe_drop_val(e, val, stack);
+                res
             }
             Expr::TimeOp(op, left, right) => {
                 // Owned operands are held while later ones run (a panic there
@@ -1271,11 +1307,14 @@ impl<'ctx> CodeGen<'ctx> {
                 self.release_hold(operand_hold);
                 let lhs = self.as_int(lhs_val);
                 let rhs = self.as_int(rhs_val);
-                match op {
+                let res: BasicValueEnum<'ctx> = match op {
                     Token::Add => self.builder.build_int_add(lhs, rhs, "time_add").unwrap().into(),
                     Token::Sub => self.builder.build_int_sub(lhs, rhs, "time_sub").unwrap().into(),
                     _ => panic!("E008"),
-                }
+                };
+                self.maybe_drop_val(left, lhs_val, stack);
+                self.maybe_drop_val(right, rhs_val, stack);
+                res
             }
             Expr::TimeZone => {
                 let fn_type = self.context.i64_type().fn_type(&[], false);
@@ -1293,23 +1332,24 @@ impl<'ctx> CodeGen<'ctx> {
                 self.context.i64_type().const_int(0, false).into()
             }
             Expr::Trap(try_expr, fallback_expr) => {
+                let whole_owned = self.is_owned_ptr(expr, stack);
                 // Preserve every stack slot so De Bruijn indices inside the trap
                 // match the enclosing scope even when an intermediate binding was moved.
                 let mut captures = Vec::with_capacity(stack.len());
                 for (i, item) in stack.iter().enumerate() {
                     let live = item.state == VariableState::Available || item.state == VariableState::Borrowed;
-                    captures.push((i, item.value, item.shape.clone(), item.is_ptr, live));
+                    captures.push((i, item.value, item.shape.clone(), item.is_ptr, item.known_non_ptr, live));
                 }
 
                 let trap_id = self.next_synth_id();
                 let try_name = format!("trap_try_{}", trap_id);
                 let fallback_name = format!("trap_fallback_{}", trap_id);
 
-                let (try_fn, try_is_f64) = self.gen_trap_sub_fn(try_expr, stack, expand_map, &captures, &try_name);
-                let (fallback_fn, fall_is_f64) = self.gen_trap_sub_fn(fallback_expr, stack, expand_map, &captures, &fallback_name);
+                let (try_fn, try_is_f64) = self.gen_trap_sub_fn(try_expr, stack, expand_map, &captures, &try_name, whole_owned);
+                let (fallback_fn, fall_is_f64) = self.gen_trap_sub_fn(fallback_expr, stack, expand_map, &captures, &fallback_name, whole_owned);
 
                 let env_alloc = self.builder.build_array_alloca(self.context.i64_type(), self.context.i64_type().const_int(captures.len() as u64, false), "env").unwrap();
-                for (i, (_orig_idx, val, _shape, _is_ptr, live)) in captures.iter().enumerate() {
+                for (i, (_orig_idx, val, _shape, _is_ptr, _known_non_ptr, live)) in captures.iter().enumerate() {
                     if !live {
                         continue;
                     }
@@ -1355,7 +1395,79 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
 
-    fn is_owned_ptr(&self, expr: &Expr, stack: &[StackItem<'ctx>]) -> bool {
+    pub(super) fn is_known_non_ptr(&self, expr: &Expr, stack: &[StackItem<'ctx>]) -> bool {
+        match expr {
+            Expr::Integer(_)
+            | Expr::Float(_)
+            | Expr::Identifier(_)
+            | Expr::BinaryOp(..)
+            | Expr::MoneyOp(..)
+            | Expr::TimeOp(..)
+            | Expr::Len(_)
+            | Expr::Loc(..)
+            | Expr::Reg(..)
+            | Expr::Write(..)
+            | Expr::TimeNow
+            | Expr::TimeNano
+            | Expr::TimeGet(..)
+            | Expr::TimeSet(..)
+            | Expr::OtelEmit(..)
+            | Expr::Shape(..)
+            | Expr::Import(..)
+            | Expr::Define(..)
+            | Expr::Panic(_) => true,
+            Expr::HttpServer(op, _) => matches!(&**op, Expr::Integer(4)),
+            Expr::Metadata(_, _, t)
+            | Expr::Seq(_, t)
+            | Expr::Move(t)
+            | Expr::Borrow(t)
+            | Expr::MutBorrow(t) => self.is_known_non_ptr(t, stack),
+            Expr::Set(_, _, _, v) => self.is_known_non_ptr(v, stack),
+            Expr::If(_, t, f) | Expr::Trap(t, f) => {
+                self.is_known_non_ptr(t, stack) && self.is_known_non_ptr(f, stack)
+            }
+            Expr::DeBruijn(idx) => {
+                *idx < stack.len() && stack[stack.len() - 1 - idx].known_non_ptr
+            }
+            Expr::Get(inst, field, _) => {
+                let Some(shape) = self.infer_shape(inst, stack) else {
+                    return false;
+                };
+                let pos = {
+                    let shapes = self.shapes.borrow();
+                    let Some(fields) = shapes.get(&shape) else {
+                        return false;
+                    };
+                    let Some(pos) = fields.iter().position(|f| f == field) else {
+                        return false;
+                    };
+                    pos
+                };
+                matches!(
+                    self.field_type_at(Some(&shape), pos + 1),
+                    Some(FieldType::Int | FieldType::Money | FieldType::F64 | FieldType::Bool)
+                )
+            }
+            Expr::Apply(f, _) => {
+                if let Expr::Identifier(name) = &**f {
+                    let resolved = self.resolve_func_name(name);
+                    let fn_ret = self.fn_return_types.borrow();
+                    let imp_ret = self.import_return_types.borrow();
+                    let rt = fn_ret
+                        .get(&resolved)
+                        .or_else(|| fn_ret.get(name))
+                        .or_else(|| imp_ret.get(&resolved))
+                        .or_else(|| imp_ret.get(name));
+                    rt.is_some_and(|t| !t.returns_ptr())
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn is_owned_ptr(&self, expr: &Expr, stack: &[StackItem<'ctx>]) -> bool {
         let stack_ptrs: Vec<bool> = stack.iter().map(|item| item.is_ptr).collect();
         if !expr.returns_ptr_with_stack(&stack_ptrs, &self.fn_returns_ptr.borrow()) {
             return false;
@@ -1369,7 +1481,15 @@ impl<'ctx> CodeGen<'ctx> {
             Expr::Set(..) => false,
             Expr::DeBruijn(_) => false,
             Expr::Expand(_) => false,
-            Expr::Move(_) => true,
+            Expr::Metadata(_, _, t) | Expr::Seq(_, t) => self.is_owned_ptr(t, stack),
+            Expr::Move(inner) => match &**inner {
+                Expr::DeBruijn(idx) => {
+                    *idx < stack.len()
+                        && stack[stack.len() - 1 - idx].is_ptr
+                        && stack[stack.len() - 1 - idx].owned
+                }
+                _ => self.is_owned_ptr(inner, stack),
+            },
             _ => true,
         }
     }
@@ -1377,7 +1497,7 @@ impl<'ctx> CodeGen<'ctx> {
     // An if-branch value in an owned if: as an i64, with a reference of its
     // own unless the branch already produced one (llm_dup leaves integers
     // below the pointer floor untouched).
-    fn own_branch_value(&self, val: BasicValueEnum<'ctx>, owned: bool) -> BasicValueEnum<'ctx> {
+    pub(super) fn own_branch_value(&self, val: BasicValueEnum<'ctx>, owned: bool) -> BasicValueEnum<'ctx> {
         if val.is_float_value() {
             return val;
         }

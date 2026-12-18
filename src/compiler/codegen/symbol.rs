@@ -179,6 +179,7 @@ impl<'ctx> CodeGen<'ctx> {
                 shape: params[i].shape().map(str::to_string),
                 is_ptr,
                 owned: true,
+                known_non_ptr: params[i].ty.as_ref().is_some_and(|t| !t.returns_ptr()),
             });
         }
         let mut start_time = None;
@@ -190,7 +191,7 @@ impl<'ctx> CodeGen<'ctx> {
             self.builder.build_call(enter_span_fn, &[], "enter_span").unwrap();
         }
         
-        let ret_val = self.gen_expr(body, &mut stack, &HashMap::new());
+        let mut ret_val = self.gen_expr(body, &mut stack, &HashMap::new());
         
         if let (Some(span_name), Some(start)) = (otel_span_name, start_time) {
             let get_time_fn = self.get_or_add_external_fn("llm_get_time_ns", self.context.i64_type().fn_type(&[], false));
@@ -211,6 +212,18 @@ impl<'ctx> CodeGen<'ctx> {
             
             let exit_span_fn = self.get_or_add_external_fn("llm_otel_exit_span", self.context.void_type().fn_type(&[], false));
             self.builder.build_call(exit_span_fn, &[], "exit_span").unwrap();
+        }
+        let fn_owns_ret = self.fn_returns_ptr.borrow().get(name).copied().unwrap_or(false);
+        if fn_owns_ret
+            && ret_val.is_int_value()
+            && self.infer_shape(body, &stack).is_none()
+            && !self.is_owned_ptr(body, &stack)
+            && !self.is_known_non_ptr(body, &stack)
+        {
+            let i64_type = self.context.i64_type();
+            let dup_fn = self.get_or_add_external_fn("llm_dup", i64_type.fn_type(&[i64_type.into()], false));
+            let call = self.builder.build_call(dup_fn, &[ret_val.into()], "ret_ref").unwrap();
+            ret_val = self.get_call_res(call);
         }
         // Instance parameters arrive borrowed: an instance has no reference
         // count, so the caller keeps (and frees) it.

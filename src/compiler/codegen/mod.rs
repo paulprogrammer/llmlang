@@ -29,6 +29,7 @@ pub struct StackItem<'ctx> {
     /// release it when a panic unwinds through the frame). False for
     /// captures and for template parameters bound to borrowed arguments.
     pub owned: bool,
+    pub known_non_ptr: bool,
 }
 
 /// An owned value produced by an expression that has not consumed it yet

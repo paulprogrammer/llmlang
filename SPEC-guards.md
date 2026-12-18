@@ -95,7 +95,7 @@ the compiler emits
 | Builtin | Meaning |
 |---|---|
 | `@3 http set_ctx req key value` | Stores `value` under `key` on the request; returns 1. The request takes its own reference (strings, Bytes, JSON handles, shapes from the runtime) and drops it when the request is dropped. Setting a key again replaces and drops the old value. Integers are stored as is. Keys prefixed with `"conn."` are reserved and read-only (`set_ctx` returns 0 without modifying context). |
-| `@2 http ctx req key` | The value stored under `key`, or 0. Borrowed: the request keeps ownership. |
+| `@2 http ctx req key` | The value stored under `key`, or 0. Owned: the caller gets a reference of its own (`0` and integers are unaffected). |
 
 Keys are strings, so stacked guards do not collide (`"email"` from `iap`, `"tenant"` from a tenant guard). `ctx` works in any function that has the request, guarded or not.
 
@@ -103,11 +103,11 @@ Mutable `set_ctx` entries are strictly **request-scoped**: under HTTP/2 and HTTP
 
 | Key | Type | Value |
 |---|---|---|
-| `"conn.peer_ip"` | `str` (borrowed) | Peer IP address (`AF_INET` / `AF_INET6`), or `0` if unavailable. |
+| `"conn.peer_ip"` | `str` (owned) | Peer IP address (`AF_INET` / `AF_INET6`), or `0` if unavailable. |
 | `"conn.peer_port"` | `int` | Peer TCP/UDP port, or `0` if unavailable. |
 | `"conn.local_port"` | `int` | Local server port, or `0` if unavailable. |
-| `"conn.protocol"` | `str` (borrowed) | `"HTTP/1.0"`, `"HTTP/1.1"`, `"HTTP/2"`, or `"HTTP/3"`. |
-| `"conn.scheme"` | `str` (borrowed) | `"https"` when TLS is active, else `"http"`. |
+| `"conn.protocol"` | `str` (owned) | `"HTTP/1.0"`, `"HTTP/1.1"`, `"HTTP/2"`, or `"HTTP/3"`. |
+| `"conn.scheme"` | `str` (owned) | `"https"` when TLS is active, else `"http"`. |
 | `"conn.tls"` | `int` | `1` when TLS is active, else `0`. |
 
 ### 2.5 Diagnostics
