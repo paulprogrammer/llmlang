@@ -108,7 +108,7 @@ run_driver_body() {
         echo "[FAIL] $name (timed out after ${lim}s x ${LLM_TEST_TIME_SCALE:-1}; see $run_log)"
     else
         echo "[FAIL] $name (see $run_log)"
-        grep -E "^(FAIL|ERROR):" "$run_log" | head -10
+        grep -E "^(FAIL|ERROR|AssertionError|TimeoutError|KeyError):" "$run_log" | head -10
     fi
 }
 

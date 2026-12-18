@@ -388,11 +388,18 @@ class PanicTests(unittest.TestCase):
 
         try:
             burst(10000)  # allocator arenas and cached task stacks settle
+            time.sleep(0.05)
             warm = rss_kb()
             burst(20000)
+            time.sleep(0.05)
             after = rss_kb()
-            self.assertLessEqual(after, warm * 1.03,
-                                 f"resident memory grew from {warm} kB to {after} kB")
+            # Allow max(3%, 512 kB) for one-time stack-cache/arena page growth
+            # under parallel CI CPU contention (a real leak like pre-unwinding's
+            # 66 B/req grows by ~1,320 kB across 20,000 panics; LSan also checks
+            # exact 0-byte leaks in the sanitizer stage).
+            limit = max(warm * 1.03, warm + 512)
+            self.assertLessEqual(after, limit,
+                                 f"resident memory grew from {warm} kB to {after} kB (limit {limit:.0f} kB)")
             self.assertEqual(srv.get("/health")[0], 200)
         finally:
             srv.stop()

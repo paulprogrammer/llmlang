@@ -181,10 +181,12 @@ static void panic_hook(LlmTask* t, const char* msg) {
 }
 
 static void request_task(void* arg) {
-    OWNED request = own("POST /invoices/INV-7781");
-    llm_task_sleep_ns(20 * 1000000L); // parked, as on a database call
-    Invoice inv = {.bad_line = (int)(long)arg};
-    post_invoice(&inv);
+    {
+        OWNED request = own("POST /invoices/INV-7781");
+        llm_task_sleep_ns(20 * 1000000L); // parked, as on a database call
+        Invoice inv = {.bad_line = (int)(long)arg};
+        post_invoice(&inv);
+    }
     mark_done();
 }
 
