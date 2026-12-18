@@ -32,9 +32,20 @@ for _ in $(seq 1 100); do
     sleep 0.1
 done
 
+curl_retry() {
+    local i=0 out="" rc=0
+    while [ $i -lt 50 ]; do
+        rc=0; out=$(curl "$@") || rc=$?
+        if [ $rc -eq 0 ]; then printf '%s' "$out"; return 0; fi
+        [ $rc -ne 7 ] && return $rc
+        sleep 0.1; i=$((i + 1))
+    done
+    curl "$@"
+}
+
 # Send first request
 echo "Sending first request..."
-RES1=$(curl -s --retry 25 --retry-delay 0.2 --retry-connrefused http://127.0.0.1:8081/first_path)
+RES1=$(curl_retry -s http://127.0.0.1:8081/first_path)
 echo "Response 1: $RES1"
 
 # Send second request

@@ -177,8 +177,8 @@ llm_pool_reap_ready() {
             next_outs+=("$out")
         fi
     done
-    LLM_POOL_PIDS=("${next_pids[@]}")
-    LLM_POOL_OUTS=("${next_outs[@]}")
+    LLM_POOL_PIDS=(${next_pids[@]+"${next_pids[@]}"})
+    LLM_POOL_OUTS=(${next_outs[@]+"${next_outs[@]}"})
     [ "$reaped" = "1" ]
 }
 

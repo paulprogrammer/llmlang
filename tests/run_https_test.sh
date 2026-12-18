@@ -25,9 +25,20 @@ cleanup() {
 }
 trap cleanup EXIT
 
+curl_retry() {
+    local i=0 out="" rc=0
+    while [ $i -lt 60 ]; do
+        rc=0; out=$(curl "$@") || rc=$?
+        if [ $rc -eq 0 ]; then printf '%s' "$out"; return 0; fi
+        [ $rc -ne 7 ] && return $rc
+        sleep 0.1; i=$((i + 1))
+    done
+    curl "$@"
+}
+
 # Send first request (retry ECONNREFUSED while valgrind initializes TLS)
 echo "Sending first request..."
-RES1=$(curl -k -s --retry 30 --retry-delay 0.2 --retry-connrefused https://127.0.0.1:8443/first_path)
+RES1=$(curl_retry -k -s https://127.0.0.1:8443/first_path)
 echo "Response 1: $RES1"
 
 # Send second request

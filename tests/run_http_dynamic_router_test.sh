@@ -16,9 +16,20 @@ cleanup() {
 }
 trap cleanup EXIT
 
+curl_retry() {
+    local i=0 out="" rc=0
+    while [ $i -lt 50 ]; do
+        rc=0; out=$(curl "$@") || rc=$?
+        if [ $rc -eq 0 ]; then printf '%s' "$out"; return 0; fi
+        [ $rc -ne 7 ] && return $rc
+        sleep 0.1; i=$((i + 1))
+    done
+    curl "$@"
+}
+
 # 1. Dynamic Path Parameter (Single)
 echo "Testing GET /user/456..."
-RES1=$(curl -s --retry 25 --retry-delay 0.2 --retry-connrefused http://127.0.0.1:8083/user/456)
+RES1=$(curl_retry -s http://127.0.0.1:8083/user/456)
 echo "Response: $RES1"
 if [ "$RES1" != "User profile: 456" ]; then
     echo "FAIL: GET /user/456 returned unexpected response: '$RES1'"

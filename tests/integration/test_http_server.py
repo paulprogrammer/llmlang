@@ -342,7 +342,7 @@ class PanicTests(unittest.TestCase):
     LeakSanitizer like the others, so any per-panic leak fails the suite."""
 
     def test_panicking_handler_returns_500_and_server_survives(self):
-        srv = Server()
+        srv = Server({"LLM_CARRIERS": "2"})
         try:
             status, _, _ = srv.get("/panic")
             self.assertEqual(status, 500)
@@ -361,7 +361,7 @@ class PanicTests(unittest.TestCase):
     def test_memory_flat_across_twenty_thousand_panics(self):
         """Resident memory after warm-up stays within 3 % over 20,000
         panicking requests (the runtime before unwinding grew about 9 %)."""
-        srv = Server()
+        srv = Server({"LLM_CARRIERS": "2"})
 
         def rss_kb():
             with open(f"/proc/{srv.proc.pid}/status") as f:

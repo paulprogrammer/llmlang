@@ -69,7 +69,8 @@ rc=0
 PATH="$WORK/bin" run_limited 5 sh -c 'exit 4' || rc=$?
 check "perl fallback keeps a failing status" "$rc" 4
 
-# Parallel worker pool saturates slots concurrently and preserves exact exit codes.
+# Parallel worker pool saturates slots concurrently, works under set -u,
+# and preserves exact exit codes.
 POOL_SUM=0
 POOL_SEEN=0
 pool_cb() {
@@ -78,12 +79,14 @@ pool_cb() {
     rm -f "$1"
 }
 t0=$(llm_now)
+set -u
 llm_pool_init 4
 llm_pool_spawn pool_cb "$WORK/p1" sh -c 'sleep 0.4; exit 0'
 llm_pool_spawn pool_cb "$WORK/p2" sh -c 'sleep 0.4; exit 2'
 llm_pool_spawn pool_cb "$WORK/p3" sh -c 'sleep 0.4; exit 3'
 llm_pool_spawn pool_cb "$WORK/p4" sh -c 'sleep 0.4; exit 0'
 llm_pool_drain pool_cb
+set +u
 took=$(llm_since "$t0")
 check "parallel pool ran all 4 jobs concurrently" "$(awk -v t="$took" 'BEGIN { print (t < 1.3) }')" 1
 check "parallel pool preserved exit codes" "$POOL_SEEN:$POOL_SUM" "4:5"

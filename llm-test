@@ -368,7 +368,9 @@ run_one_server_script() {
         echo "[PASS] ${name#run_}"
     else
         echo "[FAIL] ${name#run_}$([ $rc -eq 124 ] && echo " ($(why_failed 124 "$T_SERVER_SCRIPT" ""))")"
-        echo "$out" | grep -E "FAIL|Error|E[0-9]{3}" | head -5 || true
+        local hint
+        hint="$(echo "$out" | grep -E "FAIL|Error|E[0-9]{3}" | head -5 || true)"
+        if [ -n "$hint" ]; then echo "$hint"; else echo "$out" | tail -5; fi
     fi
 }
 
