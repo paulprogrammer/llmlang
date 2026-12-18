@@ -13,39 +13,39 @@ pub struct FsSignatureResolver;
 impl SignatureResolver for FsSignatureResolver {
     fn resolve(&self, module: &str, import_paths: &[String], filename: &str) -> Result<String, String> {
         if module == "http" {
-            return Ok(": get 1\n: post 2\n: serve 1\n: https_serve 4\n: accept 1\n: respond 2\n: decode 1\n: get_header 2\n\
-: serve_rt 2\n: set_limit 3\n: reply 4\n: body 1 owned\n: read_body 2 owned\n: body_error 1\n: fetch 4 owned\n\
-: ctx 2\n: set_ctx 3\n: guard_reset 0\n: guard_deny 1\n: set_guard_deny 1\n".to_string());
+            return Ok(": get 1 -> str\n: post 2 -> str\n: serve 1 -> handle\n: https_serve 4 -> handle\n: accept 1 -> handle\n: respond 2 -> int\n: decode 1 -> str\n: get_header 2 -> str\n\
+: serve_rt 2 -> int\n: set_limit 3 -> int\n: reply 4 -> int\n: body 1 owned -> bytes\n: read_body 2 owned -> bytes\n: body_error 1 -> int\n: fetch 4 owned -> str\n\
+: ctx 2\n: set_ctx 3 -> int\n: guard_reset 0 -> int\n: guard_deny 1 -> int\n: set_guard_deny 1 -> int\n".to_string());
         }
         if module == "db" {
-            return Ok(": connect 2\n: connect_binding 2\n: query 4\n: exec 3\n: insert 3\n: get 4\n: error 1\n: null 0\n: is_null 1\n".to_string());
+            return Ok(": connect 2 -> handle\n: connect_binding 2 -> handle\n: query 4\n: exec 3 -> int\n: insert 3 -> int\n: get 4\n: error 1 -> str\n: null 0\n: is_null 1 -> bool\n".to_string());
         }
         if module == "json" {
-            return Ok(": parse 1\n: stringify 1\n: get_int 2\n: get_float 2\n: get_str 2\n: get_obj 2 owned\n: get_arr 2 owned\n: arr_len 1\n: arr_get 2 owned\n".to_string());
+            return Ok(": parse 1 -> handle\n: stringify 1 -> str\n: get_int 2 -> int\n: get_float 2 -> f64\n: get_str 2 -> str\n: get_obj 2 owned -> handle\n: get_arr 2 owned -> handle\n: arr_len 1 -> int\n: arr_get 2 owned -> handle\n".to_string());
         }
         if module == "file" {
-            return Ok(": open 2\n: close 1\n".to_string());
+            return Ok(": open 2 -> handle\n: close 1 -> int\n".to_string());
         }
         if module == "crypto" {
-            return Ok(": sign 2\n: verify 3\n: encrypt 2\n: decrypt 2\n".to_string());
+            return Ok(": sign 2 -> str\n: verify 3 -> int\n: encrypt 2 -> str\n: decrypt 2 -> str\n".to_string());
         }
         if module == "cms" {
-            return Ok(": unwrap 2\n".to_string());
+            return Ok(": unwrap 2 -> str\n".to_string());
         }
         if module == "num" {
-            return Ok("@ffi\n: int 1\n".to_string());
+            return Ok("@ffi\n: int 1 -> int\n: float 1 -> f64\n: money 1 -> money\n: to_money 1 -> money x:f64\n: to_float 1 -> f64 m:money\n".to_string());
         }
         if module == "err" {
             // Per-task last error set by components (see errors.c).
-            return Ok("@ffi\n: code 0\n: msg 0 owned\n: clear 0\n: fail 2\n".to_string());
+            return Ok("@ffi\n: code 0 -> int\n: msg 0 owned -> str\n: clear 0 -> int\n: fail 2 -> int\n".to_string());
         }
         if module == "bytes" {
             // core-bytes. `owned` marks functions that return a value the
             // caller must drop (see core-component-abi).
             return Ok("@ffi\n\
-: from_str 1 owned\n: to_str 1 owned\n: len 1\n: at 2\n: slice 3 owned\n\
-: concat 2 owned\n: eq 2\n: find 2\n: rfind 2\n: b64url 1 owned\n: b64 1 owned\n: from_b64url 1 owned\n\
-: from_b64 1 owned\n: hex 1 owned\n: from_hex 1 owned\n: read_file 2 owned\n: write_file 2\n".to_string());
+: from_str 1 owned -> bytes\n: to_str 1 owned -> str\n: len 1 -> int\n: at 2 -> int\n: slice 3 owned -> bytes\n\
+: concat 2 owned -> bytes\n: eq 2 -> bool\n: find 2 -> int\n: rfind 2 -> int\n: b64url 1 owned -> str\n: b64 1 owned -> str\n: from_b64url 1 owned -> bytes\n\
+: from_b64 1 owned -> bytes\n: hex 1 owned -> str\n: from_hex 1 owned -> bytes\n: read_file 2 owned -> bytes\n: write_file 2 -> int\n".to_string());
         }
         use std::path::Path;
         let sig_filename = format!("{}.llmi", module);
@@ -92,13 +92,14 @@ impl SignatureResolver for FsSignatureResolver {
     }
 }
 
-/// Parses `.llmi` text. Function lines are `: name arity [owned]`; shape
-/// lines are `# Name field...`; a `@ffi` line marks a C component module.
+/// Parses `.llmi` text. Function lines are `: name arity [owned] [-> ret_type] [param:type ...]`;
+/// shape lines are `# Name field...`; a `@ffi` line marks a C component module.
 pub fn parse_signature(content: &str) -> Signature {
     let mut funcs = Vec::new();
     let mut shapes = Vec::new();
     let mut params = std::collections::HashMap::new();
     let mut borrows = std::collections::HashMap::new();
+    let mut returns = std::collections::HashMap::new();
     let mut ffi = false;
     for line in content.lines() {
         let line = line.trim();
@@ -108,12 +109,27 @@ pub fn parse_signature(content: &str) -> Signature {
             let parts: Vec<&str> = rest.split_whitespace().collect();
             if parts.len() >= 2 {
                 if let Ok(arity) = parts[1].parse::<usize>() {
-                    let owned = parts[2..].iter().any(|p| *p == "owned");
+                    let mut owned = false;
+                    let mut typed: Vec<&str> = Vec::new();
+                    let mut k = 2;
+                    while k < parts.len() {
+                        let tok = parts[k];
+                        if tok == "owned" {
+                            owned = true;
+                        } else if tok == "->" && k + 1 < parts.len() {
+                            if let Some(rt) = ParamType::parse(parts[k + 1]) {
+                                returns.insert(parts[0].to_string(), rt);
+                            }
+                            k += 1;
+                        } else if tok.contains(':') {
+                            typed.push(tok);
+                        }
+                        k += 1;
+                    }
                     funcs.push((parts[0].to_string(), arity, owned));
                     // Declared parameter types: one `name:type` per parameter
                     // (`name:_` when untyped). Partial or unreadable lists
                     // are ignored (interfaces are trusted, not verified).
-                    let typed: Vec<&str> = parts[2..].iter().copied().filter(|p| p.contains(':')).collect();
                     if typed.len() == arity && arity > 0 {
                         let types: Vec<Option<ParamType>> = typed
                             .iter()
@@ -152,7 +168,7 @@ pub fn parse_signature(content: &str) -> Signature {
             }
         }
     }
-    Signature { funcs, shapes, ffi, params, borrows }
+    Signature { funcs, shapes, ffi, params, borrows, returns }
 }
 
 pub struct Parser {
@@ -181,6 +197,9 @@ pub struct Parser {
     pub imported_params: std::collections::HashMap<String, (String, Vec<Option<ParamType>>)>,
     /// Untyped parameters of imported functions that the callee borrows.
     pub imported_borrows: std::collections::HashMap<String, (String, Vec<bool>)>,
+    /// Declared or inferred return types of imported functions, from `.llmi`
+    /// signatures (shape types rewritten to `module_Name`).
+    pub imported_returns: std::collections::HashMap<String, (String, ParamType)>,
     /// Function bodies being parsed; a `:` inside one is an error.
     body_depth: usize,
 }
@@ -194,6 +213,8 @@ pub struct Signature {
     pub params: std::collections::HashMap<String, Vec<Option<ParamType>>>,
     /// Untyped parameters the callee only borrows (`name:&`), per function.
     pub borrows: std::collections::HashMap<String, Vec<bool>>,
+    /// Declared or inferred return type per function (`-> type`).
+    pub returns: std::collections::HashMap<String, ParamType>,
 }
 
 impl Parser {
@@ -217,6 +238,7 @@ impl Parser {
             imported_fns: std::collections::HashMap::new(),
             imported_params: std::collections::HashMap::new(),
             imported_borrows: std::collections::HashMap::new(),
+            imported_returns: std::collections::HashMap::new(),
         })
     }
 
@@ -359,12 +381,23 @@ impl Parser {
                     return Err(self.error("E001"));
                 }
                 self.consume()?;
-                let name = if let Token::Identifier(s) = self.consume()? { s } else { return Err(self.error("E002")); };
+                let (name, ret_ty) = match self.consume()? {
+                    Token::Identifier(s) => (s, None),
+                    Token::TypedName(s, t) => match ParamType::parse(&t) {
+                        Some(ParamType::Shape(n)) => (s, Some(ParamType::Shape(self.resolve_shape_name(n)))),
+                        Some(ty) => (s, Some(ty)),
+                        None => {
+                            eprintln!("note: return type '{}:{}': unknown type '{}' (expected {}, handle or a shape name)", s, t, t, FieldType::NAMES);
+                            return Err(self.error("E022"));
+                        }
+                    },
+                    _ => return Err(self.error("E002")),
+                };
                 self.push_scope();
                 let mut params = Vec::new();
                 loop {
                     // `name` or `name:type` (int, money, f64, bool, str,
-                    // bytes or a shape name).
+                    // bytes, handle, or a shape name).
                     let (p_name, ty) = match &self.current_token {
                         Token::Identifier(p) => (p.clone(), None),
                         Token::TypedName(p, t) => match ParamType::parse(t) {
@@ -372,7 +405,7 @@ impl Parser {
                             Some(ParamType::Shape(n)) => (p.clone(), Some(ParamType::Shape(self.resolve_shape_name(n)))),
                             Some(ty) => (p.clone(), Some(ty)),
                             None => {
-                                eprintln!("note: parameter '{}:{}' of '{}': unknown type '{}' (expected {} or a shape name)", p, t, name, t, FieldType::NAMES);
+                                eprintln!("note: parameter '{}:{}' of '{}': unknown type '{}' (expected {}, handle or a shape name)", p, t, name, t, FieldType::NAMES);
                                 return Err(self.error("E022"));
                             }
                         },
@@ -392,7 +425,7 @@ impl Parser {
                 self.body_depth -= 1;
                 let body = body?;
                 self.pop_scope();
-                Expr::Define(name, params, Box::new(body), false)
+                Expr::Define(name, params, Box::new(body), false, ret_ty)
             }
             Token::Shape => {
                 self.consume()?;
@@ -474,14 +507,14 @@ impl Parser {
                             _ => String::new(),
                         };
                         match inner {
-                            Expr::Define(name, params, _, _) if !params.is_empty() => {
+                            Expr::Define(name, params, _, _, _) if !params.is_empty() => {
                                 if guards::parse_spec(&spec).is_none() {
                                     eprintln!("note: M \"guard\" \"{}\": expected \"name\" or \"name:arg\" with an identifier name", spec);
                                     return Err(self.error("E026"));
                                 }
                                 self.guard_sites.push(guards::GuardSite { handler: name.clone(), spec, line: self.lexer.line });
                             }
-                            Expr::Define(name, _, _, _) => {
+                            Expr::Define(name, _, _, _, _) => {
                                 eprintln!("note: guarded function '{}' takes no parameters; its first parameter must be the request", name);
                                 return Err(self.error("E026"));
                             }
@@ -501,14 +534,14 @@ impl Parser {
                             _ => String::new(),
                         };
                         match inner {
-                            Expr::Define(name, params, _, _) if !params.is_empty() => {
+                            Expr::Define(name, params, _, _, _) if !params.is_empty() => {
                                 if !guards::is_ident(&spec) {
                                     eprintln!("note: M \"deny\" \"{}\": expected a deny handler function name (identifier)", spec);
                                     return Err(self.error("E026"));
                                 }
                                 self.deny_sites.push(guards::GuardSite { handler: name.clone(), spec, line: self.lexer.line });
                             }
-                            Expr::Define(name, _, _, _) => {
+                            Expr::Define(name, _, _, _, _) => {
                                 eprintln!("note: guarded function '{}' takes no parameters; its first parameter must be the request", name);
                                 return Err(self.error("E026"));
                             }
@@ -523,7 +556,7 @@ impl Parser {
                         while let Expr::Metadata(_, _, t) = inner {
                             inner = t;
                         }
-                        if !matches!(inner, Expr::Define(_, _, _, _)) {
+                        if !matches!(inner, Expr::Define(_, _, _, _, _)) {
                             return Err(self.error("E019"));
                         }
                     }
@@ -534,7 +567,7 @@ impl Parser {
                 self.consume()?;
                 let mut inner = self.parse_expr()?;
                 match &mut inner {
-                    Expr::Define(_, _, _, exported) => *exported = true,
+                    Expr::Define(_, _, _, exported, _) => *exported = true,
                     Expr::Shape(_, _, exported, _) => *exported = true,
                     _ => return Err(self.error("E015")),
                 }
@@ -595,8 +628,8 @@ impl Parser {
                     if *owned {
                         self.owned_imports.push((module.clone(), symbol.clone()));
                     }
+                    let exported_shapes: Vec<&String> = sig.shapes.iter().map(|(n, _, _)| n).collect();
                     if let Some(types) = sig.params.get(&symbol) {
-                        let exported_shapes: Vec<&String> = sig.shapes.iter().map(|(n, _, _)| n).collect();
                         let types = types
                             .iter()
                             .map(|t| match t {
@@ -607,6 +640,15 @@ impl Parser {
                             })
                             .collect();
                         self.imported_params.insert(symbol.clone(), (module.clone(), types));
+                    }
+                    if let Some(ret_ty) = sig.returns.get(&symbol) {
+                        let ret_ty = match ret_ty {
+                            ParamType::Shape(n) if exported_shapes.contains(&n) => {
+                                ParamType::Shape(format!("{}_{}", module, n))
+                            }
+                            other => other.clone(),
+                        };
+                        self.imported_returns.insert(symbol.clone(), (module.clone(), ret_ty));
                     }
                     if let Some(b) = sig.borrows.get(&symbol) {
                         self.imported_borrows.insert(symbol.clone(), (module.clone(), b.clone()));
@@ -949,9 +991,10 @@ impl Parser {
 
         let dispatch_def = Expr::Define(
             loop_name.clone(),
-            vec![Param::new("req")],
+            vec![Param { name: "req".to_string(), expand: false, ty: Some(ParamType::Handle) }],
             Box::new(raw_path_let),
-            false
+            false,
+            None,
         );
         self.generated_funcs.push(Expr::Import("http".to_string(), "serve_rt".to_string(), 2));
         self.generated_funcs.push(dispatch_def);

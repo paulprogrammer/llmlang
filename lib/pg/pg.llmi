@@ -1,6 +1,6 @@
 @ffi
-: enabled 0
-: begin 1 owned
-: commit 1
-: rollback 1
-: stats 1 owned
+: enabled 0 -> int
+: begin 1 owned -> handle
+: commit 1 -> int
+: rollback 1 -> int
+: stats 1 owned -> str

@@ -10,18 +10,23 @@ pub struct Param {
     pub ty: Option<ParamType>,
 }
 
-/// Declared type of a function parameter: a value kind (the shape field
-/// types) or a shape, whose instances are always borrowed.
+/// Declared type of a function parameter or return value: a value kind (the
+/// shape field types), a managed resource handle (`handle`), or a shape, whose
+/// instances are always borrowed.
 #[derive(Debug, PartialEq, Eq, Clone, serde::Serialize, serde::Deserialize)]
 pub enum ParamType {
     Kind(FieldType),
+    Handle,
     Shape(String),
 }
 
 impl ParamType {
-    /// `int`, `money`, `f64`, `bool`, `str`, `bytes`, or a shape name
+    /// `int`, `money`, `f64`, `bool`, `str`, `bytes`, `handle`, or a shape name
     /// (capitalized). None for anything else.
     pub fn parse(name: &str) -> Option<ParamType> {
+        if name == "handle" {
+            return Some(ParamType::Handle);
+        }
         if let Some(k) = FieldType::parse(name) {
             return Some(ParamType::Kind(k));
         }
@@ -34,15 +39,48 @@ impl ParamType {
     pub fn name(&self) -> &str {
         match self {
             ParamType::Kind(k) => k.name(),
+            ParamType::Handle => "handle",
             ParamType::Shape(s) => s,
         }
     }
 
-    /// The callee owns (and drops) values of this type: runtime strings and
-    /// byte buffers. Numbers are not references; shape instances are
-    /// borrowed from the caller.
+    /// The callee owns (and drops) values of this type: runtime strings,
+    /// byte buffers, and managed handles. Numbers are not references; shape
+    /// instances are borrowed from the caller.
     pub fn callee_drops(&self) -> bool {
-        matches!(self, ParamType::Kind(FieldType::Str) | ParamType::Kind(FieldType::Bytes))
+        matches!(
+            self,
+            ParamType::Kind(FieldType::Str) | ParamType::Kind(FieldType::Bytes) | ParamType::Handle
+        )
+    }
+
+    /// Whether a function returning this type yields a runtime pointer
+    /// (string, bytes, managed handle, or shape instance).
+    pub fn returns_ptr(&self) -> bool {
+        matches!(
+            self,
+            ParamType::Kind(FieldType::Str)
+                | ParamType::Kind(FieldType::Bytes)
+                | ParamType::Handle
+                | ParamType::Shape(_)
+        )
+    }
+
+    pub fn is_f64(&self) -> bool {
+        matches!(self, ParamType::Kind(FieldType::F64))
+    }
+
+    /// Whether a parameter or return position of type `self` accepts a value
+    /// of type `given`.
+    pub fn accepts(&self, given: &ParamType) -> bool {
+        match (self, given) {
+            (ParamType::Kind(w), ParamType::Kind(g)) => w.accepts(*g),
+            (ParamType::Handle, ParamType::Handle) => true,
+            // Raw file descriptors and the null handle sentinel (0) are ints.
+            (ParamType::Handle, ParamType::Kind(FieldType::Int)) => true,
+            (ParamType::Shape(w), ParamType::Shape(g)) => w == g,
+            _ => false,
+        }
     }
 }
 
@@ -153,7 +191,7 @@ pub enum Expr {
     Move(Box<Expr>),                       // > expr
     Borrow(Box<Expr>),                     // $ expr
     MutBorrow(Box<Expr>),                  // ~ expr
-    Define(String, Vec<Param>, Box<Expr>, bool), // : name (args) body, exported?
+    Define(String, Vec<Param>, Box<Expr>, bool, Option<ParamType>), // : name[:ret] (args) body, exported?, ret_ty
     Shape(String, Vec<String>, bool, Vec<Option<FieldType>>), // # name field[:type] ..., exported?, field types
     New(String, Box<Expr>),                 // N shape_name count
     Get(Box<Expr>, String, Box<Expr>),      // G instance field index

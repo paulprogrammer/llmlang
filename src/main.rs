@@ -36,10 +36,11 @@ OPTIONS:
     --queue <NUM>       Set the thread pool queue size (default: 64)
     --target <TRIPLE>   Emit code for another target (e.g. aarch64-unknown-linux-gnu;
                         default: host). See --version for the built-in backends.
-    --cpu <NAME>        CPU to generate code for: native (the build machine; the
-                        default for host builds), or an LLVM CPU name such as
-                        x86-64-v2, x86-64-v3 or neoverse-n1. Name one when the
-                        binary runs on other machines. Also read from LLM_CPU.
+    --cpu <NAME>        CPU to generate code for: defaults to x86-64-v3 on x86_64
+                        (portable datacenter baseline: AVX2/FMA/BMI2) and generic
+                        on aarch64/riscv64. Pass native to tune for the build
+                        machine, or an LLVM CPU name (x86-64-v2, neoverse-n1...).
+                        Also read from LLM_CPU.
     --sanitize          Instrument the generated code with AddressSanitizer
                         (link with llm-clang under LLM_SANITIZE=1).
     -h, --help          Print help information
@@ -405,13 +406,21 @@ fn main() {
     codegen.register_component_imports(&parser.owned_imports, &parser.ffi_modules);
     codegen.register_imported_params(&parser.imported_params);
     codegen.register_imported_borrows(&parser.imported_borrows);
+    codegen.register_imported_returns(&parser.imported_returns);
     let imported_params: std::collections::HashMap<_, _> =
         parser.imported_params.iter().map(|(sym, (_, types))| (sym.clone(), types.clone())).collect();
+    let imported_returns: std::collections::HashMap<_, _> =
+        parser.imported_returns.iter().map(|(sym, (_, ty))| (sym.clone(), ty.clone())).collect();
 
     // 1. Semantic Verification Pass, over every function: a function that
     //    nothing calls yet is still checked, so its errors surface now
     //    instead of when a caller is added.
-    if let Err(err_code) = llmlang::compiler::analysis::verify::verify_module_with(&expressions, input_path_str, &imported_params) {
+    if let Err(err_code) = llmlang::compiler::analysis::verify::verify_module_with(
+        &expressions,
+        input_path_str,
+        &imported_params,
+        &imported_returns,
+    ) {
         eprintln!("{}", err_code);
         process::exit(1);
     }
@@ -426,8 +435,8 @@ fn main() {
             Expr::Shape(name, fields, exported, types) => {
                 codegen.gen_shape(&name, &fields, &types, exported);
             }
-            Expr::Define(name, params, body, exported) => {
-                if let Err(err) = codegen.gen_function(&name, params, &body, exported, None) {
+            Expr::Define(name, params, body, exported, ret_ty) => {
+                if let Err(err) = codegen.gen_function_typed(&name, params, &body, exported, ret_ty, None) {
                     eprintln!("{}", err);
                     process::exit(1);
                 }
@@ -441,8 +450,8 @@ fn main() {
                 }
                 // Any other tags (otel, doc...) annotate the function; it is
                 // generated either way.
-                if let Expr::Define(name, params, body, exported) = inner {
-                    if let Err(err) = codegen.gen_function(name, params.clone(), body, *exported, meta.otel_span()) {
+                if let Expr::Define(name, params, body, exported, ret_ty) = inner {
+                    if let Err(err) = codegen.gen_function_typed(name, params.clone(), body, *exported, ret_ty.clone(), meta.otel_span()) {
                         eprintln!("{}", err);
                         process::exit(1);
                     }

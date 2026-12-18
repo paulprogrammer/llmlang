@@ -26,14 +26,15 @@ This cycle turned llmlang from a single-binary language with a C runtime bolted 
 - **fetch, tls, crypto, sqlite.** The HTTP client, TLS, crypto/CMS and SQLite moved out of the core into opt-in components. A pg-only server's shared-library closure dropped from 40 libraries (24.1 MB) to 21 (14.8 MB). (`046e45e`)
 
 **Language**
-- **Typed shape fields** (`# Pay ref:str cents:money`) and typed function parameters (`: late_fee b:Bill days:int`). The declared type decides ownership; mixing types across call sites is a compile error (E024). Untyped fields and parameters still work. (`b5d95c1`, `f3c5adb`)
+- **Typed shape fields** (`# Pay ref:str cents:money`), **typed function parameters** (`: late_fee b:Bill days:int`, including `handle` for managed component/runtime handles), and **declared & inferred return types** (`: late_fee:money b:Bill days:int`, `.llmi` `-> type`). The declared type decides ownership; mixing types across call sites or returning the wrong type is a compile error (E024); untyped parameters emit `W002` warnings. (`b5d95c1`, `f3c5adb`)
+- **True `f64` FFI and `money` ↔ `f64` conversions.** Codegen and `.llmi` interfaces now support IEEE 754 `double` parameters and return values across FFI and user functions (`I json get_float` returns a real `f64`, `str` formats `f64` via `llm_ftoa`, `?`/`map`/`^` preserve `f64`). `I num` adds `float`, `money`, `to_money` (`f64 -> money`, half away from zero, rejecting NaN/Inf/overflow with 400), and `to_float` (`money -> f64`), while `%+`/`%-`/`%*`/`%/`/`% str` reject raw `f64` (E024). Documented in `USER_GUIDE.md` and `LLM_SPEC.md`.
 - **Named query parameters** (`:name` in SQL bound by field name) and typed `jp`/`ju` (exact decimals, booleans, base64 bytes, 400 naming the bad field). (`45a6471`)
 - **Route guards and request context.** `M "guard" "name"` runs checks before a handler, stacking in order; `http set_ctx` / `http ctx` carry what guards learn. Design and assumptions: `SPEC-guards.md`. (`70c67ed`)
 - **Row helpers and joins.** `db insert`, `db get`, and `jn` (in-memory inner hash join). Raw SQL stays the escape hatch. Design and assumptions: `SPEC-db-helpers.md`. (`6748e8f`)
 
 **Compiler and tooling**
 - **LLVM backends as Cargo features.** x86 and aarch64 by default (compiler binary 121.3 MB down to 54.7 MB), riscv on request; `--target <triple>` emits objects for any built-in 64-bit backend (E021 otherwise). (`6218e5b`)
-- **`--cpu`** (or `LLM_CPU`) selects the CPU baseline. The default still targets the build machine, which can produce binaries that crash on servers without AVX-512; build with `--cpu x86-64-v2` or `x86-64-v3` for deployment. (`cbd7c81`)
+- **`--cpu`** (or `LLM_CPU`) selects the CPU baseline. Defaults to `x86-64-v3` on x86_64 (datacenter AVX2/FMA/BMI2 baseline, avoiding AVX-512 SIGILL on servers without AVX-512) and `generic` on aarch64/riscv64; pass `--cpu native` to tune for the build machine, or `--cpu x86-64-v2` for pre-Haswell hardware. (`cbd7c81`)
 - **llm-mcp without the code generator.** Builds with no LLVM at all; 55 MB down to 935 KB. (`38363e9`)
 - **Test suite.** Sanitizer builds (ASan, LeakSanitizer, UBSan) of every test program; per-item time limits set at 2 to 3 times the measured duration, with per-stage elapsed time (`LLM_TEST_TIME_SCALE`, CI uses 3); the six HTTP server scripts now run; a scripted FIPS-capable check; end-to-end accounts-payable intake; `tests/runtime/run_cross_arch.sh` for aarch64 and riscv64 under qemu. (`aa40c92`, `8b76cb4`, `96fa3c8`, `9988d00`, `d141c51`, `d568bc0`)
 

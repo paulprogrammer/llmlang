@@ -1,5 +1,5 @@
-: encode_b64url 1 owned s:&
-: decode_b64url 1 owned s:&
-: sign 3 owned header:& payload:& private_key:&
-: verify 2 token:& public_key:&
-: decode 1 owned token:&
+: encode_b64url 1 owned -> str s:str
+: decode_b64url 1 owned -> str s:str
+: sign 3 owned -> str header:str payload:str private_key:str
+: verify 2 -> int token:str public_key:str
+: decode 1 owned -> str token:str

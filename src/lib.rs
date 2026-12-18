@@ -29,8 +29,8 @@ pub struct Config {
     pub target: Option<String>,
     /// CPU to generate code for (`--cpu`, or LLM_CPU): "native" is the
     /// build machine's CPU and its features, any other name (x86-64-v2,
-    /// neoverse-n1, ...) is passed to LLVM. None means native for host
-    /// builds and generic for cross builds.
+    /// x86-64-v3, neoverse-n1, ...) is passed to LLVM. None defaults to
+    /// x86-64-v3 on x86_64 and generic on aarch64/riscv64.
     #[serde(default)]
     pub cpu: Option<String>,
     /// Instrument generated code with AddressSanitizer (`--sanitize`; set

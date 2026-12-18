@@ -142,7 +142,9 @@ LLM_SUITES=pg tests/integration/run_integration.sh
 * Every unsupported case points at raw SQL in the docs.
 * `./llm-test` passes.
 
-## 9. Assumptions to review
+## 9. Assumptions (reviewed and accepted)
+
+All 11 assumptions below were reviewed and accepted:
 
 1. **`jn` means join**, specifically an in-memory inner equi-join of two shape instances. If `jn` meant something else in the original discussion (a JSON helper alongside `jp`/`ju`, for instance), this section is the part to revisit.
 2. **Output field resolution** is by name, left before right; the key is taken from the left. A field present on both sides (other than the key) takes the left value, silently.

@@ -585,8 +585,17 @@ pub extern "C" fn json_get_int(handle: i64, key_ptr: i64) -> i64 {
 }
 
 #[no_mangle]
-pub extern "C" fn json_get_float(handle: i64, key_ptr: i64) -> i64 {
-    json_get_int(handle, key_ptr)
+pub extern "C" fn json_get_float(handle: i64, key_ptr: i64) -> f64 {
+    rt::guard_f64("json_get_float", 0.0, || {
+        with_json(handle, |_, node| {
+            rt::with_arg_cstr_str(key_ptr, |key| match node.get(key) {
+                Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
+                _ => 0.0,
+            })
+            .unwrap_or(0.0)
+        })
+        .unwrap_or(0.0)
+    })
 }
 
 #[no_mangle]

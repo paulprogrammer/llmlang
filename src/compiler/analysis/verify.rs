@@ -12,28 +12,35 @@ pub struct VerificationContext {
     pub fn_shapes: HashMap<String, String>,
     /// Declared field types per shape (None for untyped fields).
     pub shape_types: HashMap<String, Vec<Option<FieldType>>>,
-    /// Kind of each bound value when known (parallel to `stack`).
-    pub stack_kinds: Vec<Option<FieldType>>,
+    /// Known type of each bound value (parallel to `stack`).
+    pub stack_types: Vec<Option<ParamType>>,
     /// `insert` / `get` when imported from db (SPEC-db-helpers.md).
     pub db_helpers: std::collections::HashSet<String>,
     /// Declared parameter types of user and imported functions (None for
     /// an untyped parameter); call sites are checked against them.
     pub param_types: HashMap<String, Vec<Option<ParamType>>>,
+    /// Declared or inferred return types of user and imported functions.
+    pub fn_returns: HashMap<String, ParamType>,
 }
 
 impl VerificationContext {
     /// A function body's starting context: its parameters bound with their
-    /// declared shapes and kinds.
+    /// declared shapes and types.
     pub fn seed_params(&mut self, params: &[Param]) {
         self.stack = vec![VariableState::Available; params.len()];
         self.stack_shapes = params.iter().map(|p| p.shape().map(str::to_string)).collect();
-        self.stack_kinds = params.iter().map(|p| p.kind()).collect();
+        self.stack_types = params.iter().map(|p| p.ty.clone()).collect();
         self.expand_map = params.iter().enumerate().filter(|(_, p)| p.expand).map(|(i, p)| (p.name.clone(), i)).collect();
     }
 }
 
-/// E006 for a parameter typed with a shape that does not exist.
-pub fn check_param_shapes(fn_name: &str, params: &[Param], shapes: &HashMap<String, Vec<String>>) -> Result<(), String> {
+/// E006 for a parameter or return type naming a shape that does not exist.
+pub fn check_param_shapes(
+    fn_name: &str,
+    params: &[Param],
+    ret_ty: Option<&ParamType>,
+    shapes: &HashMap<String, Vec<String>>,
+) -> Result<(), String> {
     for p in params {
         if let Some(shape) = p.shape() {
             if !shapes.contains_key(shape) {
@@ -42,40 +49,100 @@ pub fn check_param_shapes(fn_name: &str, params: &[Param], shapes: &HashMap<Stri
             }
         }
     }
+    if let Some(ParamType::Shape(shape)) = ret_ty {
+        if !shapes.contains_key(shape) {
+            eprintln!("note: return type '{}:{}': no shape named '{}'", fn_name, shape, shape);
+            return Err("E006".to_string());
+        }
+    }
     Ok(())
 }
 
-/// E024 when an argument's known kind or shape does not match the declared
-/// type of the parameter it is passed to.
+/// E024 when a function's body produces a known type/shape incompatible with
+/// its declared return type (`: fn:ret_type`).
+pub fn check_return_type(
+    fn_name: &str,
+    ret_ty: Option<&ParamType>,
+    body: &Expr,
+    ctx: &VerificationContext,
+) -> Result<(), String> {
+    let Some(want) = ret_ty else { return Ok(()) };
+    if crate::compiler::analysis::expr_diverges(body) {
+        return Ok(());
+    }
+    // Returning literal `0` as the null/absent sentinel is legal for pointer
+    // return types (Shape, Handle, Str, Bytes).
+    if crate::compiler::analysis::is_null_sentinel(body) && want.returns_ptr() {
+        return Ok(());
+    }
+    if let Some(given) = infer_type(body, ctx) {
+        if !want.accepts(&given) {
+            eprintln!(
+                "note: function '{}' declares return type {}; its body produces {}",
+                fn_name,
+                want.name(),
+                given.name()
+            );
+            return Err("E024".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// E024 when an argument's known kind, handle, or shape does not match the
+/// declared type of the parameter it is passed to.
 fn check_call_args(name: &str, args: &[Expr], ctx: &VerificationContext) -> Result<(), String> {
     let Some(types) = ctx.param_types.get(name) else { return Ok(()) };
     for (i, (arg, ty)) in args.iter().zip(types.iter()).enumerate() {
-        match ty {
-            Some(ParamType::Kind(want)) => {
-                if let Some(given) = infer_kind(arg, ctx) {
-                    if !want.accepts(given) {
-                        eprintln!("note: parameter {} of '{}' is {}; the argument is {} ({})", i + 1, name, want.name(), given.name(), crate::compiler::ast::display::PrettyExpr::new(arg, 0));
+        let Some(want) = ty else { continue };
+        match want {
+            ParamType::Kind(want_k) => {
+                if let Some(given) = infer_type(arg, ctx) {
+                    if !want.accepts(&given) {
+                        match given {
+                            ParamType::Shape(shape) => eprintln!(
+                                "note: parameter {} of '{}' is {}; the argument is a {} instance",
+                                i + 1, name, want_k.name(), shape
+                            ),
+                            other => eprintln!(
+                                "note: parameter {} of '{}' is {}; the argument is {} ({})",
+                                i + 1, name, want_k.name(), other.name(),
+                                crate::compiler::ast::display::PrettyExpr::new(arg, 0)
+                            ),
+                        }
                         return Err("E024".to_string());
                     }
                 }
-                // A shape instance is never a scalar or a string.
-                if let Some(shape) = infer_shape(arg, &ctx.stack_shapes, &ctx.fn_shapes) {
-                    eprintln!("note: parameter {} of '{}' is {}; the argument is a {} instance", i + 1, name, want.name(), shape);
-                    return Err("E024".to_string());
+            }
+            ParamType::Handle => {
+                if let Some(given) = infer_type(arg, ctx) {
+                    if !want.accepts(&given) {
+                        eprintln!(
+                            "note: parameter {} of '{}' is handle; the argument is {} ({})",
+                            i + 1, name, given.name(),
+                            crate::compiler::ast::display::PrettyExpr::new(arg, 0)
+                        );
+                        return Err("E024".to_string());
+                    }
                 }
             }
-            Some(ParamType::Shape(want)) => {
+            ParamType::Shape(want_s) => {
                 if let Some(given) = infer_shape(arg, &ctx.stack_shapes, &ctx.fn_shapes) {
-                    if &given != want {
-                        eprintln!("note: parameter {} of '{}' is a {} instance; the argument is a {} instance", i + 1, name, want, given);
+                    if &given != want_s {
+                        eprintln!(
+                            "note: parameter {} of '{}' is a {} instance; the argument is a {} instance",
+                            i + 1, name, want_s, given
+                        );
                         return Err("E024".to_string());
                     }
-                } else if let Some(given) = infer_kind(arg, ctx) {
-                    eprintln!("note: parameter {} of '{}' is a {} instance; the argument is {}", i + 1, name, want, given.name());
+                } else if let Some(given) = infer_type(arg, ctx) {
+                    eprintln!(
+                        "note: parameter {} of '{}' is a {} instance; the argument is {}",
+                        i + 1, name, want_s, given.name()
+                    );
                     return Err("E024".to_string());
                 }
             }
-            None => {}
         }
     }
     Ok(())
@@ -89,44 +156,23 @@ fn field_type(instance: &Expr, field: &str, ctx: &VerificationContext) -> Option
     ctx.shape_types.get(&shape)?.get(pos).copied().flatten()
 }
 
-/// What kind of value an expression produces, when that is evident from
-/// literals, operators and typed shape fields. None means unknown (always
-/// accepted): parameters, function results and untyped fields.
+/// What type (`FieldType`, `Handle`, or `Shape`) an expression produces when
+/// known from literals, operators, typed fields, parameters, and function returns.
+fn infer_type(expr: &Expr, ctx: &VerificationContext) -> Option<ParamType> {
+    let mut stack = ctx.stack_types.clone();
+    crate::compiler::analysis::infer_expr_type(
+        expr,
+        &mut stack,
+        &ctx.shapes,
+        &ctx.shape_types,
+        &ctx.fn_returns,
+    )
+}
+
+/// What scalar/text kind an expression produces, when known.
 fn infer_kind(expr: &Expr, ctx: &VerificationContext) -> Option<FieldType> {
-    use crate::compiler::lexer::Token;
-    match expr {
-        Expr::Integer(_) | Expr::Len(_) | Expr::Loc(_, _) | Expr::TimeNow | Expr::TimeNano => Some(FieldType::Int),
-        Expr::Float(_) => Some(FieldType::F64),
-        Expr::String(_) | Expr::Cat(_, _) | Expr::Sub(_, _, _) | Expr::Str(_) | Expr::MoneyStr(_)
-        | Expr::Env(_) | Expr::Pack(_) | Expr::TimeZone => Some(FieldType::Str),
-        Expr::MoneyOp(_, _, _) => Some(FieldType::Money),
-        Expr::BinaryOp(op, l, r) => match op {
-            Token::Eq | Token::Lt | Token::Gt => Some(FieldType::Bool),
-            _ => {
-                let (lk, rk) = (infer_kind(l, ctx), infer_kind(r, ctx));
-                if lk == Some(FieldType::F64) || rk == Some(FieldType::F64) {
-                    Some(FieldType::F64)
-                } else if lk == Some(FieldType::Money) || rk == Some(FieldType::Money) {
-                    Some(FieldType::Money)
-                } else {
-                    Some(FieldType::Int)
-                }
-            }
-        },
-        Expr::Get(inst, field, _) => field_type(inst, field, ctx),
-        Expr::DeBruijn(idx) => {
-            if *idx < ctx.stack_kinds.len() {
-                ctx.stack_kinds[ctx.stack_kinds.len() - 1 - idx]
-            } else {
-                None
-            }
-        }
-        Expr::Move(e) | Expr::Borrow(e) | Expr::MutBorrow(e) => infer_kind(e, ctx),
-        Expr::Seq(_, e) => infer_kind(e, ctx),
-        Expr::If(_, t, e) => {
-            let (tk, ek) = (infer_kind(t, ctx), infer_kind(e, ctx));
-            if tk == ek { tk } else { None }
-        }
+    match infer_type(expr, ctx) {
+        Some(ParamType::Kind(k)) => Some(k),
         _ => None,
     }
 }
@@ -144,22 +190,32 @@ fn expect_not(expr: &Expr, bad: &[FieldType], what: &str, ctx: &VerificationCont
 
 const NUMERIC: [FieldType; 4] = [FieldType::Int, FieldType::Money, FieldType::F64, FieldType::Bool];
 const TEXTUAL: [FieldType; 2] = [FieldType::Str, FieldType::Bytes];
+const NOT_MONEY: [FieldType; 3] = [FieldType::Str, FieldType::Bytes, FieldType::F64];
 
 
 use crate::compiler::error::CompileError;
 
 pub fn verify_module(exprs: &[Expr], filename: &str) -> Result<(), CompileError> {
-    verify_module_with(exprs, filename, &HashMap::new())
+    verify_module_with(exprs, filename, &HashMap::new(), &HashMap::new())
 }
 
 /// `imported_params`: declared parameter types of imported functions, from
 /// their modules' `.llmi` signatures.
+/// `imported_returns`: declared or inferred return types of imported functions.
 pub fn verify_module_with(
     exprs: &[Expr],
     filename: &str,
     imported_params: &HashMap<String, Vec<Option<ParamType>>>,
+    imported_returns: &HashMap<String, ParamType>,
 ) -> Result<(), CompileError> {
-    let fn_shapes = crate::compiler::analysis::function_result_shapes(exprs);
+    let fn_returns = crate::compiler::analysis::function_result_types(exprs, imported_returns);
+    let fn_shapes: HashMap<String, String> = fn_returns
+        .iter()
+        .filter_map(|(k, v)| match v {
+            ParamType::Shape(s) => Some((k.clone(), s.clone())),
+            _ => None,
+        })
+        .collect();
     let mut param_types = imported_params.clone();
     let mut shapes = HashMap::new();
     let mut shape_types = HashMap::new();
@@ -183,7 +239,7 @@ pub fn verify_module_with(
                     db_helpers.insert(symbol.clone());
                 }
             }
-            Expr::Define(name, params, _, _) => {
+            Expr::Define(name, params, _, _, _) => {
                 functions.insert(name.clone(), params.len());
                 if params.iter().any(|p| p.ty.is_some()) {
                     param_types.insert(name.clone(), params.iter().map(|p| p.ty.clone()).collect());
@@ -193,15 +249,25 @@ pub fn verify_module_with(
         }
     }
 
-
-    // Second pass: verify all function bodies
+    // Second pass: verify all function bodies and warn (W002) on untyped parameters
     for expr in exprs {
         let actual = match expr {
             Expr::Metadata(_, _, t) => &**t,
             _ => expr,
         };
-        if let Expr::Define(name, params, body, _) = actual {
-            check_param_shapes(name, params, &shapes).map_err(|err_code| CompileError::new(&err_code, filename, 1))?;
+        if let Expr::Define(name, params, body, _, ret_ty) = actual {
+            check_param_shapes(name, params, ret_ty.as_ref(), &shapes)
+                .map_err(|err_code| CompileError::new(&err_code, filename, 1))?;
+            if !name.ends_with("__guarded") && !name.starts_with("_rt_dispatch_") {
+                for p in params {
+                    if p.ty.is_none() && !p.expand {
+                        eprintln!(
+                            "W002 ({}): parameter '{}' of '{}' is untyped; declare a type (e.g. {}:int, {}:str, {}:handle, or {}:<Shape>)",
+                            filename, p.name, name, p.name, p.name, p.name, p.name
+                        );
+                    }
+                }
+            }
             let mut context = VerificationContext {
                 shapes: shapes.clone(),
                 functions: functions.clone(),
@@ -210,13 +276,17 @@ pub fn verify_module_with(
                 expand_map: HashMap::new(),
                 fn_shapes: fn_shapes.clone(),
                 shape_types: shape_types.clone(),
-                stack_kinds: Vec::new(),
+                stack_types: Vec::new(),
                 db_helpers: db_helpers.clone(),
                 param_types: param_types.clone(),
+                fn_returns: fn_returns.clone(),
             };
             context.seed_params(params);
 
             verify_expr(body, &mut context).map_err(|err_code| {
+                CompileError::new(&err_code, filename, 1)
+            })?;
+            check_return_type(name, ret_ty.as_ref(), body, &context).map_err(|err_code| {
                 CompileError::new(&err_code, filename, 1)
             })?;
         }
@@ -328,14 +398,14 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
         Expr::Let(_, val_expr, body_expr) => {
             verify_expr(val_expr, context)?;
             let val_shape = infer_shape(val_expr, &context.stack_shapes, &context.fn_shapes);
-            let val_kind = infer_kind(val_expr, context);
+            let val_type = infer_type(val_expr, context);
             context.stack.push(VariableState::Available);
             context.stack_shapes.push(val_shape);
-            context.stack_kinds.push(val_kind);
+            context.stack_types.push(val_type);
             let res = verify_expr(body_expr, context);
             context.stack.pop();
             context.stack_shapes.pop();
-            context.stack_kinds.pop();
+            context.stack_types.pop();
             res
         }
         Expr::If(cond, then_branch, else_branch) => {
@@ -579,15 +649,14 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
             Ok(())
         }
         Expr::Trap(try_expr, fallback_expr) => {
-            let mut captures_states = Vec::new();
-            let mut captures_shapes = Vec::new();
-            let mut captures_kinds = Vec::new();
+            let mut captures_states = Vec::with_capacity(context.stack.len());
+            let mut captures_shapes = Vec::with_capacity(context.stack.len());
+            let mut captures_types = Vec::with_capacity(context.stack.len());
             for (i, state) in context.stack.iter().enumerate() {
-                if *state == VariableState::Available || *state == VariableState::Borrowed {
-                    captures_states.push(VariableState::Borrowed);
-                    captures_shapes.push(context.stack_shapes[i].clone());
-                    captures_kinds.push(context.stack_kinds.get(i).copied().flatten());
-                }
+                let live = *state == VariableState::Available || *state == VariableState::Borrowed;
+                captures_states.push(if live { VariableState::Borrowed } else { VariableState::Moved });
+                captures_shapes.push(context.stack_shapes[i].clone());
+                captures_types.push(context.stack_types.get(i).cloned().flatten());
             }
 
             let mut try_context = VerificationContext {
@@ -598,9 +667,10 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
                 expand_map: context.expand_map.clone(),
                 fn_shapes: context.fn_shapes.clone(),
                 shape_types: context.shape_types.clone(),
-                stack_kinds: captures_kinds.clone(),
+                stack_types: captures_types.clone(),
                 db_helpers: context.db_helpers.clone(),
                 param_types: context.param_types.clone(),
+                fn_returns: context.fn_returns.clone(),
             };
             verify_expr(try_expr, &mut try_context)?;
 
@@ -612,9 +682,10 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
                 expand_map: context.expand_map.clone(),
                 fn_shapes: context.fn_shapes.clone(),
                 shape_types: context.shape_types.clone(),
-                stack_kinds: captures_kinds,
+                stack_types: captures_types,
                 db_helpers: context.db_helpers.clone(),
                 param_types: context.param_types.clone(),
+                fn_returns: context.fn_returns.clone(),
             };
             verify_expr(fallback_expr, &mut fallback_context)?;
             Ok(())
@@ -672,8 +743,8 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
         Expr::MoneyOp(_, l, r) => {
             verify_expr(l, context)?;
             verify_expr(r, context)?;
-            expect_not(l, &TEXTUAL, "money arithmetic", context)?;
-            expect_not(r, &TEXTUAL, "money arithmetic", context)
+            expect_not(l, &NOT_MONEY, "money arithmetic", context)?;
+            expect_not(r, &NOT_MONEY, "money arithmetic", context)
         }
         Expr::TimeOp(_, l, r) => {
             verify_expr(l, context)?;
@@ -702,10 +773,10 @@ pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(),
         }
         Expr::MoneyStr(e) => {
             verify_expr(e, context)?;
-            expect_not(e, &TEXTUAL, "% str (money to text)", context)
+            expect_not(e, &NOT_MONEY, "% str (money to text)", context)
         }
         Expr::Len(e) | Expr::Read(e) | Expr::Env(e) | Expr::Panic(e) => verify_expr(e, context),
-        Expr::Define(_, _, body, _) => verify_expr(body, context),
+        Expr::Define(_, _, body, _, _) => verify_expr(body, context),
         Expr::Shape(..) | Expr::Import(..) => Ok(()),
         Expr::Metadata(tag, val, t) => {
             verify_expr(tag, context)?;

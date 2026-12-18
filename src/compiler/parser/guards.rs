@@ -80,7 +80,7 @@ pub fn desugar(
             inner = t;
         }
         match inner {
-            Expr::Define(name, params, _, _) => {
+            Expr::Define(name, params, _, _, _) => {
                 arity.insert(name.clone(), params.len());
             }
             Expr::Import(_, symbol, a) => {
@@ -135,8 +135,8 @@ pub fn desugar(
             out.push(rebuilt);
             continue;
         }
-        let (name, params, body, exported) = match cur {
-            Expr::Define(n, p, b, x) => (n, p, b, x),
+        let (name, params, body, exported, ret_ty) = match cur {
+            Expr::Define(n, p, b, x, r) => (n, p, b, x, r),
             _ => unreachable!("guard/deny target checked by the parser"),
         };
         if guards.is_empty() {
@@ -206,8 +206,8 @@ pub fn desugar(
             );
             wrapper = Expr::If(Box::new(check), Box::new(wrapper), Box::new(deny(deny_fn, req)));
         }
-        out.push(Expr::Define(inner_name, params.clone(), body, false));
-        let mut outer = Expr::Define(name, params, Box::new(wrapper), exported);
+        out.push(Expr::Define(inner_name, params.clone(), body, false, ret_ty.clone()));
+        let mut outer = Expr::Define(name, params, Box::new(wrapper), exported, ret_ty);
         for (tag, val) in others.into_iter().rev() {
             outer = Expr::Metadata(Box::new(tag), Box::new(val), Box::new(outer));
         }

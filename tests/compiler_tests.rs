@@ -47,7 +47,7 @@ fn test_positive_comparisons() {
     let context = Context::create();
     let input = "X : main x y < $ ^1 $ ^0";
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    if let Expr::Define(name, params, body, exported) = parse_module(input)[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
+    if let Expr::Define(name, params, body, exported, _) = parse_module(input)[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
     let ir = codegen.module.print_to_string().to_string();
     assert!(ir.contains("icmp slt i64 %0, %1"));
     assert!(ir.contains("zext i1") || ir.contains("zext i1 %lt to i64"));
@@ -58,7 +58,7 @@ fn test_positive_bitwise() {
     let context = Context::create();
     let input = "X : main x y | & $ ^1 $ ^0 xor $ ^1 $ ^0";
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    if let Expr::Define(name, params, body, exported) = parse_module(input)[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
+    if let Expr::Define(name, params, body, exported, _) = parse_module(input)[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
     let ir = codegen.module.print_to_string().to_string();
     assert!(ir.contains("and i64 %0, %1"));
     assert!(ir.contains("xor i64 %0, %1"));
@@ -71,7 +71,7 @@ fn test_positive_debruijn() {
     let input = "X : add_one x + ^0 1";
     let ast = parse_expr(input);
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    if let Expr::Define(name, params, body, exported) = ast { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
+    if let Expr::Define(name, params, body, exported, _) = ast { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
     let ir = codegen.module.print_to_string().to_string();
     assert!(ir.contains("define i64 @add_one(i64 %0)"));
 }
@@ -114,7 +114,7 @@ fn test_typed_shape_definition_still_follows() {
     // `y` then a newline and `: main`: the colon is a definition, not a type.
     let module = parse_module("# Point x y\n: main\n    0\n");
     assert!(matches!(&module[0], Expr::Shape(_, f, _, t) if f.len() == 2 && t.iter().all(|x| x.is_none())));
-    assert!(matches!(&module[1], Expr::Define(n, _, _, _) if n == "main"));
+    assert!(matches!(&module[1], Expr::Define(n, _, _, _, _) if n == "main"));
 }
 
 #[test]
@@ -133,7 +133,7 @@ fn test_typed_params_parse_and_round_trip() {
     use llmlang::compiler::ast::{FieldType, ParamType};
     let module = parse_module("# Bill number:str cents:money\n: late_fee b:Bill days:int memo:str note\n    0\n");
     match &module[1] {
-        Expr::Define(name, params, _, _) => {
+        Expr::Define(name, params, _, _, _) => {
             assert_eq!(name, "late_fee");
             let types: Vec<Option<ParamType>> = params.iter().map(|p| p.ty.clone()).collect();
             assert_eq!(
@@ -159,7 +159,7 @@ fn test_typed_params_parse_and_round_trip() {
     // Typed and expanded together: the type comes first, then the backtick.
     let module = parse_module(": twice n:int`\n    + $ n $ n\n");
     match &module[0] {
-        Expr::Define(_, params, _, _) => {
+        Expr::Define(_, params, _, _, _) => {
             assert!(params[0].expand);
             assert_eq!(params[0].kind(), Some(FieldType::Int));
         }
@@ -211,7 +211,7 @@ fn test_typed_params_checked_across_modules() {
         exprs.insert(0, Expr::Import("lib_ap".into(), "memo_len".into(), 1));
         exprs.insert(0, Expr::Import("lib_ap".into(), "bill_total".into(), 2));
         exprs.insert(0, Expr::Shape("lib_ap_Bill".into(), vec!["number".into()], false, vec![Some(FieldType::Str)]));
-        llmlang::compiler::analysis::verify::verify_module_with(&exprs, "test.llm", &imported).err().map(|e| e.code)
+        llmlang::compiler::analysis::verify::verify_module_with(&exprs, "test.llm", &imported, &HashMap::new()).err().map(|e| e.code)
     };
     assert_eq!(check(": main\n    @1 memo_len \"remit INV-7731\"\n"), None);
     assert_eq!(check(": main\n    @1 memo_len 99000000000\n").as_deref(), Some("E024"));
@@ -251,7 +251,7 @@ fn test_positive_move_borrow() {
     let input = "X : test x + $ ^0 > ^0"; 
     let ast = parse_expr(input);
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    if let Expr::Define(name, params, body, exported) = ast { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
+    if let Expr::Define(name, params, body, exported, _) = ast { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
 }
 
 #[test]
@@ -260,7 +260,7 @@ fn test_negative_double_move() {
     let input = "X : test x + > ^0 > ^0";
     let ast = parse_expr(input);
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    if let Expr::Define(name, params, body, _) = ast {
+    if let Expr::Define(name, params, body, _, _) = ast {
         let result = catch_unwind(AssertUnwindSafe(|| {
             codegen.gen_function(&name, params, &body, false, None).unwrap();
         }));
@@ -274,7 +274,7 @@ fn test_positive_let() {
     let input = "X : test x L y + ^0 1 > ^0"; 
     let ast = parse_expr(input);
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    if let Expr::Define(name, params, body, exported) = ast { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
+    if let Expr::Define(name, params, body, exported, _) = ast { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
     let ir = codegen.module.print_to_string().to_string();
     assert!(ir.contains("add i64 %0, 1"));
 }
@@ -285,7 +285,7 @@ fn test_positive_recursion() {
     let input = "X : fact n ? ^0 * $ ^0 @ fact - > ^0 1 > ^0";
     let ast = parse_expr(input);
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    if let Expr::Define(name, params, body, exported) = ast { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
+    if let Expr::Define(name, params, body, exported, _) = ast { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
     let ir = codegen.module.print_to_string().to_string();
     assert!(ir.contains("call i64 @fact"));
 }
@@ -297,7 +297,7 @@ fn test_positive_expansion() {
     let ast = parse_expr(input);
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
     codegen.gen_shape("Point", &["x".to_string()], &[], false);
-    if let Expr::Define(name, params, body, exported) = ast { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
+    if let Expr::Define(name, params, body, exported, _) = ast { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
     let call_input = "@ poly N Point 1";
     let call_ast = parse_expr(call_input);
     codegen.gen_function("wrapper", vec![], &call_ast, false, None).unwrap();
@@ -315,7 +315,7 @@ fn test_positive_export_sig() {
     for expr in exprs {
         match expr {
             Expr::Shape(n, f, exported, t) => codegen.gen_shape(&n, &f, &t, exported),
-            Expr::Define(n, p, b, exported) => { codegen.gen_function(&n, p, &b, exported, None).unwrap(); },
+            Expr::Define(n, p, b, exported, _) => { codegen.gen_function(&n, p, &b, exported, None).unwrap(); },
             _ => {}
         }
     }
@@ -360,7 +360,7 @@ fn test_positive_import() {
     for expr in exprs {
         match expr {
             Expr::Import(m, s, a) => codegen.gen_import(&m, &s, a),
-            Expr::Define(n, p, b, exported) => { codegen.gen_function(&n, p, &b, exported, None).unwrap(); },
+            Expr::Define(n, p, b, exported, _) => { codegen.gen_function(&n, p, &b, exported, None).unwrap(); },
             _ => {}
         }
     }
@@ -400,7 +400,7 @@ fn test_positive_multi_arity_codegen() {
     let exprs = parser.parse_module().unwrap();
     for expr in exprs {
         match expr {
-            Expr::Define(name, params, body, exported) => { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
+            Expr::Define(name, params, body, exported, _) => { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
             _ => {}
         }
     }
@@ -420,7 +420,7 @@ fn test_positive_nested_multi_arity() {
     let exprs = parser.parse_module().unwrap();
     for expr in exprs {
         match expr {
-            Expr::Define(name, params, body, exported) => { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
+            Expr::Define(name, params, body, exported, _) => { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
             _ => {}
         }
     }
@@ -466,7 +466,7 @@ fn test_positive_string_ops() {
     let input = "X : main sc \"a\" \"b\"";
     let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    if let Expr::Define(name, params, body, exported) = parser.parse_module().unwrap()[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
+    if let Expr::Define(name, params, body, exported, _) = parser.parse_module().unwrap()[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
     let ir = codegen.module.print_to_string().to_string();
     assert!(ir.contains("call i64 @llm_cat"));
 }
@@ -477,7 +477,7 @@ fn test_positive_regex() {
     let input = "X : main sr \"hello\" \"h.*o\"";
     let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    if let Expr::Define(name, params, body, exported) = parser.parse_module().unwrap()[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
+    if let Expr::Define(name, params, body, exported, _) = parser.parse_module().unwrap()[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
     let ir = codegen.module.print_to_string().to_string();
     assert!(ir.contains("call i64 @llm_reg"));
 }
@@ -488,7 +488,7 @@ fn test_positive_system_ops() {
     let input = "X : main L s ( 0 0";
     let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    if let Expr::Define(name, params, body, exported) = parser.parse_module().unwrap()[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
+    if let Expr::Define(name, params, body, exported, _) = parser.parse_module().unwrap()[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
     let ir = codegen.module.print_to_string().to_string();
     assert!(ir.contains("call i64 @llm_read"));
     assert!(ir.contains("call void @llm_drop"));
@@ -500,7 +500,7 @@ fn test_positive_split_op() {
     let input = "X : main sp \"a,b,c\" \",\" 1";
     let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    if let Expr::Define(name, params, body, exported) = parser.parse_module().unwrap()[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
+    if let Expr::Define(name, params, body, exported, _) = parser.parse_module().unwrap()[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
     let ir = codegen.module.print_to_string().to_string();
     assert!(ir.contains("call i64 @llm_split"));
 }
@@ -516,7 +516,7 @@ fn test_positive_auto_parallelism() {
         for _ in 0..30 { input.push_str("1 "); }
         let mut parser = new_parser(Lexer::new(&input), "test.llm".to_string());
         let codegen = CodeGen::new(&context, "test", llmlang::Config { parallel_threshold: 10, ..llmlang::Config::default() });
-        if let Expr::Define(name, params, body, exported) = parser.parse_module().unwrap()[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
+        if let Expr::Define(name, params, body, exported, _) = parser.parse_module().unwrap()[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
         let ir = codegen.module.print_to_string().to_string();
         assert!(ir.contains("define i64 @parallel_task") || ir.contains("llm_fork"));
     }).unwrap().join().unwrap();
@@ -528,7 +528,7 @@ fn test_positive_temporal() {
     let input = "X : main L t tn L y tg $ ^0 0 ts > ^0 1 1 0 0 0";
     let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    if let Expr::Define(name, params, body, exported) = parser.parse_module().unwrap()[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
+    if let Expr::Define(name, params, body, exported, _) = parser.parse_module().unwrap()[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
     let ir = codegen.module.print_to_string().to_string();
     assert!(ir.contains("call i64 @llm_tai_now"));
     assert!(ir.contains("call i64 @llm_tai_get"));
@@ -541,7 +541,7 @@ fn test_positive_env() {
     let input = "X : main env \"HOME\"";
     let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    if let Expr::Define(name, params, body, exported) = parser.parse_module().unwrap()[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
+    if let Expr::Define(name, params, body, exported, _) = parser.parse_module().unwrap()[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
     let ir = codegen.module.print_to_string().to_string();
     assert!(ir.contains("call i64 @llm_getenv"));
 }
@@ -553,7 +553,7 @@ fn test_positive_json() {
     codegen.gen_shape("User", &["id".to_string(), "age".to_string()], &[], false);
     let input = "X : main L u N User 1 . jp $ ^0 ju \"{}\" \"User\"";
     let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
-    if let Expr::Define(name, params, body, exported) = parser.parse_module().unwrap()[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
+    if let Expr::Define(name, params, body, exported, _) = parser.parse_module().unwrap()[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
     let ir = codegen.module.print_to_string().to_string();
     assert!(ir.contains("call i64 @llm_pack"));
     assert!(ir.contains("call i64 @llm_unpack"));
@@ -566,7 +566,7 @@ fn test_positive_money() {
     let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
     let exprs = parser.parse_module().unwrap();
-    if let Expr::Define(name, params, body, exported) = exprs[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
+    if let Expr::Define(name, params, body, exported, _) = exprs[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
     let ir = codegen.module.print_to_string().to_string();
     assert!(ir.contains("call i64 @llm_money_format"));
     assert!(ir.contains("add i64") || ir.contains("add i64 %0, %1"));
@@ -579,7 +579,7 @@ fn test_positive_trap() {
     let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
     let exprs = parser.parse_module().unwrap();
-    if let Expr::Define(name, params, body, exported) = exprs[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
+    if let Expr::Define(name, params, body, exported, _) = exprs[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
     let ir = codegen.module.print_to_string().to_string();
     assert!(ir.contains("call i64 @llm_try"));
     assert!(ir.contains("define i64 @trap_try") || ir.contains("define i64 @trap_try_"));
@@ -593,7 +593,7 @@ fn test_integration_nested_traps() {
     let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
     let exprs = parser.parse_module().unwrap();
-    if let Expr::Define(name, params, body, exported) = exprs[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
+    if let Expr::Define(name, params, body, exported, _) = exprs[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
     let ir = codegen.module.print_to_string().to_string();
     // Should have multiple trap sub-functions
     assert!(ir.contains("trap_try_") && ir.contains("trap_fallback_"));
@@ -609,7 +609,7 @@ fn test_integration_json_filter() {
     let exprs = parser.parse_module().unwrap();
     for expr in exprs {
         match expr {
-            Expr::Define(n, p, b, exported) => { codegen.gen_function(&n, p, &b, exported, None).unwrap(); },
+            Expr::Define(n, p, b, exported, _) => { codegen.gen_function(&n, p, &b, exported, None).unwrap(); },
             _ => {}
         }
     }
@@ -638,7 +638,7 @@ fn test_unwinding_calls_only_where_the_frame_owns_something() {
     let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
     let exprs = parser.parse_module().unwrap();
     for expr in exprs {
-        if let Expr::Define(n, p, b, exported) = expr {
+        if let Expr::Define(n, p, b, exported, _) = expr {
             codegen.gen_function(&n, p, &b, exported, None).unwrap();
         }
     }
@@ -672,7 +672,7 @@ fn test_analysis_dfe() {
     
     // Check that 'unused' was removed
     let names: Vec<String> = exprs.iter().filter_map(|e| {
-        if let Expr::Define(n, _, _, _) = e { Some(n.clone()) } else { None }
+        if let Expr::Define(n, _, _, _, _) = e { Some(n.clone()) } else { None }
     }).collect();
     
     assert!(names.contains(&"used".to_string()));
@@ -690,7 +690,7 @@ fn test_analysis_dfe_map_filter() {
     exprs = prune_dead_code(exprs);
     
     let names: Vec<String> = exprs.iter().filter_map(|e| {
-        if let Expr::Define(n, _, _, _) = e { Some(n.clone()) } else { None }
+        if let Expr::Define(n, _, _, _, _) = e { Some(n.clone()) } else { None }
     }).collect();
     
     assert!(names.contains(&"add_one".to_string()), "add_one should be kept");
@@ -711,7 +711,7 @@ fn test_integration_complex_fault_tolerance() {
     let exprs = parser.parse_module().unwrap();
     for expr in exprs {
         match expr {
-            Expr::Define(n, p, b, exported) => { codegen.gen_function(&n, p, &b, exported, None).unwrap(); },
+            Expr::Define(n, p, b, exported, _) => { codegen.gen_function(&n, p, &b, exported, None).unwrap(); },
             _ => {}
         }
     }
@@ -728,7 +728,7 @@ fn test_esoteric_parallel_recursion() {
     let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
     let codegen = CodeGen::new(&context, "test", llmlang::Config { parallel_threshold: 1, ..llmlang::Config::default() });
     let exprs = parser.parse_module().unwrap();
-    if let Expr::Define(name, params, body, exported) = exprs[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
+    if let Expr::Define(name, params, body, exported, _) = exprs[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
     let ir = codegen.module.print_to_string().to_string();
     assert!(ir.contains("call i64 @llm_fork"));
 }
@@ -746,7 +746,7 @@ fn test_esoteric_parallel_inside_trap() {
     let mut parser = new_parser(Lexer::new(&input), "test.llm".to_string());
     let codegen = CodeGen::new(&context, "test", llmlang::Config { parallel_threshold: 1, ..llmlang::Config::default() });
     let exprs = parser.parse_module().unwrap();
-    if let Expr::Define(name, params, body, exported) = exprs[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
+    if let Expr::Define(name, params, body, exported, _) = exprs[0].clone() { codegen.gen_function(&name, params, &body, exported, None).unwrap(); }
     let ir = codegen.module.print_to_string().to_string();
     assert!(ir.contains("define i64 @trap_try_"));
     assert!(ir.contains("define i64 @parallel_task_"));
@@ -761,7 +761,7 @@ fn test_esoteric_multi_move_error() {
     let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
     let exprs = parser.parse_module().unwrap();
-    if let Expr::Define(name, params, body, _) = exprs[0].clone() {
+    if let Expr::Define(name, params, body, _, _) = exprs[0].clone() {
         let result = catch_unwind(AssertUnwindSafe(|| {
             codegen.gen_function(&name, params, &body, false, None).unwrap();
         }));
@@ -844,7 +844,7 @@ fn test_negative_shape_field_mismatch() {
             Expr::Shape(name, fields, exported, types) => {
                 codegen.gen_shape(&name, &fields, &types, exported);
             }
-            Expr::Define(name, params, body, exported) => {
+            Expr::Define(name, params, body, exported, _) => {
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     codegen.gen_function(&name, params, &body, exported, None).unwrap();
                 }));
@@ -865,7 +865,7 @@ fn test_positive_namespaced_codegen() {
     
     for expr in exprs {
         match expr {
-            Expr::Define(name, params, body, exported) => {
+            Expr::Define(name, params, body, exported, _) => {
                 codegen.gen_function(&name, params, &body, exported, None).unwrap();
             }
             _ => {}
@@ -915,9 +915,10 @@ fn test_verification_use_after_move() {
         expand_map: std::collections::HashMap::new(),
         fn_shapes: std::collections::HashMap::new(),
         shape_types: std::collections::HashMap::new(),
-        stack_kinds: vec![],
+        stack_types: vec![],
         db_helpers: Default::default(),
         param_types: Default::default(),
+        fn_returns: Default::default(),
     };
     let result = llmlang::compiler::analysis::verify::verify_expr(&ast, &mut verify_ctx);
     assert_eq!(result, Err("E004".to_string()));
@@ -935,9 +936,10 @@ fn test_verification_double_move() {
         expand_map: std::collections::HashMap::new(),
         fn_shapes: std::collections::HashMap::new(),
         shape_types: std::collections::HashMap::new(),
-        stack_kinds: vec![],
+        stack_types: vec![],
         db_helpers: Default::default(),
         param_types: Default::default(),
+        fn_returns: Default::default(),
     };
     let result = llmlang::compiler::analysis::verify::verify_expr(&ast, &mut verify_ctx);
     assert_eq!(result, Err("E005".to_string()));
@@ -955,9 +957,10 @@ fn test_verification_if_stack_mismatch() {
         expand_map: std::collections::HashMap::new(),
         fn_shapes: std::collections::HashMap::new(),
         shape_types: std::collections::HashMap::new(),
-        stack_kinds: vec![],
+        stack_types: vec![],
         db_helpers: Default::default(),
         param_types: Default::default(),
+        fn_returns: Default::default(),
     };
     let result = llmlang::compiler::analysis::verify::verify_expr(&ast, &mut verify_ctx);
     assert_eq!(result, Err("E009".to_string()));
@@ -980,17 +983,24 @@ fn test_negative_self_hosted() {
         let lexer = Lexer::new(&content);
         if let Ok(mut parser) = Parser::new(lexer, path_str.clone()) {
             if let Ok(expressions) = parser.parse_module() {
-                let verified = llmlang::compiler::analysis::verify::verify_module(&expressions, &path_str).is_ok();
+                let imp_params: std::collections::HashMap<_, _> = parser.imported_params.iter().map(|(s, (_, t))| (s.clone(), t.clone())).collect();
+                let imp_returns: std::collections::HashMap<_, _> = parser.imported_returns.iter().map(|(s, (_, t))| (s.clone(), t.clone())).collect();
+                let verified = llmlang::compiler::analysis::verify::verify_module_with(&expressions, &path_str, &imp_params, &imp_returns).is_ok();
                 let expressions = llmlang::compiler::analysis::prune_dead_code(expressions);
                 if verified {
                     let codegen = CodeGen::new(&context, &path_str, llmlang::Config::default());
+                    codegen.register_component_imports(&parser.owned_imports, &parser.ffi_modules);
+                    codegen.register_imported_params(&parser.imported_params);
+                    codegen.register_imported_borrows(&parser.imported_borrows);
+                    codegen.register_imported_returns(&parser.imported_returns);
+                    codegen.analyze_module_types(&expressions);
                     for expr in expressions {
                         match expr {
                             Expr::Shape(name, fields, exported, types) => {
                                 codegen.gen_shape(&name, &fields, &types, exported);
                             }
-                            Expr::Define(name, params, body, exported) => {
-                                if codegen.gen_function(&name, params, &body, exported, None).is_err() {
+                            Expr::Define(name, params, body, exported, ret_ty) => {
+                                if codegen.gen_function_typed(&name, params, &body, exported, ret_ty, None).is_err() {
                                     compiles = false;
                                     break;
                                 }
@@ -1022,7 +1032,11 @@ fn module_error(input: &str) -> Option<String> {
     let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
     match parser.parse_module() {
         Err(e) => Some(e.code),
-        Ok(exprs) => llmlang::compiler::analysis::verify::verify_module(&exprs, "test.llm").err().map(|e| e.code),
+        Ok(exprs) => {
+            let imp_params: std::collections::HashMap<_, _> = parser.imported_params.iter().map(|(s, (_, t))| (s.clone(), t.clone())).collect();
+            let imp_returns: std::collections::HashMap<_, _> = parser.imported_returns.iter().map(|(s, (_, t))| (s.clone(), t.clone())).collect();
+            llmlang::compiler::analysis::verify::verify_module_with(&exprs, "test.llm", &imp_params, &imp_returns).err().map(|e| e.code)
+        }
     }
 }
 
@@ -1062,25 +1076,30 @@ fn test_uncalled_function_is_verified() {
 fn test_cpu_selection() {
     use inkwell::targets::TargetMachine;
     use llmlang::compiler::targets::select;
-    // Host builds default to the build machine's CPU and features.
+    // Default baseline: x86-64-v3 on x86_64 (datacenter AVX2/FMA baseline),
+    // generic on other architectures, with no host-specific feature flags.
+    let default = select(None, None).unwrap();
+    let expected_default = if cfg!(target_arch = "x86_64") { "x86-64-v3" } else { "generic" };
+    assert_eq!(default.cpu, expected_default);
+    assert_eq!(default.features, "");
+    // Explicit `--cpu native` opts in to the build machine's CPU and features.
     // Virtualized arm64 runners can report "generic", so compare against LLVM directly.
-    let native = select(None, None).unwrap();
-    assert_eq!(native.cpu, TargetMachine::get_host_cpu_name().to_str().unwrap_or("generic"));
-    assert_eq!(native.features, TargetMachine::get_host_cpu_features().to_str().unwrap_or(""));
     let explicit_native = select(None, Some("native")).unwrap();
-    assert_eq!(explicit_native.cpu, native.cpu);
-    assert_eq!(explicit_native.features, native.features);
+    assert_eq!(explicit_native.cpu, TargetMachine::get_host_cpu_name().to_str().unwrap_or("generic"));
+    assert_eq!(explicit_native.features, TargetMachine::get_host_cpu_features().to_str().unwrap_or(""));
     // A named baseline drops the host feature string, so the binary runs on
-    // any CPU of that level (a deploy host without AVX-512, valgrind).
+    // any CPU of that level (older pre-Haswell hosts, valgrind).
     let v2 = select(None, Some("x86-64-v2")).unwrap();
     assert_eq!(v2.cpu, "x86-64-v2");
     assert_eq!(v2.features, "");
     // "native" describes the build machine: meaningless for a cross build.
     let err = select(Some("aarch64-unknown-linux-gnu"), Some("native")).err().unwrap();
     assert!(err.starts_with("E021"), "{}", err);
-    // Cross builds stay generic unless a CPU is named.
+    // Cross builds default to x86-64-v3 on x86_64 and generic on aarch64.
     assert_eq!(select(Some("aarch64-unknown-linux-gnu"), None).unwrap().cpu, "generic");
     assert_eq!(select(Some("aarch64-unknown-linux-gnu"), Some("neoverse-n1")).unwrap().cpu, "neoverse-n1");
+    #[cfg(feature = "target-x86")]
+    assert_eq!(select(Some("x86_64-unknown-linux-gnu"), None).unwrap().cpu, "x86-64-v3");
 }
 
 #[test]
@@ -1101,4 +1120,124 @@ fn test_interface_ownership_markers() {
     // Older interfaces: no list, no markers.
     assert!(sig.borrows.get("legacy").is_none());
     assert!(sig.funcs.iter().any(|(n, _, owned)| n == "legacy" && !*owned));
+}
+
+#[test]
+fn test_return_types_declared_inferred_and_llmi() {
+    use llmlang::compiler::ast::{FieldType, ParamType};
+    // Declared return type parses and round-trips through PrettyExpr.
+    let module = parse_module("# Bill cents:money\nX : fee:money b:Bill rate:f64\n    %0.00\n");
+    match &module[1] {
+        Expr::Define(name, params, _, exported, ret_ty) => {
+            assert_eq!(name, "fee");
+            assert!(*exported);
+            assert_eq!(ret_ty, &Some(ParamType::Kind(FieldType::Money)));
+            assert_eq!(params[0].ty, Some(ParamType::Shape("Bill".into())));
+            assert_eq!(params[1].ty, Some(ParamType::Kind(FieldType::F64)));
+        }
+        other => panic!("expected Define, got {:?}", other),
+    }
+    let printed = format!("{}", llmlang::compiler::ast::display::PrettyExpr::new(&module[1], 0));
+    assert!(printed.starts_with("X : fee:money b:Bill rate:f64"), "{}", printed);
+
+    // Unknown return type -> E022; unknown shape return type -> E006; body mismatch -> E024.
+    assert_eq!(module_error(": f:decimal x:int\n    0\n").as_deref(), Some("E022"));
+    assert_eq!(module_error(": f:MissingShape x:int\n    0\n").as_deref(), Some("E006"));
+    assert_eq!(module_error(": f:money x:int\n    \"12.50\"\n").as_deref(), Some("E024"));
+    assert_eq!(module_error(": f:f64 x:int\n    \"1.5\"\n").as_deref(), Some("E024"));
+
+    // `.llmi` `-> type` parsing and emission.
+    let sig = llmlang::compiler::parser::parse_signature(
+        "# Bill cents:money\n: get_float 2 -> f64\n: wire_ref 1 owned -> str ref:str\n: make_bill 1 -> Bill id:int\n: open_db 1 owned -> handle url:str\n",
+    );
+    assert_eq!(sig.returns.get("get_float"), Some(&ParamType::Kind(FieldType::F64)));
+    assert_eq!(sig.returns.get("wire_ref"), Some(&ParamType::Kind(FieldType::Str)));
+    assert_eq!(sig.returns.get("make_bill"), Some(&ParamType::Shape("Bill".into())));
+    assert_eq!(sig.returns.get("open_db"), Some(&ParamType::Handle));
+}
+
+#[test]
+fn test_float_ffi_ir_signatures() {
+    let context = Context::create();
+    let input = r#"
+I json parse
+I json get_float
+I num to_money
+I num to_float
+
+X : fx_usd:money eur:money rate:f64
+    @1 to_money * @1 to_float $ eur $ rate
+
+X : read_fx:f64 doc:handle
+    @2 get_float $ doc "fx"
+
+: main
+    L doc @1 parse "{\"fx\":1.0825}"
+    L r @1 read_fx $ doc
+    L usd @2 fx_usd %100.00 $ r
+    ? = $ usd %108.25 0 1
+"#;
+    let mut parser = new_parser(Lexer::new(input), "fx.llm".to_string());
+    let exprs = parser.parse_module().unwrap();
+    let imp_params: std::collections::HashMap<_, _> = parser.imported_params.iter().map(|(s, (_, t))| (s.clone(), t.clone())).collect();
+    let imp_returns: std::collections::HashMap<_, _> = parser.imported_returns.iter().map(|(s, (_, t))| (s.clone(), t.clone())).collect();
+    llmlang::compiler::analysis::verify::verify_module_with(&exprs, "fx.llm", &imp_params, &imp_returns).unwrap();
+    let codegen = CodeGen::new(&context, "fx.llm", llmlang::Config::default());
+    codegen.register_component_imports(&parser.owned_imports, &parser.ffi_modules);
+    codegen.register_imported_params(&parser.imported_params);
+    codegen.register_imported_borrows(&parser.imported_borrows);
+    codegen.register_imported_returns(&parser.imported_returns);
+    codegen.analyze_module_types(&exprs);
+    for expr in exprs {
+        match expr {
+            Expr::Import(m, s, a) => codegen.gen_import(&m, &s, a),
+            Expr::Define(n, p, b, ex, rt) => { codegen.gen_function_typed(&n, p, &b, ex, rt, None).unwrap(); }
+            _ => {}
+        }
+    }
+    let ir = codegen.module.print_to_string().to_string();
+    assert!(ir.contains("declare double @json_get_float(i64, i64)"), "{}", ir);
+    assert!(ir.contains("declare i64 @num_to_money(double)"), "{}", ir);
+    assert!(ir.contains("declare double @num_to_float(i64)"), "{}", ir);
+    assert!(ir.contains("define i64 @fx_fx_usd(i64 %0, double %1)"), "{}", ir);
+    assert!(ir.contains("define double @fx_read_fx(i64 %0)"), "{}", ir);
+
+    let sig = codegen.emit_signature_file();
+    assert!(sig.contains(": fx_usd 2 -> money eur:money rate:f64"), "{}", sig);
+    assert!(sig.contains(": read_fx 1 -> f64 doc:handle"), "{}", sig);
+}
+
+#[test]
+fn test_handle_param_type_checking() {
+    // Accepts a handle from json parse or 0 (null/fd); rejects str, f64, and shapes.
+    assert_eq!(
+        module_error("I json parse\n: inspect:int h:handle\n    0\n: main\n    L d @1 parse \"{}\"\n    . @1 inspect $ d\n    @1 inspect 0\n"),
+        None
+    );
+    assert_eq!(
+        module_error(": inspect:int h:handle\n    0\n: main\n    @1 inspect \"not-a-handle\"\n").as_deref(),
+        Some("E024")
+    );
+    assert_eq!(
+        module_error(": inspect:int h:handle\n    0\n: main\n    @1 inspect 1.5\n").as_deref(),
+        Some("E024")
+    );
+    assert_eq!(
+        module_error("# Bill cents:money\n: inspect:int h:handle\n    0\n: main\n    @1 inspect N Bill 1\n").as_deref(),
+        Some("E024")
+    );
+}
+
+#[test]
+fn test_user_fn_suffix_not_misclassified_as_ptr() {
+    let context = Context::create();
+    // A user function ending in `_get` returning `int` must not be treated as returning a pointer.
+    let input = ": total_get:int x:int\n    + $ x 1\n: main\n    @1 total_get 41\n";
+    let mut parser = new_parser(Lexer::new(input), "suffix.llm".to_string());
+    let exprs = parser.parse_module().unwrap();
+    let codegen = CodeGen::new(&context, "suffix.llm", llmlang::Config::default());
+    codegen.analyze_module_types(&exprs);
+    assert_eq!(codegen.fn_returns_ptr.borrow().get("total_get"), Some(&false));
+    let call_expr = Expr::Apply(Box::new(Expr::Identifier("total_get".into())), vec![Expr::Integer(1)]);
+    assert!(!call_expr.returns_ptr_with_stack(&[], &codegen.fn_returns_ptr.borrow()));
 }

@@ -121,7 +121,7 @@ impl CodebaseIndex {
         let mut count = 0;
         for expr in expressions {
             match expr {
-                Expr::Define(name, _, body, _) => {
+                Expr::Define(name, _, body, _, _) => {
                     let calls = body.get_calls();
                     let fp = body.structural_fingerprint();
                     let mut hasher = Sha256::new();
@@ -547,7 +547,7 @@ impl ServerHandler for LLMLangMCPHandler {
                             // 3. Find and replace
                             let mut found = false;
                             for expr in exprs.iter_mut() {
-                                if let Expr::Define(name, _params, body, _exported) = expr {
+                                if let Expr::Define(name, _params, body, _exported, _) = expr {
                                     if name == function_name {
                                         *body = Box::new(new_body_ast.clone());
                                         found = true;

@@ -1,9 +1,9 @@
 @ffi
-: verify_iap 2 owned
-: verify 3 owned
-: verify_jwks 4 owned
-: sign_rs256 3 owned
-: claim 2 owned
-: legacy_sign 3 owned
-: legacy_verify 2
-: legacy_decode 1 owned
+: verify_iap 2 owned -> str
+: verify 3 owned -> str
+: verify_jwks 4 owned -> str
+: sign_rs256 3 owned -> str
+: claim 2 owned -> str
+: legacy_sign 3 owned -> str
+: legacy_verify 2 -> int
+: legacy_decode 1 owned -> str

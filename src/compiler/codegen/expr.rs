@@ -37,11 +37,16 @@ impl<'ctx> CodeGen<'ctx> {
                 if self.parallel_depth.get() < self.max_parallel_depth && self.has_sufficient_stack() && left.is_pure() && left.complexity() > parallel_threshold {
                     left_handle = Some(self.gen_parallel_expr(left, stack, expand_map));
                 }
-                let lhs_val = if let Some(handle) = left_handle {
+                let lhs_val = if let Some((handle, is_f64)) = left_handle {
                     let join_fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into()], false);
                     let join_fn = self.get_or_add_external_fn("llm_join", join_fn_type);
                     let call = self.build_unwinding_call(join_fn, &[handle.into()], "join_res", stack, &[]);
-                    self.get_call_res(call)
+                    let raw = self.get_call_res(call);
+                    if is_f64 {
+                        self.builder.build_bit_cast(raw, self.context.f64_type(), "join_f64").unwrap()
+                    } else {
+                        raw
+                    }
                 } else {
                     self.gen_expr(left, stack, expand_map)
                 };
@@ -269,6 +274,40 @@ impl<'ctx> CodeGen<'ctx> {
                     panic!("E009");
                 }
                 self.builder.position_at_end(merge_bb);
+                if true_val.get_type() != false_val.get_type() {
+                    if true_val.is_float_value() && false_val.is_int_value() {
+                        let term = false_bb_final.get_terminator().unwrap();
+                        self.builder.position_before(&term);
+                        false_val = self
+                            .builder
+                            .build_signed_int_to_float(false_val.into_int_value(), self.context.f64_type(), "else_f64")
+                            .unwrap()
+                            .into();
+                        self.builder.position_at_end(merge_bb);
+                    } else if false_val.is_float_value() && true_val.is_int_value() {
+                        let term = true_bb_final.get_terminator().unwrap();
+                        self.builder.position_before(&term);
+                        true_val = self
+                            .builder
+                            .build_signed_int_to_float(true_val.into_int_value(), self.context.f64_type(), "then_f64")
+                            .unwrap()
+                            .into();
+                        self.builder.position_at_end(merge_bb);
+                    } else {
+                        if true_val.is_pointer_value() {
+                            let term = true_bb_final.get_terminator().unwrap();
+                            self.builder.position_before(&term);
+                            true_val = self.as_int(true_val).into();
+                            self.builder.position_at_end(merge_bb);
+                        }
+                        if false_val.is_pointer_value() {
+                            let term = false_bb_final.get_terminator().unwrap();
+                            self.builder.position_before(&term);
+                            false_val = self.as_int(false_val).into();
+                            self.builder.position_at_end(merge_bb);
+                        }
+                    }
+                }
                 let phi = self.builder.build_phi(true_val.get_type(), "iftmp").unwrap();
                 phi.add_incoming(&[(&true_val, true_bb_final), (&false_val, false_bb_final)]);
                 phi.as_basic_value()
@@ -352,10 +391,14 @@ impl<'ctx> CodeGen<'ctx> {
                     if !handles.is_empty() {
                         let join_fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into()], false);
                         let join_fn = self.get_or_add_external_fn("llm_join", join_fn_type);
-                        for (idx, handle) in handles {
+                        for (idx, (handle, is_f64)) in handles {
                             let call = self.build_unwinding_call(join_fn, &[handle.into()], "arg_join", stack, &[]);
-                            let res = self.get_call_res(call);
-                            args_vals[idx] = res;
+                            let raw = self.get_call_res(call);
+                            args_vals[idx] = if is_f64 {
+                                self.builder.build_bit_cast(raw, self.context.f64_type(), "arg_join_f64").unwrap()
+                            } else {
+                                raw
+                            };
                         }
                     }
                     // The arguments are consumed from here on: by the
@@ -393,9 +436,7 @@ impl<'ctx> CodeGen<'ctx> {
                                 .or_else(|| fn_param_ptrs.get(&final_func_name))
                                 .map(|ptrs| ptrs.len());
                             if let Some(arg_count) = arity {
-                                let i64_type = self.context.i64_type();
-                                let args_types = vec![i64_type.into(); arg_count];
-                                let fn_type = i64_type.fn_type(&args_types, false);
+                                let fn_type = self.llvm_fn_type(name, &final_func_name, arg_count);
                                 self.module.add_function(&final_func_name, fn_type, None)
                             } else {
                                 panic!("E010: Function '{}' not found and cannot be declared", final_func_name);
@@ -471,11 +512,21 @@ impl<'ctx> CodeGen<'ctx> {
                                     final_val = self.get_call_res(call);
                                 }
                             }
-                            // A function name passed as an argument evaluates to a
-                            // pointer; FFI parameters are i64 (e.g. the request
-                            // dispatcher handed to http serve_rt).
-                            if final_val.is_pointer_value() {
-                                final_val = self.builder.build_ptr_to_int(final_val.into_pointer_value(), self.context.i64_type(), "fn_ptr_arg").unwrap().into();
+                            // Coerce argument to match the callee's LLVM ABI parameter type
+                            // (f64 vs i64, plus function pointers to i64 for FFI callbacks).
+                            let expected_ty = function.get_type().get_param_types().get(i).copied();
+                            match expected_ty {
+                                Some(inkwell::types::BasicMetadataTypeEnum::FloatType(_)) if !final_val.is_float_value() => {
+                                    let iv = self.as_int(final_val);
+                                    final_val = self.builder.build_signed_int_to_float(iv, self.context.f64_type(), "arg_f64").unwrap().into();
+                                }
+                                Some(inkwell::types::BasicMetadataTypeEnum::IntType(_)) if !final_val.is_int_value() => {
+                                    final_val = self.as_int(final_val).into();
+                                }
+                                _ if final_val.is_pointer_value() => {
+                                    final_val = self.builder.build_ptr_to_int(final_val.into_pointer_value(), self.context.i64_type(), "fn_ptr_arg").unwrap().into();
+                                }
+                                _ => {}
                             }
                             call_args.push(final_val.into());
                         }
@@ -642,10 +693,17 @@ impl<'ctx> CodeGen<'ctx> {
             }
             Expr::Str(e) => {
                 let val = self.gen_expr(e, stack, expand_map);
-                let fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into()], false);
-                let func = self.get_or_add_external_fn("llm_itoa", fn_type);
-                let call = self.builder.build_call(func, &[val.into()], "itoa").unwrap();
-                let res = self.get_call_res(call);
+                let res = if val.is_float_value() {
+                    let fn_type = self.context.i64_type().fn_type(&[self.context.f64_type().into()], false);
+                    let func = self.get_or_add_external_fn("llm_ftoa", fn_type);
+                    let call = self.builder.build_call(func, &[val.into()], "ftoa").unwrap();
+                    self.get_call_res(call)
+                } else {
+                    let fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into()], false);
+                    let func = self.get_or_add_external_fn("llm_itoa", fn_type);
+                    let call = self.builder.build_call(func, &[val.into()], "itoa").unwrap();
+                    self.get_call_res(call)
+                };
                 self.maybe_drop_val(e, val, stack);
                 res
             }
@@ -962,9 +1020,20 @@ impl<'ctx> CodeGen<'ctx> {
                 let (col_ptr, col_ptr_int) = self.gen_soa_col_ptr(inst_ptr, field_idx as u64);
                 let (new_col_ptr, new_col_ptr_int) = self.gen_soa_col_ptr(struct_ptr_raw, field_idx as u64);
 
+                let is_f64_col = self.field_type_at(Some(&shape_name), field_idx) == Some(FieldType::F64);
+                let col_elem_ty: inkwell::types::BasicTypeEnum = if is_f64_col {
+                    self.context.f64_type().into()
+                } else {
+                    self.context.i64_type().into()
+                };
+
                 // OpenCL Dynamic execution translation
-                let ocl_kernel_src = if let Expr::Identifier(ref name) = **func_expr {
-                    self.translate_to_opencl(name)
+                let ocl_kernel_src = if !is_f64_col {
+                    if let Expr::Identifier(ref name) = **func_expr {
+                        self.translate_to_opencl(name)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -1016,15 +1085,30 @@ impl<'ctx> CodeGen<'ctx> {
                 self.builder.build_conditional_branch(cond, loop_body_bb, cpu_map_end_bb).unwrap();
 
                 self.builder.position_at_end(loop_body_bb);
-                let old_val = self.gen_soa_elem_load(self.context.i64_type().into(), col_ptr, i);
+                let old_val = self.gen_soa_elem_load(col_elem_ty, col_ptr, i);
                 let res_val = if let Expr::Identifier(ref name) = **func_expr {
                     let resolved = self.resolve_func_name(name);
                     let function = self.module.get_function(&resolved).expect("E010");
-                    self.get_call_res(self.build_unwinding_call(function, &[old_val], "mapped", stack, &[]))
+                    let arg_val = match function.get_type().get_param_types().first() {
+                        Some(inkwell::types::BasicMetadataTypeEnum::FloatType(_)) if !old_val.is_float_value() => {
+                            self.builder.build_signed_int_to_float(self.as_int(old_val), self.context.f64_type(), "map_f64").unwrap().into()
+                        }
+                        Some(inkwell::types::BasicMetadataTypeEnum::IntType(_)) if !old_val.is_int_value() => {
+                            self.as_int(old_val).into()
+                        }
+                        _ => old_val,
+                    };
+                    let mut out = self.get_call_res(self.build_unwinding_call(function, &[arg_val], "mapped", stack, &[]));
+                    if is_f64_col && !out.is_float_value() {
+                        out = self.builder.build_signed_int_to_float(self.as_int(out), self.context.f64_type(), "map_out_f64").unwrap().into();
+                    } else if !is_f64_col && out.is_float_value() {
+                        out = self.as_int(out).into();
+                    }
+                    out
                 } else {
                     old_val
                 };
-                self.gen_soa_elem_store(self.context.i64_type().into(), new_col_ptr, i, res_val);
+                self.gen_soa_elem_store(col_elem_ty, new_col_ptr, i, res_val);
                 self.builder.build_store(i_ptr, self.builder.build_int_add(i, self.context.i64_type().const_int(1, false), "next_i").unwrap()).unwrap();
                 self.builder.build_unconditional_branch(loop_bb).unwrap();
 
@@ -1209,24 +1293,33 @@ impl<'ctx> CodeGen<'ctx> {
                 self.context.i64_type().const_int(0, false).into()
             }
             Expr::Trap(try_expr, fallback_expr) => {
-                let mut captures = Vec::new();
+                // Preserve every stack slot so De Bruijn indices inside the trap
+                // match the enclosing scope even when an intermediate binding was moved.
+                let mut captures = Vec::with_capacity(stack.len());
                 for (i, item) in stack.iter().enumerate() {
-                    if item.state == VariableState::Available || item.state == VariableState::Borrowed {
-                        captures.push((i, item.value, item.shape.clone(), item.is_ptr));
-                    }
+                    let live = item.state == VariableState::Available || item.state == VariableState::Borrowed;
+                    captures.push((i, item.value, item.shape.clone(), item.is_ptr, live));
                 }
 
                 let trap_id = self.next_synth_id();
                 let try_name = format!("trap_try_{}", trap_id);
                 let fallback_name = format!("trap_fallback_{}", trap_id);
 
-                let try_fn = self.gen_trap_sub_fn(try_expr, stack, expand_map, &captures, &try_name);
-                let fallback_fn = self.gen_trap_sub_fn(fallback_expr, stack, expand_map, &captures, &fallback_name);
+                let (try_fn, try_is_f64) = self.gen_trap_sub_fn(try_expr, stack, expand_map, &captures, &try_name);
+                let (fallback_fn, fall_is_f64) = self.gen_trap_sub_fn(fallback_expr, stack, expand_map, &captures, &fallback_name);
 
                 let env_alloc = self.builder.build_array_alloca(self.context.i64_type(), self.context.i64_type().const_int(captures.len() as u64, false), "env").unwrap();
-                for (i, (_orig_idx, val, _shape, _is_ptr)) in captures.iter().enumerate() {
+                for (i, (_orig_idx, val, _shape, _is_ptr, live)) in captures.iter().enumerate() {
+                    if !live {
+                        continue;
+                    }
                     let member_ptr = self.build_gep_i64(env_alloc, i as u64, "cap_store");
-                    self.builder.build_store(member_ptr, *val).unwrap();
+                    let stored: BasicValueEnum<'ctx> = if val.is_float_value() {
+                        self.builder.build_bit_cast(*val, self.context.i64_type(), "cap_f2i").unwrap()
+                    } else {
+                        *val
+                    };
+                    self.builder.build_store(member_ptr, stored).unwrap();
                 }
 
                 let i64_type = self.context.i64_type();
@@ -1238,9 +1331,14 @@ impl<'ctx> CodeGen<'ctx> {
                 let env_int = self.builder.build_ptr_to_int(env_alloc, i64_type, "env_ptr").unwrap();
                 
                 let call = self.build_unwinding_call(try_func, &[try_fn_int.into(), env_int.into(), fallback_fn_int.into(), env_int.into()], "try_res", stack, &[]);
-                self.get_call_res(call)
+                let raw = self.get_call_res(call);
+                if try_is_f64 && fall_is_f64 {
+                    self.builder.build_bit_cast(raw, self.context.f64_type(), "try_f64").unwrap()
+                } else {
+                    raw
+                }
             }
-            Expr::Shape(..) | Expr::Import(..) | Expr::Define(_, _, _, _) => {
+            Expr::Shape(..) | Expr::Import(..) | Expr::Define(_, _, _, _, _) => {
                 self.context.i64_type().const_int(0, false).into()
             }
             Expr::Metadata(_, _, t) => {

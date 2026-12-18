@@ -12,13 +12,14 @@ pub enum VariableState {
 }
 
 use std::collections::HashMap;
-use crate::compiler::ast::{Expr};
+use crate::compiler::ast::{Expr, FieldType, ParamType};
+use crate::compiler::lexer::Token;
 
 impl Expr {
     pub fn returns_ptr_with_stack(&self, stack_ptrs: &[bool], fn_returns_ptr: &HashMap<String, bool>) -> bool {
         match self {
             Expr::String(_) | Expr::New(_, _) | Expr::Unpack(_, _) | Expr::Join(_, _, _, _) | Expr::Map(_, _, _) | Expr::Filter(_, _) => true,
-            Expr::Cat(_, _) | Expr::Sub(_, _, _) | Expr::Read(_) | Expr::Str(_) | Expr::Split(_, _, _) | Expr::Pack(_) | Expr::OtelEmit(_, _, _, _) | Expr::Env(_) | Expr::MoneyStr(_) | Expr::TimeZone | Expr::FileOpen(_, _) => true,
+            Expr::Cat(_, _) | Expr::Sub(_, _, _) | Expr::Read(_) | Expr::Str(_) | Expr::Split(_, _, _) | Expr::Pack(_) | Expr::Env(_) | Expr::MoneyStr(_) | Expr::TimeZone | Expr::FileOpen(_, _) => true,
             Expr::Metadata(_, _, t) => t.returns_ptr_with_stack(stack_ptrs, fn_returns_ptr),
             Expr::HttpClient(_, _, _) => true,
             Expr::HttpServer(op, _) => match &**op {
@@ -45,6 +46,9 @@ impl Expr {
             }
             Expr::Apply(f, _) => {
                 if let Expr::Identifier(ref name) = **f {
+                    if let Some(&ret) = fn_returns_ptr.get(name) {
+                        return ret;
+                    }
                     let is_ptr_fn = match name.as_str() {
                         "http_get" | "http_post" | "get" | "post" |
                         "json_parse" | "parse" |
@@ -68,9 +72,6 @@ impl Expr {
                     };
                     if is_ptr_fn {
                         return true;
-                    }
-                    if let Some(&ret) = fn_returns_ptr.get(name) {
-                        return ret;
                     }
                 }
                 false
@@ -103,7 +104,7 @@ impl Expr {
             Expr::MoneyStr(e) => e.is_pure(),
             Expr::TimeOp(_, l, r) => l.is_pure() && r.is_pure(),
             Expr::TimeZone => true,
-            Expr::Define(_, _, body, _) => body.is_pure(),
+            Expr::Define(_, _, body, _, _) => body.is_pure(),
             Expr::Apply(f, args) => {
                 if !f.is_pure() { return false; }
                 for arg in args { if !arg.is_pure() { return false; } }
@@ -125,7 +126,7 @@ impl Expr {
             Expr::New(_, c) => 10 + c.complexity(),
             Expr::Get(i, _, idx) => 2 + i.complexity() + idx.complexity(),
             Expr::Set(i, _, idx, v) => 2 + i.complexity() + idx.complexity() + v.complexity(),
-            Expr::Define(_, _, body, _) => body.complexity(),
+            Expr::Define(_, _, body, _, _) => body.complexity(),
             Expr::Read(h) => 1 + h.complexity(),
             Expr::Write(h, s) => 1 + h.complexity() + s.complexity(),
             Expr::Apply(f, args) => {
@@ -236,7 +237,7 @@ impl Expr {
                 val.collect_calls(calls);
                 body.collect_calls(calls);
             }
-            Expr::Define(_, _, body, _) => {
+            Expr::Define(_, _, body, _, _) => {
                 body.collect_calls(calls);
             }
             Expr::Map(e, _, f) => { e.collect_calls(calls); f.collect_calls(calls); }
@@ -322,7 +323,7 @@ impl Expr {
                 idx.collect_fingerprint(s);
                 val.collect_fingerprint(s);
             }
-            Expr::Define(_, params, body, _) => {
+            Expr::Define(_, params, body, _, _) => {
                 s.push_str(":");
                 for _ in params { s.push_str("p"); }
                 body.collect_fingerprint(s);
@@ -350,34 +351,226 @@ impl Expr {
 
 use std::collections::HashSet;
 
-/// The shape each user function returns, where the body determines one:
-/// `N Shape`, `ju`, `db query ... "Shape"`, or a call to another function
-/// with a known result, through `L`, `.` and `?` (a branch that returns a
-/// non-shape value such as `0` is an error path and does not count).
-/// Without this, `G` on a value returned from a helper function fell back
-/// to searching every shape for the field name and could read the wrong
-/// column. Iterated to a fixpoint so helpers calling helpers resolve.
-pub fn function_result_shapes(exprs: &[Expr]) -> HashMap<String, String> {
+/// Whether `expr` always terminates via `!` (panic), so its type does not
+/// constrain a sibling branch in `?` or a declared return type.
+pub fn expr_diverges(expr: &Expr) -> bool {
+    match expr {
+        Expr::Panic(_) => true,
+        Expr::Seq(_, r) => expr_diverges(r),
+        Expr::Let(_, _, body) => expr_diverges(body),
+        Expr::Metadata(_, _, t) => expr_diverges(t),
+        Expr::If(_, t, f) => expr_diverges(t) && expr_diverges(f),
+        _ => false,
+    }
+}
+
+/// Whether `expr` is a literal `0` (used across llmlang as the null/absent
+/// sentinel for shapes, handles, strings and bytes).
+pub fn is_null_sentinel(expr: &Expr) -> bool {
+    match expr {
+        Expr::Integer(0) => true,
+        Expr::Seq(_, r) => is_null_sentinel(r),
+        Expr::Let(_, _, body) => is_null_sentinel(body),
+        Expr::Metadata(_, _, t) => is_null_sentinel(t),
+        _ => false,
+    }
+}
+
+/// Combines the inferred types of two branches (`?` or `^`).
+pub fn merge_branch_types(
+    a_expr: &Expr,
+    b_expr: &Expr,
+    a: Option<ParamType>,
+    b: Option<ParamType>,
+) -> Option<ParamType> {
+    if expr_diverges(a_expr) {
+        return b;
+    }
+    if expr_diverges(b_expr) {
+        return a;
+    }
+    use FieldType::*;
+    use ParamType::*;
+    match (a, b) {
+        (Some(x), Some(y)) if x == y => Some(x),
+        (Some(Kind(Money)), Some(Kind(Int))) | (Some(Kind(Int)), Some(Kind(Money))) => {
+            Some(Kind(Money))
+        }
+        (Some(Kind(Bool)), Some(Kind(Int))) | (Some(Kind(Int)), Some(Kind(Bool))) => {
+            Some(Kind(Int))
+        }
+        (Some(Kind(F64)), Some(Kind(Int))) | (Some(Kind(Int)), Some(Kind(F64))) => Some(Kind(F64)),
+        (Some(Handle), Some(Kind(Int))) | (Some(Kind(Int)), Some(Handle)) => Some(Handle),
+        (Some(x @ (Shape(_) | Handle | Kind(Str) | Kind(Bytes))), _)
+            if is_null_sentinel(b_expr) =>
+        {
+            Some(x)
+        }
+        (_, Some(y @ (Shape(_) | Handle | Kind(Str) | Kind(Bytes))))
+            if is_null_sentinel(a_expr) =>
+        {
+            Some(y)
+        }
+        (Some(Shape(s)), None) | (None, Some(Shape(s))) => Some(Shape(s)),
+        _ => None,
+    }
+}
+
+/// Infers the type (`FieldType`, `Handle`, or `Shape`) of `expr` from literals,
+/// operators, typed shape fields, parameter types, and known function returns.
+pub fn infer_expr_type(
+    expr: &Expr,
+    stack_types: &mut Vec<Option<ParamType>>,
+    shapes: &HashMap<String, Vec<String>>,
+    shape_types: &HashMap<String, Vec<Option<FieldType>>>,
+    fn_returns: &HashMap<String, ParamType>,
+) -> Option<ParamType> {
+    use FieldType::*;
+    use ParamType::*;
+    match expr {
+        Expr::Integer(_)
+        | Expr::Len(_)
+        | Expr::Loc(_, _)
+        | Expr::TimeNow
+        | Expr::TimeNano
+        | Expr::TimeGet(_, _)
+        | Expr::TimeSet(_, _, _, _, _, _)
+        | Expr::TimeOp(_, _, _) => Some(Kind(Int)),
+        Expr::Float(_) => Some(Kind(F64)),
+        Expr::String(_)
+        | Expr::Cat(_, _)
+        | Expr::Sub(_, _, _)
+        | Expr::Split(_, _, _)
+        | Expr::Str(_)
+        | Expr::MoneyStr(_)
+        | Expr::Env(_)
+        | Expr::Pack(_)
+        | Expr::TimeZone
+        | Expr::HttpClient(_, _, _)
+        | Expr::HttpHeader(_, _) => Some(Kind(Str)),
+        Expr::Reg(_, _) => Some(Kind(Bool)),
+        Expr::MoneyOp(_, _, _) => Some(Kind(Money)),
+        Expr::New(name, _) | Expr::Unpack(_, name) | Expr::Join(_, _, _, name) => {
+            Some(Shape(name.clone()))
+        }
+        Expr::Map(e, _, _) | Expr::Filter(e, _) => {
+            infer_expr_type(e, stack_types, shapes, shape_types, fn_returns)
+        }
+        Expr::FileOpen(_, _) => Some(Handle),
+        Expr::HttpServer(op, _) => match &**op {
+            Expr::Integer(0) | Expr::Integer(3) => Some(Handle),
+            Expr::Integer(1) | Expr::Integer(2) => Some(Kind(Str)),
+            Expr::Integer(4) => Some(Kind(Int)),
+            _ => None,
+        },
+        Expr::BinaryOp(op, l, r) => match op {
+            Token::Eq | Token::Lt | Token::Gt => Some(Kind(Bool)),
+            _ => {
+                let lk = infer_expr_type(l, stack_types, shapes, shape_types, fn_returns);
+                let rk = infer_expr_type(r, stack_types, shapes, shape_types, fn_returns);
+                if lk == Some(Kind(F64)) || rk == Some(Kind(F64)) {
+                    Some(Kind(F64))
+                } else if lk == Some(Kind(Money)) || rk == Some(Kind(Money)) {
+                    Some(Kind(Money))
+                } else {
+                    Some(Kind(Int))
+                }
+            }
+        },
+        Expr::Get(inst, field, _) => {
+            let inst_ty = infer_expr_type(inst, stack_types, shapes, shape_types, fn_returns)?;
+            let Shape(shape_name) = inst_ty else { return None };
+            let fields = shapes.get(&shape_name)?;
+            let pos = fields.iter().position(|f| f == field)?;
+            shape_types.get(&shape_name)?.get(pos).copied().flatten().map(Kind)
+        }
+        Expr::Set(_, _, _, val) => {
+            infer_expr_type(val, stack_types, shapes, shape_types, fn_returns)
+        }
+        Expr::DeBruijn(idx) => {
+            if *idx < stack_types.len() {
+                stack_types[stack_types.len() - 1 - idx].clone()
+            } else {
+                None
+            }
+        }
+        Expr::Move(e) | Expr::Borrow(e) | Expr::MutBorrow(e) | Expr::Metadata(_, _, e) => {
+            infer_expr_type(e, stack_types, shapes, shape_types, fn_returns)
+        }
+        Expr::Seq(_, e) => infer_expr_type(e, stack_types, shapes, shape_types, fn_returns),
+        Expr::Let(_, v, body) => {
+            let vt = infer_expr_type(v, stack_types, shapes, shape_types, fn_returns);
+            stack_types.push(vt);
+            let rt = infer_expr_type(body, stack_types, shapes, shape_types, fn_returns);
+            stack_types.pop();
+            rt
+        }
+        Expr::If(_, t, f) | Expr::Trap(t, f) => {
+            let tk = infer_expr_type(t, stack_types, shapes, shape_types, fn_returns);
+            let fk = infer_expr_type(f, stack_types, shapes, shape_types, fn_returns);
+            merge_branch_types(t, f, tk, fk)
+        }
+        Expr::Apply(f, args) => match &**f {
+            Expr::Identifier(n) if n == "query" || (n == "get" && args.len() == 4) => {
+                match args.get(2) {
+                    Some(Expr::String(s)) => Some(Shape(s.clone())),
+                    _ => None,
+                }
+            }
+            Expr::Identifier(n) => fn_returns.get(n).cloned(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Computes the return type (`ParamType`) of every user and imported function
+/// in `exprs`: declared return types (`: fn:type`) are fixed immediately, and
+/// undeclared functions are inferred to a fixpoint from their bodies so a
+/// function result is known at the next call.
+pub fn function_result_types(
+    exprs: &[Expr],
+    imported_returns: &HashMap<String, ParamType>,
+) -> HashMap<String, ParamType> {
+    let mut shapes: HashMap<String, Vec<String>> = HashMap::new();
+    let mut shape_types: HashMap<String, Vec<Option<FieldType>>> = HashMap::new();
     let mut defs = Vec::new();
+    let mut out = imported_returns.clone();
+    let mut declared = HashSet::new();
+
     for e in exprs {
         let actual = match e {
             Expr::Metadata(_, _, t) => &**t,
             _ => e,
         };
-        if let Expr::Define(name, params, body, _) = actual {
-            // Declared shape parameters are known; the rest are not.
-            let seed: Vec<Option<String>> = params.iter().map(|p| p.shape().map(str::to_string)).collect();
-            defs.push((name.clone(), seed, &**body));
+        match actual {
+            Expr::Shape(name, fields, _, types) => {
+                shapes.insert(name.clone(), fields.clone());
+                shape_types.insert(name.clone(), types.clone());
+            }
+            Expr::Define(name, params, body, _, ret_ty) => {
+                if let Some(rt) = ret_ty {
+                    out.insert(name.clone(), rt.clone());
+                    declared.insert(name.clone());
+                } else {
+                    let seed: Vec<Option<ParamType>> = params.iter().map(|p| p.ty.clone()).collect();
+                    defs.push((name.clone(), seed, &**body));
+                }
+            }
+            _ => {}
         }
     }
-    let mut out: HashMap<String, String> = HashMap::new();
+
     for _ in 0..8 {
         let mut changed = false;
         for (name, seed, body) in &defs {
+            if declared.contains(name) {
+                continue;
+            }
             let mut stack = seed.clone();
-            if let Some(shape) = result_shape(body, &mut stack, &out) {
-                if out.get(name) != Some(&shape) {
-                    out.insert(name.clone(), shape);
+            if let Some(ty) = infer_expr_type(body, &mut stack, &shapes, &shape_types, &out) {
+                if out.get(name) != Some(&ty) {
+                    out.insert(name.clone(), ty);
                     changed = true;
                 }
             }
@@ -387,6 +580,27 @@ pub fn function_result_shapes(exprs: &[Expr]) -> HashMap<String, String> {
         }
     }
     out
+}
+
+/// The shape each user function returns, where the body determines one:
+/// `N Shape`, `ju`, `db query ... "Shape"`, a declared `: fn:Shape` return
+/// type, an imported `-> Shape`, or a call to another function with a known
+/// result.
+pub fn function_result_shapes_with(
+    exprs: &[Expr],
+    imported_returns: &HashMap<String, ParamType>,
+) -> HashMap<String, String> {
+    function_result_types(exprs, imported_returns)
+        .into_iter()
+        .filter_map(|(k, v)| match v {
+            ParamType::Shape(s) => Some((k, s)),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn function_result_shapes(exprs: &[Expr]) -> HashMap<String, String> {
+    function_result_shapes_with(exprs, &HashMap::new())
 }
 
 /// Shape of the value `expr` evaluates to; `stack` holds the shapes of the
@@ -456,7 +670,7 @@ pub fn prune_dead_code(expressions: Vec<Expr>) -> Vec<Expr> {
     for expr in &expressions {
         let actual = unwrap_metadata(expr);
         match actual {
-            Expr::Define(name, _, _, exported) => {
+            Expr::Define(name, _, _, exported, _) => {
                 if name == "main" || *exported {
                     reachable.insert(name.clone());
                     to_visit.push(expr);
@@ -482,13 +696,13 @@ pub fn prune_dead_code(expressions: Vec<Expr>) -> Vec<Expr> {
         }
         
         // Mark as visited so we don't process same definition twice
-        if let Expr::Define(name, _, _, _) = unwrap_metadata(expr) {
+        if let Expr::Define(name, _, _, _, _) = unwrap_metadata(expr) {
             visited.insert(name.clone());
         }
 
         // Find any newly reachable definitions to visit
         for def in &expressions {
-            if let Expr::Define(name, _, _, _) = unwrap_metadata(def) {
+            if let Expr::Define(name, _, _, _, _) = unwrap_metadata(def) {
                 if reachable.contains(name) && !visited.contains(name) {
                     to_visit.push(def);
                 }
@@ -500,7 +714,7 @@ pub fn prune_dead_code(expressions: Vec<Expr>) -> Vec<Expr> {
     expressions.into_iter().filter(|expr| {
         let actual = unwrap_metadata(expr);
         match actual {
-            Expr::Define(name, _, _, _) => reachable.contains(name),
+            Expr::Define(name, _, _, _, _) => reachable.contains(name),
             Expr::Import(_, symbol, _) => reachable.contains(symbol),
             Expr::Shape(name, _, exported, _) => reachable.contains(name) || *exported,
             _ => true, 

@@ -1,14 +1,14 @@
 // OTEL standard library
 // Shapes and helpers for OpenTelemetry emission via MPSC queue
 
-X # OtelLog trace_id span_id parent_id name start_time end_time
+X # OtelLog trace_id:int span_id:int parent_id:int name:str start_time:int end_time:int
 
 // emit_span: Serialize OtelLog shape and push to the async MPSC queue.
 // Output target is determined at runtime by OTEL_EXPORTER_OTLP_ENDPOINT env var:
 //   set   -> HTTP POST to endpoint
 //   unset -> stdout JSON line
 // Uses oe (otel_emit) type 2 (stdout) with the serialized JSON payload.
-X : emit_span trace_id span_id parent_id name start_time end_time
+X : emit_span:int trace_id:int span_id:int parent_id:int name:str start_time:int end_time:int
   L log N OtelLog 1
   . S $ log trace_id 0 > trace_id
   . S $ log span_id 0 > span_id

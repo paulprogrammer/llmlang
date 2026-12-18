@@ -12,7 +12,7 @@
   * `~` : MutBorrow. `~ ^idx`
   * `=` , `<`, `gt`, `lt` : Binary Comparison (`<` or `lt` for less-than, `gt` for greater-than).
   * `&`, `|`, `xor` : Bitwise operations.
-  * `:` : Define. `: name args body`. A parameter may declare a type: `: late_fee b:Bill days:int memo:str` (see 3e).
+  * `:` : Define. `: name[:ret_type] args body`. Parameters and return types may declare types: `: late_fee:money b:Bill days:int memo:str` (see 3e).
   * `#` : Shape (SoA). `# Name f1 f2 ...`; fields may be typed: `# Bill vendor:str cents:money memo` (§3a).
   * `?` : Branch. `? cond t f`
   * `` ` `` : Expand (Template). `` ` name ``
@@ -30,14 +30,14 @@
   * `sr` : Reg (Regex match). `sr s regex`
   * `(` : Read. `( handle`
   * `)` : Write. `) handle string`
-  * `str` : Stringify. `str int`
+  * `str` : Stringify. `str int|f64` -> string.
   * `sp` : Split. `sp str delim idx` returns field `idx` (from 0) of `str` split on `delim`, matched as a literal string. Empty fields are skipped (`sp "/orders/7" "/" 0` is `"orders"`; `sp "a,,b" "," 1` is `"b"`); an index past the last field gives `""`.
   * `jp` : Pack (Serialize). `jp inst` -> JSON string. Strings that came from `ju` are written as JSON strings; every other cell as a number.
   * `ju` : Unpack (Deserialize). `ju json "Shape"` -> inst. JSON numbers become integers, strings become strings owned by the instance, `true`/`false` become 1/0, `null` or a missing value becomes 0.
   * `map` : Map (Iterator). `map inst "field" func` -> new inst.
   * `flt` : Filter (Iterator). `flt inst func` -> new inst.
-  * `%` : Money. `%+`, `%-`, `%*`, `%/` (Fixed-point, 4 decimals).
-  * `% str` : Money to String. `% str money` -> "$X.XXXX".
+  * `%` : Money. `%+`, `%-`, `%*`, `%/` (Fixed-point, 4 decimals; rejects `f64`, convert explicitly via `I num to_money` / `to_float`).
+  * `% str` : Money to String. `% str money` -> `"X.XXXX"` (or `"-X.XXXX"`).
   * `!` : Panic. `! message` (Aborts with message).
   * `tn` : Time Now. Returns TAI64 label (`i64`).
   * `tns` : Time Nano. Returns TAI64 nanoseconds (`i64`).
@@ -90,14 +90,16 @@
 * Read `ctx` before replying: `L who @2 ctx $ req "email"` then `@4 reply > req ...`.
 * **Errors:** E026 (see DIAGNOSTICS.md). Full design: SPEC-guards.md.
 
-## 3e. Typed Parameters
-* **Syntax:** `name:type` in a definition, no spaces: `: late_fee b:Bill days:int memo:str note`. Types are the field types (`int`, `money`, `f64`, `bool`, `str`, `bytes`) or a shape name. Typed and untyped parameters mix; untyped parameters behave as before. A backtick follows the type: `n:int\``.
-* **Ownership:** decided by the type, never by inference (section 2, rule 5). An `int` parameter holding 99000000000 is never treated as a pointer.
+## 3e. Typed Parameters, Return Types, and `handle`
+* **Syntax:** `name:type` on parameters and optionally on the function name for the return type, no spaces: `: late_fee:money b:Bill days:int memo:str` or `: archive:int db:handle b:Bill`. Types are the field types (`int`, `money`, `f64`, `bool`, `str`, `bytes`), `handle` (managed component/runtime handles), or a shape name. A backtick follows the type: `n:int\``.
+* **Ownership:** decided by the type, never by inference (section 2, rule 5). `str`, `bytes`, and `handle` are owned/dropped by the callee; `int`/`money`/`f64`/`bool` are plain values; shapes are borrowed. Untyped parameters emit `W002` warnings.
+* **Return types:** declared `: fn:type` is checked against the body (E024 on mismatch, E006 on unknown shape; literal `0` is allowed as null sentinel for pointer return types). When omitted, return types are inferred to a fixpoint from the body so function results are known at subsequent calls.
+* **f64 FFI:** functions taking or returning `f64` (including `I json get_float`, `I num float`, `I num to_money`, `I num to_float`) use true IEEE 754 `double` ABI rather than `i64`.
 * **Shape parameters** are borrowed and carry their shape inside the body: `G`/`S` fields are checked (E007), and `jn`, `insert` and `get` accept them.
-* **Checked (E024):** inside the body, the parameter has its declared kind (arithmetic on a `str` parameter fails). At a call, an argument whose kind or shape is known and does not match fails: text to `money`, a number to `str`, a `Vendor` to `b:Bill`, an instance to a scalar, a scalar to a shape. Arguments of unknown kind (other untyped parameters, untyped function results) pass.
-* **Errors:** unknown type E022 (`rate:float`); unknown shape E006 (`r:Reciept`).
-* **Interfaces:** `.llmi` function lines list the types after the arity, one `name:type` per parameter: `: bill_total 2 b:Bill n:int`. An untyped parameter is `name:_` when the function releases it and `name:&` when it only borrows it; `owned` after the arity marks a result the caller now owns (`: wire_ref 1 owned ref:&`). Importers check calls and pass ownership by them; a shape type names the module's exported shape. Exported shapes keep their field types. A line with no parameter list (older interfaces) is read as untyped parameters the callee releases and a result that is not a pointer.
-* Example: `: post ref:str cents:money` then `@2 post "PAY-1001" "12.50"` fails with E024.
+* **Checked (E024):** inside the body, the parameter has its declared kind (arithmetic on a `str` parameter fails; `f64` in `%+`/`% str` fails). At a call, an argument whose kind, handle, or shape is known and does not match fails: text to `money`, `f64` to `money`, a `Vendor` to `b:Bill`, a `str`/`f64`/`Shape` to `handle`, an instance to a scalar, a scalar to a shape.
+* **Errors:** unknown type E022 (`rate:float`); unknown shape E006 (`r:Reciept`); untyped parameter warning W002.
+* **Interfaces:** `.llmi` function lines list `[owned] [-> ret_type]` and `name:type` per parameter: `: late_fee 2 -> money b:Bill i:int`, `: get_float 2 -> f64`, `: wire_ref 1 owned -> str ref:str`. Importers check calls, infer result types/shapes, and match LLVM `f64`/`i64` ABI from them.
+* Example: `: post:money ref:str cents:money` then `@2 post "PAY-1001" 12.50` fails with E024 (use `@1 to_money 12.50`).
 
 ## 3d. Row Helpers and Joins
 * **Insert:** `@3 insert $ db "table" $ rows` (`I db insert`) inserts every row; columns are the shape's field names. Returns rows inserted, or -1 with the error set ("row N: ..."). Not atomic: wrap in `pg begin`/`commit` (or `exec "BEGIN"`/`"COMMIT"`).
@@ -134,7 +136,7 @@ Always prefer columnar access. Instead of an array of objects, use a single inst
 *   **Panics unwind:** a panic runs back to the nearest trap (or the task's root, which ends the task), and every frame on the way releases what it owns: bound values, values passed in, and temporaries of the expression being evaluated (an earlier argument, the left side of `sc`, a `map` or `flt` result under construction). In an HTTP handler the server answers 500 and nothing the request touched leaks. A panic with no trap on the main thread prints its message and exits 1 without unwinding. C components release through cleanup handlers compiled with `-fexceptions`; Rust components never call back into llmlang code, so no Rust frame is ever unwound.
 *   **Result Pattern:** Return `0` (null) for soft failures (common in `ju` JSON unpack).
 *   **Last Error:** Runtime and component calls that fail set a per-task error. `I err code` (HTTP-style: 400, 401, 404, 409, 413, 503...), `I err msg`, `I err clear`.
-*   **Integer Parsing:** `I num int` parses decimal text strictly; bad input returns `0` with error 400, success clears the error (`? @0 code` right after).
+*   **Numeric Parsing & Money/Float Conversions:** `I num ...`: `int` (strict decimal → `int`), `float` (strict finite decimal/scientific → `f64`), `money` (exact ≤4-decimal string → `money`, no binary float error), `to_money` (`f64` → `money`, `llround(x * 10000.0)` half away from zero, rejects NaN/Inf/overflow), `to_float` (`money` → `f64`). Bad input returns `0`/`0.0` with error 400; success clears the error (`? @0 code` right after). `I json get_float` returns a true `f64`; convert to `money` explicitly with `num to_money`.
 *   **Bytes:** `I bytes ...`: `from_str to_str len at slice concat eq find rfind b64url b64 from_b64url from_b64 hex from_hex read_file write_file`. `find`/`rfind hay needle` return an offset or -1 and work on binary data; `sf` stops at the first NUL.
 *   **Identifiers:** must not start with `N G S M X L I` (single-letter tokens): `InvoiceRow` fails with E002.
 

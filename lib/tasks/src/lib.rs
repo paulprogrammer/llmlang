@@ -147,6 +147,7 @@ mod sys {
     }
 
     pub fn stack_mmap(map_size: usize, page: usize) -> *mut c_void {
+        #[allow(unused_mut)]
         let mut flags = libc::MAP_PRIVATE | libc::MAP_ANON;
         #[cfg(target_os = "linux")]
         {

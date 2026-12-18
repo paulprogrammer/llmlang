@@ -80,7 +80,7 @@ pub fn discover_tests(expressions: Vec<Expr>) -> Result<(Vec<DiscoveredTest>, Ve
                 while let Expr::Metadata(_, _, t) = inner {
                     inner = t;
                 }
-                if let Expr::Define(name, params, body, _) = inner {
+                if let Expr::Define(name, params, body, _, _) = inner {
                     if !params.is_empty() {
                         return Err(format!(
                             "E019: test function '{}' must take no parameters",
@@ -158,7 +158,15 @@ fn find_llm_clang(source_path: &Path) -> Result<PathBuf, String> {
     Err("could not locate llm-clang (set LLM_CLANG to its path)".to_string())
 }
 
-fn parse_module(source_path: &str, import_paths: &[String]) -> Result<Vec<Expr>, String> {
+struct ParsedImports {
+    owned_imports: Vec<(String, String)>,
+    ffi_modules: std::collections::HashSet<String>,
+    imported_params: std::collections::HashMap<String, (String, Vec<Option<crate::compiler::ast::ParamType>>)>,
+    imported_borrows: std::collections::HashMap<String, (String, Vec<bool>)>,
+    imported_returns: std::collections::HashMap<String, (String, crate::compiler::ast::ParamType)>,
+}
+
+fn parse_module_with_imports(source_path: &str, import_paths: &[String]) -> Result<(Vec<Expr>, ParsedImports), String> {
     let input = std::fs::read_to_string(source_path)
         .map_err(|e| format!("E999: Could not read file {}: {}", source_path, e))?;
     let lexer = Lexer::new(&input);
@@ -167,7 +175,15 @@ fn parse_module(source_path: &str, import_paths: &[String]) -> Result<Vec<Expr>,
     if let Some(parent) = Path::new(source_path).parent() {
         parser.import_paths.push(parent.display().to_string());
     }
-    parser.parse_module().map_err(|e| e.to_string())
+    let exprs = parser.parse_module().map_err(|e| e.to_string())?;
+    let imports = ParsedImports {
+        owned_imports: parser.owned_imports,
+        ffi_modules: parser.ffi_modules,
+        imported_params: parser.imported_params,
+        imported_borrows: parser.imported_borrows,
+        imported_returns: parser.imported_returns,
+    };
+    Ok((exprs, imports))
 }
 
 /// Compiles the isolated test tree plus its module context into a runnable
@@ -176,6 +192,7 @@ fn compile_harness(
     source_path: &str,
     production: &[Expr],
     tests: &[DiscoveredTest],
+    imports: &ParsedImports,
     import_paths: &[String],
     work_dir: &Path,
 ) -> Result<PathBuf, String> {
@@ -190,7 +207,7 @@ fn compile_harness(
             }
             e
         };
-        if matches!(inner, Expr::Define(name, _, _, _) if name == "main") {
+        if matches!(inner, Expr::Define(name, _, _, _, _) if name == "main") {
             continue;
         }
         exprs.push(expr.clone());
@@ -210,26 +227,34 @@ fn compile_harness(
 
     // Affine/ownership verification runs over the full module including the
     // test tree; the sandbox does not bypass consume-once constraints.
-    crate::compiler::analysis::verify::verify_module(&exprs, source_path)
+    let imported_params: std::collections::HashMap<_, _> =
+        imports.imported_params.iter().map(|(sym, (_, types))| (sym.clone(), types.clone())).collect();
+    let imported_returns: std::collections::HashMap<_, _> =
+        imports.imported_returns.iter().map(|(sym, (_, ty))| (sym.clone(), ty.clone())).collect();
+    crate::compiler::analysis::verify::verify_module_with(&exprs, source_path, &imported_params, &imported_returns)
         .map_err(|e| e.to_string())?;
 
     let context = Context::create();
     let codegen = crate::compiler::codegen::CodeGen::new(&context, source_path, Config::default());
+    codegen.register_component_imports(&imports.owned_imports, &imports.ffi_modules);
+    codegen.register_imported_params(&imports.imported_params);
+    codegen.register_imported_borrows(&imports.imported_borrows);
+    codegen.register_imported_returns(&imports.imported_returns);
     codegen.analyze_module_types(&exprs);
     for expr in exprs {
         match expr {
             Expr::Shape(name, fields, exported, types) => {
                 codegen.gen_shape(&name, &fields, &types, exported);
             }
-            Expr::Define(name, params, body, exported) => {
+            Expr::Define(name, params, body, exported, ret_ty) => {
                 codegen
-                    .gen_function(&name, params, &body, exported, None)
+                    .gen_function_typed(&name, params, &body, exported, ret_ty, None)
                     .map_err(|e| e.to_string())?;
             }
             meta @ Expr::Metadata(..) => {
-                if let Expr::Define(name, params, body, exported) = meta.metadata_chain().1 {
+                if let Expr::Define(name, params, body, exported, ret_ty) = meta.metadata_chain().1 {
                     codegen
-                        .gen_function(name, params.clone(), body, *exported, meta.otel_span())
+                        .gen_function_typed(name, params.clone(), body, *exported, ret_ty.clone(), meta.otel_span())
                         .map_err(|e| e.to_string())?;
                 }
             }
@@ -331,7 +356,7 @@ pub fn run_tests(
     test_data_dir: Option<&str>,
     import_paths: &[String],
 ) -> Result<TestReport, String> {
-    let expressions = parse_module(source_path, import_paths)?;
+    let (expressions, imports) = parse_module_with_imports(source_path, import_paths)?;
     let (tests, production) = discover_tests(expressions)?;
 
     let mut report = TestReport {
@@ -355,7 +380,7 @@ pub fn run_tests(
     std::fs::create_dir_all(&work_dir).map_err(|e| format!("cannot create work dir: {}", e))?;
 
     let result = (|| {
-        let bin = compile_harness(source_path, &production, &tests, import_paths, &work_dir)?;
+        let bin = compile_harness(source_path, &production, &tests, &imports, import_paths, &work_dir)?;
         for test in &tests {
             let res = run_single_test(&bin, test, &data_dir);
             if res.passed {
@@ -430,7 +455,7 @@ mod tests {
         let exprs = parser.parse_module().unwrap();
         assert_eq!(exprs.len(), 1);
         match &exprs[0] {
-            Expr::Define(name, params, _, _) => {
+            Expr::Define(name, params, _, _, _) => {
                 assert_eq!(name, "main");
                 assert!(params.is_empty());
             }

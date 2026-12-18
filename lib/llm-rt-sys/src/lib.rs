@@ -470,7 +470,7 @@ pub fn clear_error() {
 
 /// Runs an export body, converting a panic into `on_panic` plus a 500 last
 /// error. Panics must never unwind into C frames.
-pub fn guard<F: FnOnce() -> i64>(export: &str, on_panic: i64, f: F) -> i64 {
+pub fn guard_val<T, F: FnOnce() -> T>(export: &str, on_panic: T, f: F) -> T {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(v) => v,
         Err(e) => {
@@ -484,6 +484,18 @@ pub fn guard<F: FnOnce() -> i64>(export: &str, on_panic: i64, f: F) -> i64 {
             on_panic
         }
     }
+}
+
+/// Runs an `i64`-returning export body, converting a panic into `on_panic`
+/// plus a 500 last error.
+pub fn guard<F: FnOnce() -> i64>(export: &str, on_panic: i64, f: F) -> i64 {
+    guard_val(export, on_panic, f)
+}
+
+/// Runs an `f64`-returning export body, converting a panic into `on_panic`
+/// plus a 500 last error.
+pub fn guard_f64<F: FnOnce() -> f64>(export: &str, on_panic: f64, f: F) -> f64 {
+    guard_val(export, on_panic, f)
 }
 
 // ---------------------------------------------------------------- tasks

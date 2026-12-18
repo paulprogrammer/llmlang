@@ -1,7 +1,7 @@
 @ffi
-: create 0 owned
-: from_body 1 owned
-: write 2
-: size 1
-: path 1 owned
-: contents 2 owned
+: create 0 owned -> handle
+: from_body 1 owned -> handle
+: write 2 -> int
+: size 1 -> int
+: path 1 owned -> str
+: contents 2 owned -> bytes

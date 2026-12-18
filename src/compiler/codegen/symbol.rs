@@ -1,4 +1,4 @@
-use crate::compiler::ast::{Expr, Param};
+use crate::compiler::ast::{Expr, Param, ParamType};
 use crate::compiler::codegen::{CodeGen, StackItem, VariableState};
 use crate::compiler::error::CompileError;
 use inkwell::values::FunctionValue;
@@ -50,18 +50,30 @@ impl<'ctx> CodeGen<'ctx> {
 
     pub fn gen_import(&self, _module_alias: &str, symbol_name: &str, arity: usize) {
         self.imports.borrow_mut().insert(symbol_name.to_string(), _module_alias.to_string());
-        let i64_type = self.context.i64_type();
-        let args_types = vec![i64_type.into(); arity];
-        let fn_type = i64_type.fn_type(&args_types, false);
         let mangled_name = if _module_alias == "main" || _module_alias == "test" {
             symbol_name.to_string()
         } else {
             format!("{}_{}", _module_alias, symbol_name)
         };
-        self.module.add_function(&mangled_name, fn_type, None);
+        let fn_type = self.llvm_fn_type(symbol_name, &mangled_name, arity);
+        if self.module.get_function(&mangled_name).is_none() {
+            self.module.add_function(&mangled_name, fn_type, None);
+        }
     }
 
     pub fn gen_function(&self, name: &str, params: Vec<Param>, body: &Expr, exported: bool, otel_span_name: Option<String>) -> Result<FunctionValue<'ctx>, CompileError> {
+        self.gen_function_typed(name, params, body, exported, None, otel_span_name)
+    }
+
+    pub fn gen_function_typed(
+        &self,
+        name: &str,
+        params: Vec<Param>,
+        body: &Expr,
+        exported: bool,
+        ret_ty: Option<ParamType>,
+        otel_span_name: Option<String>,
+    ) -> Result<FunctionValue<'ctx>, CompileError> {
         // Run semantic verification
         {
             let mut shapes = HashMap::new();
@@ -83,11 +95,13 @@ impl<'ctx> CodeGen<'ctx> {
             }
             functions.insert(name.to_string(), params.len());
 
-            if let Err(err_code) = crate::compiler::analysis::verify::check_param_shapes(name, &params, &shapes) {
+            if let Err(err_code) = crate::compiler::analysis::verify::check_param_shapes(name, &params, ret_ty.as_ref(), &shapes) {
                 return Err(CompileError::new(&err_code, &self.input_path, 1));
             }
             let mut param_types = self.import_param_decl.borrow().clone();
             param_types.extend(self.fn_param_decl.borrow().iter().map(|(k, v)| (k.clone(), v.clone())));
+            let mut fn_returns = self.import_return_types.borrow().clone();
+            fn_returns.extend(self.fn_return_types.borrow().iter().map(|(k, v)| (k.clone(), v.clone())));
             let mut verify_ctx = crate::compiler::analysis::verify::VerificationContext {
                 shapes,
                 functions,
@@ -96,15 +110,19 @@ impl<'ctx> CodeGen<'ctx> {
                 expand_map: HashMap::new(),
                 fn_shapes: self.fn_result_shapes.borrow().clone(),
                 shape_types: self.shape_types.borrow().clone(),
-                stack_kinds: Vec::new(),
+                stack_types: Vec::new(),
                 db_helpers: self.imports.borrow().iter()
                     .filter(|(n, m)| m.as_str() == "db" && (n.as_str() == "insert" || n.as_str() == "get"))
                     .map(|(n, _)| n.clone())
                     .collect(),
                 param_types,
+                fn_returns,
             };
             verify_ctx.seed_params(&params);
             if let Err(err_code) = crate::compiler::analysis::verify::verify_expr(body, &mut verify_ctx) {
+                return Err(CompileError::new(&err_code, &self.input_path, 1));
+            }
+            if let Err(err_code) = crate::compiler::analysis::verify::check_return_type(name, ret_ty.as_ref(), body, &verify_ctx) {
                 return Err(CompileError::new(&err_code, &self.input_path, 1));
             }
         }
@@ -133,9 +151,7 @@ impl<'ctx> CodeGen<'ctx> {
         }
 
         let arg_count = params.len();
-        let i64_type = self.context.i64_type();
-        let args_types = vec![i64_type.into(); arg_count];
-        let fn_type = i64_type.fn_type(&args_types, false);
+        let fn_type = self.llvm_fn_type(name, &final_name, arg_count);
         let function = if let Some(f) = self.module.get_function(&final_name) {
             f
         } else {
@@ -217,6 +233,16 @@ impl<'ctx> CodeGen<'ctx> {
             self.builder.build_call(wait_all_fn, &[], "wait_all").unwrap();
         }
         
+        let ret_val = match function.get_type().get_return_type() {
+            Some(inkwell::types::BasicTypeEnum::FloatType(_)) if !ret_val.is_float_value() => {
+                let i = self.as_int(ret_val);
+                self.builder.build_signed_int_to_float(i, self.context.f64_type(), "ret_f64").unwrap().into()
+            }
+            Some(inkwell::types::BasicTypeEnum::IntType(_)) if !ret_val.is_int_value() => {
+                self.as_int(ret_val).into()
+            }
+            _ => ret_val,
+        };
         self.builder.build_return(Some(&ret_val)).unwrap();
         Ok(function)
     }
@@ -342,8 +368,16 @@ impl<'ctx> CodeGen<'ctx> {
                 // a value).
                 let returns_ptr = self.fn_returns_ptr.borrow().get(name).copied().unwrap_or(false);
                 let returns_shape = self.fn_result_shapes.borrow().contains_key(name);
-                if returns_ptr && !returns_shape {
+                let ret_ty = self.fn_return_types.borrow().get(name).cloned();
+                if returns_ptr && !returns_shape && ret_ty.as_ref().is_none_or(|t| t.returns_ptr()) {
                     sig.push_str(" owned");
+                }
+                if let Some(rt) = ret_ty {
+                    let rt_name = match &rt {
+                        ParamType::Shape(s) if !prefix.is_empty() && s.starts_with(&prefix) => &s[prefix.len()..],
+                        other => other.name(),
+                    };
+                    sig.push_str(&format!(" -> {}", rt_name));
                 }
                 // One entry per parameter, so importers check calls and pass
                 // ownership the way this function expects: the declared type,
@@ -391,7 +425,23 @@ impl<'ctx> CodeGen<'ctx> {
                 self.imports.borrow_mut().insert(symbol.clone(), module.clone());
             }
         }
-        *self.fn_result_shapes.borrow_mut() = crate::compiler::analysis::function_result_shapes(exprs);
+        let imported_rets = self.import_return_types.borrow().clone();
+        let all_returns = crate::compiler::analysis::function_result_types(exprs, &imported_rets);
+        *self.fn_result_shapes.borrow_mut() = all_returns
+            .iter()
+            .filter_map(|(k, v)| match v {
+                ParamType::Shape(s) => Some((k.clone(), s.clone())),
+                _ => None,
+            })
+            .collect();
+        {
+            let mut fn_rets = self.fn_return_types.borrow_mut();
+            for (k, v) in &all_returns {
+                fn_rets.insert(k.clone(), v.clone());
+                fn_rets.insert(self.mangle_name(k), v.clone());
+                fn_rets.insert(self.resolve_func_name(k), v.clone());
+            }
+        }
         let mut fn_returns_ptr = self.fn_returns_ptr.borrow_mut();
         let mut fn_param_ptrs = self.fn_param_ptrs.borrow_mut();
         
@@ -401,7 +451,7 @@ impl<'ctx> CodeGen<'ctx> {
                 Expr::Metadata(_, _, t) => &**t,
                 _ => expr,
             };
-            if let Expr::Define(name, params, _, _) = actual_expr {
+            if let Expr::Define(name, params, _, _, _) = actual_expr {
                 fn_returns_ptr.insert(name.clone(), false);
                 let mangled = self.mangle_name(name);
                 let resolved = self.resolve_func_name(name);
@@ -438,7 +488,7 @@ impl<'ctx> CodeGen<'ctx> {
                     Expr::Metadata(_, _, t) => &**t,
                     _ => expr,
                 };
-                if let Expr::Define(name, params, body, _) = actual_expr {
+                if let Expr::Define(name, params, body, _, _) = actual_expr {
                     let mangled = self.mangle_name(name);
                     let resolved = self.resolve_func_name(name);
                     

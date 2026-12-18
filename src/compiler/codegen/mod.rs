@@ -1,9 +1,9 @@
 use inkwell::context::Context;
 use inkwell::module::Module;
 use inkwell::builder::Builder;
-use inkwell::types::BasicTypeEnum;
+use inkwell::types::{BasicMetadataTypeEnum, BasicTypeEnum};
 use inkwell::values::{FunctionValue, BasicValueEnum, IntValue, PointerValue};
-use crate::compiler::ast::{Expr, Param};
+use crate::compiler::ast::{Expr, Param, ParamType};
 use std::collections::HashMap;
 use crate::Config;
 use std::hash::{Hash, Hasher};
@@ -106,6 +106,12 @@ pub struct CodeGen<'ctx> {
     pub import_param_decl: std::cell::RefCell<HashMap<String, Vec<Option<crate::compiler::ast::ParamType>>>>,
     /// Untyped parameters of imported functions that the callee only borrows.
     pub import_param_borrowed: std::cell::RefCell<HashMap<String, Vec<bool>>>,
+    /// Declared or inferred return types of this module's functions (under
+    /// plain, mangled and resolved names).
+    pub fn_return_types: std::cell::RefCell<HashMap<String, ParamType>>,
+    /// Declared or inferred return types of imported functions, from `.llmi`
+    /// signatures (under symbol and module_symbol names).
+    pub import_return_types: std::cell::RefCell<HashMap<String, ParamType>>,
     /// Parameters used as shape (SoA) instances. Instances have no reference
     /// count, so they are never duplicated for or dropped by a callee.
     pub fn_param_insts: std::cell::RefCell<HashMap<String, Vec<bool>>>,
@@ -150,6 +156,68 @@ impl<'ctx> CodeGen<'ctx> {
         for (symbol, (module, flags)) in borrows {
             b.insert(symbol.clone(), flags.clone());
             b.insert(format!("{}_{}", module, symbol), flags.clone());
+        }
+    }
+
+    /// Registers declared or inferred return types of imported functions, from
+    /// their `.llmi` signatures (`-> type`).
+    pub fn register_imported_returns(&self, returns: &HashMap<String, (String, ParamType)>) {
+        let mut r = self.import_return_types.borrow_mut();
+        let mut ret_ptr = self.fn_returns_ptr.borrow_mut();
+        for (symbol, (module, ty)) in returns {
+            r.insert(symbol.clone(), ty.clone());
+            let full = format!("{}_{}", module, symbol);
+            r.insert(full.clone(), ty.clone());
+            if !ty.returns_ptr() {
+                ret_ptr.entry(symbol.clone()).or_insert(false);
+                ret_ptr.entry(full).or_insert(false);
+            }
+        }
+    }
+
+    /// Builds the LLVM `FunctionType` for a user or imported function, using
+    /// `f64` for `f64`-typed parameters and `f64` return types (never `main`).
+    pub fn llvm_fn_type(&self, name: &str, final_name: &str, arity: usize) -> inkwell::types::FunctionType<'ctx> {
+        let i64_ty: BasicMetadataTypeEnum<'ctx> = self.context.i64_type().into();
+        let f64_ty: BasicMetadataTypeEnum<'ctx> = self.context.f64_type().into();
+        let param_decl = {
+            let fn_decl = self.fn_param_decl.borrow();
+            let imp_decl = self.import_param_decl.borrow();
+            fn_decl
+                .get(final_name)
+                .or_else(|| fn_decl.get(name))
+                .or_else(|| imp_decl.get(final_name))
+                .or_else(|| imp_decl.get(name))
+                .cloned()
+        };
+        let args_types: Vec<BasicMetadataTypeEnum<'ctx>> = (0..arity)
+            .map(|i| {
+                if param_decl
+                    .as_ref()
+                    .and_then(|v| v.get(i))
+                    .and_then(|o| o.as_ref())
+                    .is_some_and(|t| t.is_f64())
+                {
+                    f64_ty
+                } else {
+                    i64_ty
+                }
+            })
+            .collect();
+        let ret_is_f64 = final_name != "main" && name != "main" && {
+            let fn_ret = self.fn_return_types.borrow();
+            let imp_ret = self.import_return_types.borrow();
+            fn_ret
+                .get(final_name)
+                .or_else(|| fn_ret.get(name))
+                .or_else(|| imp_ret.get(final_name))
+                .or_else(|| imp_ret.get(name))
+                .is_some_and(|t| t.is_f64())
+        };
+        if ret_is_f64 {
+            self.context.f64_type().fn_type(&args_types, false)
+        } else {
+            self.context.i64_type().fn_type(&args_types, false)
         }
     }
 
@@ -243,6 +311,8 @@ impl<'ctx> CodeGen<'ctx> {
             fn_param_names: std::cell::RefCell::new(HashMap::new()),
             import_param_decl: std::cell::RefCell::new(HashMap::new()),
             import_param_borrowed: std::cell::RefCell::new(HashMap::new()),
+            fn_return_types: std::cell::RefCell::new(HashMap::new()),
+            import_return_types: std::cell::RefCell::new(HashMap::new()),
             fn_param_insts: std::cell::RefCell::new(HashMap::new()),
             inst_marks: std::cell::RefCell::new(Vec::new()),
             parallel_depth: std::cell::Cell::new(0),
@@ -540,7 +610,7 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     fn emit_auto_drop(&self, val: BasicValueEnum<'ctx>, shape: Option<&str>, is_ptr: bool) {
-        if !is_ptr { return; }
+        if !is_ptr || val.is_float_value() { return; }
         if let Some(s) = shape {
             let shapes = self.shapes.borrow();
             let fields = shapes.get(s).expect("E006");

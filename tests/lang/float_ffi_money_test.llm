@@ -1,0 +1,146 @@
+// Real f64 FFI (`json get_float`, `num float/money/to_money/to_float`),
+// declared and inferred return types, `handle` parameters, and explicit
+// money <-> f64 conversions. Exits 0 when every check passes.
+I json parse
+I json get_float
+I num float
+I num money
+I num to_money
+I num to_float
+I err code
+
+# Quote fx:f64
+
+: same:bool s:str want:str
+    ? = sl $ s sl $ want
+        ? = sf $ s $ want 0
+            1
+            0
+        0
+
+// Forward-called below to exercise forward LLVM f64 declaration.
+: read_rate:f64 doc:handle key:str
+    @2 get_float $ doc $ key
+
+// Inferred f64 return type (no declared `:f64`).
+: half_rate rate:f64
+    / $ rate 2.0
+
+// Declared money return type taking money and f64 explicitly.
+: usd_from_eur:money eur:money fx:f64
+    L eur_f @1 to_float $ eur
+    @1 to_money * $ eur_f $ fx
+
+: bump_fx:f64 x:f64
+    + $ x 0.25
+
+: choose_rate:f64 ok:bool doc:handle
+    ? $ ok
+        @2 read_rate $ doc "fx"
+        0
+
+: main
+    L doc @1 parse "{\"fx\":1.0825,\"neg\":-0.5,\"whole\":42,\"big\":12345.6789,\"text\":\"nope\"}"
+
+    // 1. json get_float returns a true IEEE f64 (not truncated to int).
+    L fx @2 read_rate $ doc "fx"
+    ? = $ fx 1.0825
+        L neg_f @2 get_float $ doc "neg"
+        ? = $ neg_f -0.5
+            L whole_f @2 get_float $ doc "whole"
+            ? = $ whole_f 42.0
+                L miss_f @2 get_float $ doc "text"
+                ? = $ miss_f 0.0
+                    // 2. Inferred f64 return & if-branch f64/int phi merge.
+                    L half @1 half_rate $ fx
+                    ? = $ half 0.54125
+                        L zero_f @2 choose_rate 0 $ doc
+                        ? = $ zero_f 0.0
+                            // 3. Explicit money <-> f64 conversions via num FFI.
+                            L eur @1 money "1000.00"
+                            ? = @0 code 0
+                                L usd @2 usd_from_eur $ eur $ fx
+                                ? = $ usd %1082.50
+                                    ? @2 same %str $ usd "1082.5000"
+                                        // 4. Negative sub-dollar money formatting & rounding.
+                                        L neg_m @1 to_money $ neg_f
+                                        ? = $ neg_m -5000
+                                            ? @2 same %str $ neg_m "-0.5000"
+                                                // Half away from zero: 0.00005 -> 1, -0.00005 -> -1, 12.34566 -> 123457.
+                                                L r_pos @1 to_money 0.00005
+                                                L r_neg @1 to_money -0.00005
+                                                L r_up @1 to_money 12.34566
+                                                ? = $ r_pos 1
+                                                    ? = + $ r_neg $ r_up 123456
+                                                        // 5. Reject NaN, Inf, and out-of-range floats with error 400.
+                                                        L z0 0.0
+                                                        L nan_m @1 to_money / $ z0 $ z0
+                                                        L c_nan @0 code
+                                                        L inf_m @1 to_money / 1.0 $ z0
+                                                        L c_inf @0 code
+                                                        L big_m @1 to_money 1000000000000000000.0
+                                                        L c_big @0 code
+                                                        ? = + + $ nan_m $ inf_m $ big_m 0
+                                                            ? = $ c_nan 400
+                                                                ? = $ c_inf 400
+                                                                    ? = $ c_big 400
+                                                                        // 6. Strict num money and num float string parsing.
+                                                                        L exact @1 money "-0.0001"
+                                                                        L c_ex @0 code
+                                                                        L bad_m @1 money "1.23456"
+                                                                        L c_bm @0 code
+                                                                        L pf @1 float "-3.25"
+                                                                        L c_pf @0 code
+                                                                        L bad_f @1 float "NaN"
+                                                                        L c_bf @0 code
+                                                                        L bad_hx @1 float "0x10"
+                                                                        L c_bh @0 code
+                                                                        ? = $ exact -1
+                                                                            ? = $ c_ex 0
+                                                                                ? = $ bad_m 0
+                                                                                    ? = $ c_bm 400
+                                                                                        ? = $ pf -3.25
+                                                                                            ? = $ c_pf 0
+                                                                                                ? = $ c_bf 400
+                                                                                                    ? = $ c_bh 400
+                                                                                                        // 7. str on f64, map over f64 SoA column, trap with f64 capture & return.
+                                                                                                        ? @2 same str 1.25 "1.25"
+                                                                                                            L q N Quote 2
+                                                                                                            . S $ q fx 0 $ fx
+                                                                                                            . S $ q fx 1 2.0
+                                                                                                            L q2 map > q "fx" bump_fx
+                                                                                                            ? = G $ q2 fx 0 1.3325
+                                                                                                                ? = G $ q2 fx 1 2.25
+                                                                                                                    L trapped ^ + $ fx 1.0 0.0
+                                                                                                                    ? = $ trapped 2.0825
+                                                                                                                        0
+                                                                                                                        26
+                                                                                                                    25
+                                                                                                                24
+                                                                                                            23
+                                                                                                        22
+                                                                                                    21
+                                                                                                20
+                                                                                            19
+                                                                                        18
+                                                                                    17
+                                                                                16
+                                                                            15
+                                                                        14
+                                                                    13
+                                                                12
+                                                            11
+                                                        10
+                                                    9
+                                                8
+                                            7
+                                        6
+                                    5
+                                4
+                            3
+                        2
+                    1
+                27
+            28
+        29
+    30

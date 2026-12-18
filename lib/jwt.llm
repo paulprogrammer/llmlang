@@ -17,20 +17,20 @@ I bytes b64url
 I bytes from_b64url
 I bytes to_str
 
-X : encode_b64url s
+X : encode_b64url:str s:str
     @1 b64url $ s
 
-X : decode_b64url s
+X : decode_b64url:str s:str
     L raw @1 from_b64url $ s
     ? = $ raw 0
         ""
         @1 to_str $ raw
 
-X : sign header payload private_key
+X : sign:str header:str payload:str private_key:str
     @3 legacy_sign $ header $ payload $ private_key
 
-X : verify token public_key
+X : verify:int token:str public_key:str
     @2 legacy_verify $ token $ public_key
 
-X : decode token
+X : decode:str token:str
     @1 legacy_decode $ token

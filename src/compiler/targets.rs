@@ -57,12 +57,13 @@ pub struct Selected {
 }
 
 /// Resolves `--target` (None or "host" means the machine llmlang runs on)
-/// and `--cpu`. Host builds are tuned for the host CPU unless a CPU is
-/// named; cross builds use the generic CPU unless one is named.
+/// and `--cpu`.
 ///
-/// A binary tuned for the build machine (AVX-512 here, say) dies with
-/// SIGILL on a CPU without those instructions, so a build that is deployed
-/// elsewhere should name a baseline: `--cpu x86-64-v2` or `x86-64-v3`.
+/// Unless `--cpu` (or `LLM_CPU`) overrides it, x86_64 builds default to the
+/// `x86-64-v3` datacenter baseline (AVX2, FMA, BMI1/2; RHEL 10, AWS/GCP/Azure
+/// standard fleets, and avoids AVX-512 SIGILL on servers without AVX-512),
+/// and aarch64/riscv64 builds default to `generic`. Pass `--cpu native` on a
+/// host build to tune specifically for the build machine.
 pub fn select(requested: Option<&str>, cpu: Option<&str>) -> Result<Selected, String> {
     initialize();
     let host = TargetMachine::get_default_triple();
@@ -100,24 +101,21 @@ pub fn select(requested: Option<&str>, cpu: Option<&str>) -> Result<Selected, St
     let triple = TargetTriple::create(&triple_str);
     let target = Target::from_triple(&triple).map_err(|e| format!("E021: target '{}': {}", triple_str, e))?;
     let cpu = cpu.map(str::trim).filter(|c| !c.is_empty());
-    let native = match cpu {
-        Some("native") => true,
-        Some(_) => false,
-        None => is_host,
-    };
+    let native = matches!(cpu, Some("native"));
     if native && !is_host {
         return Err(format!(
             "E021: --cpu native describes the build machine and cannot be used with --target {}; name a CPU for that target (e.g. generic)",
             triple_str
         ));
     }
+    let default_cpu = if backend.0 == "x86" { "x86-64-v3" } else { "generic" };
     let (cpu, features) = if native {
         (
             TargetMachine::get_host_cpu_name().to_str().unwrap_or("generic").to_string(),
             TargetMachine::get_host_cpu_features().to_str().unwrap_or("").to_string(),
         )
     } else {
-        (cpu.unwrap_or("generic").to_string(), String::new())
+        (cpu.unwrap_or(default_cpu).to_string(), String::new())
     };
     Ok(Selected { triple, cpu, features, target })
 }

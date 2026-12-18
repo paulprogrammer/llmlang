@@ -43,9 +43,9 @@ echo $?
 | `--threads <n>` | Number of worker threads in the pool. | `8` |
 | `--queue <n>` | Work-stealing queue size. | `64` |
 | `--target <triple>` | Emit the object for another 64-bit target, e.g. `aarch64-unknown-linux-gnu` (`llmlang` only; `llm-clang` links for the host). | host |
-| `--cpu <name>` | CPU to generate code for: `native` (the build machine), or an LLVM CPU name such as `x86-64-v2`, `x86-64-v3` or `neoverse-n1`. Also read from `LLM_CPU`; `llm-clang` passes it through. | `native` for host builds, `generic` for `--target` |
+| `--cpu <name>` | CPU to generate code for: `x86-64-v3` (default on x86_64), `generic` (default on aarch64/riscv64), `native` (the build machine), or an LLVM CPU name such as `x86-64-v2` or `neoverse-n1`. Also read from `LLM_CPU`; `llm-clang` passes it through. | `x86-64-v3` on x86_64, `generic` elsewhere |
 
-**Choosing a CPU.** A host build is tuned for the machine that compiles it, instruction set extensions included. A binary built on an AVX-512 workstation dies with SIGILL (illegal instruction) on a server or container host without AVX-512, so name a baseline for anything deployed elsewhere: `--cpu x86-64-v2` runs on any x86-64 server from roughly 2009 on, `x86-64-v3` (AVX2) on most from 2015 on. valgrind cannot decode AVX-512 either; `llm-test` builds its leak tests with `x86-64-v2` for that reason. `--cpu native` with `--target` is E021.
+**Choosing a CPU.** By default, x86_64 builds target the `x86-64-v3` datacenter baseline (AVX, AVX2, FMA, BMI1/2 — standard on RHEL 10, AWS/GCP/Azure modern fleets, and GitHub Actions runners) so SoA columnar loops get 256-bit AVX2 vectorization without emitting AVX-512 instructions that crash with SIGILL on servers without AVX-512. Builds for aarch64 and riscv64 default to `generic`. Pass `--cpu native` on a host build to tune exclusively for the build machine, or `--cpu x86-64-v2` for pre-Haswell (2009–2013) x86_64 hardware. `--cpu native` with `--target` is E021.
 
 **Sanitizer builds.** `LLM_SANITIZE=1 ./llm-clang prog.llm -o prog` (or `llm-clang --sanitize`) instruments the generated code with AddressSanitizer and builds the C runtime and components with AddressSanitizer and UndefinedBehaviorSanitizer; LeakSanitizer reports unreleased memory at exit. It keeps the native CPU, so it checks the AVX-512 code valgrind cannot run. Instrumented objects live apart from normal ones (`target/runtime-san`, `target/components-san`); Rust components link uninstrumented. AddressSanitizer's documented typical cost is about 2x the run time and 3x the memory. Run with `ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1` (LeakSanitizer is Linux-only; leave `detect_leaks` out on macOS). `llm-test` runs every program, leak test and integration suite this way as its last stage (`LLM_TEST_SANITIZE=0` skips it; it also skips itself when clang cannot link the sanitizer runtimes).
 
@@ -120,21 +120,62 @@ When you compile a module with an output path, `llmlang` automatically generates
 
 Typed parameters and typed shape fields are written into the `.llmi` file (`: bill_total 2 b:Bill n:int`, `# Bill number:str cents:money`), so the client's calls are checked against them (E024) and strings are handed over the way the library expects. Untyped parameters carry their ownership too: `ref:_` when the library function releases the argument, `ref:&` when it only borrows it, and `owned` marks a returned string the caller must release (`: wire_ref 1 owned ref:&`). Rebuild a library's `.llmi` after upgrading `llmlang`; an interface without these markers makes clients leak or free values the library still uses.
 
-### Typed Parameters
-A parameter may declare its type with the shape-field types (`int`, `money`, `f64`, `bool`, `str`, `bytes`) or a shape name:
+### Typed Parameters and Return Types
+Parameters and return values may declare their type with any shape-field type (`int`, `money`, `f64`, `bool`, `str`, `bytes`), `handle` (managed runtime/component handles such as database connections, HTTP requests, JSON handles, stores, or spools), or a shape name:
 ```llm
 # Bill number:str cents:money days_late:int
 
-: late_fee b:Bill i:int
+: late_fee:money b:Bill i:int
     L days G $ b days_late $ i
     ? gt $ days 0
         / * G $ b cents $ i 15 1000
         0
 ```
-* The type settles ownership: a `str` or `bytes` parameter belongs to the function, numbers are plain values (an amount of 99000000000 is never mistaken for a pointer), and a shape instance is borrowed.
-* A shape parameter carries its shape, so field typos are caught (E007) and `jn`, `insert` and `get` work on it.
-* Calls are checked: `@2 late_fee $ vendors 0` with a `Vendor` instance fails with E024, as does passing `"12.50"` to a `money` parameter.
-* Untyped parameters keep working as before; typed and untyped parameters mix. 
+* **Ownership:** the type settles ownership directly — `str`, `bytes`, and `handle` belong to the callee (and are auto-dropped on return/unwind unless moved), numbers (`int`, `money`, `f64`, `bool`) are plain values, and shape instances are borrowed.
+* **Return types:** `: name:ret_type params...` declares a checked return type (E024 on body mismatch, E006 on unknown shape). When omitted, return types are inferred to a fixpoint from the function body and propagated into `.llmi` files (`-> type`), so function results are known at subsequent call sites.
+* **Shape parameters** carry their shape, so field typos are caught (E007) and `jn`, `insert` and `get` work on them.
+* **Untyped parameters** emit `W002` warnings during compilation (soft migration path before typed parameters become required for 1.0).
+
+### Money and Floating-Point Conversions
+`money` and `f64` are **separate, non-interchangeable types** in `llmlang`:
+* **`money`** is a signed 64-bit integer scaled by `10000` (4 fixed decimal places, range roughly ±$922 trillion). Arithmetic with `%+`, `%-`, `%*`, `%/` and formatting with `% str` stay exact in base 10.
+* **`f64`** is an IEEE 754 binary64 floating-point value (passed and returned in hardware FP registers across both `llmlang` functions and `@ffi` calls such as `I json get_float`).
+
+Passing an `f64` to a `money` parameter, storing an `f64` in a `money` field, or passing an `f64` to `%+`/`%-`/`%*`/`%/`/`% str` fails at compile time with **E024**. Convert explicitly at the boundary using the built-in `num` FFI module:
+
+| Function (`I num ...`) | Signature | Behavior |
+| :--- | :--- | :--- |
+| `num money` | `str/bytes -> money` | Exact base-10 string parse (up to 4 decimal places, **no float rounding**). Sets `err code = 400` and returns `0` on invalid input, >4 decimals, or overflow. |
+| `num float` | `str/bytes -> f64` | Strict finite decimal/scientific parse (rejects whitespace, hex floats, `NaN`, `Inf` with `err code = 400`, returns `0.0`). |
+| `num to_money` | `f64 -> money` | Converts `f64` units to `money` via `llround(x * 10000.0)` (**half away from zero**, e.g. `0.00005` → `0.0001`, `-0.00005` → `-0.0001`). Rejects `NaN`, `±Inf`, and out-of-range values with `err code = 400` and returns `0`. |
+| `num to_float` | `money -> f64` | Converts `money` to `f64` (`(double)m / 10000.0`). |
+
+**Best practices for financial code:**
+1. **Prefer exact decimal ingestion when available.** Use `%12.50` literals, `I num money` for decimal strings, or typed `ju` (`# Line amount:money`) for JSON payloads so amounts never pass through binary floating-point.
+2. **Use `I json get_float` + `I num to_money` when integrating with float APIs** (FX feeds, telemetry, scientific/ML scores, or untyped JSON numbers):
+   ```llm
+   I json parse
+   I json get_float
+   I num money
+   I num to_money
+   I num to_float
+   I err code
+
+   : eur_to_usd:money eur:money fx:f64
+       @1 to_money * @1 to_float $ eur $ fx
+
+   : main
+       L quote @1 parse "{\"eur_usd\":1.0825}"
+       L fx @2 get_float $ quote "eur_usd"
+       L invoice @1 money "1000.00"
+       L usd @2 eur_to_usd $ invoice $ fx
+       ? = @0 code 0
+           . ) 1 sc "USD " sc %str $ usd "\n"
+           0
+           1
+   ```
+3. **Accumulate totals in `money`, not `f64`.** Convert to `f64` only for non-decimal math (FX multiplication, ratios, compound interest) and round back to `money` once via `num to_money`. `f64` represents integers exactly up to ±2⁵³ (~$900 billion at 4 decimals before sub-cent rounding); always check `I err code` after `num to_money` on untrusted float inputs.
+4. **Formatting:** use `% str` for `money` (always 4 decimal places, e.g. `"-0.5000"`) and `str` for `int` or `f64` (e.g. `str 1.25` → `"1.25"`).
 
 ### Standard Libraries
 For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://github.com/paulprogrammer/llmlang-math) implementation. It serves as a reference for creating and importing portable modules.

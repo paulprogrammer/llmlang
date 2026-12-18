@@ -1,0 +1,11 @@
+// expect: E024
+// Undeclared function return types are inferred, so a text result cannot
+// be passed to a money parameter at the next call.
+: vendor_name
+    "Acme Industrial"
+
+: post:money cents:money
+    $ cents
+
+: main
+    @1 post @0 vendor_name

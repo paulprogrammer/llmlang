@@ -1,0 +1,11 @@
+// expect: E024
+// `json get_float` returns f64, which cannot be passed directly to a money parameter.
+I json parse
+I json get_float
+
+: charge:money amt:money
+    $ amt
+
+: main
+    L doc @1 parse "{\"price\":12.50}"
+    @1 charge @2 get_float $ doc "price"

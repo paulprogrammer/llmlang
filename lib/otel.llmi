@@ -1,2 +1,2 @@
-# OtelLog trace_id span_id parent_id name start_time end_time
-: emit_span 6 owned trace_id:& span_id:& parent_id:& name:& start_time:& end_time:&
+# OtelLog trace_id:int span_id:int parent_id:int name:str start_time:int end_time:int
+: emit_span 6 -> int trace_id:int span_id:int parent_id:int name:str start_time:int end_time:int

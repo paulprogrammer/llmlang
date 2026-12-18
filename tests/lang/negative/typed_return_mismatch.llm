@@ -1,0 +1,7 @@
+// expect: E024
+// A function declaring a money return type cannot return text.
+: bad_fee:money x:int
+    "12.50"
+
+: main
+    @1 bad_fee 1

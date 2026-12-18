@@ -33,8 +33,6 @@ fn connect_socket(
 ) -> io::Result<Socket> {
     ignore_sigpipe_once();
     let sock = Socket::new(domain, Type::STREAM, protocol)?;
-    #[cfg(target_vendor = "apple")]
-    let _ = sock.set_nosigpipe(true);
     sock.set_nonblocking(true)?;
     match sock.connect(addr) {
         Ok(()) => return Ok(sock),

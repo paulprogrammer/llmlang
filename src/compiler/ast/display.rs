@@ -73,9 +73,12 @@ impl<'a> fmt::Display for PrettyExpr<'a> {
             Expr::Move(expr) => write!(f, "> {}", PrettyExpr::new(expr, self.depth)),
             Expr::Borrow(expr) => write!(f, "$ {}", PrettyExpr::new(expr, self.depth)),
             Expr::MutBorrow(expr) => write!(f, "~ {}", PrettyExpr::new(expr, self.depth)),
-            Expr::Define(name, params, body, exported) => {
+            Expr::Define(name, params, body, exported, ret_ty) => {
                 let exp = if *exported { "X " } else { "" };
                 write!(f, "{}: {}", exp, name)?;
+                if let Some(rt) = ret_ty {
+                    write!(f, ":{}", rt.name())?;
+                }
                 for p in params {
                     write!(f, " {}", p.name)?;
                     if let Some(t) = &p.ty {
@@ -222,6 +225,7 @@ mod tests {
     #[test]
     fn roundtrip_exported_define_and_shape() {
         assert_roundtrip("X : pub_fn x\n    $ x");
+        assert_roundtrip("X : typed_fn:money db:handle x:f64\n    %0.00");
         assert_roundtrip("X # Point x y");
         assert_roundtrip("# Private a b");
     }

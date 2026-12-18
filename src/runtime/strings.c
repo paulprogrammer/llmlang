@@ -59,6 +59,12 @@ long llm_itoa(long n) {
     return (long)buffer;
 }
 
+long llm_ftoa(double d) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%.15g", d);
+    return (long)llm_rt_strdup(buf);
+}
+
 long llm_strdup(long s) {
     if (s == 0) return 0;
     return (long)llm_rt_strdup((char*)s);
@@ -95,9 +101,10 @@ long llm_split(long s, long d, long index) {
 
 long llm_money_format(long val) {
     char buf[64];
-    long whole = val / LLM_MONEY_SCALE;
-    long frac = val % LLM_MONEY_SCALE;
-    if (frac < 0) frac = -frac;
-    sprintf(buf, "%ld.%04ld", whole, frac);
+    int neg = val < 0;
+    unsigned long mag = neg ? (unsigned long)(-(val + 1)) + 1UL : (unsigned long)val;
+    unsigned long whole = mag / (unsigned long)LLM_MONEY_SCALE;
+    unsigned long frac = mag % (unsigned long)LLM_MONEY_SCALE;
+    snprintf(buf, sizeof(buf), "%s%lu.%04lu", neg ? "-" : "", whole, frac);
     return (long)llm_rt_strdup(buf);
 }
