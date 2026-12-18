@@ -4,23 +4,21 @@ set -e
 echo "Compiling HTTP Router test..."
 ./llm-clang tests/lang/http_router_test.llm -o tests/lang/http_router_test_bin
 
+LOG_FILE="$(mktemp)"
 echo "Starting HTTP Router Server..."
-tests/lang/http_router_test_bin > router_out.log 2>&1 &
+tests/lang/http_router_test_bin > "$LOG_FILE" 2>&1 &
 SERVER_PID=$!
 
 cleanup() {
     echo "Cleaning up..."
     kill $SERVER_PID >/dev/null 2>&1 || true
-    rm -f tests/lang/http_router_test_bin router_out.log
+    rm -f tests/lang/http_router_test_bin "$LOG_FILE"
 }
 trap cleanup EXIT
 
-# Give the server a moment to start and bind
-sleep 1.0
-
 # 1. Test first route (GET /first)
 echo "Testing GET /first..."
-RES1=$(curl -s http://127.0.0.1:8082/first)
+RES1=$(curl -s --retry 25 --retry-delay 0.2 --retry-connrefused http://127.0.0.1:8082/first)
 echo "Response: $RES1"
 if [ "$RES1" != "Response from first handler" ]; then
     echo "FAIL: GET /first returned unexpected response: '$RES1'"
@@ -56,6 +54,6 @@ fi
 
 echo "All HTTP Router requests verified successfully!"
 echo "Server logs:"
-cat router_out.log
+cat "$LOG_FILE"
 
 echo "PASS: HTTP Router integration test succeeded!"

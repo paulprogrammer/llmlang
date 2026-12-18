@@ -267,7 +267,7 @@ The `./llm-test` script compiles and runs all test programs in `tests/lang/*.llm
 ./llm-test tests/lang/math.llm
 ```
 
-Every compile, program run, server script and integration suite runs under a ceiling of about 3x its slowest observed time (10 s minimum), so a wedged test fails with `timed out after Ns` instead of stalling the run. Each stage prints its elapsed time as it finishes, and a table of stage times precedes the summary. `LLM_TEST_TIME_SCALE=N` multiplies every ceiling (CI uses 3; `0` disables them), and `LLM_TEST_TIMES=file.tsv` records each item's duration, for recalibrating the ceilings in `llm-test` and `tests/integration/run_integration.sh` after a real change in test cost.
+Every compile, program run, server script and integration suite runs in parallel across all available CPU cores (`LLM_TEST_JOBS=N` overrides concurrency; `LLM_TEST_JOBS=1` runs serially) under a per-item ceiling so a wedged test fails with `timed out after Ns` instead of stalling the run. Each stage prints its elapsed time as it finishes, and a table of stage times precedes the summary. `LLM_TEST_TIME_SCALE=N` multiplies every ceiling (CI uses 3; `0` disables them), and `LLM_TEST_TIMES=file.tsv` records each item's duration, for recalibrating the ceilings in `llm-test` and `tests/integration/run_integration.sh` after a real change in test cost.
 
 ### Native Test Harness (`llmlang test`)
 

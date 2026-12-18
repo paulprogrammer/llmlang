@@ -2,29 +2,32 @@
 set -e
 
 # Compile the server test
-./llm-clang tests/lang/https_test.llm -o tests/lang/https_test_bin
+LOG_FILE="$(mktemp)"
+BIN_FILE="tests/lang/https_test_bin"
+./llm-clang tests/lang/https_test.llm -o "$BIN_FILE"
 
 # Start the server
 if command -v valgrind >/dev/null 2>&1; then
     echo "Running HTTPS Server test under Valgrind..."
-    valgrind --leak-check=full --error-exitcode=99 tests/lang/https_test_bin > server_out.log 2>&1 &
+    valgrind --leak-check=full --error-exitcode=99 "$BIN_FILE" > "$LOG_FILE" 2>&1 &
+    SERVER_PID=$!
     sleep 2
 else
     echo "Starting HTTPS Server..."
-    tests/lang/https_test_bin > server_out.log 2>&1 &
+    "$BIN_FILE" > "$LOG_FILE" 2>&1 &
+    SERVER_PID=$!
     sleep 0.5
 fi
-SERVER_PID=$!
 
 cleanup() {
     kill $SERVER_PID >/dev/null 2>&1 || true
-    rm -f tests/lang/https_test_bin server_out.log
+    rm -f "$BIN_FILE" "$LOG_FILE"
 }
 trap cleanup EXIT
 
-# Send first request
+# Send first request (retry ECONNREFUSED while valgrind initializes TLS)
 echo "Sending first request..."
-RES1=$(curl -k -s https://127.0.0.1:8443/first_path)
+RES1=$(curl -k -s --retry 30 --retry-delay 0.2 --retry-connrefused https://127.0.0.1:8443/first_path)
 echo "Response 1: $RES1"
 
 # Send second request
@@ -38,7 +41,7 @@ EXIT_CODE=$?
 
 # Check logs
 echo "Server output logs:"
-cat server_out.log
+cat "$LOG_FILE"
 
 # Verify exit code
 if [ $EXIT_CODE -ne 0 ] && [ $EXIT_CODE -ne 99 ]; then
@@ -62,12 +65,12 @@ if [ "$RES2" != '{"status":"ok"}' ]; then
     exit 1
 fi
 
-if ! grep -q "Received HTTPS request for: /first_path" server_out.log; then
+if ! grep -q "Received HTTPS request for: /first_path" "$LOG_FILE"; then
     echo "FAIL: Log did not contain first path"
     exit 1
 fi
 
-if ! grep -q "Received HTTPS request for: /second_path" server_out.log; then
+if ! grep -q "Received HTTPS request for: /second_path" "$LOG_FILE"; then
     echo "FAIL: Log did not contain second path"
     exit 1
 fi

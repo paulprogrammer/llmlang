@@ -2,29 +2,39 @@
 set -e
 
 # Compile the server test
-./llm-clang tests/lang/http_server_test.llm -o tests/lang/http_server_test_bin
+LOG_FILE="$(mktemp)"
+BIN_FILE="tests/lang/http_server_test_bin"
+./llm-clang tests/lang/http_server_test.llm -o "$BIN_FILE"
 
 # Start the server
 if command -v valgrind >/dev/null 2>&1; then
     echo "Running HTTP Server test under Valgrind..."
-    valgrind --leak-check=full --error-exitcode=99 tests/lang/http_server_test_bin > server_out.log 2>&1 &
-    sleep 2
+    valgrind --leak-check=full --error-exitcode=99 "$BIN_FILE" > "$LOG_FILE" 2>&1 &
+    SERVER_PID=$!
 else
     echo "Starting HTTP Server..."
-    tests/lang/http_server_test_bin > server_out.log 2>&1 &
-    sleep 0.5
+    "$BIN_FILE" > "$LOG_FILE" 2>&1 &
+    SERVER_PID=$!
 fi
-SERVER_PID=$!
 
 cleanup() {
     kill $SERVER_PID >/dev/null 2>&1 || true
-    rm -f tests/lang/http_server_test_bin server_out.log
+    rm -f "$BIN_FILE" "$LOG_FILE"
 }
 trap cleanup EXIT
 
+# Wait until the server has bound port 8081 (up to 10s under heavy valgrind load).
+for _ in $(seq 1 100); do
+    if grep -q "Server started on 8081" "$LOG_FILE" 2>/dev/null; then
+        break
+    fi
+    kill -0 "$SERVER_PID" 2>/dev/null || break
+    sleep 0.1
+done
+
 # Send first request
 echo "Sending first request..."
-RES1=$(curl -s http://127.0.0.1:8081/first_path)
+RES1=$(curl -s --retry 25 --retry-delay 0.2 --retry-connrefused http://127.0.0.1:8081/first_path)
 echo "Response 1: $RES1"
 
 # Send second request
@@ -38,7 +48,7 @@ EXIT_CODE=$?
 
 # Check logs
 echo "Server output logs:"
-cat server_out.log
+cat "$LOG_FILE"
 
 # Verify exit code
 if [ $EXIT_CODE -ne 0 ] && [ $EXIT_CODE -ne 99 ]; then
@@ -62,12 +72,12 @@ if [ "$RES2" != '{"status":"ok"}' ]; then
     exit 1
 fi
 
-if ! grep -q "Received request for: /first_path" server_out.log; then
+if ! grep -q "Received request for: /first_path" "$LOG_FILE"; then
     echo "FAIL: Log did not contain first path"
     exit 1
 fi
 
-if ! grep -q "Received request for: /second_path" server_out.log; then
+if ! grep -q "Received request for: /second_path" "$LOG_FILE"; then
     echo "FAIL: Log did not contain second path"
     exit 1
 fi

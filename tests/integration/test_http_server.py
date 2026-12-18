@@ -102,12 +102,15 @@ class Server:
     def raw(self, payload, read_timeout=5.0, chunks=None, pause=0.0):
         """Send raw bytes; return everything the server writes until close."""
         s = socket.create_connection(("127.0.0.1", self.port), timeout=read_timeout)
-        if chunks:
-            for c in chunks:
-                s.sendall(c)
-                time.sleep(pause)
-        else:
-            s.sendall(payload)
+        try:
+            if chunks:
+                for c in chunks:
+                    s.sendall(c)
+                    time.sleep(pause)
+            else:
+                s.sendall(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
         out = b""
         try:
             while True:

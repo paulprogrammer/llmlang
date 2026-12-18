@@ -1093,7 +1093,12 @@ fn test_cpu_selection() {
     assert_eq!(v2.cpu, "x86-64-v2");
     assert_eq!(v2.features, "");
     // "native" describes the build machine: meaningless for a cross build.
-    let err = select(Some("aarch64-unknown-linux-gnu"), Some("native")).err().unwrap();
+    let cross_target = if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
+        "x86_64-unknown-linux-gnu"
+    } else {
+        "aarch64-unknown-linux-gnu"
+    };
+    let err = select(Some(cross_target), Some("native")).err().unwrap();
     assert!(err.starts_with("E021"), "{}", err);
     // Cross builds default to x86-64-v3 on x86_64 and generic on aarch64.
     assert_eq!(select(Some("aarch64-unknown-linux-gnu"), None).unwrap().cpu, "generic");

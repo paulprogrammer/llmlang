@@ -1350,7 +1350,7 @@ pub extern "C" fn llm_waitq_wait(
                     let mut ts: libc::timespec = std::mem::zeroed();
                     libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts);
                     let ns = (ts.tv_nsec as i64) + (d % 1_000_000_000);
-                    ts.tv_sec += (d / 1_000_000_000 + ns / 1_000_000_000) as libc::time_t;
+                    ts.tv_sec = ((ts.tv_sec as i64) + d / 1_000_000_000 + ns / 1_000_000_000) as _;
                     ts.tv_nsec = (ns % 1_000_000_000) as c_long;
                     libc::pthread_cond_timedwait(&mut (*w).cond, m, &ts);
                 } else {

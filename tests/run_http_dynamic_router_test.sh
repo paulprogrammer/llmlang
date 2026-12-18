@@ -4,23 +4,21 @@ set -e
 echo "Compiling HTTP Dynamic Router test..."
 ./llm-clang tests/lang/http_dynamic_router_test.llm -o tests/lang/http_dynamic_router_test_bin
 
+LOG_FILE="$(mktemp)"
 echo "Starting HTTP Dynamic Router Server..."
-tests/lang/http_dynamic_router_test_bin > dynamic_router_out.log 2>&1 &
+tests/lang/http_dynamic_router_test_bin > "$LOG_FILE" 2>&1 &
 SERVER_PID=$!
 
 cleanup() {
     echo "Cleaning up..."
     kill $SERVER_PID >/dev/null 2>&1 || true
-    rm -f tests/lang/http_dynamic_router_test_bin dynamic_router_out.log
+    rm -f tests/lang/http_dynamic_router_test_bin "$LOG_FILE"
 }
 trap cleanup EXIT
 
-# Give the server a moment to start and bind
-sleep 1.5
-
 # 1. Dynamic Path Parameter (Single)
 echo "Testing GET /user/456..."
-RES1=$(curl -s http://127.0.0.1:8083/user/456)
+RES1=$(curl -s --retry 25 --retry-delay 0.2 --retry-connrefused http://127.0.0.1:8083/user/456)
 echo "Response: $RES1"
 if [ "$RES1" != "User profile: 456" ]; then
     echo "FAIL: GET /user/456 returned unexpected response: '$RES1'"
@@ -83,6 +81,6 @@ fi
 
 echo "All HTTP Dynamic Router and Query Parameter test cases verified successfully!"
 echo "Server logs:"
-cat dynamic_router_out.log
+cat "$LOG_FILE"
 
 echo "PASS: HTTP Dynamic Router integration test succeeded!"

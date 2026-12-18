@@ -429,12 +429,36 @@ impl Drop for SoaBuilder {
     }
 }
 
-/// Fills `buf` with cryptographically strong random bytes (`getentropy` with
+/// Fills `buf` with cryptographically strong random bytes (`getrandom` on
+/// Linux — works on both glibc and musl — `getentropy` elsewhere, with
 /// `/dev/urandom` fallback).
 pub fn fill_random(buf: &mut [u8]) -> bool {
     if buf.is_empty() {
         return true;
     }
+    #[cfg(target_os = "linux")]
+    {
+        let mut done = 0;
+        while done < buf.len() {
+            // SAFETY: `buf[done..]` is valid writable memory of `buf.len() - done` bytes.
+            let n = unsafe {
+                libc::getrandom(buf[done..].as_mut_ptr() as *mut c_void, buf.len() - done, 0)
+            };
+            if n > 0 {
+                done += n as usize;
+            } else if n < 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+            {
+                continue;
+            } else {
+                break;
+            }
+        }
+        if done == buf.len() {
+            return true;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
     if buf.len() <= 256 {
         // SAFETY: `buf` is valid writable memory of `buf.len()` bytes (<= 256 for getentropy).
         if unsafe { libc::getentropy(buf.as_mut_ptr() as *mut c_void, buf.len()) } == 0 {

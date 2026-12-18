@@ -110,3 +110,114 @@ llm_stage_report() {
         printf '  %-28s %8ss\n' "${LLM_STAGE_NAMES[$i]}" "${LLM_STAGE_SECS[$i]}"
     done
 }
+
+# Default worker count: all online CPUs (override with LLM_TEST_JOBS=N).
+llm_default_jobs() {
+    if [ -n "${LLM_TEST_JOBS:-}" ]; then
+        echo "$LLM_TEST_JOBS"
+        return
+    fi
+    local n=""
+    if command -v nproc >/dev/null 2>&1; then
+        n="$(nproc 2>/dev/null || true)"
+    elif command -v sysctl >/dev/null 2>&1; then
+        n="$(sysctl -n hw.ncpu 2>/dev/null || true)"
+    elif command -v getconf >/dev/null 2>&1; then
+        n="$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)"
+    fi
+    case "$n" in
+        ''|*[!0-9]*|0) echo 4 ;;
+        *) echo "$n" ;;
+    esac
+}
+
+# Portable parallel worker pool (bash 3.2+ compatible: macOS, Linux, Alpine).
+# Each spawned job writes combined output to OUT_FILE and its exit status
+# atomically to OUT_FILE.rc; the parent invokes ON_DONE_FN OUT_FILE RC as each
+# job finishes, preventing interleaved lines while keeping parent counters exact.
+LLM_POOL_MAX=1
+LLM_POOL_PIDS=()
+LLM_POOL_OUTS=()
+LLM_POOL_HAS_WAIT_N=0
+if [ "${BASH_VERSINFO[0]:-0}" -gt 4 ] || { [ "${BASH_VERSINFO[0]:-0}" -eq 4 ] && [ "${BASH_VERSINFO[1]:-0}" -ge 3 ]; }; then
+    LLM_POOL_HAS_WAIT_N=1
+fi
+
+llm_pool_print_file() {
+    [ -s "$1" ] && cat "$1"
+    rm -f "$1"
+}
+
+llm_pool_init() {
+    LLM_POOL_MAX="${1:-$(llm_default_jobs)}"
+    case "$LLM_POOL_MAX" in ''|*[!0-9]*|0) LLM_POOL_MAX=1 ;; esac
+    LLM_POOL_PIDS=()
+    LLM_POOL_OUTS=()
+}
+
+llm_pool_reap_ready() {
+    local cb="${1:-llm_pool_print_file}"
+    local next_pids=() next_outs=()
+    local reaped=0 i pid out rc
+    for ((i = 0; i < ${#LLM_POOL_PIDS[@]}; i++)); do
+        pid="${LLM_POOL_PIDS[$i]}"
+        out="${LLM_POOL_OUTS[$i]}"
+        if [ -f "$out.rc" ] || ! kill -0 "$pid" 2>/dev/null; then
+            wait "$pid" 2>/dev/null || true
+            if [ -f "$out.rc" ]; then
+                rc="$(cat "$out.rc")"
+                rm -f "$out.rc"
+            else
+                rc=1
+            fi
+            "$cb" "$out" "$rc"
+            reaped=1
+        else
+            next_pids+=("$pid")
+            next_outs+=("$out")
+        fi
+    done
+    LLM_POOL_PIDS=("${next_pids[@]}")
+    LLM_POOL_OUTS=("${next_outs[@]}")
+    [ "$reaped" = "1" ]
+}
+
+llm_pool_wait_one() {
+    local cb="${1:-llm_pool_print_file}"
+    while [ "${#LLM_POOL_PIDS[@]}" -gt 0 ]; do
+        if llm_pool_reap_ready "$cb"; then
+            return 0
+        fi
+        if [ "$LLM_POOL_HAS_WAIT_N" = "1" ]; then
+            wait -n 2>/dev/null || true
+        else
+            sleep 0.05
+        fi
+    done
+}
+
+# llm_pool_spawn ON_DONE_FN OUT_FILE COMMAND [ARGS...]
+llm_pool_spawn() {
+    local cb="$1" out="$2"
+    shift 2
+    while [ "${#LLM_POOL_PIDS[@]}" -ge "$LLM_POOL_MAX" ]; do
+        llm_pool_wait_one "$cb"
+    done
+    rm -f "$out" "$out.rc" "$out.rc.tmp"
+    (
+        rc=0
+        "$@" > "$out" 2>&1 || rc=$?
+        printf '%s\n' "$rc" > "$out.rc.tmp"
+        mv -f "$out.rc.tmp" "$out.rc"
+        exit "$rc"
+    ) &
+    LLM_POOL_PIDS+=("$!")
+    LLM_POOL_OUTS+=("$out")
+}
+
+llm_pool_drain() {
+    local cb="${1:-llm_pool_print_file}"
+    while [ "${#LLM_POOL_PIDS[@]}" -gt 0 ]; do
+        llm_pool_wait_one "$cb"
+    done
+}

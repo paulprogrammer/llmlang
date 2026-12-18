@@ -4,23 +4,21 @@ set -e
 echo "Compiling HTTP Headers test..."
 ./llm-clang tests/lang/http_headers_test.llm -o tests/lang/http_headers_test_bin
 
+LOG_FILE="$(mktemp)"
 echo "Starting HTTP Headers Server..."
-tests/lang/http_headers_test_bin > headers_test_out.log 2>&1 &
+tests/lang/http_headers_test_bin > "$LOG_FILE" 2>&1 &
 SERVER_PID=$!
 
 cleanup() {
     echo "Cleaning up..."
     kill $SERVER_PID >/dev/null 2>&1 || true
-    rm -f tests/lang/http_headers_test_bin headers_test_out.log
+    rm -f tests/lang/http_headers_test_bin "$LOG_FILE"
 }
 trap cleanup EXIT
 
-# Give the server a moment to start and bind
-sleep 1.5
-
 # 1. Standard Header extraction
 echo "Testing standard Authorization header..."
-RES1=$(curl -s -H "Authorization: Bearer secret123" http://127.0.0.1:8084/test-headers)
+RES1=$(curl -s --retry 25 --retry-delay 0.2 --retry-connrefused -H "Authorization: Bearer secret123" http://127.0.0.1:8084/test-headers)
 echo "Response: $RES1"
 if [ "$RES1" != "Auth: Bearer secret123, Key: , Missing: " ]; then
     echo "FAIL: unexpected response for standard header: '$RES1'"
@@ -56,6 +54,6 @@ fi
 
 echo "All HTTP Headers test cases verified successfully!"
 echo "Server logs:"
-cat headers_test_out.log
+cat "$LOG_FILE"
 
 echo "PASS: HTTP Headers integration test succeeded!"

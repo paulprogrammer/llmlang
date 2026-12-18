@@ -37,7 +37,6 @@ Later phases: OpenCL component with kernel cache and cost model, then a Vulkan b
 
 ## Testing
 
-- **Parallelize tests.** `./llm-test` runs self-hosted programs, negative/valgrind checks, integration suites (`tests/integration/run_integration.sh`), and sanitizer builds sequentially. Run independent compile/run items and integration suites concurrently (with isolated output/temp paths and ephemeral ports) to cut local and CI runtime.
 - **Long soak tests.** The longest leak test runs 200 to 300 rounds and the HTTP soak 30,000 requests; nothing runs for hours.
 
 ## Out of scope for now
