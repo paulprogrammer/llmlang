@@ -286,9 +286,6 @@ void llm_clear_error(void);
 int llm_error_code(void);
 const char* llm_error_msg(void); // "" when none
 void llm_drop(long s);
-// The values adopted by `instance`, sorted, as a malloc'd array the caller
-// frees (*out is NULL when there are none). Returns how many.
-long llm_soa_adopted_sorted(long* instance, long** out);
 long llm_dup(long s);
 // Shape (SoA) instances do not own their cells in general: an integer cell
 // above llm_ptr_floor is indistinguishable from a pointer, so dropping

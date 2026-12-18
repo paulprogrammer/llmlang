@@ -26,6 +26,31 @@ long bytes_from_hex(long s);
 long bytes_read_file(long path, long max_len);
 long bytes_write_file(long path, long b);
 
+typedef struct StaticStrNode {
+    struct StaticStrNode* next;
+    const long* ptrs;
+    size_t len;
+    size_t min_addr;
+    size_t max_addr;
+} StaticStrNode;
+
+void llm_rt_register_static_strs(StaticStrNode* node);
+
+// Register C string literals the same way the compiler's static string table does.
+static long reg_str(const char* s) {
+    static long ptrs[128];
+    static StaticStrNode nodes[128];
+    static size_t n = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (ptrs[i] == (long)s) return ptrs[i];
+    }
+    if (n >= 128) abort();
+    ptrs[n] = (long)s;
+    nodes[n] = (StaticStrNode){NULL, &ptrs[n], 1, 0, 0};
+    llm_rt_register_static_strs(&nodes[n]);
+    return ptrs[n++];
+}
+
 // --- core-fd-handles ---------------------------------------------------------
 
 static void test_high_fd_is_not_a_pointer(void) {
@@ -133,9 +158,24 @@ static void test_bytes_binary_roundtrip(void) {
     CHECK(back && bytes_eq(back, (long)b), "hex roundtrip");
 
     CHECK(bytes_to_str((long)b) == 0, "bytes with NUL cannot become a string");
-    long ok = bytes_from_str((long)"Net 30 terms");
+    long ok = bytes_from_str(reg_str("Net 30 terms"));
     long s = bytes_to_str(ok);
     CHECK_STR(s, "Net 30 terms", "text bytes to string");
+
+    // Arbitrary large integers and non-string runtime handles must not be dereferenced.
+    long bogus = 0x7fff12345678L;
+    CHECK(bytes_len(bogus) == 0, "large integer rejected by bytes_len");
+    CHECK(bytes_from_b64(bogus) == 0, "large integer rejected by bytes_from_b64");
+    CHECK(bytes_from_hex(bogus) == 0, "large integer rejected by bytes_from_hex");
+    CHECK(bytes_eq(bogus, (long)b) == 0, "large integer rejected by bytes_eq");
+    const unsigned char* vp = NULL;
+    size_t vl = 0;
+    CHECK(llm_bytes_view(bogus, &vp, &vl) == 0, "large integer rejected by llm_bytes_view");
+    unsigned non_str_ty = llm_rt_register_type("test.non_bytes_probe", NULL);
+    void* non_str = llm_rt_alloc(16, non_str_ty);
+    CHECK(bytes_len((long)non_str) == 0, "non-string runtime handle rejected by bytes_len");
+    CHECK(llm_bytes_view((long)non_str, &vp, &vl) == 0, "non-string runtime handle rejected by llm_bytes_view");
+    llm_drop((long)non_str);
 
     llm_drop((long)b); llm_drop(enc); llm_drop(dec); llm_drop(std); llm_drop(dec2);
     llm_drop(hex); llm_drop(back); llm_drop(ok); llm_drop(s);
@@ -146,16 +186,22 @@ static void test_bytes_find(void) {
     // incremental update, so "startxref" appears twice.
     unsigned char pdf[] = "\x00\xff\x00stream\x00startxref\n100\n%%EOF\n\x00\x01startxref\n2048\n%%EOF\n";
     long b = (long)llm_bytes_from(pdf, sizeof(pdf) - 1);
-    CHECK(bytes_find(b, (long)"startxref") == 10, "find skips past NUL bytes (got %ld)", bytes_find(b, (long)"startxref"));
-    CHECK(bytes_rfind(b, (long)"startxref") == 32, "rfind finds the last trailer (got %ld)", bytes_rfind(b, (long)"startxref"));
+    long sx = reg_str("startxref");
+    long tr = reg_str("trailer");
+    CHECK(bytes_find(b, sx) == 10, "find skips past NUL bytes (got %ld)", bytes_find(b, sx));
+    CHECK(bytes_rfind(b, sx) == 32, "rfind finds the last trailer (got %ld)", bytes_rfind(b, sx));
     long nul = (long)llm_bytes_from((const unsigned char*)"\x00\x01", 2);
     CHECK(bytes_find(b, nul) == 30, "binary needle (got %ld)", bytes_find(b, nul));
-    CHECK(bytes_find(b, (long)"trailer") == -1 && bytes_rfind(b, (long)"trailer") == -1, "absent is -1");
-    long tiny = bytes_from_str((long)"ab");
-    CHECK(bytes_find(tiny, (long)"abc") == -1 && bytes_rfind(tiny, (long)"abc") == -1, "needle longer than hay");
-    CHECK(bytes_find(tiny, (long)"") == 0 && bytes_rfind(tiny, (long)"") == 2, "empty needle");
-    CHECK(bytes_rfind(tiny, (long)"a") == 0 && bytes_rfind(tiny, (long)"b") == 1, "rfind at the edges");
-    CHECK(bytes_find(0, (long)"a") == -1 && bytes_find(b, 0) == -1, "null arguments");
+    CHECK(bytes_find(b, tr) == -1 && bytes_rfind(b, tr) == -1, "absent is -1");
+    long tiny = bytes_from_str(reg_str("ab"));
+    long abc = reg_str("abc");
+    long empty = reg_str("");
+    long a_s = reg_str("a");
+    long b_s = reg_str("b");
+    CHECK(bytes_find(tiny, abc) == -1 && bytes_rfind(tiny, abc) == -1, "needle longer than hay");
+    CHECK(bytes_find(tiny, empty) == 0 && bytes_rfind(tiny, empty) == 2, "empty needle");
+    CHECK(bytes_rfind(tiny, a_s) == 0 && bytes_rfind(tiny, b_s) == 1, "rfind at the edges");
+    CHECK(bytes_find(0, a_s) == -1 && bytes_find(b, 0) == -1, "null arguments");
     llm_drop(b); llm_drop(nul); llm_drop(tiny);
 }
 
@@ -216,36 +262,36 @@ static void test_bytes_strict_decoding(void) {
     const char* plain[] = {"", "f", "fo", "foo", "foob", "fooba", "foobar"};
     const char* b64[] = {"", "Zg==", "Zm8=", "Zm9v", "Zm9vYg==", "Zm9vYmE=", "Zm9vYmFy"};
     for (int i = 0; i < 7; i++) {
-        long b = bytes_from_str((long)plain[i]);
+        long b = bytes_from_str(reg_str(plain[i]));
         long e = bytes_b64(b);
         CHECK_STR(e, b64[i], "RFC 4648 vector");
         llm_drop(b);
         llm_drop(e);
     }
     // Negative cases: a JWT segment must not decode leniently.
-    CHECK(bytes_from_b64url((long)"ab$c") == 0, "invalid character rejected");
-    CHECK(bytes_from_b64url((long)"abcde") == 0, "impossible length rejected");
-    CHECK(bytes_from_b64url((long)"Zh") == 0, "non-canonical trailing bits rejected");
-    CHECK(bytes_from_b64url((long)"Zm9v+A") == 0, "standard alphabet rejected by url decoder");
-    CHECK(bytes_from_b64((long)"Zm9v-A") == 0, "url alphabet rejected by standard decoder");
-    CHECK(bytes_from_hex((long)"abc") == 0, "odd hex length rejected");
-    CHECK(bytes_from_hex((long)"zz") == 0, "invalid hex rejected");
+    CHECK(bytes_from_b64url(reg_str("ab$c")) == 0, "invalid character rejected");
+    CHECK(bytes_from_b64url(reg_str("abcde")) == 0, "impossible length rejected");
+    CHECK(bytes_from_b64url(reg_str("Zh")) == 0, "non-canonical trailing bits rejected");
+    CHECK(bytes_from_b64url(reg_str("Zm9v+A")) == 0, "standard alphabet rejected by url decoder");
+    CHECK(bytes_from_b64(reg_str("Zm9v-A")) == 0, "url alphabet rejected by standard decoder");
+    CHECK(bytes_from_hex(reg_str("abc")) == 0, "odd hex length rejected");
+    CHECK(bytes_from_hex(reg_str("zz")) == 0, "invalid hex rejected");
 }
 
 static void test_bytes_slicing_and_concat(void) {
-    long invoice = bytes_from_str((long)"INV-2026-000123|USD|1999.00");
+    long invoice = bytes_from_str(reg_str("INV-2026-000123|USD|1999.00"));
     long id = bytes_slice(invoice, 0, 15);
     long id_s = bytes_to_str(id);
     CHECK_STR(id_s, "INV-2026-000123", "slice");
     CHECK(bytes_slice(invoice, 20, 100) == 0, "slice past end rejected");
     CHECK(bytes_slice(invoice, -1, 2) == 0, "negative offset rejected");
     CHECK(bytes_slice(invoice, 27, 0) != 0, "empty slice at end allowed");
-    long both = bytes_concat(id, (long)"-PAID");
+    long both = bytes_concat(id, reg_str("-PAID"));
     long both_s = bytes_to_str(both);
     CHECK_STR(both_s, "INV-2026-000123-PAID", "concat bytes with string");
-    CHECK(bytes_eq(id, (long)"INV-2026-000123"), "eq against string");
-    CHECK(!bytes_eq(id, (long)"INV-2026-000124"), "eq detects difference");
-    CHECK(!bytes_eq(id, (long)"INV-2026-00012"), "eq detects length difference");
+    CHECK(bytes_eq(id, reg_str("INV-2026-000123")), "eq against string");
+    CHECK(!bytes_eq(id, reg_str("INV-2026-000124")), "eq detects difference");
+    CHECK(!bytes_eq(id, reg_str("INV-2026-00012")), "eq detects length difference");
     llm_drop(invoice); llm_drop(id); llm_drop(id_s); llm_drop(both); llm_drop(both_s);
 }
 
@@ -253,12 +299,13 @@ static void test_bytes_files(void) {
     unsigned char png_header[] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 0x0d};
     LlmBytes* b = llm_bytes_from(png_header, sizeof(png_header));
     const char* path = "/tmp/llm_bytes_receipt.png";
-    CHECK(bytes_write_file((long)path, (long)b) == 12, "write binary file");
-    long r = bytes_read_file((long)path, 0);
+    long path_v = reg_str(path);
+    CHECK(bytes_write_file(path_v, (long)b) == 12, "write binary file");
+    long r = bytes_read_file(path_v, 0);
     CHECK(r && bytes_eq(r, (long)b), "read back identical bytes");
-    CHECK(bytes_read_file((long)path, 4) == 0, "file larger than max_len refused");
-    CHECK(bytes_read_file((long)"/tmp/does-not-exist-llm", 0) == 0, "missing file returns 0");
-    CHECK(bytes_read_file((long)"/tmp", 0) == 0, "directory refused");
+    CHECK(bytes_read_file(path_v, 4) == 0, "file larger than max_len refused");
+    CHECK(bytes_read_file(reg_str("/tmp/does-not-exist-llm"), 0) == 0, "missing file returns 0");
+    CHECK(bytes_read_file(reg_str("/tmp"), 0) == 0, "directory refused");
     unlink(path);
     llm_drop((long)b);
     llm_drop(r);

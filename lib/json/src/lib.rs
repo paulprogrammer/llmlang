@@ -54,20 +54,28 @@ fn json_handle(node: *const Value, root: c_long) -> i64 {
     p as i64
 }
 
-fn json_child(parent: i64, item: &Value) -> i64 {
-    // SAFETY: `parent` was already validated as a live `RT_TYPE_JSON` handle by `get_node`.
-    let p = unsafe { &*(parent as *const LlmJson) };
-    let root = if p.root != 0 { p.root as i64 } else { parent };
+fn json_child(root: i64, item: &Value) -> i64 {
     let dup = rt::dup_value(root) as c_long;
-    json_handle(item as *const Value, dup)
+    let h = json_handle(item as *const Value, dup);
+    if h == 0 {
+        rt::drop_value(dup as i64);
+    }
+    h
 }
 
-fn get_node<'a>(handle: i64) -> Option<&'a Value> {
-    if !rt::is_type(handle, rt::RT_TYPE_JSON) {
+fn with_json<R>(handle: i64, f: impl FnOnce(i64, &Value) -> R) -> Option<R> {
+    let (ty, owned) = rt::probe_and_dup(handle)?;
+    let _guard = if owned { Some(rt::RtVal::from_raw(handle)) } else { None };
+    if ty != rt::RT_TYPE_JSON {
         return None;
     }
-    // SAFETY: verified live `RT_TYPE_JSON` allocation.
-    unsafe { (*(handle as *const LlmJson)).node.as_ref() }
+    // SAFETY: verified live `RT_TYPE_JSON` allocation pinned by `_guard`.
+    let (root, node) = unsafe {
+        let j = &*(handle as *const LlmJson);
+        let root = if j.root != 0 { j.root as i64 } else { handle };
+        (root, j.node.as_ref()?)
+    };
+    Some(f(root, node))
 }
 
 // ------------------------------------------------------------ field schema
@@ -551,26 +559,26 @@ pub extern "C" fn json_parse(str_ptr: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn json_stringify(handle: i64) -> i64 {
     rt::guard("json_stringify", 0, || {
-        let Some(node) = get_node(handle) else {
-            return rt::empty_string();
-        };
-        let s = serde_json::to_string(node).unwrap_or_default();
-        rt::new_string(&s)
+        with_json(handle, |_, node| {
+            let s = serde_json::to_string(node).unwrap_or_default();
+            rt::new_string(&s)
+        })
+        .unwrap_or_else(rt::empty_string)
     })
 }
 
 #[no_mangle]
 pub extern "C" fn json_get_int(handle: i64, key_ptr: i64) -> i64 {
     rt::guard("json_get_int", 0, || {
-        let Some(node) = get_node(handle) else {
-            return 0;
-        };
-        rt::with_arg_cstr_str(key_ptr, |key| match node.get(key) {
-            Some(Value::Number(n)) => n
-                .as_i64()
-                .or_else(|| n.as_f64().map(|d| d as i64))
-                .unwrap_or(0),
-            _ => 0,
+        with_json(handle, |_, node| {
+            rt::with_arg_cstr_str(key_ptr, |key| match node.get(key) {
+                Some(Value::Number(n)) => n
+                    .as_i64()
+                    .or_else(|| n.as_f64().map(|d| d as i64))
+                    .unwrap_or(0),
+                _ => 0,
+            })
+            .unwrap_or(0)
         })
         .unwrap_or(0)
     })
@@ -584,12 +592,12 @@ pub extern "C" fn json_get_float(handle: i64, key_ptr: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn json_get_str(handle: i64, key_ptr: i64) -> i64 {
     rt::guard("json_get_str", 0, || {
-        let Some(node) = get_node(handle) else {
-            return rt::empty_string();
-        };
-        rt::with_arg_cstr_str(key_ptr, |key| match node.get(key) {
-            Some(Value::String(s)) => rt::new_string(s),
-            _ => rt::empty_string(),
+        with_json(handle, |_, node| {
+            rt::with_arg_cstr_str(key_ptr, |key| match node.get(key) {
+                Some(Value::String(s)) => rt::new_string(s),
+                _ => rt::empty_string(),
+            })
+            .unwrap_or_else(rt::empty_string)
         })
         .unwrap_or_else(rt::empty_string)
     })
@@ -598,12 +606,12 @@ pub extern "C" fn json_get_str(handle: i64, key_ptr: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn json_get_obj(handle: i64, key_ptr: i64) -> i64 {
     rt::guard("json_get_obj", 0, || {
-        let Some(node) = get_node(handle) else {
-            return 0;
-        };
-        rt::with_arg_cstr_str(key_ptr, |key| match node.get(key) {
-            Some(item) if item.is_object() => json_child(handle, item),
-            _ => 0,
+        with_json(handle, |root, node| {
+            rt::with_arg_cstr_str(key_ptr, |key| match node.get(key) {
+                Some(item) if item.is_object() => json_child(root, item),
+                _ => 0,
+            })
+            .unwrap_or(0)
         })
         .unwrap_or(0)
     })
@@ -612,12 +620,12 @@ pub extern "C" fn json_get_obj(handle: i64, key_ptr: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn json_get_arr(handle: i64, key_ptr: i64) -> i64 {
     rt::guard("json_get_arr", 0, || {
-        let Some(node) = get_node(handle) else {
-            return 0;
-        };
-        rt::with_arg_cstr_str(key_ptr, |key| match node.get(key) {
-            Some(item) if item.is_array() => json_child(handle, item),
-            _ => 0,
+        with_json(handle, |root, node| {
+            rt::with_arg_cstr_str(key_ptr, |key| match node.get(key) {
+                Some(item) if item.is_array() => json_child(root, item),
+                _ => 0,
+            })
+            .unwrap_or(0)
         })
         .unwrap_or(0)
     })
@@ -626,10 +634,8 @@ pub extern "C" fn json_get_arr(handle: i64, key_ptr: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn json_arr_len(handle: i64) -> i64 {
     rt::guard("json_arr_len", 0, || {
-        let Some(node) = get_node(handle) else {
-            return 0;
-        };
-        node.as_array().map(|a| a.len() as i64).unwrap_or(0)
+        with_json(handle, |_, node| node.as_array().map(|a| a.len() as i64).unwrap_or(0))
+            .unwrap_or(0)
     })
 }
 
@@ -639,13 +645,13 @@ pub extern "C" fn json_arr_get(handle: i64, index: i64) -> i64 {
         if index < 0 {
             return 0;
         }
-        let Some(node) = get_node(handle) else {
-            return 0;
-        };
-        match node.as_array().and_then(|a| a.get(index as usize)) {
-            Some(item) => json_child(handle, item),
-            None => 0,
-        }
+        with_json(handle, |root, node| {
+            match node.as_array().and_then(|a| a.get(index as usize)) {
+                Some(item) => json_child(root, item),
+                None => 0,
+            }
+        })
+        .unwrap_or(0)
     })
 }
 

@@ -11,12 +11,9 @@ use memchr::memmem;
 use std::ffi::{c_char, c_int, c_long, c_void, OsStr};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::mem::size_of;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-
-const HDR_SIZE: usize = size_of::<usize>();
 
 /// Allocates a `Bytes` buffer with capacity `cap`, lets `fill` write into it and
 /// return the actual byte length (clamped to `cap`), or drops it and returns null
@@ -31,19 +28,6 @@ fn with_bytes_only<R>(v: c_long, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         return None;
     }
     rt::with_arg_bytes(v as i64, f)
-}
-
-#[inline]
-unsafe fn view_slice<'a>(v: c_long) -> Option<&'a [u8]> {
-    if !rt::maybe_ptr(v as i64) {
-        return None;
-    }
-    if rt::is_bytes(v as i64) {
-        let p = v as *const u8;
-        let len = (p as *const usize).read_unaligned();
-        return Some(std::slice::from_raw_parts(p.add(HDR_SIZE), len));
-    }
-    rt::cstr_bytes(v as *const c_char)
 }
 
 #[no_mangle]
@@ -73,15 +57,18 @@ pub extern "C" fn llm_is_bytes(v: c_long) -> c_int {
 /// it as a `(pointer, length)` pair. Returns 0 when `v` is neither.
 #[no_mangle]
 pub extern "C" fn llm_bytes_view(v: c_long, data: *mut *const u8, len: *mut usize) -> c_int {
-    // SAFETY: caller provides live llmlang value `v` and writable out-pointers `data`, `len`.
-    unsafe {
-        let Some(slice) = view_slice(v) else {
-            return 0;
-        };
-        *data = slice.as_ptr();
-        *len = slice.len();
-        1
+    if data.is_null() || len.is_null() {
+        return 0;
     }
+    let Some((ptr, n)) = rt::with_arg_bytes(v as i64, |slice| (slice.as_ptr(), slice.len())) else {
+        return 0;
+    };
+    // SAFETY: caller provides writable out-pointers `data`, `len` and keeps `v` live.
+    unsafe {
+        *data = ptr;
+        *len = n;
+    }
+    1
 }
 
 // --- base64 / base64url ---------------------------------------------------
@@ -204,7 +191,7 @@ pub extern "C" fn llm_b64_decode(inp: *const c_char, len: usize, url: c_int) -> 
     let Some(decoded) = decode_b64_strict(slice, url != 0) else {
         return std::ptr::null_mut();
     };
-    llm_bytes_from(decoded.as_ptr() as *const c_void, decoded.len())
+    rt::new_bytes(&decoded) as *mut c_void
 }
 
 // --- hex ------------------------------------------------------------------
@@ -253,11 +240,8 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 #[no_mangle]
 pub extern "C" fn bytes_from_str(s: c_long) -> c_long {
-    // SAFETY: `s` is a live llmlang argument for the duration of this call.
-    match unsafe { view_slice(s) } {
-        Some(slice) => llm_bytes_from(slice.as_ptr() as *const c_void, slice.len()) as c_long,
-        None => llm_bytes_new(0) as c_long,
-    }
+    rt::with_arg_bytes(s as i64, |slice| rt::new_bytes(slice) as c_long)
+        .unwrap_or_else(|| llm_bytes_new(0) as c_long)
 }
 
 #[no_mangle]
@@ -274,8 +258,7 @@ pub extern "C" fn bytes_to_str(b: c_long) -> c_long {
 
 #[no_mangle]
 pub extern "C" fn bytes_len(b: c_long) -> c_long {
-    // SAFETY: `b` is a live llmlang argument for the duration of this call.
-    unsafe { view_slice(b) }.map(|s| s.len() as c_long).unwrap_or(0)
+    rt::with_arg_bytes(b as i64, |s| s.len() as c_long).unwrap_or(0)
 }
 
 #[no_mangle]
@@ -305,180 +288,169 @@ pub extern "C" fn bytes_slice(b: c_long, off: c_long, len: c_long) -> c_long {
 
 #[no_mangle]
 pub extern "C" fn bytes_concat(a: c_long, b: c_long) -> c_long {
-    // SAFETY: `a` and `b` are live llmlang arguments for the duration of this call.
-    let (Some(da), Some(db)) = (unsafe { view_slice(a) }, unsafe { view_slice(b) }) else {
-        return 0;
-    };
-    let Some(total) = da.len().checked_add(db.len()) else {
-        return 0;
-    };
-    new_bytes_with(total, |dst| {
-        dst[..da.len()].copy_from_slice(da);
-        dst[da.len()..].copy_from_slice(db);
-        Some(total)
-    }) as c_long
+    rt::with_arg_bytes(a as i64, |da| {
+        rt::with_arg_bytes(b as i64, |db| {
+            let total = da.len().checked_add(db.len())?;
+            Some(new_bytes_with(total, |dst| {
+                dst[..da.len()].copy_from_slice(da);
+                dst[da.len()..].copy_from_slice(db);
+                Some(total)
+            }) as c_long)
+        })
+        .flatten()
+    })
+    .flatten()
+    .unwrap_or(0)
 }
 
 #[no_mangle]
 pub extern "C" fn bytes_find(hay: c_long, needle: c_long) -> c_long {
-    // SAFETY: `hay` and `needle` are live llmlang arguments for the duration of this call.
-    let (Some(h), Some(n)) = (unsafe { view_slice(hay) }, unsafe { view_slice(needle) }) else {
-        return -1;
-    };
-    if n.is_empty() {
-        return 0;
-    }
-    memmem::find(h, n).map(|i| i as c_long).unwrap_or(-1)
+    rt::with_arg_bytes(hay as i64, |h| {
+        rt::with_arg_bytes(needle as i64, |n| {
+            if n.is_empty() {
+                0
+            } else {
+                memmem::find(h, n).map(|i| i as c_long).unwrap_or(-1)
+            }
+        })
+    })
+    .flatten()
+    .unwrap_or(-1)
 }
 
 #[no_mangle]
 pub extern "C" fn bytes_rfind(hay: c_long, needle: c_long) -> c_long {
-    // SAFETY: `hay` and `needle` are live llmlang arguments for the duration of this call.
-    let (Some(h), Some(n)) = (unsafe { view_slice(hay) }, unsafe { view_slice(needle) }) else {
-        return -1;
-    };
-    if n.len() > h.len() {
-        return -1;
-    }
-    if n.is_empty() {
-        return h.len() as c_long;
-    }
-    memmem::rfind(h, n).map(|i| i as c_long).unwrap_or(-1)
+    rt::with_arg_bytes(hay as i64, |h| {
+        rt::with_arg_bytes(needle as i64, |n| {
+            if n.len() > h.len() {
+                -1
+            } else if n.is_empty() {
+                h.len() as c_long
+            } else {
+                memmem::rfind(h, n).map(|i| i as c_long).unwrap_or(-1)
+            }
+        })
+    })
+    .flatten()
+    .unwrap_or(-1)
 }
 
 #[no_mangle]
 pub extern "C" fn bytes_eq(a: c_long, b: c_long) -> c_long {
-    // SAFETY: `a` and `b` are live llmlang arguments for the duration of this call.
-    let (Some(da), Some(db)) = (unsafe { view_slice(a) }, unsafe { view_slice(b) }) else {
-        return 0;
-    };
-    c_long::from(ct_eq(da, db))
+    rt::with_arg_bytes(a as i64, |da| {
+        rt::with_arg_bytes(b as i64, |db| c_long::from(ct_eq(da, db)))
+    })
+    .flatten()
+    .unwrap_or(0)
 }
 
 #[no_mangle]
 pub extern "C" fn bytes_b64url(b: c_long) -> c_long {
-    // SAFETY: `b` is a live llmlang argument for the duration of this call.
-    match unsafe { view_slice(b) } {
-        Some(d) => encode_b64_string(d, true) as c_long,
-        None => rt::empty_string() as c_long,
-    }
+    rt::with_arg_bytes(b as i64, |d| encode_b64_string(d, true) as c_long)
+        .unwrap_or_else(|| rt::empty_string() as c_long)
 }
 
 #[no_mangle]
 pub extern "C" fn bytes_b64(b: c_long) -> c_long {
-    // SAFETY: `b` is a live llmlang argument for the duration of this call.
-    match unsafe { view_slice(b) } {
-        Some(d) => encode_b64_string(d, false) as c_long,
-        None => rt::empty_string() as c_long,
-    }
+    rt::with_arg_bytes(b as i64, |d| encode_b64_string(d, false) as c_long)
+        .unwrap_or_else(|| rt::empty_string() as c_long)
 }
 
 #[no_mangle]
 pub extern "C" fn bytes_from_b64url(s: c_long) -> c_long {
-    // SAFETY: `s` is a live llmlang string argument (or integer/null).
-    let Some(bytes) = (unsafe { rt::arg_cstr_bytes(s as i64) }) else {
-        return 0;
-    };
-    let Some(decoded) = decode_b64_strict(bytes, true) else {
-        return 0;
-    };
-    llm_bytes_from(decoded.as_ptr() as *const c_void, decoded.len()) as c_long
+    rt::with_arg_cstr_bytes(s as i64, |bytes| {
+        decode_b64_strict(bytes, true).map(|decoded| rt::new_bytes(&decoded) as c_long)
+    })
+    .flatten()
+    .unwrap_or(0)
 }
 
 #[no_mangle]
 pub extern "C" fn bytes_from_b64(s: c_long) -> c_long {
-    // SAFETY: `s` is a live llmlang string argument (or integer/null).
-    let Some(bytes) = (unsafe { rt::arg_cstr_bytes(s as i64) }) else {
-        return 0;
-    };
-    let Some(decoded) = decode_b64_strict(bytes, false) else {
-        return 0;
-    };
-    llm_bytes_from(decoded.as_ptr() as *const c_void, decoded.len()) as c_long
+    rt::with_arg_cstr_bytes(s as i64, |bytes| {
+        decode_b64_strict(bytes, false).map(|decoded| rt::new_bytes(&decoded) as c_long)
+    })
+    .flatten()
+    .unwrap_or(0)
 }
 
 #[no_mangle]
 pub extern "C" fn bytes_hex(b: c_long) -> c_long {
-    // SAFETY: `b` is a live llmlang argument for the duration of this call.
-    let Some(d) = (unsafe { view_slice(b) }) else {
-        return rt::empty_string() as c_long;
-    };
-    let Some(out_len) = d.len().checked_mul(2) else {
-        return 0;
-    };
-    let mut buf = Vec::with_capacity(out_len);
-    for &byte in d {
-        buf.push(HEX[(byte >> 4) as usize]);
-        buf.push(HEX[(byte & 0x0f) as usize]);
-    }
-    rt::new_string_bytes(&buf) as c_long
+    rt::with_arg_bytes(b as i64, |d| {
+        let Some(out_len) = d.len().checked_mul(2) else {
+            return 0;
+        };
+        let mut buf = Vec::with_capacity(out_len);
+        for &byte in d {
+            buf.push(HEX[(byte >> 4) as usize]);
+            buf.push(HEX[(byte & 0x0f) as usize]);
+        }
+        rt::new_string_bytes(&buf) as c_long
+    })
+    .unwrap_or_else(|| rt::empty_string() as c_long)
 }
 
 #[no_mangle]
 pub extern "C" fn bytes_from_hex(s: c_long) -> c_long {
-    // SAFETY: `s` is a live llmlang string argument (or integer/null).
-    let Some(slice) = (unsafe { rt::arg_cstr_bytes(s as i64) }) else {
-        return 0;
-    };
-    let Some(decoded) = decode_hex(slice) else {
-        return 0;
-    };
-    llm_bytes_from(decoded.as_ptr() as *const c_void, decoded.len()) as c_long
+    rt::with_arg_cstr_bytes(s as i64, |slice| {
+        decode_hex(slice).map(|decoded| rt::new_bytes(&decoded) as c_long)
+    })
+    .flatten()
+    .unwrap_or(0)
 }
 
 /// Reads a whole file, refusing anything larger than `max_len` (0 = 64 MiB).
 #[no_mangle]
 pub extern "C" fn bytes_read_file(path: c_long, max_len: c_long) -> c_long {
-    // SAFETY: `path` is a live llmlang string argument (or integer/null).
-    let Some(path_bytes) = (unsafe { rt::arg_cstr_bytes(path as i64) }) else {
-        return 0;
-    };
-    let cap: u64 = if max_len > 0 { max_len as u64 } else { 64 << 20 };
-    let Ok(mut file) = File::open(Path::new(OsStr::from_bytes(path_bytes))) else {
-        return 0;
-    };
-    let Ok(meta) = file.metadata() else {
-        return 0;
-    };
-    if !meta.is_file() || meta.len() > cap {
-        return 0;
-    }
-    let want = meta.len() as usize;
-    new_bytes_with(want, |dst| {
-        let mut got = 0usize;
-        while got < want {
-            match file.read(&mut dst[got..]) {
-                Ok(0) => break,
-                Ok(n) => got += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
+    rt::with_arg_cstr_bytes(path as i64, |path_bytes| {
+        let cap: u64 = if max_len > 0 { max_len as u64 } else { 64 << 20 };
+        let Ok(mut file) = File::open(Path::new(OsStr::from_bytes(path_bytes))) else {
+            return 0;
+        };
+        let Ok(meta) = file.metadata() else {
+            return 0;
+        };
+        if !meta.is_file() || meta.len() > cap {
+            return 0;
         }
-        Some(got)
-    }) as c_long
+        let want = meta.len() as usize;
+        new_bytes_with(want, |dst| {
+            let mut got = 0usize;
+            while got < want {
+                match file.read(&mut dst[got..]) {
+                    Ok(0) => break,
+                    Ok(n) => got += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            Some(got)
+        }) as c_long
+    })
+    .unwrap_or(0)
 }
 
 #[no_mangle]
 pub extern "C" fn bytes_write_file(path: c_long, b: c_long) -> c_long {
-    // SAFETY: `path` and `b` are live llmlang arguments for the duration of this call.
-    let (Some(path_bytes), Some(d)) =
-        (unsafe { rt::arg_cstr_bytes(path as i64) }, unsafe { view_slice(b) })
-    else {
-        return -1;
-    };
-    let Ok(mut file) = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o644)
-        .open(Path::new(OsStr::from_bytes(path_bytes)))
-    else {
-        return -1;
-    };
-    if file.write_all(d).is_err() {
-        return -1;
-    }
-    d.len() as c_long
+    rt::with_arg_cstr_bytes(path as i64, |path_bytes| {
+        rt::with_arg_bytes(b as i64, |d| {
+            let Ok(mut file) = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o644)
+                .open(Path::new(OsStr::from_bytes(path_bytes)))
+            else {
+                return -1;
+            };
+            if file.write_all(d).is_err() {
+                return -1;
+            }
+            d.len() as c_long
+        })
+    })
+    .flatten()
+    .unwrap_or(-1)
 }
 
 #[cfg(test)]

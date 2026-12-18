@@ -526,7 +526,9 @@ mod duck {
             // SAFETY: `self.data` holds `self.len` elements matching `ty` for the chunk's lifetime.
             unsafe {
                 match ty {
-                    DUCKDB_TYPE_BOOLEAN => out.push_int(i64::from(*(self.data as *const bool).add(row))),
+                    DUCKDB_TYPE_BOOLEAN => {
+                        out.push_int(i64::from(*(self.data as *const u8).add(row) != 0))
+                    }
                     DUCKDB_TYPE_TINYINT => out.push_int((*(self.data as *const i8).add(row)) as i64),
                     DUCKDB_TYPE_SMALLINT => out.push_int((*(self.data as *const i16).add(row)) as i64),
                     DUCKDB_TYPE_INTEGER => out.push_int((*(self.data as *const i32).add(row)) as i64),

@@ -843,29 +843,6 @@ pub fn soa_adopted_sorted(inst: usize) -> Vec<c_long> {
     copy
 }
 
-#[no_mangle]
-pub extern "C" fn llm_soa_adopted_sorted(instance: *mut c_long, out: *mut *mut c_long) -> c_long {
-    if !out.is_null() {
-        unsafe { *out = std::ptr::null_mut() };
-    }
-    if instance.is_null() || out.is_null() {
-        return 0;
-    }
-    let copy = soa_adopted_sorted(instance as usize);
-    if copy.is_empty() {
-        return 0;
-    }
-    let buf = unsafe { libc::malloc(copy.len() * size_of::<c_long>()) as *mut c_long };
-    if buf.is_null() {
-        return 0;
-    }
-    unsafe {
-        std::ptr::copy_nonoverlapping(copy.as_ptr(), buf, copy.len());
-        *out = buf;
-    }
-    copy.len() as c_long
-}
-
 fn release_adopted(inst: usize) {
     if ADOPTED_LIVE.load(Ordering::Relaxed) == 0 {
         return;

@@ -410,12 +410,17 @@ pub extern "C" fn db_rows_init(r: *mut DbRows, nfields: c_int) {
     }
     let cols = if nfields > 0 { nfields as usize } else { 1 };
     let cap: usize = 16;
+    let bytes = cap.checked_mul(cols).and_then(|n| n.checked_mul(size_of::<c_long>()));
     // SAFETY: `r` points to valid caller-owned `DbRows` storage.
     unsafe {
+        let cells = match bytes {
+            Some(n) => libc::malloc(n) as *mut c_long,
+            None => std::ptr::null_mut(),
+        };
         (*r).nfields = nfields;
         (*r).count = 0;
-        (*r).cap = cap as c_long;
-        (*r).cells = libc::malloc(cap * cols * size_of::<c_long>()) as *mut c_long;
+        (*r).cap = if cells.is_null() { 0 } else { cap as c_long };
+        (*r).cells = cells;
         (*r).owned_vals = std::ptr::null_mut();
         (*r).n_owned = 0;
         (*r).cap_owned = 0;
@@ -431,32 +436,89 @@ pub extern "C" fn db_rows_add(r: *mut DbRows, row: *const c_long, owned: *const 
     unsafe {
         let r = &mut *r;
         let nf = r.nfields.max(0) as usize;
+        let drop_row_owned = || {
+            if !owned.is_null() {
+                for c in 0..nf {
+                    if *owned.add(c) != 0 {
+                        rt::drop_value(*row.add(c) as i64);
+                    }
+                }
+            }
+        };
+
+        let stride = nf.max(1);
+        let cur_count = r.count.max(0) as usize;
+        let cur_cap = r.cap.max(0) as usize;
+        if r.cells.is_null() || cur_count >= cur_cap {
+            let new_cap = if cur_cap > 0 {
+                cur_cap.checked_mul(2)
+            } else {
+                Some(16)
+            };
+            let new_bytes = new_cap
+                .and_then(|c| c.checked_mul(stride))
+                .and_then(|n| n.checked_mul(size_of::<c_long>()));
+            let Some((new_cap, new_bytes)) = new_cap.zip(new_bytes) else {
+                drop_row_owned();
+                return;
+            };
+            let p = libc::realloc(r.cells as *mut c_void, new_bytes) as *mut c_long;
+            if p.is_null() {
+                drop_row_owned();
+                return;
+            }
+            r.cells = p;
+            r.cap = new_cap as c_long;
+        }
+
         if !owned.is_null() {
+            let mut add_owned = 0usize;
             for c in 0..nf {
-                if *owned.add(c) == 0 {
-                    continue;
+                if *owned.add(c) != 0 {
+                    add_owned += 1;
                 }
-                if r.n_owned == r.cap_owned {
-                    r.cap_owned = if r.cap_owned != 0 { r.cap_owned * 2 } else { 64 };
-                    r.owned_vals = libc::realloc(
-                        r.owned_vals as *mut c_void,
-                        (r.cap_owned as usize) * size_of::<c_long>(),
-                    ) as *mut c_long;
+            }
+            if add_owned > 0 {
+                let cur_owned = r.n_owned.max(0) as usize;
+                let Some(need) = cur_owned.checked_add(add_owned) else {
+                    drop_row_owned();
+                    return;
+                };
+                let mut new_cap = r.cap_owned.max(0) as usize;
+                if need > new_cap || r.owned_vals.is_null() {
+                    if new_cap == 0 {
+                        new_cap = 64;
+                    }
+                    while new_cap < need {
+                        let Some(next) = new_cap.checked_mul(2) else {
+                            drop_row_owned();
+                            return;
+                        };
+                        new_cap = next;
+                    }
+                    let Some(new_bytes) = new_cap.checked_mul(size_of::<c_long>()) else {
+                        drop_row_owned();
+                        return;
+                    };
+                    let p = libc::realloc(r.owned_vals as *mut c_void, new_bytes) as *mut c_long;
+                    if p.is_null() {
+                        drop_row_owned();
+                        return;
+                    }
+                    r.owned_vals = p;
+                    r.cap_owned = new_cap as c_long;
                 }
-                *r.owned_vals.add(r.n_owned as usize) = *row.add(c);
-                r.n_owned += 1;
+                for c in 0..nf {
+                    if *owned.add(c) != 0 {
+                        *r.owned_vals.add(r.n_owned as usize) = *row.add(c);
+                        r.n_owned += 1;
+                    }
+                }
             }
         }
-        let stride = nf.max(1);
-        if r.count == r.cap {
-            r.cap *= 2;
-            r.cells = libc::realloc(
-                r.cells as *mut c_void,
-                (r.cap as usize) * stride * size_of::<c_long>(),
-            ) as *mut c_long;
-        }
+
         if nf > 0 {
-            std::ptr::copy_nonoverlapping(row, r.cells.add((r.count as usize) * nf), nf);
+            std::ptr::copy_nonoverlapping(row, r.cells.add(cur_count * nf), nf);
         }
         r.count += 1;
     }
@@ -471,23 +533,26 @@ pub extern "C" fn db_rows_finish(r: *mut DbRows) -> c_long {
     unsafe {
         let r = &mut *r;
         let nf = r.nfields.max(0) as usize;
-        let count = r.count.max(0) as usize;
-        let instance = libc::malloc((nf + 1) * size_of::<c_long>()) as *mut c_long;
-        *instance = count as c_long;
-        let alloc_rows = count.max(1);
+        let count = if r.cells.is_null() && nf > 0 { 0 } else { r.count.max(0) as usize };
+        let Some(mut soa) = rt::SoaBuilder::new(nf, count) else {
+            db_rows_abort(r);
+            return 0;
+        };
         for c in 0..nf {
-            let col = libc::malloc(alloc_rows * size_of::<c_long>()) as *mut c_long;
             for i in 0..count {
-                *col.add(i) = *r.cells.add(i * nf + c);
+                soa.set(c, i, *r.cells.add(i * nf + c));
             }
-            *instance.add(c + 1) = col as c_long;
         }
         libc::free(r.cells as *mut c_void);
         r.cells = std::ptr::null_mut();
-        if !r.owned_vals.is_null() && r.n_owned > 0 {
-            let slice = std::slice::from_raw_parts(r.owned_vals, r.n_owned as usize);
-            rt::soa_adopt_cells(instance as *mut c_void, slice);
-        }
+        r.count = 0;
+        r.cap = 0;
+        let adopted = if !r.owned_vals.is_null() && r.n_owned > 0 {
+            std::slice::from_raw_parts(r.owned_vals, r.n_owned as usize)
+        } else {
+            &[]
+        };
+        let instance = soa.finish(adopted);
         libc::free(r.owned_vals as *mut c_void);
         r.owned_vals = std::ptr::null_mut();
         r.n_owned = 0;
@@ -504,16 +569,19 @@ pub extern "C" fn db_rows_abort(r: *mut DbRows) {
     // SAFETY: `r` was initialized by `db_rows_init`; drops owned cells and frees staging buffers.
     unsafe {
         let r = &mut *r;
-        for i in 0..(r.n_owned.max(0) as usize) {
-            rt::drop_value(*r.owned_vals.add(i) as i64);
+        if !r.owned_vals.is_null() {
+            for i in 0..(r.n_owned.max(0) as usize) {
+                rt::drop_value(*r.owned_vals.add(i) as i64);
+            }
+            libc::free(r.owned_vals as *mut c_void);
         }
-        libc::free(r.owned_vals as *mut c_void);
         r.owned_vals = std::ptr::null_mut();
         r.n_owned = 0;
         r.cap_owned = 0;
         libc::free(r.cells as *mut c_void);
         r.cells = std::ptr::null_mut();
         r.count = 0;
+        r.cap = 0;
     }
 }
 

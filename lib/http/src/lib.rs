@@ -369,33 +369,40 @@ fn alloc_socket_handle<T>(sub_type: c_int, value: T) -> c_long {
 }
 
 #[inline]
-fn as_server<'a>(v: c_long) -> Option<&'a Arc<HttpServer>> {
-    if !rt::is_type(v as i64, rt::RT_TYPE_SOCKET) {
+fn with_server<R>(v: c_long, f: impl FnOnce(&Arc<HttpServer>) -> R) -> Option<R> {
+    let (ty, owned) = rt::probe_and_dup(v as i64)?;
+    let _guard = if owned { Some(rt::RtVal::from_raw(v as i64)) } else { None };
+    if ty != rt::RT_TYPE_SOCKET {
         return None;
     }
-    // SAFETY: verified live `RT_TYPE_SOCKET` allocation; `sub_type` identifies `Arc<HttpServer>`.
-    unsafe {
+    // SAFETY: verified live `RT_TYPE_SOCKET` allocation pinned by `_guard`.
+    let srv = unsafe {
         let h = v as *const SocketHandle<Arc<HttpServer>>;
         if (*h).sub_type != SOCKET_SUB_SERVER || (*h).inner.is_null() {
             return None;
         }
-        Some(&*(*h).inner)
-    }
+        &*(*h).inner
+    };
+    Some(f(srv))
 }
 
 #[inline]
-fn as_request<'a>(v: c_long) -> Option<&'a mut HttpRequest> {
-    if !rt::is_type(v as i64, rt::RT_TYPE_SOCKET) {
+fn with_request<R>(v: c_long, f: impl FnOnce(&mut HttpRequest) -> R) -> Option<R> {
+    let (ty, owned) = rt::probe_and_dup(v as i64)?;
+    let _guard = if owned { Some(rt::RtVal::from_raw(v as i64)) } else { None };
+    if ty != rt::RT_TYPE_SOCKET {
         return None;
     }
-    // SAFETY: verified live `RT_TYPE_SOCKET` allocation; `sub_type` identifies `HttpRequest`.
-    unsafe {
-        let h = v as *const SocketHandle<HttpRequest>;
+    // SAFETY: verified live `RT_TYPE_SOCKET` allocation pinned by `_guard`.
+    let mu = unsafe {
+        let h = v as *const SocketHandle<Mutex<HttpRequest>>;
         if (*h).sub_type != SOCKET_SUB_REQUEST || (*h).inner.is_null() {
             return None;
         }
-        Some(&mut *(*h).inner)
-    }
+        &*(*h).inner
+    };
+    let mut guard = mu.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&mut guard))
 }
 
 /// Safe pull-style reader over an HTTP request body for Rust components (`spool`, `multipart`).
@@ -406,40 +413,45 @@ pub struct BodyReader {
 impl BodyReader {
     /// `None` when `v` is not an HTTP request.
     pub fn new(v: i64) -> Option<BodyReader> {
-        as_request(v as c_long)?;
+        with_request(v as c_long, |_| ())?;
         Some(BodyReader { req: v as c_long })
     }
 
     /// `Ok(0)` at the end of the body; `Err(status)` when the transport failed
     /// (400 malformed, 408 timeout, 413 too large).
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, i32> {
-        let Some(req) = as_request(self.req) else {
-            return Err(400);
-        };
-        let n = req_body_read(req, buf);
-        if n < 0 {
-            let code = req.body_error;
-            return Err(if code == 0 { 400 } else { code });
-        }
-        Ok(n as usize)
+        with_request(self.req, |req| {
+            let n = req_body_read(req, buf);
+            if n < 0 {
+                let code = req.body_error;
+                Err(if code == 0 { 400 } else { code })
+            } else {
+                Ok(n as usize)
+            }
+        })
+        .unwrap_or(Err(400))
     }
 
     pub fn header(&self, name: &str) -> Option<String> {
-        let req = as_request(self.req)?;
         let target = name.as_bytes();
-        for (k, v) in req.headers.iter().rev() {
-            if k.as_bytes().eq_ignore_ascii_case(target) {
-                return Some(v.as_str().to_string());
+        with_request(self.req, |req| {
+            for (k, v) in req.headers.iter().rev() {
+                if k.as_bytes().eq_ignore_ascii_case(target) {
+                    return Some(v.as_str().to_string());
+                }
             }
-        }
-        None
+            None
+        })
+        .flatten()
     }
 
     pub fn max_body(&self) -> i64 {
-        as_request(self.req)
-            .and_then(|req| req.conn())
-            .map(|c| c.server.max_body.load(Ordering::Relaxed))
-            .unwrap_or(0)
+        with_request(self.req, |req| {
+            req.conn()
+                .map(|c| c.server.max_body.load(Ordering::Relaxed))
+                .unwrap_or(0)
+        })
+        .unwrap_or(0)
     }
 }
 
@@ -458,7 +470,7 @@ pub extern "C" fn llm_drop_socket(s: c_long) {
                 (*h).inner = null_mut();
             }
         } else if sub_type == SOCKET_SUB_REQUEST {
-            let h = s as *mut SocketHandle<HttpRequest>;
+            let h = s as *mut SocketHandle<Mutex<HttpRequest>>;
             if !(*h).inner.is_null() {
                 drop(Box::from_raw((*h).inner));
                 (*h).inner = null_mut();
@@ -723,25 +735,25 @@ fn reply_error(c: &mut HttpConn, status: c_int, msg: &str) {
 /// body starts with `"HTTP/1."` (the connection then closes).
 #[no_mangle]
 pub extern "C" fn llm_http_server_respond(req_ptr: c_long, data_str: *const c_char) -> c_long {
-    let Some(req) = as_request(req_ptr) else {
-        return 0;
-    };
-    let owns_conn = req.owns_conn;
-    let Some(c) = req.conn_mut() else {
-        return 0;
-    };
-    if c.responded {
-        return 0;
-    }
     let data_val = data_str as i64;
     let is_bytes = rt::is_bytes(data_val);
     let body = rt::arg_bytes_vec(data_val).unwrap_or_default();
-    if !is_bytes && body.starts_with(b"HTTP/1.") {
-        c.responded = true;
-        c.close_after = true;
-        return c_long::from(conn_write_all(c, &body));
-    }
-    c_long::from(conn_reply(c, 200, None, &body, owns_conn))
+    with_request(req_ptr, |req| {
+        let owns_conn = req.owns_conn;
+        let Some(c) = req.conn_mut() else {
+            return 0;
+        };
+        if c.responded {
+            return 0;
+        }
+        if !is_bytes && body.starts_with(b"HTTP/1.") {
+            c.responded = true;
+            c.close_after = true;
+            return c_long::from(conn_write_all(c, &body));
+        }
+        c_long::from(conn_reply(c, 200, None, &body, owns_conn))
+    })
+    .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -831,7 +843,7 @@ fn conn_read_request(c: &mut HttpConn, idle_deadline: i64, status: &mut c_int) -
                         ctx: Vec::new(),
                         in_guard_deny: false,
                     };
-                    let handle = alloc_socket_handle(SOCKET_SUB_REQUEST, req);
+                    let handle = alloc_socket_handle(SOCKET_SUB_REQUEST, Mutex::new(req));
                     if handle == 0 {
                         *status = 500;
                         return 0;
@@ -1258,9 +1270,7 @@ pub extern "C" fn llm_https_server(
         rt::drop_value(server_ptr as i64);
         return 0;
     }
-    if let Some(s) = as_server(server_ptr) {
-        s.tls_config.store(cfg, Ordering::Release);
-    }
+    with_server(server_ptr, |s| s.tls_config.store(cfg, Ordering::Release));
     server_ptr
 }
 
@@ -1285,7 +1295,7 @@ fn conn_start_tls(c: &mut HttpConn) -> bool {
 /// `( server`: serial accept, one request per connection (`Connection: close`).
 #[no_mangle]
 pub extern "C" fn llm_http_server_accept(server_ptr: c_long) -> c_long {
-    let Some(server) = as_server(server_ptr) else {
+    let Some(server) = with_server(server_ptr, Arc::clone) else {
         return 0;
     };
     let Some(listener) = server.listener() else {
@@ -1295,7 +1305,7 @@ pub extern "C" fn llm_http_server_accept(server_ptr: c_long) -> c_long {
         let Ok((stream, peer_ip, peer_port)) = accept_conn(&listener, 0) else {
             return 0;
         };
-        let mut conn = HttpConn::new(stream, Arc::clone(server), peer_ip, peer_port);
+        let mut conn = HttpConn::new(stream, Arc::clone(&server), peer_ip, peer_port);
         conn.close_after = true;
         if !conn_start_tls(&mut conn) {
             continue;
@@ -1309,14 +1319,19 @@ pub extern "C" fn llm_http_server_accept(server_ptr: c_long) -> c_long {
             }
             continue;
         }
-        let req = as_request(req_handle).unwrap();
-        req.owns_conn = true;
         let _ = Box::into_raw(conn); // ownership transferred to `HttpRequest`
-        let bad = request_prepare(req);
-        if bad != 0 {
-            if let Some(c) = req.conn_mut() {
-                reply_error(c, bad, reason_phrase(bad));
+        let bad = with_request(req_handle, |req| {
+            req.owns_conn = true;
+            let bad = request_prepare(req);
+            if bad != 0 {
+                if let Some(c) = req.conn_mut() {
+                    reply_error(c, bad, reason_phrase(bad));
+                }
             }
+            bad
+        })
+        .unwrap_or(500);
+        if bad != 0 {
             rt::drop_value(req_handle as i64);
             continue;
         }
@@ -1332,31 +1347,29 @@ pub extern "C" fn llm_http_server(op: c_long, arg: c_long) -> c_long {
         return listen_server(port.as_deref());
     }
     if op == 4 {
-        if let Some(server) = as_server(arg) {
-            server.close_listener();
-        }
+        with_server(arg, |server| server.close_listener());
         return 0;
     }
-    let Some(req) = as_request(arg) else {
-        return rt::empty_string() as c_long;
-    };
-    if op == 1 {
-        return rt::new_string_bytes(req.method.as_bytes()) as c_long;
-    }
-    if op == 2 {
-        return rt::new_string_bytes(req.path.as_bytes()) as c_long;
-    }
-    if op == 3 {
-        if req.body.is_none() {
-            let Some(raw_bytes) = read_full_body_vec(req) else {
-                return rt::empty_string() as c_long;
-            };
-            let cut = memchr::memchr(0, &raw_bytes).unwrap_or(raw_bytes.len());
-            req.body = Some(CBytes::from_bytes(&raw_bytes[..cut]));
+    with_request(arg, |req| {
+        if op == 1 {
+            return rt::new_string_bytes(req.method.as_bytes()) as c_long;
         }
-        return rt::new_string_bytes(req.body.as_ref().unwrap().as_bytes()) as c_long;
-    }
-    0
+        if op == 2 {
+            return rt::new_string_bytes(req.path.as_bytes()) as c_long;
+        }
+        if op == 3 {
+            if req.body.is_none() {
+                let Some(raw_bytes) = read_full_body_vec(req) else {
+                    return rt::empty_string() as c_long;
+                };
+                let cut = memchr::memchr(0, &raw_bytes).unwrap_or(raw_bytes.len());
+                req.body = Some(CBytes::from_bytes(&raw_bytes[..cut]));
+            }
+            return rt::new_string_bytes(req.body.as_ref().unwrap().as_bytes()) as c_long;
+        }
+        0
+    })
+    .unwrap_or_else(|| rt::empty_string() as c_long)
 }
 
 // ---------------------------------------------------------------------------
@@ -1387,22 +1400,75 @@ extern "C" fn connection_panic_hook(t: *mut c_void, _msg: *const c_char) {
     }
     if conn.current != 0 {
         // The unwind released the dispatcher's and handler's references to
-        // the request (SPEC-panic-unwinding.md); this connection's own
-        // reference, taken before dispatch, is the one left.
-        rt::drop_value(conn.current as i64);
+        // the request (SPEC-panic-unwinding.md); detach `req.conn` before
+        // freeing `conn`, then release this connection's own reference.
+        let cur = conn.current;
         conn.current = 0;
+        with_request(cur, |req| req.conn = null_mut());
+        rt::drop_value(cur as i64);
     }
     drop(conn);
     connection_closed(&s);
 }
 
-fn handle_unresponded(c: &mut HttpConn, req: &HttpRequest) {
+fn handle_unresponded(req: &mut HttpRequest) {
     eprintln!(
         "http: handler for {} {} returned without responding",
         req.method.as_str(),
         req.path.as_str()
     );
-    reply_error(c, 500, "Internal Server Error");
+    if let Some(c) = req.conn_mut() {
+        reply_error(c, 500, "Internal Server Error");
+    }
+}
+
+fn read_next_request(c_ptr: *mut HttpConn) -> c_long {
+    // SAFETY: `c_ptr` is uniquely owned by the calling `connection_task`; no `HttpRequest` borrows it here.
+    let c = unsafe { &mut *c_ptr };
+    let wait_ms = if c.requests > 0 {
+        c.server.idle_timeout_ms.load(Ordering::Relaxed)
+    } else {
+        c.server.header_timeout_ms.load(Ordering::Relaxed)
+    };
+    let deadline = rt::monotonic_ns() + ms(wait_ms);
+    let mut status: c_int = 0;
+    let mut req_handle: c_long;
+    // Waiting for the next request wakes every 250 ms so a shutdown
+    // closes idle keep-alive connections promptly.
+    loop {
+        let step = rt::monotonic_ns() + ms(250);
+        req_handle = conn_read_request(c, step.min(deadline), &mut status);
+        if req_handle != 0 || status != -1 {
+            break;
+        }
+        if c.server.shutting_down.load(Ordering::SeqCst) || rt::monotonic_ns() >= deadline {
+            status = 0;
+            break;
+        }
+    }
+    if req_handle == 0 {
+        if status > 0 {
+            reply_error(c, status, reason_phrase(status));
+        }
+        return 0;
+    }
+    c.requests += 1;
+    c.responded = false;
+    req_handle
+}
+
+fn finish_request(c_ptr: *mut HttpConn, req_handle: c_long) -> bool {
+    with_request(req_handle, |req| {
+        if req.conn().is_some_and(|c| !c.responded) {
+            handle_unresponded(req);
+        }
+        drain_body(req);
+        req.conn = null_mut();
+    });
+    // SAFETY: `req.conn` has been detached; `c_ptr` is exclusively owned by this task.
+    let c = unsafe { &*c_ptr };
+    c.server.served.fetch_add(1, Ordering::SeqCst);
+    c.close_after || c.server.shutting_down.load(Ordering::SeqCst)
 }
 
 /// Per-connection task.
@@ -1420,56 +1486,30 @@ extern "C-unwind" fn connection_task(arg: *mut c_void) {
     };
     if tls_ok {
         loop {
-            // SAFETY: `c_ptr` is uniquely owned by this task.
-            let c = unsafe { &mut *c_ptr };
-            let wait_ms = if c.requests > 0 {
-                c.server.idle_timeout_ms.load(Ordering::Relaxed)
-            } else {
-                c.server.header_timeout_ms.load(Ordering::Relaxed)
-            };
-            let deadline = rt::monotonic_ns() + ms(wait_ms);
-            let mut status: c_int = 0;
-            let mut req_handle: c_long;
-            // Waiting for the next request wakes every 250 ms so a shutdown
-            // closes idle keep-alive connections promptly.
-            loop {
-                let step = rt::monotonic_ns() + ms(250);
-                req_handle = conn_read_request(c, step.min(deadline), &mut status);
-                if req_handle != 0 || status != -1 {
-                    break;
-                }
-                if c.server.shutting_down.load(Ordering::SeqCst) || rt::monotonic_ns() >= deadline {
-                    status = 0;
-                    break;
-                }
-            }
+            let req_handle = read_next_request(c_ptr);
             if req_handle == 0 {
-                if status > 0 {
-                    reply_error(c, status, reason_phrase(status));
-                }
                 break;
             }
-            c.requests += 1;
-            c.responded = false;
-            let req = as_request(req_handle).unwrap();
-            let bad = request_prepare(req);
+            let bad = with_request(req_handle, request_prepare).unwrap_or(500);
             if bad != 0 {
-                reply_error(c, bad, reason_phrase(bad));
+                with_request(req_handle, |req| {
+                    if let Some(c) = req.conn_mut() {
+                        reply_error(c, bad, reason_phrase(bad));
+                    }
+                    req.conn = null_mut();
+                });
                 rt::drop_value(req_handle as i64);
                 break;
             }
             rt::dup_value(req_handle as i64); // keep the request alive until dispatch returns
-            c.current = req_handle;
+            // SAFETY: `c_ptr` is uniquely owned by this task; no `&mut HttpConn` lives across `dispatch`.
+            unsafe { (*c_ptr).current = req_handle };
             let _rv = dispatch(req_handle);
-            c.current = 0;
-            let req = as_request(req_handle).unwrap();
-            if !c.responded {
-                handle_unresponded(c, req);
-            }
-            drain_body(req);
+            // SAFETY: `dispatch` returned normally; `c_ptr` is uniquely owned by this task.
+            unsafe { (*c_ptr).current = 0 };
+            let should_close = finish_request(c_ptr, req_handle);
             rt::drop_value(req_handle as i64);
-            c.server.served.fetch_add(1, Ordering::SeqCst);
-            if c.close_after || c.server.shutting_down.load(Ordering::SeqCst) {
+            if should_close {
                 break;
             }
         }
@@ -1486,7 +1526,7 @@ extern "C-unwind" fn connection_task(arg: *mut c_void) {
 
 extern "C-unwind" fn acceptor_task(arg: *mut c_void) {
     let server_ptr = arg as c_long;
-    let s = as_server(server_ptr).unwrap();
+    let s = with_server(server_ptr, Arc::clone).unwrap();
     let mut next: u32 = 0;
     let ncar = rt::carrier_count().max(1) as u32;
     while !s.shutting_down.load(Ordering::SeqCst) {
@@ -1514,7 +1554,7 @@ extern "C-unwind" fn acceptor_task(arg: *mut c_void) {
                     continue;
                 }
             };
-        let c_ptr = Box::into_raw(HttpConn::new(stream, Arc::clone(s), peer_ip, peer_port));
+        let c_ptr = Box::into_raw(HttpConn::new(stream, Arc::clone(&s), peer_ip, peer_port));
         s.active.fetch_add(1, Ordering::SeqCst);
         let carrier = (next % ncar) as c_int;
         next = next.wrapping_add(1);
@@ -1525,10 +1565,11 @@ extern "C-unwind" fn acceptor_task(arg: *mut c_void) {
             let mut conn = unsafe { Box::from_raw(c_ptr) };
             reply_error(&mut conn, 503, "Service Unavailable");
             drop(conn);
-            connection_closed(s);
+            connection_closed(&s);
         }
     }
     s.acceptor_done.store(true, Ordering::SeqCst);
+    drop(s);
     rt::drop_value(server_ptr as i64);
 }
 
@@ -1540,7 +1581,7 @@ extern "C" fn on_stop_signal(_sig: c_int) {
 /// accepting, lets in-flight requests finish (up to `drain_ms`) and returns 0.
 #[no_mangle]
 pub extern "C" fn http_serve_rt(server_ptr: c_long, dispatch_ptr: c_long) -> c_long {
-    let Some(s) = as_server(server_ptr) else {
+    let Some(s) = with_server(server_ptr, Arc::clone) else {
         return -1;
     };
     if dispatch_ptr == 0 || s.listener().is_none() {
@@ -1590,23 +1631,23 @@ pub extern "C" fn http_set_limit(server_ptr: c_long, name_ptr: c_long, value: c_
     if value <= 0 {
         return 0;
     }
-    let Some(s) = as_server(server_ptr) else {
-        return 0;
-    };
     let v = value as i64;
-    rt::with_arg_cstr_bytes(name_ptr as i64, |n| {
-        match n {
-            b"max_body" => s.max_body.store(v, Ordering::Relaxed),
-            b"max_header" => s.max_header.store(v, Ordering::Relaxed),
-            b"header_timeout_ms" => s.header_timeout_ms.store(v, Ordering::Relaxed),
-            b"body_timeout_ms" => s.body_timeout_ms.store(v, Ordering::Relaxed),
-            b"idle_timeout_ms" => s.idle_timeout_ms.store(v, Ordering::Relaxed),
-            b"write_timeout_ms" => s.write_timeout_ms.store(v, Ordering::Relaxed),
-            b"max_connections" => s.max_connections.store(v, Ordering::Relaxed),
-            b"drain_ms" => s.drain_ms.store(v, Ordering::Relaxed),
-            _ => return 0,
-        }
-        1
+    with_server(server_ptr, |s| {
+        rt::with_arg_cstr_bytes(name_ptr as i64, |n| {
+            match n {
+                b"max_body" => s.max_body.store(v, Ordering::Relaxed),
+                b"max_header" => s.max_header.store(v, Ordering::Relaxed),
+                b"header_timeout_ms" => s.header_timeout_ms.store(v, Ordering::Relaxed),
+                b"body_timeout_ms" => s.body_timeout_ms.store(v, Ordering::Relaxed),
+                b"idle_timeout_ms" => s.idle_timeout_ms.store(v, Ordering::Relaxed),
+                b"write_timeout_ms" => s.write_timeout_ms.store(v, Ordering::Relaxed),
+                b"max_connections" => s.max_connections.store(v, Ordering::Relaxed),
+                b"drain_ms" => s.drain_ms.store(v, Ordering::Relaxed),
+                _ => return 0,
+            }
+            1
+        })
+        .unwrap_or(0)
     })
     .unwrap_or(0)
 }
@@ -1618,28 +1659,28 @@ pub extern "C" fn http_set_limit(server_ptr: c_long, name_ptr: c_long, value: c_
 /// `http set_ctx req key value` -> 1 (0 for a bad request or reserved `conn.*` key)
 #[no_mangle]
 pub extern "C" fn http_set_ctx(req_ptr: c_long, key_ptr: c_long, value: c_long) -> c_long {
-    let Some(req) = as_request(req_ptr) else {
-        return 0;
-    };
-    rt::with_arg_cstr_bytes(key_ptr as i64, |key| {
-        if key.starts_with(b"conn.") {
-            return 0; // reserved read-only transport metadata
-        }
-        let owned = if rt::probe_value(value as i64) >= 0 {
-            rt::dup_value(value as i64);
-            Some(rt::RtVal::from_raw(value as i64))
-        } else {
-            None
-        };
-        for e in &mut req.ctx {
-            if e.key.as_slice() == key {
-                e.value = value;
-                e._owned = owned;
-                return 1;
+    with_request(req_ptr, |req| {
+        rt::with_arg_cstr_bytes(key_ptr as i64, |key| {
+            if key.starts_with(b"conn.") {
+                return 0; // reserved read-only transport metadata
             }
-        }
-        req.ctx.push(CtxEntry { key: key.to_vec(), value, _owned: owned });
-        1
+            let owned = if rt::probe_value(value as i64) >= 0 {
+                rt::dup_value(value as i64);
+                Some(rt::RtVal::from_raw(value as i64))
+            } else {
+                None
+            };
+            for e in &mut req.ctx {
+                if e.key.as_slice() == key {
+                    e.value = value;
+                    e._owned = owned;
+                    return 1;
+                }
+            }
+            req.ctx.push(CtxEntry { key: key.to_vec(), value, _owned: owned });
+            1
+        })
+        .unwrap_or(0)
     })
     .unwrap_or(0)
 }
@@ -1693,19 +1734,19 @@ fn conn_ctx_get(req: &mut HttpRequest, key: &[u8]) -> c_long {
 /// `http ctx req key` -> the stored value (borrowed) or 0
 #[no_mangle]
 pub extern "C" fn http_ctx(req_ptr: c_long, key_ptr: c_long) -> c_long {
-    let Some(req) = as_request(req_ptr) else {
-        return 0;
-    };
-    rt::with_arg_cstr_bytes(key_ptr as i64, |key| {
-        for e in &req.ctx {
-            if e.key.as_slice() == key {
-                return e.value;
+    with_request(req_ptr, |req| {
+        rt::with_arg_cstr_bytes(key_ptr as i64, |key| {
+            for e in &req.ctx {
+                if e.key.as_slice() == key {
+                    return e.value;
+                }
             }
-        }
-        if key.starts_with(b"conn.") {
-            return conn_ctx_get(req, key);
-        }
-        0
+            if key.starts_with(b"conn.") {
+                return conn_ctx_get(req, key);
+            }
+            0
+        })
+        .unwrap_or(0)
     })
     .unwrap_or(0)
 }
@@ -1751,26 +1792,39 @@ fn guard_deny_problem_json(req: &mut HttpRequest) -> c_long {
     ))
 }
 
+fn enter_guard_deny_hook(req_ptr: c_long) -> Option<GuardDenyFn> {
+    let hook_addr = G_GUARD_DENY_FN.load(Ordering::SeqCst);
+    if hook_addr == 0 {
+        return None;
+    }
+    with_request(req_ptr, |req| {
+        if req.in_guard_deny {
+            return None;
+        }
+        req.in_guard_deny = true;
+        // SAFETY: `http_set_guard_deny` installs a valid `GuardDenyFn` pointer.
+        Some(unsafe { std::mem::transmute::<usize, GuardDenyFn>(hook_addr) })
+    })
+    .flatten()
+}
+
+fn leave_guard_deny_hook(req_ptr: c_long) {
+    with_request(req_ptr, |req| req.in_guard_deny = false);
+}
+
 /// Generated for a denial: calls the process-wide deny hook if installed,
 /// otherwise replies with RFC 9457 `application/problem+json`.
 ///
 /// MUST be `extern "C-unwind"` with no `Drop` locals live across `hook(req_ptr)`.
 #[no_mangle]
 pub extern "C-unwind" fn http_guard_deny(req_ptr: c_long) -> c_long {
-    let Some(req) = as_request(req_ptr) else {
-        return 0;
-    };
-    let hook_addr = G_GUARD_DENY_FN.load(Ordering::SeqCst);
-    if hook_addr != 0 && !req.in_guard_deny {
-        // SAFETY: `http_set_guard_deny` installs a valid `GuardDenyFn` pointer.
-        let hook: GuardDenyFn = unsafe { std::mem::transmute(hook_addr) };
-        req.in_guard_deny = true;
+    if let Some(hook) = enter_guard_deny_hook(req_ptr) {
         rt::dup_value(req_ptr as i64); // the llmlang deny function takes ownership of req
         let r = hook(req_ptr);
-        req.in_guard_deny = false;
+        leave_guard_deny_hook(req_ptr);
         return r;
     }
-    guard_deny_problem_json(req)
+    with_request(req_ptr, guard_deny_problem_json).unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -1785,47 +1839,47 @@ pub extern "C" fn http_reply(
     headers_ptr: c_long,
     body_ptr: c_long,
 ) -> c_long {
-    let Some(req) = as_request(req_ptr) else {
-        return 0;
-    };
-    let Some(c) = req.conn_mut() else {
-        return 0;
-    };
     let body = rt::arg_bytes_vec(body_ptr as i64).unwrap_or_default();
     let headers = rt::with_arg_cstr_bytes(headers_ptr as i64, <[u8]>::to_vec);
-    c_long::from(conn_reply(c, status as c_int, headers.as_deref(), &body, false))
+    with_request(req_ptr, |req| {
+        let Some(c) = req.conn_mut() else {
+            return 0;
+        };
+        c_long::from(conn_reply(c, status as c_int, headers.as_deref(), &body, false))
+    })
+    .unwrap_or(0)
 }
 
 /// `http body req`: the whole request body as Bytes (0 on error).
 #[no_mangle]
 pub extern "C" fn http_body(req_ptr: c_long) -> c_long {
-    let Some(req) = as_request(req_ptr) else {
-        return 0;
-    };
-    read_full_body_vec(req).map(|v| rt::new_bytes(&v) as c_long).unwrap_or(0)
+    with_request(req_ptr, |req| {
+        read_full_body_vec(req).map(|v| rt::new_bytes(&v) as c_long).unwrap_or(0)
+    })
+    .unwrap_or(0)
 }
 
 /// `http read_body req max`: the next chunk of the body as Bytes (empty at EOF),
 /// or 0 on error.
 #[no_mangle]
 pub extern "C" fn http_read_body(req_ptr: c_long, mut max: c_long) -> c_long {
-    let Some(req) = as_request(req_ptr) else {
-        return 0;
-    };
     if max <= 0 || max > (16 << 20) {
         max = 64 * 1024;
     }
-    llm_bytes::new_bytes_with(max as usize, |buf| {
-        let n = req_body_read(req, buf);
-        if n < 0 { None } else { Some(n as usize) }
-    }) as c_long
+    with_request(req_ptr, |req| {
+        llm_bytes::new_bytes_with(max as usize, |buf| {
+            let n = req_body_read(req, buf);
+            if n < 0 { None } else { Some(n as usize) }
+        }) as c_long
+    })
+    .unwrap_or(0)
 }
 
 /// `http body_error req`: the HTTP status describing why reading the body failed
 /// (400, 408, 413), or 0.
 #[no_mangle]
 pub extern "C" fn http_body_error(req_ptr: c_long) -> c_long {
-    as_request(req_ptr).map(|r| r.body_error as c_long).unwrap_or(0)
+    with_request(req_ptr, |r| r.body_error as c_long).unwrap_or(0)
 }
 
 #[no_mangle]
@@ -1898,16 +1952,16 @@ pub extern "C" fn http_decode(s: c_long) -> c_long {
 /// occurrence wins, returns a newly dup'd string or `""`).
 #[no_mangle]
 pub extern "C" fn llm_http_get_header(req_ptr: c_long, name_ptr: c_long) -> c_long {
-    let Some(req) = as_request(req_ptr) else {
-        return rt::empty_string() as c_long;
-    };
-    rt::with_arg_cstr_bytes(name_ptr as i64, |target| {
-        for (k, v) in &req.headers {
-            if k.as_bytes().eq_ignore_ascii_case(target) {
-                return v.to_rt_string();
+    with_request(req_ptr, |req| {
+        rt::with_arg_cstr_bytes(name_ptr as i64, |target| {
+            for (k, v) in &req.headers {
+                if k.as_bytes().eq_ignore_ascii_case(target) {
+                    return v.to_rt_string();
+                }
             }
-        }
-        rt::empty_string() as c_long
+            rt::empty_string() as c_long
+        })
+        .unwrap_or_else(|| rt::empty_string() as c_long)
     })
     .unwrap_or_else(|| rt::empty_string() as c_long)
 }

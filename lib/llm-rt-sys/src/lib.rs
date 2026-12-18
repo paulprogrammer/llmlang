@@ -122,15 +122,6 @@ pub unsafe fn cstr_bytes<'a>(p: *const c_char) -> Option<&'a [u8]> {
     }
 }
 
-/// Borrow a NUL-terminated C string as UTF-8, returning `None` for null or invalid UTF-8.
-///
-/// # Safety
-/// As for [`cstr_bytes`].
-#[inline]
-pub unsafe fn cstr_str<'a>(p: *const c_char) -> Option<&'a str> {
-    cstr_bytes(p).and_then(|b| std::str::from_utf8(b).ok())
-}
-
 /// Convert a possibly-null C string to an owned `String` (empty for null).
 ///
 /// # Safety
@@ -141,19 +132,6 @@ pub unsafe fn cstr_lossy(p: *const c_char) -> String {
         String::new()
     } else {
         CStr::from_ptr(p).to_string_lossy().into_owned()
-    }
-}
-
-/// Borrow an llmlang string argument as bytes (`None` for integers/null).
-///
-/// # Safety
-/// If `v` is above the pointer floor, it must point to a live NUL-terminated string.
-#[inline]
-pub unsafe fn arg_cstr_bytes<'a>(v: i64) -> Option<&'a [u8]> {
-    if !maybe_ptr(v) {
-        None
-    } else {
-        cstr_bytes(v as *const c_char)
     }
 }
 
