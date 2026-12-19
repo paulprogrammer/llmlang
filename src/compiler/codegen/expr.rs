@@ -1,1507 +1,926 @@
-use crate::compiler::ast::{Expr, FieldType, ParamType};
+use crate::compiler::codegen::CodeGen;
+use crate::compiler::hir::{DropKind, HirBlock, HirRvalue, HirStmt, HirType, LocalId, RuntimeOp};
 use crate::compiler::lexer::Token;
-use crate::compiler::codegen::{CodeGen, StackItem, VariableState};
+use inkwell::types::{BasicMetadataTypeEnum, BasicTypeEnum};
 use inkwell::values::BasicValueEnum;
-use std::collections::HashMap;
 
 impl<'ctx> CodeGen<'ctx> {
-    pub fn gen_expr(&self, expr: &Expr, stack: &mut Vec<StackItem<'ctx>>, expand_map: &HashMap<String, usize>) -> BasicValueEnum<'ctx> {
-        match expr {
-            Expr::Integer(i) => self.context.i64_type().const_int(*i as u64, false).into(),
-            Expr::Float(f) => self.context.f64_type().const_float(*f).into(),
-            Expr::String(s) => self.gen_string_constant(s),
-            Expr::Identifier(name) => {
-                let resolved = self.resolve_func_name(name);
-                if let Some(func) = self.module.get_function(&resolved) {
-                    func.as_global_value().as_pointer_value().into()
-                } else if let Some(func) = self.module.get_function(name) {
-                    func.as_global_value().as_pointer_value().into()
-                } else {
-                    panic!("E013: Unknown identifier {}", name);
+    pub fn emit_hir_block(
+        &self,
+        block: &HirBlock,
+        locals: &mut [Option<BasicValueEnum<'ctx>>],
+    ) -> BasicValueEnum<'ctx> {
+        for stmt in &block.stmts {
+            match stmt {
+                HirStmt::Let { id, ty: _, rvalue } => {
+                    let val = self.emit_hir_rvalue(rvalue, locals);
+                    locals[id.0 as usize] = Some(val);
                 }
-            }
-            Expr::DeBruijn(index) => {
-                if *index >= stack.len() {
-                    panic!("E003");
-                }
-                let actual_index = stack.len() - 1 - index;
-                let item = stack.get(actual_index).expect("E003");
-                if item.state == VariableState::Moved {
-                    panic!("E004");
-                }
-                item.value
-            }
-            Expr::BinaryOp(op, left, right) => {
-                let parallel_threshold = self.config.parallel_threshold;
-                let mut left_handle = None;
-                if self.parallel_depth.get() < self.max_parallel_depth && self.has_sufficient_stack() && left.is_pure() && left.complexity() > parallel_threshold {
-                    left_handle = Some(self.gen_parallel_expr(left, stack, expand_map));
-                }
-                let lhs_val = if let Some((handle, is_f64)) = left_handle {
-                    let join_fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into()], false);
-                    let join_fn = self.get_or_add_external_fn("llm_join", join_fn_type);
-                    let call = self.build_unwinding_call(join_fn, &[handle.into()], "join_res", stack, &[]);
-                    let raw = self.get_call_res(call);
-                    if is_f64 {
-                        self.builder.build_bit_cast(raw, self.context.f64_type(), "join_f64").unwrap()
-                    } else {
-                        raw
+                HirStmt::Drop { local, kind } => {
+                    if let Some(val) = locals[local.0 as usize] {
+                        self.emit_drop(val, *kind);
                     }
-                } else {
-                    self.gen_expr(left, stack, expand_map)
-                };
-                let operand_hold = self.hold_depth();
-                self.hold_operand(left, lhs_val, stack);
-                let rhs_val = self.gen_expr(right, stack, expand_map);
-                self.release_hold(operand_hold);
+                }
+            }
+        }
+        locals[block.result.0 as usize].expect("missing block result local")
+    }
 
-                let res: BasicValueEnum<'ctx> = if lhs_val.is_float_value() || rhs_val.is_float_value() {
-                    let lhs = if lhs_val.is_int_value() {
-                        self.builder.build_signed_int_to_float(lhs_val.into_int_value(), self.context.f64_type(), "fpromote").unwrap()
-                    } else {
-                        lhs_val.into_float_value()
-                    };
-                    let rhs = if rhs_val.is_int_value() {
-                        self.builder.build_signed_int_to_float(rhs_val.into_int_value(), self.context.f64_type(), "fpromote").unwrap()
-                    } else {
-                        rhs_val.into_float_value()
-                    };
+    fn local_val(&self, locals: &[Option<BasicValueEnum<'ctx>>], id: LocalId) -> BasicValueEnum<'ctx> {
+        locals[id.0 as usize].expect("uninitialized HIR local")
+    }
 
-                    match op {
-                        Token::Add => self.builder.build_float_add(lhs, rhs, "fadd").unwrap().into(),
-                        Token::Sub => self.builder.build_float_sub(lhs, rhs, "fsub").unwrap().into(),
-                        Token::Mul => self.builder.build_float_mul(lhs, rhs, "fmul").unwrap().into(),
-                        Token::Div => self.builder.build_float_div(lhs, rhs, "fdiv").unwrap().into(),
-                        Token::Eq => {
-                            let cmp = self.builder.build_float_compare(inkwell::FloatPredicate::OEQ, lhs, rhs, "feq").unwrap();
-                            self.builder.build_int_z_extend(cmp, self.context.i64_type(), "zext").unwrap().into()
-                        }
-                        Token::Lt => {
-                            let cmp = self.builder.build_float_compare(inkwell::FloatPredicate::OLT, lhs, rhs, "flt").unwrap();
-                            self.builder.build_int_z_extend(cmp, self.context.i64_type(), "zext").unwrap().into()
-                        }
-                        Token::Gt => {
-                            let cmp = self.builder.build_float_compare(inkwell::FloatPredicate::OGT, lhs, rhs, "fgt").unwrap();
-                            self.builder.build_int_z_extend(cmp, self.context.i64_type(), "zext").unwrap().into()
-                        }
-                        _ => panic!("E008"),
-                    }
-                } else {
-                    let lhs = self.as_int(lhs_val);
-                    let rhs = self.as_int(rhs_val);
-                    match op {
-                        Token::Add => self.builder.build_int_add(lhs, rhs, "add").unwrap().into(),
-                        Token::Sub => self.builder.build_int_sub(lhs, rhs, "sub").unwrap().into(),
-                        Token::Mul => self.builder.build_int_mul(lhs, rhs, "mul").unwrap().into(),
-                        Token::Div => self.builder.build_int_signed_div(lhs, rhs, "div").unwrap().into(),
-                        Token::Eq => {
-                            let cmp = self.builder.build_int_compare(inkwell::IntPredicate::EQ, lhs, rhs, "eq").unwrap();
-                            self.builder.build_int_z_extend(cmp, self.context.i64_type(), "zext").unwrap().into()
-                        }
-                        Token::Lt => {
-                            let cmp = self.builder.build_int_compare(inkwell::IntPredicate::SLT, lhs, rhs, "lt").unwrap();
-                            self.builder.build_int_z_extend(cmp, self.context.i64_type(), "zext").unwrap().into()
-                        }
-                        Token::Gt => {
-                            let cmp = self.builder.build_int_compare(inkwell::IntPredicate::SGT, lhs, rhs, "gt").unwrap();
-                            self.builder.build_int_z_extend(cmp, self.context.i64_type(), "zext").unwrap().into()
-                        }
-                        Token::BitAnd => self.builder.build_and(lhs, rhs, "and").unwrap().into(),
-                        Token::BitOr => self.builder.build_or(lhs, rhs, "or").unwrap().into(),
-                        Token::BitXor => self.builder.build_xor(lhs, rhs, "xor").unwrap().into(),
-                        _ => panic!("E008"),
-                    }
-                };
-                self.maybe_drop_val(left, lhs_val, stack);
-                self.maybe_drop_val(right, rhs_val, stack);
-                res
+    fn emit_hir_rvalue(
+        &self,
+        rvalue: &HirRvalue,
+        locals: &mut [Option<BasicValueEnum<'ctx>>],
+    ) -> BasicValueEnum<'ctx> {
+        let i64_ty = self.context.i64_type();
+        let f64_ty = self.context.f64_type();
+        match rvalue {
+            HirRvalue::IntConst(i) => i64_ty.const_int(*i as u64, false).into(),
+            HirRvalue::FloatConst(f) => f64_ty.const_float(*f).into(),
+            HirRvalue::StrConst(s) => self.gen_string_constant(s),
+            HirRvalue::FnRef(callee) => {
+                let func = self
+                    .module
+                    .get_function(callee)
+                    .unwrap_or_else(|| panic!("E013: Unknown identifier {}", callee));
+                self.builder
+                    .build_ptr_to_int(func.as_global_value().as_pointer_value(), i64_ty, "fn_ptr")
+                    .unwrap()
+                    .into()
             }
-            Expr::Move(inner) => {
-                if let Expr::DeBruijn(index) = **inner {
-                    let actual_index = stack.len() - 1 - index;
-                    let val = {
-                        let item = stack.get_mut(actual_index).expect("E003");
-                        if item.state == VariableState::Moved {
-                            panic!("E005");
-                        }
-                        if item.state == VariableState::Borrowed {
-                            panic!("E016");
-                        }
-                        item.state = VariableState::Moved;
-                        item.value
-                    };
-                    val
-                } else if let Expr::Expand(name) = &**inner {
-                    let index = *expand_map.get(name).expect("E013");
-                    let item = stack.get_mut(index).expect("E003");
-                    if item.state == VariableState::Moved {
-                        panic!("E005");
+            HirRvalue::Use(id) => self.local_val(locals, *id),
+            HirRvalue::Dup(id) => {
+                let v = self.local_val(locals, *id);
+                let fn_ty = i64_ty.fn_type(&[i64_ty.into()], false);
+                let dup_fn = self.get_or_add_external_fn("llm_dup", fn_ty);
+                let call = self.builder.build_call(dup_fn, &[v.into()], "dup").unwrap();
+                self.get_call_res(call)
+            }
+            HirRvalue::IntToFloat(id) => {
+                let iv = self.as_int(self.local_val(locals, *id));
+                self.builder
+                    .build_signed_int_to_float(iv, f64_ty, "to_f64")
+                    .unwrap()
+                    .into()
+            }
+            HirRvalue::ToInt(id) => self.as_int(self.local_val(locals, *id)).into(),
+            HirRvalue::IntBinOp { op, lhs, rhs } => {
+                let l = self.as_int(self.local_val(locals, *lhs));
+                let r = self.as_int(self.local_val(locals, *rhs));
+                match op {
+                    Token::Add => self.builder.build_int_add(l, r, "add").unwrap().into(),
+                    Token::Sub => self.builder.build_int_sub(l, r, "sub").unwrap().into(),
+                    Token::Mul => self.builder.build_int_mul(l, r, "mul").unwrap().into(),
+                    Token::Div => self.builder.build_int_signed_div(l, r, "div").unwrap().into(),
+                    Token::Eq => {
+                        let cmp = self
+                            .builder
+                            .build_int_compare(inkwell::IntPredicate::EQ, l, r, "eq")
+                            .unwrap();
+                        self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into()
                     }
-                    if item.state == VariableState::Borrowed {
-                        panic!("E016");
+                    Token::Lt => {
+                        let cmp = self
+                            .builder
+                            .build_int_compare(inkwell::IntPredicate::SLT, l, r, "lt")
+                            .unwrap();
+                        self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into()
                     }
-                    item.state = VariableState::Moved;
-                    item.value
-                } else {
-                    self.gen_expr(inner, stack, expand_map)
+                    Token::Gt => {
+                        let cmp = self
+                            .builder
+                            .build_int_compare(inkwell::IntPredicate::SGT, l, r, "gt")
+                            .unwrap();
+                        self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into()
+                    }
+                    Token::BitAnd => self.builder.build_and(l, r, "and").unwrap().into(),
+                    Token::BitOr => self.builder.build_or(l, r, "or").unwrap().into(),
+                    Token::BitXor => self.builder.build_xor(l, r, "xor").unwrap().into(),
+                    _ => panic!("E008"),
                 }
             }
-            Expr::Borrow(inner) | Expr::MutBorrow(inner) => self.gen_expr(inner, stack, expand_map),
-            Expr::New(shape_name, count_expr) => {
-                let count_val = self.gen_expr(count_expr, stack, expand_map);
-                let count = self.as_int(count_val);
-                let n_fields = self.shapes.borrow().get(shape_name).expect("E006").len();
-                let (_, struct_ptr_int) = self.gen_soa_alloc(count, n_fields);
-                struct_ptr_int.into()
-            }
-            Expr::Get(instance_expr, field_name, index_expr) => {
-                let struct_ptr_val = self.gen_expr(instance_expr, stack, expand_map);
-                let struct_ptr_int = self.as_int(struct_ptr_val);
-                let struct_ptr = self.builder.build_int_to_ptr(struct_ptr_int, self.context.ptr_type(inkwell::AddressSpace::default()), "struct_ptr").unwrap();
-                let operand_hold = self.hold_depth();
-                self.hold_operand(instance_expr, struct_ptr_val, stack);
-                let index_val = self.gen_expr(index_expr, stack, expand_map);
-                self.release_hold(operand_hold);
-                let index = self.as_int(index_val);
-                let (field_idx, field_type_name) = self.resolve_soa_field(instance_expr, field_name, stack, expand_map);
-                // A typed f64 field holds IEEE bits: load it as a double.
-                let inferred = self.infer_shape_in(instance_expr, stack, expand_map);
-                let llvm_field_type = if self.field_type_at(inferred.as_deref(), field_idx as usize) == Some(FieldType::F64) {
-                    self.context.f64_type().into()
-                } else {
-                    self.get_llvm_type(&field_type_name)
-                };
-                let (col_ptr, _) = self.gen_soa_col_ptr(struct_ptr, field_idx);
-                let loaded = self.gen_soa_elem_load(llvm_field_type, col_ptr, index);
-                self.maybe_drop_val(instance_expr, struct_ptr_val, stack);
-                self.maybe_drop_val(index_expr, index_val, stack);
-                loaded
-            }
-            Expr::Set(instance_expr, field_name, index_expr, value_expr) => {
-                let struct_ptr_val = self.gen_expr(instance_expr, stack, expand_map);
-                let struct_ptr_int = self.as_int(struct_ptr_val);
-                let struct_ptr = self.builder.build_int_to_ptr(struct_ptr_int, self.context.ptr_type(inkwell::AddressSpace::default()), "struct_ptr").unwrap();
-                let operand_hold = self.hold_depth();
-                self.hold_operand(instance_expr, struct_ptr_val, stack);
-                let index_val = self.gen_expr(index_expr, stack, expand_map);
-                let index = self.as_int(index_val);
-                let value = self.gen_expr(value_expr, stack, expand_map);
-                self.release_hold(operand_hold);
-                let (field_idx, field_type_name) = self.resolve_soa_field(instance_expr, field_name, stack, expand_map);
-                // A typed f64 field holds IEEE bits; an integer value (a
-                // parameter, say) is converted rather than stored raw.
-                let inferred = self.infer_shape_in(instance_expr, stack, expand_map);
-                let (llvm_field_type, value) = if self.field_type_at(inferred.as_deref(), field_idx as usize) == Some(FieldType::F64) {
-                    let v = if value.is_int_value() {
-                        self.builder.build_signed_int_to_float(value.into_int_value(), self.context.f64_type(), "to_f64").unwrap().into()
-                    } else if value.is_pointer_value() {
-                        let i = self.as_int(value);
-                        self.builder.build_signed_int_to_float(i, self.context.f64_type(), "to_f64").unwrap().into()
-                    } else {
-                        value
-                    };
-                    (self.context.f64_type().into(), v)
-                } else {
-                    (self.get_llvm_type(&field_type_name), value)
-                };
-                let (col_ptr, _) = self.gen_soa_col_ptr(struct_ptr, field_idx);
-                // The instance owns what S stores when it is a str or bytes
-                // field: a fresh or moved owned value is handed over, while a
-                // non-owned value gets a reference of its own. Non-zero check
-                // keeps null sentinels untouched.
-                let field_kind = self.field_type_at(inferred.as_deref(), field_idx as usize);
-                let text_or_bytes_field = matches!(field_kind, Some(FieldType::Str | FieldType::Bytes));
-                let mut stored = value;
-                if text_or_bytes_field
-                    && value.is_int_value()
-                    && !crate::compiler::analysis::is_null_sentinel(value_expr)
-                {
-                    let i64_type = self.context.i64_type();
-                    if !self.is_owned_ptr(value_expr, stack) {
-                        let dup_fn = self.get_or_add_external_fn("llm_dup", i64_type.fn_type(&[i64_type.into()], false));
-                        let call = self.builder.build_call(dup_fn, &[value.into()], "cell_ref").unwrap();
-                        stored = self.get_call_res(call);
+            HirRvalue::FloatBinOp { op, lhs, rhs } => {
+                let l = self.local_val(locals, *lhs).into_float_value();
+                let r = self.local_val(locals, *rhs).into_float_value();
+                match op {
+                    Token::Add => self.builder.build_float_add(l, r, "fadd").unwrap().into(),
+                    Token::Sub => self.builder.build_float_sub(l, r, "fsub").unwrap().into(),
+                    Token::Mul => self.builder.build_float_mul(l, r, "fmul").unwrap().into(),
+                    Token::Div => self.builder.build_float_div(l, r, "fdiv").unwrap().into(),
+                    Token::Eq => {
+                        let cmp = self
+                            .builder
+                            .build_float_compare(inkwell::FloatPredicate::OEQ, l, r, "feq")
+                            .unwrap();
+                        self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into()
                     }
+                    Token::Lt => {
+                        let cmp = self
+                            .builder
+                            .build_float_compare(inkwell::FloatPredicate::OLT, l, r, "flt")
+                            .unwrap();
+                        self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into()
+                    }
+                    Token::Gt => {
+                        let cmp = self
+                            .builder
+                            .build_float_compare(inkwell::FloatPredicate::OGT, l, r, "fgt")
+                            .unwrap();
+                        self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into()
+                    }
+                    _ => panic!("E008"),
+                }
+            }
+            HirRvalue::MoneyOp { op, lhs, rhs } => {
+                let l = self.as_int(self.local_val(locals, *lhs));
+                let r = self.as_int(self.local_val(locals, *rhs));
+                let scale = i64_ty.const_int(crate::compiler::codegen::MONEY_SCALE, false);
+                match op {
+                    Token::Add => self.builder.build_int_add(l, r, "money_add").unwrap().into(),
+                    Token::Sub => self.builder.build_int_sub(l, r, "money_sub").unwrap().into(),
+                    Token::Mul => {
+                        let mul = self.builder.build_int_mul(l, r, "mul_raw").unwrap();
+                        self.builder
+                            .build_int_signed_div(mul, scale, "money_mul")
+                            .unwrap()
+                            .into()
+                    }
+                    Token::Div => {
+                        let scaled = self.builder.build_int_mul(l, scale, "lhs_scaled").unwrap();
+                        self.builder
+                            .build_int_signed_div(scaled, r, "money_div")
+                            .unwrap()
+                            .into()
+                    }
+                    _ => panic!("E008"),
+                }
+            }
+            HirRvalue::TimeOp { op, lhs, rhs } => {
+                let l = self.as_int(self.local_val(locals, *lhs));
+                let r = self.as_int(self.local_val(locals, *rhs));
+                match op {
+                    Token::Add => self.builder.build_int_add(l, r, "time_add").unwrap().into(),
+                    Token::Sub => self.builder.build_int_sub(l, r, "time_sub").unwrap().into(),
+                    _ => panic!("E008"),
+                }
+            }
+            HirRvalue::RuntimeCall { op, args } => self.emit_runtime_call(*op, args, locals),
+            HirRvalue::SoaNew { field_count, count } => {
+                let cnt = self.as_int(self.local_val(locals, *count));
+                self.gen_soa_alloc(cnt, *field_count).1.into()
+            }
+            HirRvalue::SoaLen { inst } => {
+                let ptr_int = self.as_int(self.local_val(locals, *inst));
+                let ptr = self
+                    .builder
+                    .build_int_to_ptr(
+                        ptr_int,
+                        self.context.ptr_type(inkwell::AddressSpace::default()),
+                        "soa_ptr",
+                    )
+                    .unwrap();
+                self.builder.build_load(i64_ty, ptr, "count").unwrap()
+            }
+            HirRvalue::SoaGet {
+                inst,
+                field_idx,
+                is_f64,
+                index,
+            } => {
+                let ptr_int = self.as_int(self.local_val(locals, *inst));
+                let struct_ptr = self
+                    .builder
+                    .build_int_to_ptr(
+                        ptr_int,
+                        self.context.ptr_type(inkwell::AddressSpace::default()),
+                        "struct_ptr",
+                    )
+                    .unwrap();
+                let idx = self.as_int(self.local_val(locals, *index));
+                let elem_ty: BasicTypeEnum = if *is_f64 { f64_ty.into() } else { i64_ty.into() };
+                let (col_ptr, _) = self.gen_soa_col_ptr(struct_ptr, *field_idx);
+                self.gen_soa_elem_load(elem_ty, col_ptr, idx)
+            }
+            HirRvalue::SoaSet {
+                inst,
+                field_idx,
+                is_f64,
+                index,
+                val,
+                adopt,
+            } => {
+                let ptr_int = self.as_int(self.local_val(locals, *inst));
+                let struct_ptr = self
+                    .builder
+                    .build_int_to_ptr(
+                        ptr_int,
+                        self.context.ptr_type(inkwell::AddressSpace::default()),
+                        "struct_ptr",
+                    )
+                    .unwrap();
+                let idx = self.as_int(self.local_val(locals, *index));
+                let v = self.local_val(locals, *val);
+                let elem_ty: BasicTypeEnum = if *is_f64 { f64_ty.into() } else { i64_ty.into() };
+                let (col_ptr, _) = self.gen_soa_col_ptr(struct_ptr, *field_idx);
+                if *adopt {
                     let adopt_fn = self.get_or_add_external_fn(
                         "llm_soa_adopt",
-                        self.context.void_type().fn_type(&[i64_type.into(), i64_type.into()], false),
+                        self.context
+                            .void_type()
+                            .fn_type(&[i64_ty.into(), i64_ty.into()], false),
                     );
-                    self.builder.build_call(adopt_fn, &[struct_ptr_int.into(), stored.into()], "").unwrap();
+                    self.builder
+                        .build_call(adopt_fn, &[ptr_int.into(), self.as_int(v).into()], "")
+                        .unwrap();
                 }
-                self.gen_soa_elem_store(llvm_field_type, col_ptr, index, stored);
-                self.maybe_drop_val(instance_expr, struct_ptr_val, stack);
-                self.maybe_drop_val(index_expr, index_val, stack);
-                value
+                self.gen_soa_elem_store(elem_ty, col_ptr, idx, v);
+                v
             }
-            Expr::If(cond_expr, true_expr, false_expr) => {
-                // When the result is owned (one branch yields a fresh
-                // value), every branch must hand over a reference of its
-                // own: `? @1 is_null $ note "<null>" $ note` is dropped by its
-                // binding, which used to free the borrowed note cell.
-                let whole_owned = self.is_owned_ptr(expr, stack);
-                let cond_val = self.gen_expr(cond_expr, stack, expand_map);
-                let cond = self.as_int(cond_val);
-                let zero = self.context.i64_type().const_int(0, false);
-                let cond_bool = self.builder.build_int_compare(inkwell::IntPredicate::NE, cond, zero, "ifcond").unwrap();
-                self.maybe_drop_val(cond_expr, cond_val, stack);
+            HirRvalue::SoaMap {
+                inst,
+                field_count,
+                field_idx,
+                is_f64_col,
+                func_name,
+                ocl_kernel,
+                unwind_drops,
+            } => self.emit_soa_map(
+                *inst,
+                *field_count,
+                *field_idx,
+                *is_f64_col,
+                func_name.as_deref(),
+                ocl_kernel.as_deref(),
+                unwind_drops,
+                locals,
+            ),
+            HirRvalue::SoaFilter {
+                inst,
+                field_count,
+                field_is_f64,
+                pred_name,
+                unwind_drops,
+            } => self.emit_soa_filter(
+                *inst,
+                *field_count,
+                field_is_f64,
+                pred_name.as_deref(),
+                unwind_drops,
+                locals,
+            ),
+            HirRvalue::Call {
+                callee,
+                args,
+                is_ffi,
+                unwind_drops,
+            } => {
+                let function = if let Some(f) = self.module.get_function(callee) {
+                    f
+                } else {
+                    let fn_type = self.llvm_fn_type(callee, callee, args.len());
+                    self.module.add_function(callee, fn_type, None)
+                };
+                let arg_vals: Vec<BasicValueEnum<'ctx>> =
+                    args.iter().map(|id| self.local_val(locals, *id)).collect();
+                let call = if *is_ffi {
+                    let meta: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
+                        arg_vals.iter().map(|a| (*a).into()).collect();
+                    let c = self.builder.build_call(function, &meta, "calltmp").unwrap();
+                    c.set_tail_call(true);
+                    c
+                } else {
+                    self.build_unwinding_call(
+                        function,
+                        &arg_vals,
+                        "calltmp",
+                        unwind_drops,
+                        locals,
+                        &[],
+                    )
+                };
+                self.get_call_res(call)
+            }
+            HirRvalue::If {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                let cond_val = self.as_int(self.local_val(locals, *cond));
+                let cond_bool = self
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::NE,
+                        cond_val,
+                        i64_ty.const_int(0, false),
+                        "ifcond",
+                    )
+                    .unwrap();
                 let parent_func = self.builder.get_insert_block().unwrap().get_parent().unwrap();
                 let true_bb = self.context.append_basic_block(parent_func, "then");
                 let false_bb = self.context.append_basic_block(parent_func, "else");
                 let merge_bb = self.context.append_basic_block(parent_func, "ifcont");
-                self.builder.build_conditional_branch(cond_bool, true_bb, false_bb).unwrap();
-                let initial_stack_state: Vec<VariableState> = stack.iter().map(|item| item.state).collect();
-                let initial_shapes: Vec<Option<String>> = stack.iter().map(|item| item.shape.clone()).collect();
-                let initial_is_ptr: Vec<bool> = stack.iter().map(|item| item.is_ptr).collect();
+                self.builder
+                    .build_conditional_branch(cond_bool, true_bb, false_bb)
+                    .unwrap();
+
                 self.builder.position_at_end(true_bb);
-                let true_owned = self.is_owned_ptr(true_expr, stack);
-                let mut true_val = self.gen_expr(true_expr, stack, expand_map);
-                if whole_owned {
-                    true_val = self.own_branch_value(true_val, true_owned);
-                }
-                let true_stack_state: Vec<VariableState> = stack.iter().map(|item| item.state).collect();
+                let mut true_val = self.emit_hir_block(then_block, locals);
                 self.builder.build_unconditional_branch(merge_bb).unwrap();
                 let true_bb_final = self.builder.get_insert_block().unwrap();
-                for (i, state) in initial_stack_state.iter().enumerate() {
-                    stack[i].state = *state;
-                    stack[i].shape = initial_shapes[i].clone();
-                    stack[i].is_ptr = initial_is_ptr[i];
-                }
+
                 self.builder.position_at_end(false_bb);
-                let false_owned = self.is_owned_ptr(false_expr, stack);
-                let mut false_val = self.gen_expr(false_expr, stack, expand_map);
-                if whole_owned {
-                    false_val = self.own_branch_value(false_val, false_owned);
-                }
-                let false_stack_state: Vec<VariableState> = stack.iter().map(|item| item.state).collect();
+                let mut false_val = self.emit_hir_block(else_block, locals);
                 self.builder.build_unconditional_branch(merge_bb).unwrap();
                 let false_bb_final = self.builder.get_insert_block().unwrap();
-                if true_stack_state != false_stack_state {
-                    panic!("E009");
-                }
+
                 self.builder.position_at_end(merge_bb);
+                if then_block.result_ty == HirType::Never && false_val.is_float_value() {
+                    true_val = f64_ty.const_float(0.0).into();
+                } else if else_block.result_ty == HirType::Never && true_val.is_float_value() {
+                    false_val = f64_ty.const_float(0.0).into();
+                }
                 if true_val.get_type() != false_val.get_type() {
-                    if true_val.is_float_value() && false_val.is_int_value() {
-                        let term = false_bb_final.get_terminator().unwrap();
-                        self.builder.position_before(&term);
-                        false_val = self
-                            .builder
-                            .build_signed_int_to_float(false_val.into_int_value(), self.context.f64_type(), "else_f64")
-                            .unwrap()
-                            .into();
-                        self.builder.position_at_end(merge_bb);
-                    } else if false_val.is_float_value() && true_val.is_int_value() {
+                    if true_val.is_pointer_value() {
                         let term = true_bb_final.get_terminator().unwrap();
                         self.builder.position_before(&term);
-                        true_val = self
-                            .builder
-                            .build_signed_int_to_float(true_val.into_int_value(), self.context.f64_type(), "then_f64")
-                            .unwrap()
-                            .into();
+                        true_val = self.as_int(true_val).into();
                         self.builder.position_at_end(merge_bb);
-                    } else {
-                        if true_val.is_pointer_value() {
-                            let term = true_bb_final.get_terminator().unwrap();
-                            self.builder.position_before(&term);
-                            true_val = self.as_int(true_val).into();
-                            self.builder.position_at_end(merge_bb);
-                        }
-                        if false_val.is_pointer_value() {
-                            let term = false_bb_final.get_terminator().unwrap();
-                            self.builder.position_before(&term);
-                            false_val = self.as_int(false_val).into();
-                            self.builder.position_at_end(merge_bb);
-                        }
+                    }
+                    if false_val.is_pointer_value() {
+                        let term = false_bb_final.get_terminator().unwrap();
+                        self.builder.position_before(&term);
+                        false_val = self.as_int(false_val).into();
+                        self.builder.position_at_end(merge_bb);
                     }
                 }
                 let phi = self.builder.build_phi(true_val.get_type(), "iftmp").unwrap();
                 phi.add_incoming(&[(&true_val, true_bb_final), (&false_val, false_bb_final)]);
                 phi.as_basic_value()
             }
-            Expr::Apply(func_expr, args) => {
-                if let Expr::Identifier(ref name) = **func_expr {
-                    let final_func_name = self.resolve_func_name(name);
-
-                    let template_opt = self.templates.borrow().get(&final_func_name).cloned();
-                    let args_hold = self.hold_depth();
-                    let mut args_vals = Vec::new();
-                    let mut handles = Vec::new();
-                    let parallel_threshold = self.config.parallel_threshold;
-                    for (i, arg) in args.iter().enumerate() {
-                        let is_db_query = name == "query" && self.imports.borrow().get(name).map(|m| m == "db").unwrap_or(false);
-                        let is_db_call = (name == "query" || name == "exec")
-                            && self.imports.borrow().get(name).map(|m| m == "db").unwrap_or(false);
-                        let params_idx = if name == "query" { 3 } else { 2 };
-                        let db_helper = self.imports.borrow().get(name).map(|m| m == "db").unwrap_or(false)
-                            && ((name == "insert" && args.len() == 3) || (name == "get" && args.len() == 4));
-                        let final_arg = if db_helper && (i == 1 || (i == 2 && name == "get")) {
-                            // SPEC-db-helpers.md: generate the statement from the
-                            // table and the row/key shape (checked by the verifier).
-                            let shapes = self.shapes.borrow();
-                            let fields_of = |e: &Expr| self.infer_shape(e, stack).and_then(|s| shapes.get(&s).cloned()).unwrap_or_default();
-                            match (name.as_str(), i, &args[1], &args[2]) {
-                                ("insert", 1, Expr::String(table), rows) => {
-                                    Expr::String(crate::compiler::analysis::db_helpers::insert_sql(table, &fields_of(rows)))
-                                }
-                                ("get", 1, Expr::String(table), Expr::String(out)) => {
-                                    let out_fields = shapes.get(out).cloned().unwrap_or_default();
-                                    Expr::String(crate::compiler::analysis::db_helpers::get_sql(table, &out_fields, &fields_of(&args[3])))
-                                }
-                                ("get", 2, _, Expr::String(out)) => {
-                                    Expr::String(shapes.get(out).cloned().unwrap_or_default().join(","))
-                                }
-                                _ => arg.clone(),
-                            }
-                        } else if is_db_call && i == 1 && args.len() == params_idx + 1 {
-                            // :name placeholders become ?N by params field position.
-                            match arg {
-                                Expr::String(sql) => {
-                                    let shape = self.infer_shape(&args[params_idx], stack);
-                                    let shapes = self.shapes.borrow();
-                                    let fields = shape.as_ref().and_then(|s| shapes.get(s)).cloned().unwrap_or_default();
-                                    let known = shape.as_deref().map(|s| (s, fields.as_slice()));
-                                    match crate::compiler::analysis::sql_params::resolve(sql, known, shapes.iter()) {
-                                        Ok(Some(rewritten)) => Expr::String(rewritten),
-                                        _ => arg.clone(),
-                                    }
-                                }
-                                _ => arg.clone(),
-                            }
-                        } else if is_db_query && i == 2 {
-                            if let Expr::String(shape_name) = arg {
-                                if let Some(fields) = self.shapes.borrow().get(shape_name) {
-                                    Expr::String(fields.join(","))
-                                } else {
-                                    arg.clone()
-                                }
-                            } else {
-                                arg.clone()
-                            }
-                        } else {
-                            arg.clone()
-                        };
-
-                        if self.parallel_depth.get() < self.max_parallel_depth && self.has_sufficient_stack() && i < args.len() - 1 && final_arg.is_pure() && final_arg.complexity() > parallel_threshold {
-                            handles.push((i, self.gen_parallel_expr(&final_arg, stack, expand_map)));
-                            args_vals.push(self.context.i64_type().const_int(0, false).into());
-                        } else {
-                            let v = self.gen_expr(&final_arg, stack, expand_map);
-                            // Held until the call consumes it: a panic in a
-                            // later argument releases it.
-                            if self.is_owned_ptr(&final_arg, stack) {
-                                self.hold(v, self.infer_shape(&final_arg, stack));
-                            }
-                            args_vals.push(v);
-                        }
-                    }
-                    if !handles.is_empty() {
-                        let join_fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into()], false);
-                        let join_fn = self.get_or_add_external_fn("llm_join", join_fn_type);
-                        for (idx, (handle, is_f64)) in handles {
-                            let call = self.build_unwinding_call(join_fn, &[handle.into()], "arg_join", stack, &[]);
-                            let raw = self.get_call_res(call);
-                            args_vals[idx] = if is_f64 {
-                                self.builder.build_bit_cast(raw, self.context.f64_type(), "arg_join_f64").unwrap()
-                            } else {
-                                raw
-                            };
-                        }
-                    }
-                    // The arguments are consumed from here on: by the
-                    // template's scope, the callee, or the release after
-                    // the call (held again there for its duration).
-                    self.release_hold(args_hold);
-                    if let Some((params, body)) = template_opt {
-                        let initial_stack_len = stack.len();
-                        let mut new_expand_map = HashMap::new();
-                        let mut is_owned = Vec::new();
-                        let prepared: Vec<_> = params
-                            .iter()
-                            .zip(args_vals.into_iter().zip(args.iter()))
-                            .map(|(param, (val, arg_expr))| {
-                                let stack_ptrs: Vec<bool> = stack.iter().map(|item| item.is_ptr).collect();
-                                let is_ptr = arg_expr.returns_ptr_with_stack(&stack_ptrs, &self.fn_returns_ptr.borrow());
-                                let shape = self.infer_shape(arg_expr, stack);
-                                let owned = self.is_owned_ptr(arg_expr, stack);
-                                (param, val, shape, is_ptr, owned)
-                            })
-                            .collect();
-                        for (param, val, shape, is_ptr, owned) in prepared {
-                            stack.push(StackItem { value: val, state: VariableState::Available, shape, is_ptr, owned });
-                            is_owned.push(owned);
-                            if param.expand {
-                                new_expand_map.insert(param.name.clone(), stack.len() - 1);
-                            }
-                        }
-                        let res = self.gen_expr(&body, stack, &new_expand_map);
-                        for (param_item, owned) in stack.drain(initial_stack_len..).zip(is_owned.into_iter()) {
-                            if owned && param_item.state == VariableState::Available {
-                                self.emit_auto_drop(param_item.value, param_item.shape.as_deref(), param_item.is_ptr);
-                            }
-                        }
-                        res
-                    } else {
-                        let function = if let Some(f) = self.module.get_function(&final_func_name) {
-                            f
-                        } else {
-                            let fn_decl = self.fn_param_decl.borrow();
-                            let imp_decl = self.import_param_decl.borrow();
-                            let arity = fn_decl
-                                .get(name)
-                                .or_else(|| fn_decl.get(&final_func_name))
-                                .or_else(|| imp_decl.get(name))
-                                .or_else(|| imp_decl.get(&final_func_name))
-                                .map(|v| v.len());
-                            if let Some(arg_count) = arity {
-                                let fn_type = self.llvm_fn_type(name, &final_func_name, arg_count);
-                                self.module.add_function(&final_func_name, fn_type, None)
-                            } else {
-                                panic!("E010: Function '{}' not found and cannot be declared", final_func_name);
-                            }
-                        };
-                        let mut call_args = Vec::new();
-
-                        let is_ffi = self
-                            .imports
-                            .borrow()
-                            .get(name)
-                            .is_some_and(|module| self.ffi_modules.borrow().contains(module));
-                        let is_user_defined = !is_ffi;
-
-                        let param_decls: Option<Vec<ParamType>> = {
-                            let fn_decl = self.fn_param_decl.borrow();
-                            let imp_decl = self.import_param_decl.borrow();
-                            fn_decl
-                                .get(&final_func_name)
-                                .or_else(|| fn_decl.get(name))
-                                .or_else(|| imp_decl.get(&final_func_name))
-                                .or_else(|| imp_decl.get(name))
-                                .cloned()
-                        };
-                        // Owned arguments (moved or fresh) to parameters the
-                        // callee only borrows: the caller still holds them and
-                        // releases them after the call. Shapes are excluded,
-                        // since the callee may return the same instance.
-                        let mut release_after: Vec<usize> = Vec::new();
-                        for (i, (arg, val)) in args.iter().zip(args_vals.clone().into_iter()).enumerate() {
-                            let mut final_val = val;
-                            let param_ty = param_decls.as_ref().and_then(|v| v.get(i));
-                            let param_dropped = param_ty.is_some_and(|t| t.callee_drops());
-                            let is_instance = matches!(param_ty, Some(ParamType::Shape(_) | ParamType::AnyShape));
-                            if is_user_defined && !param_dropped && !is_instance {
-                                release_after.push(i);
-                            }
-                            if is_user_defined
-                                && param_dropped
-                                && !is_instance
-                                && val.is_int_value()
-                                && !self.is_owned_ptr(arg, stack)
-                                && !crate::compiler::analysis::is_null_sentinel(arg)
-                            {
-                                let dup_fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into()], false);
-                                let dup_fn = self.get_or_add_external_fn("llm_dup", dup_fn_type);
-                                let call = self.builder.build_call(dup_fn, &[val.into()], "dup_val").unwrap();
-                                final_val = self.get_call_res(call);
-                            }
-                            // Coerce argument to match the callee's LLVM ABI parameter type
-                            // (f64 vs i64, plus function pointers to i64 for FFI callbacks).
-                            let expected_ty = function.get_type().get_param_types().get(i).copied();
-                            match expected_ty {
-                                Some(inkwell::types::BasicMetadataTypeEnum::FloatType(_)) if !final_val.is_float_value() => {
-                                    let iv = self.as_int(final_val);
-                                    final_val = self.builder.build_signed_int_to_float(iv, self.context.f64_type(), "arg_f64").unwrap().into();
-                                }
-                                Some(inkwell::types::BasicMetadataTypeEnum::IntType(_)) if !final_val.is_int_value() => {
-                                    final_val = self.as_int(final_val).into();
-                                }
-                                _ if final_val.is_pointer_value() => {
-                                    final_val = self.builder.build_ptr_to_int(final_val.into_pointer_value(), self.context.i64_type(), "fn_ptr_arg").unwrap().into();
-                                }
-                                _ => {}
-                            }
-                            call_args.push(final_val.into());
-                        }
-                        let call = if is_user_defined {
-                            // Owned arguments to parameters the callee only
-                            // borrows stay the caller's during the call.
-                            let kept: Vec<super::PendingOwned<'ctx>> = release_after.iter()
-                                .filter(|&&i| self.is_owned_ptr(&args[i], stack))
-                                .map(|&i| super::PendingOwned { value: args_vals[i], shape: self.infer_shape(&args[i], stack) })
-                                .collect();
-                            let plain: Vec<BasicValueEnum<'ctx>> = call_args.iter().map(|a: &inkwell::values::BasicMetadataValueEnum<'ctx>| BasicValueEnum::try_from(*a).unwrap()).collect();
-                            self.build_unwinding_call(function, &plain, "calltmp", stack, &kept)
-                        } else {
-                            let c = self.builder.build_call(function, &call_args, "calltmp").unwrap();
-                            c.set_tail_call(true);
-                            c
-                        };
-                        let res = self.get_call_res(call);
-                        if is_ffi {
-                            for (arg, val) in args.iter().zip(args_vals.into_iter()) {
-                                self.maybe_drop_val(arg, val, stack);
-                            }
-                        } else {
-                            for i in release_after {
-                                self.maybe_drop_val(&args[i], args_vals[i], stack);
-                            }
-                        }
-                        res
-                    }
-                } else {
-                    panic!("E012");
-                }
+            HirRvalue::Panic { msg, unwind_drops } => {
+                let msg_val = self.local_val(locals, *msg);
+                let panic_fn = self.get_or_add_external_fn(
+                    "llm_panic",
+                    self.context.void_type().fn_type(&[i64_ty.into()], false),
+                );
+                self.build_unwinding_call(panic_fn, &[msg_val], "", unwind_drops, locals, &[]);
+                i64_ty.const_int(0, false).into()
             }
-            Expr::Expand(name) => {
-                let stack_index = *expand_map.get(name).expect("E013");
-                let item = stack.get(stack_index).expect("E003");
-                if item.state == VariableState::Moved {
-                    panic!("E004");
-                }
-                item.value
-            }
-            Expr::Let(_name, val_expr, body_expr) => {
-                let val = self.gen_expr(val_expr, stack, expand_map);
-                let shape = self.infer_shape(val_expr, stack);
-                let stack_ptrs: Vec<bool> = stack.iter().map(|item| item.is_ptr).collect();
-                let is_ptr = val_expr.returns_ptr_with_stack(&stack_ptrs, &self.fn_returns_ptr.borrow());
-                stack.push(StackItem { value: val, state: VariableState::Available, shape, is_ptr, owned: true });
-                let mut res = self.gen_expr(body_expr, stack, expand_map);
-                let mut body_stack_ptrs = stack_ptrs;
-                body_stack_ptrs.push(is_ptr);
-                if res.is_int_value()
-                    && body_expr.returns_ptr_with_stack(&body_stack_ptrs, &self.fn_returns_ptr.borrow())
-                    && self.infer_shape(body_expr, stack).is_none()
-                    && !self.is_owned_ptr(body_expr, stack)
-                    && !crate::compiler::analysis::is_null_sentinel(body_expr)
-                {
-                    let dup_fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into()], false);
-                    let dup_fn = self.get_or_add_external_fn("llm_dup", dup_fn_type);
-                    let call = self.builder.build_call(dup_fn, &[res.into()], "let_ref").unwrap();
-                    res = self.get_call_res(call);
-                }
-                let item = stack.pop().unwrap();
-                if item.state == VariableState::Available {
-                    self.emit_auto_drop(item.value, item.shape.as_deref(), item.is_ptr);
-                }
-                res
-            }
-            Expr::Len(e) => {
-                let s_val = self.gen_expr(e, stack, expand_map);
-                let res = if let Some(_shape) = self.infer_shape(e, stack) {
-                    let s_int = self.as_int(s_val);
-                    let ptr = self.builder.build_int_to_ptr(s_int, self.context.ptr_type(inkwell::AddressSpace::default()), "soa_ptr").unwrap();
-                    self.builder.build_load(self.context.i64_type(), ptr, "count").unwrap()
-                } else {
-                    let fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into()], false);
-                    let func = self.get_or_add_external_fn("llm_len", fn_type);
-                    let call = self.builder.build_call(func, &[s_val.into()], "len").unwrap();
-                    self.get_call_res(call)
-                };
-                // `sl hdr $ req "x"` measures a fresh string: drop it (as sf does).
-                self.maybe_drop_val(e, s_val, stack);
-                res
-            }
-            Expr::Cat(l, r) => {
-                let l_val = self.gen_expr(l, stack, expand_map);
-                let depth = self.hold_depth();
-                if self.is_owned_ptr(l, stack) {
-                    self.hold(l_val, None);
-                }
-                let r_val = self.gen_expr(r, stack, expand_map);
-                self.release_hold(depth);
-                let fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into(), self.context.i64_type().into()], false);
-                let func = self.get_or_add_external_fn("llm_cat", fn_type);
-                let call = self.builder.build_call(func, &[l_val.into(), r_val.into()], "cat").unwrap();
-                let res = self.get_call_res(call);
-                self.maybe_drop_val(l, l_val, stack);
-                self.maybe_drop_val(r, r_val, stack);
-                res
-            }
-            Expr::Sub(s, b, l) => {
-                // Owned operands are held while later ones run (a panic there
-                // releases them); the runtime call below consumes them.
-                let operand_hold = self.hold_depth();
-                let s_val = self.gen_expr(s, stack, expand_map);
-                self.hold_operand(s, s_val, stack);
-                let b_val = self.gen_expr(b, stack, expand_map);
-                self.hold_operand(b, b_val, stack);
-                let l_val = self.gen_expr(l, stack, expand_map);
-                self.release_hold(operand_hold);
-                let fn_type = self.context.i64_type().fn_type(&[
-                    self.context.i64_type().into(),
-                    self.context.i64_type().into(),
-                    self.context.i64_type().into(),
-                ], false);
-                let func = self.get_or_add_external_fn("llm_sub", fn_type);
-                let call = self.builder.build_call(func, &[s_val.into(), b_val.into(), l_val.into()], "sub").unwrap();
-                let res = self.get_call_res(call);
-                self.maybe_drop_val(s, s_val, stack);
-                self.maybe_drop_val(b, b_val, stack);
-                self.maybe_drop_val(l, l_val, stack);
-                res
-            }
-            Expr::Loc(s, p) => {
-                // Owned operands are held while later ones run (a panic there
-                // releases them); the runtime call below consumes them.
-                let operand_hold = self.hold_depth();
-                let s_val = self.gen_expr(s, stack, expand_map);
-                self.hold_operand(s, s_val, stack);
-                let p_val = self.gen_expr(p, stack, expand_map);
-                self.release_hold(operand_hold);
-                let fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into(), self.context.i64_type().into()], false);
-                let func = self.get_or_add_external_fn("llm_loc", fn_type);
-                let call = self.builder.build_call(func, &[s_val.into(), p_val.into()], "loc").unwrap();
-                let res = self.get_call_res(call);
-                self.maybe_drop_val(s, s_val, stack);
-                self.maybe_drop_val(p, p_val, stack);
-                res
-            }
-            Expr::Reg(s, r) => {
-                // Owned operands are held while later ones run (a panic there
-                // releases them); the runtime call below consumes them.
-                let operand_hold = self.hold_depth();
-                let s_val = self.gen_expr(s, stack, expand_map);
-                self.hold_operand(s, s_val, stack);
-                let r_val = self.gen_expr(r, stack, expand_map);
-                self.release_hold(operand_hold);
-                let fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into(), self.context.i64_type().into()], false);
-                let func = self.get_or_add_external_fn("llm_reg", fn_type);
-                let call = self.builder.build_call(func, &[s_val.into(), r_val.into()], "reg").unwrap();
-                let res = self.get_call_res(call);
-                self.maybe_drop_val(s, s_val, stack);
-                self.maybe_drop_val(r, r_val, stack);
-                res
-            }
-            Expr::Read(h) => {
-                let h_val = self.gen_expr(h, stack, expand_map);
-                let fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into()], false);
-                let func = self.get_or_add_external_fn("llm_read", fn_type);
-                let call = self.builder.build_call(func, &[h_val.into()], "read").unwrap();
-                let res = self.get_call_res(call);
-                self.maybe_drop_val(h, h_val, stack);
-                res
-            }
-            Expr::Write(h, s) => {
-                // Owned operands are held while later ones run (a panic there
-                // releases them); the runtime call below consumes them.
-                let operand_hold = self.hold_depth();
-                let h_val = self.gen_expr(h, stack, expand_map);
-                self.hold_operand(h, h_val, stack);
-                let s_val = self.gen_expr(s, stack, expand_map);
-                self.release_hold(operand_hold);
-                let fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into(), self.context.i64_type().into()], false);
-                let func = self.get_or_add_external_fn("llm_write", fn_type);
-                let call = self.builder.build_call(func, &[h_val.into(), s_val.into()], "write").unwrap();
-                let res = self.get_call_res(call);
-                self.maybe_drop_val(h, h_val, stack);
-                self.maybe_drop_val(s, s_val, stack);
-                res
-            }
-            Expr::Str(e) => {
-                let val = self.gen_expr(e, stack, expand_map);
-                let res = if val.is_float_value() {
-                    let fn_type = self.context.i64_type().fn_type(&[self.context.f64_type().into()], false);
-                    let func = self.get_or_add_external_fn("llm_ftoa", fn_type);
-                    let call = self.builder.build_call(func, &[val.into()], "ftoa").unwrap();
-                    self.get_call_res(call)
-                } else {
-                    let fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into()], false);
-                    let func = self.get_or_add_external_fn("llm_itoa", fn_type);
-                    let call = self.builder.build_call(func, &[val.into()], "itoa").unwrap();
-                    self.get_call_res(call)
-                };
-                self.maybe_drop_val(e, val, stack);
-                res
-            }
-            Expr::Split(s, d, i) => {
-                // Owned operands are held while later ones run (a panic there
-                // releases them); the runtime call below consumes them.
-                let operand_hold = self.hold_depth();
-                let s_val = self.gen_expr(s, stack, expand_map);
-                self.hold_operand(s, s_val, stack);
-                let d_val = self.gen_expr(d, stack, expand_map);
-                self.hold_operand(d, d_val, stack);
-                let i_val = self.gen_expr(i, stack, expand_map);
-                self.release_hold(operand_hold);
-                let fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into(), self.context.i64_type().into(), self.context.i64_type().into()], false);
-                let func = self.get_or_add_external_fn("llm_split", fn_type);
-                let call = self.builder.build_call(func, &[s_val.into(), d_val.into(), i_val.into()], "split").unwrap();
-                let res = self.get_call_res(call);
-                self.maybe_drop_val(s, s_val, stack);
-                self.maybe_drop_val(d, d_val, stack);
-                self.maybe_drop_val(i, i_val, stack);
-                res
-            }
-            Expr::TimeNow => {
-                let fn_type = self.context.i64_type().fn_type(&[], false);
-                let func = self.get_or_add_external_fn("llm_tai_now", fn_type);
-                let call = self.builder.build_call(func, &[], "now").unwrap();
-                self.get_call_res(call)
-            }
-            Expr::TimeNano => {
-                let fn_type = self.context.i64_type().fn_type(&[], false);
-                let func = self.get_or_add_external_fn("llm_tai_nano", fn_type);
-                let call = self.builder.build_call(func, &[], "nano").unwrap();
-                self.get_call_res(call)
-            }
-            Expr::TimeGet(t, i) => {
-                // Owned operands are held while later ones run (a panic there
-                // releases them); the runtime call below consumes them.
-                let operand_hold = self.hold_depth();
-                let t_val = self.gen_expr(t, stack, expand_map);
-                self.hold_operand(t, t_val, stack);
-                let i_val = self.gen_expr(i, stack, expand_map);
-                self.release_hold(operand_hold);
-                let fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into(), self.context.i64_type().into()], false);
-                let func = self.get_or_add_external_fn("llm_tai_get", fn_type);
-                let call = self.builder.build_call(func, &[t_val.into(), i_val.into()], "get").unwrap();
-                let res = self.get_call_res(call);
-                self.maybe_drop_val(t, t_val, stack);
-                self.maybe_drop_val(i, i_val, stack);
-                res
-            }
-            Expr::TimeSet(y, m, d, h, mn, s) => {
-                // Owned operands are held while later ones run (a panic there
-                // releases them); the runtime call below consumes them.
-                let operand_hold = self.hold_depth();
-                let y_val = self.gen_expr(y, stack, expand_map);
-                self.hold_operand(y, y_val, stack);
-                let m_val = self.gen_expr(m, stack, expand_map);
-                self.hold_operand(m, m_val, stack);
-                let d_val = self.gen_expr(d, stack, expand_map);
-                self.hold_operand(d, d_val, stack);
-                let h_val = self.gen_expr(h, stack, expand_map);
-                self.hold_operand(h, h_val, stack);
-                let mn_val = self.gen_expr(mn, stack, expand_map);
-                self.hold_operand(mn, mn_val, stack);
-                let s_val = self.gen_expr(s, stack, expand_map);
-                self.release_hold(operand_hold);
-                let i64_type = self.context.i64_type();
-                let fn_type = i64_type.fn_type(&[i64_type.into(); 6], false);
-                let func = self.get_or_add_external_fn("llm_tai_set", fn_type);
-                let call = self.builder.build_call(func, &[y_val.into(), m_val.into(), d_val.into(), h_val.into(), mn_val.into(), s_val.into()], "set").unwrap();
-                let res = self.get_call_res(call);
-                self.maybe_drop_val(y, y_val, stack);
-                self.maybe_drop_val(m, m_val, stack);
-                self.maybe_drop_val(d, d_val, stack);
-                self.maybe_drop_val(h, h_val, stack);
-                self.maybe_drop_val(mn, mn_val, stack);
-                self.maybe_drop_val(s, s_val, stack);
-                res
-            }
-            Expr::Env(k) => {
-                let k_val = self.gen_expr(k, stack, expand_map);
-                let fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into()], false);
-                let func = self.get_or_add_external_fn("llm_getenv", fn_type);
-                let call = self.builder.build_call(func, &[k_val.into()], "getenv").unwrap();
-                let res = self.get_call_res(call);
-                self.maybe_drop_val(k, k_val, stack);
-                res
-            }
-            Expr::HttpClient(method, url, body) => {
-                // Owned operands are held while later ones run (a panic there
-                // releases them); the runtime call below consumes them.
-                let operand_hold = self.hold_depth();
-                let method_val = self.gen_expr(method, stack, expand_map);
-                self.hold_operand(method, method_val, stack);
-                let url_val = self.gen_expr(url, stack, expand_map);
-                self.hold_operand(url, url_val, stack);
-                let body_val = self.gen_expr(body, stack, expand_map);
-                self.release_hold(operand_hold);
-                let fn_type = self.context.i64_type().fn_type(&[
-                    self.context.i64_type().into(),
-                    self.context.i64_type().into(),
-                    self.context.i64_type().into(),
-                ], false);
-                let func = self.get_or_add_external_fn("llm_http_client", fn_type);
-                let call = self.builder.build_call(func, &[method_val.into(), url_val.into(), body_val.into()], "http_client").unwrap();
-                let res = self.get_call_res(call);
-                self.maybe_drop_val(method, method_val, stack);
-                self.maybe_drop_val(url, url_val, stack);
-                self.maybe_drop_val(body, body_val, stack);
-                res
-            }
-            Expr::HttpServer(op, arg) => {
-                // Owned operands are held while later ones run (a panic there
-                // releases them); the runtime call below consumes them.
-                let operand_hold = self.hold_depth();
-                let op_val = self.gen_expr(op, stack, expand_map);
-                self.hold_operand(op, op_val, stack);
-                let arg_val = self.gen_expr(arg, stack, expand_map);
-                self.release_hold(operand_hold);
-                let fn_type = self.context.i64_type().fn_type(&[
-                    self.context.i64_type().into(),
-                    self.context.i64_type().into(),
-                ], false);
-                let func = self.get_or_add_external_fn("llm_http_server", fn_type);
-                let call = self.builder.build_call(func, &[op_val.into(), arg_val.into()], "http_server").unwrap();
-                let res = self.get_call_res(call);
-                self.maybe_drop_val(op, op_val, stack);
-                self.maybe_drop_val(arg, arg_val, stack);
-                res
-            }
-            Expr::HttpHeader(req, name) => {
-                // Owned operands are held while later ones run (a panic there
-                // releases them); the runtime call below consumes them.
-                let operand_hold = self.hold_depth();
-                let req_val = self.gen_expr(req, stack, expand_map);
-                self.hold_operand(req, req_val, stack);
-                let name_val = self.gen_expr(name, stack, expand_map);
-                self.release_hold(operand_hold);
-                let fn_type = self.context.i64_type().fn_type(&[
-                    self.context.i64_type().into(),
-                    self.context.i64_type().into(),
-                ], false);
-                let func = self.get_or_add_external_fn("llm_http_get_header", fn_type);
-                let call = self.builder.build_call(func, &[req_val.into(), name_val.into()], "http_get_header").unwrap();
-                let res = self.get_call_res(call);
-                self.maybe_drop_val(req, req_val, stack);
-                self.maybe_drop_val(name, name_val, stack);
-                res
-            }
-            Expr::FileOpen(path, mode) => {
-                // Owned operands are held while later ones run (a panic there
-                // releases them); the runtime call below consumes them.
-                let operand_hold = self.hold_depth();
-                let path_val = self.gen_expr(path, stack, expand_map);
-                self.hold_operand(path, path_val, stack);
-                let mode_val = self.gen_expr(mode, stack, expand_map);
-                self.release_hold(operand_hold);
-                let fn_type = self.context.i64_type().fn_type(&[
-                    self.context.i64_type().into(),
-                    self.context.i64_type().into(),
-                ], false);
-                let func = self.get_or_add_external_fn("llm_file_open", fn_type);
-                let call = self.builder.build_call(func, &[path_val.into(), mode_val.into()], "file_open").unwrap();
-                let res = self.get_call_res(call);
-                self.maybe_drop_val(path, path_val, stack);
-                self.maybe_drop_val(mode, mode_val, stack);
-                res
-            }
-            Expr::Seq(e1, e2) => {
-                if let Expr::HttpClient(method, url, body) = &**e1 {
-                    // Owned operands are held while later ones run (a panic there
-                    // releases them); the runtime call below consumes them.
-                    let operand_hold = self.hold_depth();
-                    let method_val = self.gen_expr(method, stack, expand_map);
-                    self.hold_operand(method, method_val, stack);
-                    let url_val = self.gen_expr(url, stack, expand_map);
-                    self.hold_operand(url, url_val, stack);
-                    let body_val = self.gen_expr(body, stack, expand_map);
-                    self.release_hold(operand_hold);
-                    
-                    let fn_type = self.context.i64_type().fn_type(&[
-                        self.context.i64_type().into(), 
-                        self.context.i64_type().into(),
-                        self.context.i64_type().into(),
-                        self.context.i64_type().into()
-                    ], false);
-                    let func = self.get_or_add_external_fn("llm_emit_async", fn_type);
-                    self.builder.build_call(func, &[
-                        self.context.i64_type().const_int(1, false).into(),
-                        self.as_int(method_val).into(),
-                        self.as_int(url_val).into(),
-                        self.as_int(body_val).into(),
-                    ], "async_http").unwrap();
-                    
-                    self.maybe_drop_val(method, method_val, stack);
-                    self.maybe_drop_val(url, url_val, stack);
-                    self.maybe_drop_val(body, body_val, stack);
-                    
-                    self.gen_expr(e2, stack, expand_map)
-                } else {
-                    let v1 = self.gen_expr(e1, stack, expand_map);
-                    self.maybe_drop_val(e1, v1, stack);
-                    self.gen_expr(e2, stack, expand_map)
-                }
-            }
-            Expr::Pack(e) => {
-                let val = self.gen_expr(e, stack, expand_map);
-                let shape_name = self.infer_shape(e, stack).expect("E006");
-                let fields_csv = self.typed_fields_csv(&shape_name).expect("E006");
-                let val_int = self.as_int(val);
-                let fields_val = self.gen_string_constant(&fields_csv);
-                let fields_int = self.as_int(fields_val);
-                let fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into(), self.context.i64_type().into()], false);
-                let func = self.get_or_add_external_fn("llm_pack", fn_type);
-                let call = self.builder.build_call(func, &[val_int.into(), fields_int.into()], "json").unwrap();
-                let res = self.get_call_res(call);
-                self.maybe_drop_val(e, val, stack);
-                res
-            }
-            Expr::OtelEmit(t, a1, a2, a3) => {
-                // Owned operands are held while later ones run (a panic there
-                // releases them); the runtime call below consumes them.
-                let operand_hold = self.hold_depth();
-                let t_val = self.gen_expr(t, stack, expand_map);
-                self.hold_operand(t, t_val, stack);
-                let a1_val = self.gen_expr(a1, stack, expand_map);
-                self.hold_operand(a1, a1_val, stack);
-                let a2_val = self.gen_expr(a2, stack, expand_map);
-                self.hold_operand(a2, a2_val, stack);
-                let a3_val = self.gen_expr(a3, stack, expand_map);
-                self.release_hold(operand_hold);
-                
-                let fn_type = self.context.i64_type().fn_type(&[
-                    self.context.i64_type().into(), 
-                    self.context.i64_type().into(),
-                    self.context.i64_type().into(),
-                    self.context.i64_type().into()
-                ], false);
-                let func = self.get_or_add_external_fn("llm_emit_async", fn_type);
-                self.builder.build_call(func, &[
-                    self.as_int(t_val).into(),
-                    self.as_int(a1_val).into(),
-                    self.as_int(a2_val).into(),
-                    self.as_int(a3_val).into(),
-                ], "otel_emit").unwrap();
-                
-                self.maybe_drop_val(t, t_val, stack);
-                self.maybe_drop_val(a1, a1_val, stack);
-                self.maybe_drop_val(a2, a2_val, stack);
-                self.maybe_drop_val(a3, a3_val, stack);
-                
-                self.context.i64_type().const_zero().into()
-            }
-            Expr::Join(left, right, key, out) => {
-                let shapes = self.shapes.borrow().clone();
-                let shape_types = self.shape_types.borrow().clone();
-                let info_of = |e: &Expr| {
-                    let s = self.infer_shape(e, stack).expect("E027");
-                    (
-                        shapes.get(&s).cloned().expect("E027"),
-                        shape_types.get(&s).cloned().expect("E027"),
-                    )
-                };
-                let (lf, lt) = info_of(left);
-                let (rf, rt) = info_of(right);
-                let plan = crate::compiler::analysis::db_helpers::join_plan(
-                    &lf, &lt, &rf, &rt, key, shapes.get(out).expect("E027"),
-                ).expect("E027");
-                // Owned operands are held while later ones run (a panic there
-                // releases them); the runtime call below consumes them.
-                let operand_hold = self.hold_depth();
-                let l_val = self.gen_expr(left, stack, expand_map);
-                self.hold_operand(left, l_val, stack);
-                let r_val = self.gen_expr(right, stack, expand_map);
-                self.release_hold(operand_hold);
-                let plan_val = self.gen_string_constant(&plan.encode());
-                let plan_int = self.as_int(plan_val);
-                let i64t = self.context.i64_type();
-                let fn_type = i64t.fn_type(&[i64t.into(), i64t.into(), i64t.into(), i64t.into(), i64t.into()], false);
-                let func = self.get_or_add_external_fn("llm_shape_join", fn_type);
-                let l_int = self.as_int(l_val);
-                let r_int = self.as_int(r_val);
-                let call = self.builder.build_call(func, &[
-                    l_int.into(), r_int.into(),
-                    i64t.const_int(plan.left_key as u64, false).into(),
-                    i64t.const_int(plan.right_key as u64, false).into(),
-                    plan_int.into(),
-                ], "joined").unwrap();
-                let res = self.get_call_res(call);
-                self.maybe_drop_val(left, l_val, stack);
-                self.maybe_drop_val(right, r_val, stack);
-                res
-            }
-            Expr::Unpack(e, shape_name) => {
-                let json_val = self.gen_expr(e, stack, expand_map);
-                let fields_csv = self.typed_fields_csv(shape_name).expect("E006");
-                let fields_val = self.gen_string_constant(&fields_csv);
-                let fields_int = self.as_int(fields_val);
-                let fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into(), self.context.i64_type().into()], false);
-                let func = self.get_or_add_external_fn("llm_unpack", fn_type);
-                let call = self.builder.build_call(func, &[json_val.into(), fields_int.into()], "inst").unwrap();
-                let res = self.get_call_res(call);
-                self.maybe_drop_val(e, json_val, stack);
-                res
-            }
-            Expr::Map(inst_expr, field_name, func_expr) => {
-                let inst_ptr_val = self.gen_expr(inst_expr, stack, expand_map);
-                let map_hold = self.hold_depth();
-                if self.is_owned_ptr(inst_expr, stack) {
-                    self.hold(inst_ptr_val, self.infer_shape(inst_expr, stack));
-                }
-                let inst_ptr_int = self.as_int(inst_ptr_val);
-                let inst_ptr = self.builder.build_int_to_ptr(inst_ptr_int, self.context.ptr_type(inkwell::AddressSpace::default()), "inst_ptr").unwrap();
-                let count_val = self.builder.build_load(self.context.i64_type(), inst_ptr, "count").unwrap();
-                let count = self.as_int(count_val);
-                let shape_name = self.infer_shape(inst_expr, stack).expect("E006");
-                let shapes = self.shapes.borrow();
-                let fields = shapes.get(&shape_name).expect("E006");
-                let (struct_ptr_raw, new_inst_ptr_int) = self.gen_soa_alloc(count, fields.len());
-                // The result under construction: released if the function panics.
-                self.hold(new_inst_ptr_int.into(), Some(shape_name.clone()));
-
-                let mut field_idx = 0;
-                for (idx, f) in fields.iter().enumerate() { if f == field_name { field_idx = idx + 1; break; } }
-                let (col_ptr, col_ptr_int) = self.gen_soa_col_ptr(inst_ptr, field_idx as u64);
-                let (new_col_ptr, new_col_ptr_int) = self.gen_soa_col_ptr(struct_ptr_raw, field_idx as u64);
-
-                let is_f64_col = self.field_type_at(Some(&shape_name), field_idx) == Some(FieldType::F64);
-                let col_elem_ty: inkwell::types::BasicTypeEnum = if is_f64_col {
-                    self.context.f64_type().into()
-                } else {
-                    self.context.i64_type().into()
-                };
-
-                // OpenCL Dynamic execution translation
-                let ocl_kernel_src = if !is_f64_col {
-                    if let Expr::Identifier(ref name) = **func_expr {
-                        self.translate_to_opencl(name)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                let parent_func = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-                let cpu_map_bb = self.context.append_basic_block(parent_func, "cpu_map");
-                let after_map_bb = self.context.append_basic_block(parent_func, "after_map");
-
-                if let Some(kernel_src) = ocl_kernel_src {
-                    let ocl_fn_type = self.context.i64_type().fn_type(&[
-                        self.context.i64_type().into(),
-                        self.context.i64_type().into(),
-                        self.context.i64_type().into(),
-                        self.context.ptr_type(inkwell::AddressSpace::default()).into(),
-                    ], false);
-                    let ocl_func = self.get_or_add_external_fn("llm_opencl_map", ocl_fn_type);
-                    let kernel_src_val = self.gen_string_constant(&kernel_src);
-                    let call = self.builder.build_call(ocl_func, &[
-                        col_ptr_int.into(),
-                        new_col_ptr_int.into(),
-                        count.into(),
-                        kernel_src_val.into(),
-                    ], "ocl_res").unwrap();
-                    let ocl_res = self.get_call_res(call);
-                    let is_success = self.builder.build_int_compare(
-                        inkwell::IntPredicate::EQ,
-                        self.as_int(ocl_res),
-                        self.context.i64_type().const_int(1, false),
-                        "ocl_ok"
-                    ).unwrap();
-                    self.builder.build_conditional_branch(is_success, after_map_bb, cpu_map_bb).unwrap();
-                } else {
-                    self.builder.build_unconditional_branch(cpu_map_bb).unwrap();
-                }
-
-                // CPU Map block
-                self.builder.position_at_end(cpu_map_bb);
-                let loop_bb = self.context.append_basic_block(parent_func, "map_loop");
-                let loop_body_bb = self.context.append_basic_block(parent_func, "map_body");
-                let cpu_map_end_bb = self.context.append_basic_block(parent_func, "cpu_map_end");
-                let i_ptr = self.builder.build_alloca(self.context.i64_type(), "i").unwrap();
-                self.builder.build_store(i_ptr, self.context.i64_type().const_int(0, false)).unwrap();
-                self.builder.build_unconditional_branch(loop_bb).unwrap();
-
-                self.builder.position_at_end(loop_bb);
-                let i_val = self.builder.build_load(self.context.i64_type(), i_ptr, "i_val").unwrap();
-                let i = self.as_int(i_val);
-                let cond = self.builder.build_int_compare(inkwell::IntPredicate::SLT, i, count, "loopcond").unwrap();
-                self.builder.build_conditional_branch(cond, loop_body_bb, cpu_map_end_bb).unwrap();
-
-                self.builder.position_at_end(loop_body_bb);
-                let old_val = self.gen_soa_elem_load(col_elem_ty, col_ptr, i);
-                let res_val = if let Expr::Identifier(ref name) = **func_expr {
-                    let resolved = self.resolve_func_name(name);
-                    let function = self.module.get_function(&resolved).expect("E010");
-                    let arg_val = match function.get_type().get_param_types().first() {
-                        Some(inkwell::types::BasicMetadataTypeEnum::FloatType(_)) if !old_val.is_float_value() => {
-                            self.builder.build_signed_int_to_float(self.as_int(old_val), self.context.f64_type(), "map_f64").unwrap().into()
-                        }
-                        Some(inkwell::types::BasicMetadataTypeEnum::IntType(_)) if !old_val.is_int_value() => {
-                            self.as_int(old_val).into()
-                        }
-                        _ => old_val,
-                    };
-                    let mut out = self.get_call_res(self.build_unwinding_call(function, &[arg_val], "mapped", stack, &[]));
-                    if is_f64_col && !out.is_float_value() {
-                        out = self.builder.build_signed_int_to_float(self.as_int(out), self.context.f64_type(), "map_out_f64").unwrap().into();
-                    } else if !is_f64_col && out.is_float_value() {
-                        out = self.as_int(out).into();
-                    }
-                    out
-                } else {
-                    old_val
-                };
-                self.gen_soa_elem_store(col_elem_ty, new_col_ptr, i, res_val);
-                self.builder.build_store(i_ptr, self.builder.build_int_add(i, self.context.i64_type().const_int(1, false), "next_i").unwrap()).unwrap();
-                self.builder.build_unconditional_branch(loop_bb).unwrap();
-
-                self.builder.position_at_end(cpu_map_end_bb);
-                self.builder.build_unconditional_branch(after_map_bb).unwrap();
-
-                // After Map block (now execute the copy loop for other columns)
-                self.builder.position_at_end(after_map_bb);
-                if fields.len() > 1 {
-                    let copy_loop_bb = self.context.append_basic_block(parent_func, "copy_loop");
-                    let copy_body_bb = self.context.append_basic_block(parent_func, "copy_body");
-                    let copy_after_bb = self.context.append_basic_block(parent_func, "after_copy");
-                    let i_ptr_copy = self.builder.build_alloca(self.context.i64_type(), "i_copy").unwrap();
-                    self.builder.build_store(i_ptr_copy, self.context.i64_type().const_int(0, false)).unwrap();
-                    self.builder.build_unconditional_branch(copy_loop_bb).unwrap();
-
-                    self.builder.position_at_end(copy_loop_bb);
-                    let ic_val = self.builder.build_load(self.context.i64_type(), i_ptr_copy, "ic_val").unwrap();
-                    let ic = self.as_int(ic_val);
-                    let condc = self.builder.build_int_compare(inkwell::IntPredicate::SLT, ic, count, "loopcond_c").unwrap();
-                    self.builder.build_conditional_branch(condc, copy_body_bb, copy_after_bb).unwrap();
-
-                    self.builder.position_at_end(copy_body_bb);
-                    for (idx, _) in fields.iter().enumerate() {
-                        let current_idx = idx + 1;
-                        if current_idx != field_idx {
-                            let (src_col, _) = self.gen_soa_col_ptr(inst_ptr, current_idx as u64);
-                            let val = self.gen_soa_elem_load(self.context.i64_type().into(), src_col, ic);
-                            let (dst_col, _) = self.gen_soa_col_ptr(struct_ptr_raw, current_idx as u64);
-                            self.gen_soa_elem_store(self.context.i64_type().into(), dst_col, ic, val);
-                        }
-                    }
-                    self.builder.build_store(i_ptr_copy, self.builder.build_int_add(ic, self.context.i64_type().const_int(1, false), "next_ic").unwrap()).unwrap();
-                    self.builder.build_unconditional_branch(copy_loop_bb).unwrap();
-
-                    self.builder.position_at_end(copy_after_bb);
-                }
-
-                self.release_hold(map_hold);
-                self.maybe_drop_val(inst_expr, inst_ptr_val, stack);
-                new_inst_ptr_int.into()
-            }
-            Expr::Filter(inst_expr, func_expr) => {
-                let inst_ptr_val = self.gen_expr(inst_expr, stack, expand_map);
-                let filter_hold = self.hold_depth();
-                if self.is_owned_ptr(inst_expr, stack) {
-                    self.hold(inst_ptr_val, self.infer_shape(inst_expr, stack));
-                }
-                let inst_ptr_int = self.as_int(inst_ptr_val);
-                let inst_ptr = self.builder.build_int_to_ptr(inst_ptr_int, self.context.ptr_type(inkwell::AddressSpace::default()), "inst_ptr").unwrap();
-                let count_val = self.builder.build_load(self.context.i64_type(), inst_ptr, "count").unwrap();
-                let count = self.as_int(count_val);
-                let shape_name = self.infer_shape(inst_expr, stack).expect("E006");
-                let shapes = self.shapes.borrow();
-                let fields = shapes.get(&shape_name).expect("E006");
-                let parent_func = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-                let count_loop_bb = self.context.append_basic_block(parent_func, "filter_count_loop");
-                let count_after_bb = self.context.append_basic_block(parent_func, "after_filter_count");
-                let matching_count_ptr = self.builder.build_alloca(self.context.i64_type(), "matching_count").unwrap();
-                self.builder.build_store(matching_count_ptr, self.context.i64_type().const_int(0, false)).unwrap();
-                let i_ptr = self.builder.build_alloca(self.context.i64_type(), "i").unwrap();
-                self.builder.build_store(i_ptr, self.context.i64_type().const_int(0, false)).unwrap();
-                self.builder.build_unconditional_branch(count_loop_bb).unwrap();
-                self.builder.position_at_end(count_loop_bb);
-                let i_val = self.builder.build_load(self.context.i64_type(), i_ptr, "i_val").unwrap();
-                let i = self.as_int(i_val);
-                let cond = self.builder.build_int_compare(inkwell::IntPredicate::SLT, i, count, "loopcond").unwrap();
-                let count_body_bb = self.context.append_basic_block(parent_func, "filter_count_body");
-                self.builder.build_conditional_branch(cond, count_body_bb, count_after_bb).unwrap();
-                self.builder.position_at_end(count_body_bb);
-                let row_vals = self.gen_soa_row_load(inst_ptr, fields, i);
-                let matched = self.gen_soa_predicate(func_expr, &row_vals, stack);
-                let cur_matching_val = self.builder.build_load(self.context.i64_type(), matching_count_ptr, "c").unwrap();
-                let cur_matching = self.as_int(cur_matching_val);
-                let inc = self.builder.build_int_z_extend(matched, self.context.i64_type(), "inc").unwrap();
-                self.builder.build_store(matching_count_ptr, self.builder.build_int_add(cur_matching, inc, "new_c").unwrap()).unwrap();
-                self.builder.build_store(i_ptr, self.builder.build_int_add(i, self.context.i64_type().const_int(1, false), "next_i").unwrap()).unwrap();
-                self.builder.build_unconditional_branch(count_loop_bb).unwrap();
-                self.builder.position_at_end(count_after_bb);
-                let final_matching_count_val = self.builder.build_load(self.context.i64_type(), matching_count_ptr, "final_c").unwrap();
-                let final_matching_count = self.as_int(final_matching_count_val);
-                let (struct_ptr_raw, new_inst_ptr_int) = self.gen_soa_alloc(final_matching_count, fields.len());
-                // The result under construction: released if a predicate panics.
-                self.hold(new_inst_ptr_int.into(), Some(shape_name.clone()));
-                let copy_loop_bb = self.context.append_basic_block(parent_func, "filter_copy_loop");
-                let copy_after_bb = self.context.append_basic_block(parent_func, "after_filter_copy");
-                let next_dst_idx_ptr = self.builder.build_alloca(self.context.i64_type(), "dst_idx").unwrap();
-                self.builder.build_store(next_dst_idx_ptr, self.context.i64_type().const_int(0, false)).unwrap();
-                self.builder.build_store(i_ptr, self.context.i64_type().const_int(0, false)).unwrap();
-                self.builder.build_unconditional_branch(copy_loop_bb).unwrap();
-                self.builder.position_at_end(copy_loop_bb);
-                let i_val2 = self.builder.build_load(self.context.i64_type(), i_ptr, "i_val").unwrap();
-                let i2 = self.as_int(i_val2);
-                let cond2 = self.builder.build_int_compare(inkwell::IntPredicate::SLT, i2, count, "loopcond").unwrap();
-                let copy_body_bb = self.context.append_basic_block(parent_func, "filter_copy_body");
-                self.builder.build_conditional_branch(cond2, copy_body_bb, copy_after_bb).unwrap();
-                self.builder.position_at_end(copy_body_bb);
-                let row_vals2 = self.gen_soa_row_load(inst_ptr, fields, i2);
-                let matched2 = self.gen_soa_predicate(func_expr, &row_vals2, stack);
-                let then_copy_bb = self.context.append_basic_block(parent_func, "then_copy");
-                let end_copy_bb = self.context.append_basic_block(parent_func, "end_copy");
-                self.builder.build_conditional_branch(matched2, then_copy_bb, end_copy_bb).unwrap();
-                self.builder.position_at_end(then_copy_bb);
-                let dst_idx_val = self.builder.build_load(self.context.i64_type(), next_dst_idx_ptr, "d").unwrap();
-                let dst_idx = self.as_int(dst_idx_val);
-                for (idx, _) in fields.iter().enumerate() {
-                    let (dst_col, _) = self.gen_soa_col_ptr(struct_ptr_raw, (idx + 1) as u64);
-                    let llvm_type = self.get_llvm_type(&fields[idx]);
-                    self.gen_soa_elem_store(llvm_type, dst_col, dst_idx, row_vals2[idx]);
-                }
-                self.builder.build_store(next_dst_idx_ptr, self.builder.build_int_add(dst_idx, self.context.i64_type().const_int(1, false), "next_d").unwrap()).unwrap();
-                self.builder.build_unconditional_branch(end_copy_bb).unwrap();
-                self.builder.position_at_end(end_copy_bb);
-                self.builder.build_store(i_ptr, self.builder.build_int_add(i2, self.context.i64_type().const_int(1, false), "next_i").unwrap()).unwrap();
-                self.builder.build_unconditional_branch(copy_loop_bb).unwrap();
-                self.builder.position_at_end(copy_after_bb);
-                self.release_hold(filter_hold);
-                self.maybe_drop_val(inst_expr, inst_ptr_val, stack);
-                new_inst_ptr_int.into()
-            }
-            Expr::MoneyOp(op, left, right) => {
-                // Owned operands are held while later ones run (a panic there
-                // releases them); the runtime call below consumes them.
-                let operand_hold = self.hold_depth();
-                let lhs_val = self.gen_expr(left, stack, expand_map);
-                self.hold_operand(left, lhs_val, stack);
-                let rhs_val = self.gen_expr(right, stack, expand_map);
-                self.release_hold(operand_hold);
-                let lhs = self.as_int(lhs_val);
-                let rhs = self.as_int(rhs_val);
-                let scale = self.context.i64_type().const_int(crate::compiler::codegen::MONEY_SCALE, false);
-                let res: BasicValueEnum<'ctx> = match op {
-                    Token::Add => self.builder.build_int_add(lhs, rhs, "money_add").unwrap().into(),
-                    Token::Sub => self.builder.build_int_sub(lhs, rhs, "money_sub").unwrap().into(),
-                    Token::Mul => {
-                        let mul = self.builder.build_int_mul(lhs, rhs, "mul_raw").unwrap();
-                        self.builder.build_int_signed_div(mul, scale, "money_mul").unwrap().into()
-                    }
-                    Token::Div => {
-                        let scaled_lhs = self.builder.build_int_mul(lhs, scale, "lhs_scaled").unwrap();
-                        self.builder.build_int_signed_div(scaled_lhs, rhs, "money_div").unwrap().into()
-                    }
-                    _ => panic!("E008"),
-                };
-                self.maybe_drop_val(left, lhs_val, stack);
-                self.maybe_drop_val(right, rhs_val, stack);
-                res
-            }
-            Expr::MoneyStr(e) => {
-                let val = self.gen_expr(e, stack, expand_map);
-                let fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into()], false);
-                let func = self.get_or_add_external_fn("llm_money_format", fn_type);
-                let call = self.builder.build_call(func, &[val.into()], "mstr").unwrap();
-                let res = self.get_call_res(call);
-                self.maybe_drop_val(e, val, stack);
-                res
-            }
-            Expr::TimeOp(op, left, right) => {
-                // Owned operands are held while later ones run (a panic there
-                // releases them); the runtime call below consumes them.
-                let operand_hold = self.hold_depth();
-                let lhs_val = self.gen_expr(left, stack, expand_map);
-                self.hold_operand(left, lhs_val, stack);
-                let rhs_val = self.gen_expr(right, stack, expand_map);
-                self.release_hold(operand_hold);
-                let lhs = self.as_int(lhs_val);
-                let rhs = self.as_int(rhs_val);
-                let res: BasicValueEnum<'ctx> = match op {
-                    Token::Add => self.builder.build_int_add(lhs, rhs, "time_add").unwrap().into(),
-                    Token::Sub => self.builder.build_int_sub(lhs, rhs, "time_sub").unwrap().into(),
-                    _ => panic!("E008"),
-                };
-                self.maybe_drop_val(left, lhs_val, stack);
-                self.maybe_drop_val(right, rhs_val, stack);
-                res
-            }
-            Expr::TimeZone => {
-                let fn_type = self.context.i64_type().fn_type(&[], false);
-                let func = self.get_or_add_external_fn("llm_timezone", fn_type);
-                let call = self.builder.build_call(func, &[], "tz").unwrap();
-                self.get_call_res(call)
-            }
-            Expr::Panic(e) => {
-                let msg = self.gen_expr(e, stack, expand_map);
-                let fn_type = self.context.void_type().fn_type(&[self.context.i64_type().into()], false);
-                let func = self.get_or_add_external_fn("llm_panic", fn_type);
-                // The message is the panic's; this frame's own values are
-                // released by the unwind.
-                self.build_unwinding_call(func, &[msg], "", stack, &[]);
-                self.context.i64_type().const_int(0, false).into()
-            }
-            Expr::Trap(try_expr, fallback_expr) => {
-                let whole_owned = self.is_owned_ptr(expr, stack);
-                // Preserve every stack slot so De Bruijn indices inside the trap
-                // match the enclosing scope even when an intermediate binding was moved.
-                let mut captures = Vec::with_capacity(stack.len());
-                for (i, item) in stack.iter().enumerate() {
-                    let live = item.state == VariableState::Available || item.state == VariableState::Borrowed;
-                    captures.push((i, item.value, item.shape.clone(), item.is_ptr, live));
-                }
-
+            HirRvalue::Trap {
+                captures,
+                try_num_locals,
+                try_block,
+                fallback_num_locals,
+                fallback_block,
+                result_is_f64,
+                unwind_drops,
+            } => {
                 let trap_id = self.next_synth_id();
-                let try_name = format!("trap_try_{}", trap_id);
-                let fallback_name = format!("trap_fallback_{}", trap_id);
-
-                let (try_fn, try_is_f64) = self.gen_trap_sub_fn(try_expr, stack, expand_map, &captures, &try_name, whole_owned);
-                let (fallback_fn, fall_is_f64) = self.gen_trap_sub_fn(fallback_expr, stack, expand_map, &captures, &fallback_name, whole_owned);
-
-                let env_alloc = self.builder.build_array_alloca(self.context.i64_type(), self.context.i64_type().const_int(captures.len() as u64, false), "env").unwrap();
-                for (i, (_orig_idx, val, _shape, _is_ptr, live)) in captures.iter().enumerate() {
-                    if !live {
-                        continue;
-                    }
-                    let member_ptr = self.build_gep_i64(env_alloc, i as u64, "cap_store");
-                    let stored: BasicValueEnum<'ctx> = if val.is_float_value() {
-                        self.builder.build_bit_cast(*val, self.context.i64_type(), "cap_f2i").unwrap()
-                    } else {
-                        *val
-                    };
-                    self.builder.build_store(member_ptr, stored).unwrap();
-                }
-
-                let i64_type = self.context.i64_type();
-                let try_fn_type = i64_type.fn_type(&[i64_type.into(), i64_type.into(), i64_type.into(), i64_type.into()], false);
+                let try_fn = self.emit_hir_sub_fn(
+                    &format!("trap_try_{}", trap_id),
+                    captures,
+                    *try_num_locals,
+                    try_block,
+                    *result_is_f64,
+                );
+                let fallback_fn = self.emit_hir_sub_fn(
+                    &format!("trap_fallback_{}", trap_id),
+                    captures,
+                    *fallback_num_locals,
+                    fallback_block,
+                    *result_is_f64,
+                );
+                let env_int = self.emit_capture_env(captures, locals);
+                let try_fn_type = i64_ty.fn_type(
+                    &[i64_ty.into(), i64_ty.into(), i64_ty.into(), i64_ty.into()],
+                    false,
+                );
                 let try_func = self.get_or_add_external_fn("llm_try", try_fn_type);
-                
-                let try_fn_int = self.builder.build_ptr_to_int(try_fn.as_global_value().as_pointer_value(), i64_type, "try_ptr").unwrap();
-                let fallback_fn_int = self.builder.build_ptr_to_int(fallback_fn.as_global_value().as_pointer_value(), i64_type, "fallback_ptr").unwrap();
-                let env_int = self.builder.build_ptr_to_int(env_alloc, i64_type, "env_ptr").unwrap();
-                
-                let call = self.build_unwinding_call(try_func, &[try_fn_int.into(), env_int.into(), fallback_fn_int.into(), env_int.into()], "try_res", stack, &[]);
+                let try_fn_int = self
+                    .builder
+                    .build_ptr_to_int(
+                        try_fn.as_global_value().as_pointer_value(),
+                        i64_ty,
+                        "try_ptr",
+                    )
+                    .unwrap();
+                let fb_fn_int = self
+                    .builder
+                    .build_ptr_to_int(
+                        fallback_fn.as_global_value().as_pointer_value(),
+                        i64_ty,
+                        "fallback_ptr",
+                    )
+                    .unwrap();
+                let call = self.build_unwinding_call(
+                    try_func,
+                    &[
+                        try_fn_int.into(),
+                        env_int.into(),
+                        fb_fn_int.into(),
+                        env_int.into(),
+                    ],
+                    "try_res",
+                    unwind_drops,
+                    locals,
+                    &[],
+                );
                 let raw = self.get_call_res(call);
-                if try_is_f64 && fall_is_f64 {
-                    self.builder.build_bit_cast(raw, self.context.f64_type(), "try_f64").unwrap()
+                if *result_is_f64 {
+                    self.builder.build_bit_cast(raw, f64_ty, "try_f64").unwrap()
                 } else {
                     raw
                 }
             }
-            Expr::Shape(..) | Expr::Import(..) | Expr::Define(_, _, _, _, _) => {
-                self.context.i64_type().const_int(0, false).into()
+            HirRvalue::ParallelFork {
+                captures,
+                num_locals,
+                body,
+                result_is_f64,
+            } => {
+                let task_id = self.next_synth_id();
+                let task_fn = self.emit_hir_sub_fn(
+                    &format!("parallel_task_{}", task_id),
+                    captures,
+                    *num_locals,
+                    body,
+                    *result_is_f64,
+                );
+                let env_int = self.emit_capture_env(captures, locals);
+                let fork_fn_type = i64_ty.fn_type(&[i64_ty.into(), i64_ty.into()], false);
+                let fork_fn = self.get_or_add_external_fn("llm_fork", fork_fn_type);
+                let fn_int = self
+                    .builder
+                    .build_ptr_to_int(
+                        task_fn.as_global_value().as_pointer_value(),
+                        i64_ty,
+                        "fn_ptr",
+                    )
+                    .unwrap();
+                let call = self
+                    .builder
+                    .build_call(fork_fn, &[fn_int.into(), env_int.into()], "handle")
+                    .unwrap();
+                self.get_call_res(call)
             }
-            Expr::Metadata(_, _, t) => {
-                self.gen_expr(t, stack, expand_map)
-            }
-        }
-    }
-
-    /// Holds an evaluated operand while later operands of the same
-    /// expression run, if this frame owns it (see `build_unwinding_call`).
-    fn hold_operand(&self, expr: &Expr, val: BasicValueEnum<'ctx>, stack: &[StackItem<'ctx>]) {
-        if self.is_owned_ptr(expr, stack) {
-            self.hold(val, self.infer_shape(expr, stack));
-        }
-    }
-
-    pub(super) fn is_owned_ptr(&self, expr: &Expr, stack: &[StackItem<'ctx>]) -> bool {
-        let stack_ptrs: Vec<bool> = stack.iter().map(|item| item.is_ptr).collect();
-        if !expr.returns_ptr_with_stack(&stack_ptrs, &self.fn_returns_ptr.borrow()) {
-            return false;
-        }
-        match expr {
-            Expr::Borrow(_) | Expr::MutBorrow(_) => false,
-            // S stores its value in the shape and returns it: the shape
-            // holds that pointer now, so the result is never an owned
-            // temporary. Dropping it (`. S $ p f 0 $ x`) freed x while the
-            // shape and x's own binding still referenced it.
-            Expr::Set(..) => false,
-            Expr::DeBruijn(_) => false,
-            Expr::Expand(_) => false,
-            Expr::Metadata(_, _, t) | Expr::Seq(_, t) => self.is_owned_ptr(t, stack),
-            Expr::Move(inner) => match &**inner {
-                Expr::DeBruijn(idx) => {
-                    *idx < stack.len()
-                        && stack[stack.len() - 1 - idx].is_ptr
-                        && stack[stack.len() - 1 - idx].owned
+            HirRvalue::ParallelJoin {
+                handle,
+                result_is_f64,
+                unwind_drops,
+            } => {
+                let h = self.local_val(locals, *handle);
+                let join_fn_type = i64_ty.fn_type(&[i64_ty.into()], false);
+                let join_fn = self.get_or_add_external_fn("llm_join", join_fn_type);
+                let call = self.build_unwinding_call(
+                    join_fn,
+                    &[h],
+                    "join_res",
+                    unwind_drops,
+                    locals,
+                    &[],
+                );
+                let raw = self.get_call_res(call);
+                if *result_is_f64 {
+                    self.builder.build_bit_cast(raw, f64_ty, "join_f64").unwrap()
+                } else {
+                    raw
                 }
-                _ => self.is_owned_ptr(inner, stack),
-            },
-            _ => true,
+            }
         }
     }
 
-    // An if-branch value in an owned if: as an i64, with a reference of its
-    // own unless the branch already produced one (llm_dup leaves integers
-    // below the pointer floor untouched).
-    pub(super) fn own_branch_value(&self, val: BasicValueEnum<'ctx>, owned: bool) -> BasicValueEnum<'ctx> {
-        if val.is_float_value() {
-            return val;
-        }
-        let as_int = if val.is_pointer_value() {
-            self.builder.build_ptr_to_int(val.into_pointer_value(), self.context.i64_type(), "branch_int").unwrap().into()
-        } else {
-            val
+    fn emit_runtime_call(
+        &self,
+        op: RuntimeOp,
+        args: &[LocalId],
+        locals: &[Option<BasicValueEnum<'ctx>>],
+    ) -> BasicValueEnum<'ctx> {
+        let i64_ty = self.context.i64_type();
+        let f64_ty = self.context.f64_type();
+
+        let (fn_name, call_args, param_tys): (&str, Vec<BasicValueEnum<'ctx>>, Vec<BasicMetadataTypeEnum<'ctx>>) = match op {
+            RuntimeOp::FloatToStr => {
+                let v = self.local_val(locals, args[0]);
+                ("llm_ftoa", vec![v], vec![f64_ty.into()])
+            }
+            RuntimeOp::AsyncHttp => {
+                let mut vs = Vec::with_capacity(4);
+                vs.push(i64_ty.const_int(1, false).into());
+                for &id in args {
+                    vs.push(self.as_int(self.local_val(locals, id)).into());
+                }
+                ("llm_emit_async", vs, vec![i64_ty.into(); 4])
+            }
+            RuntimeOp::OtelEmit => {
+                let vs = args.iter().map(|&id| self.as_int(self.local_val(locals, id)).into()).collect();
+                ("llm_emit_async", vs, vec![i64_ty.into(); 4])
+            }
+            other => {
+                let (name, n): (&str, usize) = match other {
+                    RuntimeOp::StrLen => ("llm_len", 1),
+                    RuntimeOp::StrCat => ("llm_cat", 2),
+                    RuntimeOp::StrSub => ("llm_sub", 3),
+                    RuntimeOp::StrLoc => ("llm_loc", 2),
+                    RuntimeOp::StrReg => ("llm_reg", 2),
+                    RuntimeOp::StrSplit => ("llm_split", 3),
+                    RuntimeOp::IntToStr => ("llm_itoa", 1),
+                    RuntimeOp::MoneyToStr => ("llm_money_format", 1),
+                    RuntimeOp::IoRead => ("llm_read", 1),
+                    RuntimeOp::IoWrite => ("llm_write", 2),
+                    RuntimeOp::FileOpen => ("llm_file_open", 2),
+                    RuntimeOp::EnvGet => ("llm_getenv", 1),
+                    RuntimeOp::TimeNow => ("llm_tai_now", 0),
+                    RuntimeOp::TimeNano => ("llm_tai_nano", 0),
+                    RuntimeOp::TimeGet => ("llm_tai_get", 2),
+                    RuntimeOp::TimeSet => ("llm_tai_set", 6),
+                    RuntimeOp::TimeZone => ("llm_timezone", 0),
+                    RuntimeOp::HttpClient => ("llm_http_client", 3),
+                    RuntimeOp::HttpServer => ("llm_http_server", 2),
+                    RuntimeOp::HttpHeader => ("llm_http_get_header", 2),
+                    RuntimeOp::JsonPack => ("llm_pack", 2),
+                    RuntimeOp::JsonUnpack => ("llm_unpack", 2),
+                    RuntimeOp::ShapeJoin => ("llm_shape_join", 5),
+                    RuntimeOp::FloatToStr | RuntimeOp::AsyncHttp | RuntimeOp::OtelEmit => unreachable!(),
+                };
+                let vs = args.iter().map(|&id| self.as_int(self.local_val(locals, id)).into()).collect();
+                (name, vs, vec![i64_ty.into(); n])
+            }
         };
-        if owned {
-            return as_int;
-        }
-        let dup_fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into()], false);
-        let dup_fn = self.get_or_add_external_fn("llm_dup", dup_fn_type);
-        let call = self.builder.build_call(dup_fn, &[as_int.into()], "branch_ref").unwrap();
+
+        let fn_ty = i64_ty.fn_type(&param_tys, false);
+        let func = self.get_or_add_external_fn(fn_name, fn_ty);
+        let meta: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
+            call_args.into_iter().map(Into::into).collect();
+        let call = self.builder.build_call(func, &meta, "rt").unwrap();
         self.get_call_res(call)
     }
 
-    fn maybe_drop_val(&self, expr: &Expr, val: BasicValueEnum<'ctx>, stack: &[StackItem<'ctx>]) {
-        if self.is_owned_ptr(expr, stack) {
-            let shape = self.infer_shape(expr, stack);
-            self.emit_auto_drop(val, shape.as_deref(), true);
+    #[allow(clippy::too_many_arguments)]
+    fn emit_soa_map(
+        &self,
+        inst: LocalId,
+        field_count: usize,
+        field_idx: usize,
+        is_f64_col: bool,
+        func_name: Option<&str>,
+        ocl_kernel: Option<&str>,
+        unwind_drops: &[crate::compiler::hir::UnwindDrop],
+        locals: &[Option<BasicValueEnum<'ctx>>],
+    ) -> BasicValueEnum<'ctx> {
+        let i64_ty = self.context.i64_type();
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let inst_ptr_int = self.as_int(self.local_val(locals, inst));
+        let inst_ptr = self
+            .builder
+            .build_int_to_ptr(inst_ptr_int, ptr_ty, "inst_ptr")
+            .unwrap();
+        let count_val = self.builder.build_load(i64_ty, inst_ptr, "count").unwrap();
+        let count = self.as_int(count_val);
+        let (struct_ptr_raw, new_inst_ptr_int) = self.gen_soa_alloc(count, field_count);
+
+        let (col_ptr, col_ptr_int) = self.gen_soa_col_ptr(inst_ptr, field_idx as u64);
+        let (new_col_ptr, new_col_ptr_int) =
+            self.gen_soa_col_ptr(struct_ptr_raw, field_idx as u64);
+        let col_elem_ty: BasicTypeEnum = if is_f64_col {
+            self.context.f64_type().into()
+        } else {
+            i64_ty.into()
+        };
+
+        let parent_func = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let cpu_map_bb = self.context.append_basic_block(parent_func, "cpu_map");
+        let after_map_bb = self.context.append_basic_block(parent_func, "after_map");
+
+        if let Some(kernel_src) = ocl_kernel {
+            let ocl_fn_type = i64_ty.fn_type(
+                &[i64_ty.into(), i64_ty.into(), i64_ty.into(), ptr_ty.into()],
+                false,
+            );
+            let ocl_func = self.get_or_add_external_fn("llm_opencl_map", ocl_fn_type);
+            let kernel_src_val = self.gen_string_constant(kernel_src);
+            let call = self
+                .builder
+                .build_call(
+                    ocl_func,
+                    &[
+                        col_ptr_int.into(),
+                        new_col_ptr_int.into(),
+                        count.into(),
+                        kernel_src_val.into(),
+                    ],
+                    "ocl_res",
+                )
+                .unwrap();
+            let ocl_res = self.get_call_res(call);
+            let is_success = self
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::EQ,
+                    self.as_int(ocl_res),
+                    i64_ty.const_int(1, false),
+                    "ocl_ok",
+                )
+                .unwrap();
+            self.builder
+                .build_conditional_branch(is_success, after_map_bb, cpu_map_bb)
+                .unwrap();
+        } else {
+            self.builder.build_unconditional_branch(cpu_map_bb).unwrap();
         }
+
+        self.builder.position_at_end(cpu_map_bb);
+        let loop_bb = self.context.append_basic_block(parent_func, "map_loop");
+        let loop_body_bb = self.context.append_basic_block(parent_func, "map_body");
+        let cpu_map_end_bb = self.context.append_basic_block(parent_func, "cpu_map_end");
+        let i_ptr = self.builder.build_alloca(i64_ty, "i").unwrap();
+        self.builder
+            .build_store(i_ptr, i64_ty.const_int(0, false))
+            .unwrap();
+        self.builder.build_unconditional_branch(loop_bb).unwrap();
+
+        self.builder.position_at_end(loop_bb);
+        let i = self.as_int(self.builder.build_load(i64_ty, i_ptr, "i_val").unwrap());
+        let cond = self
+            .builder
+            .build_int_compare(inkwell::IntPredicate::SLT, i, count, "loopcond")
+            .unwrap();
+        self.builder
+            .build_conditional_branch(cond, loop_body_bb, cpu_map_end_bb)
+            .unwrap();
+
+        self.builder.position_at_end(loop_body_bb);
+        let old_val = self.gen_soa_elem_load(col_elem_ty, col_ptr, i);
+        let res_val = if let Some(resolved) = func_name {
+            let function = self.module.get_function(resolved).expect("E010");
+            let arg_val = match function.get_type().get_param_types().first() {
+                Some(BasicMetadataTypeEnum::FloatType(_)) if !old_val.is_float_value() => self
+                    .builder
+                    .build_signed_int_to_float(
+                        self.as_int(old_val),
+                        self.context.f64_type(),
+                        "map_f64",
+                    )
+                    .unwrap()
+                    .into(),
+                Some(BasicMetadataTypeEnum::IntType(_)) if !old_val.is_int_value() => {
+                    self.as_int(old_val).into()
+                }
+                _ => old_val,
+            };
+            let extra = [(
+                new_inst_ptr_int.into(),
+                DropKind::Soa { field_count },
+            )];
+            let mut out = self.get_call_res(self.build_unwinding_call(
+                function,
+                &[arg_val],
+                "mapped",
+                unwind_drops,
+                locals,
+                &extra,
+            ));
+            if is_f64_col && !out.is_float_value() {
+                out = self
+                    .builder
+                    .build_signed_int_to_float(
+                        self.as_int(out),
+                        self.context.f64_type(),
+                        "map_out_f64",
+                    )
+                    .unwrap()
+                    .into();
+            } else if !is_f64_col && out.is_float_value() {
+                out = self.as_int(out).into();
+            }
+            out
+        } else {
+            old_val
+        };
+        self.gen_soa_elem_store(col_elem_ty, new_col_ptr, i, res_val);
+        let next_i = self
+            .builder
+            .build_int_add(i, i64_ty.const_int(1, false), "next_i")
+            .unwrap();
+        self.builder.build_store(i_ptr, next_i).unwrap();
+        self.builder.build_unconditional_branch(loop_bb).unwrap();
+
+        self.builder.position_at_end(cpu_map_end_bb);
+        self.builder.build_unconditional_branch(after_map_bb).unwrap();
+
+        self.builder.position_at_end(after_map_bb);
+        if field_count > 1 {
+            let copy_loop_bb = self.context.append_basic_block(parent_func, "copy_loop");
+            let copy_body_bb = self.context.append_basic_block(parent_func, "copy_body");
+            let copy_after_bb = self.context.append_basic_block(parent_func, "after_copy");
+            let i_ptr_copy = self.builder.build_alloca(i64_ty, "i_copy").unwrap();
+            self.builder
+                .build_store(i_ptr_copy, i64_ty.const_int(0, false))
+                .unwrap();
+            self.builder.build_unconditional_branch(copy_loop_bb).unwrap();
+
+            self.builder.position_at_end(copy_loop_bb);
+            let ic = self.as_int(self.builder.build_load(i64_ty, i_ptr_copy, "ic_val").unwrap());
+            let condc = self
+                .builder
+                .build_int_compare(inkwell::IntPredicate::SLT, ic, count, "loopcond_c")
+                .unwrap();
+            self.builder
+                .build_conditional_branch(condc, copy_body_bb, copy_after_bb)
+                .unwrap();
+
+            self.builder.position_at_end(copy_body_bb);
+            for current_idx in 1..=field_count {
+                if current_idx != field_idx {
+                    let (src_col, _) = self.gen_soa_col_ptr(inst_ptr, current_idx as u64);
+                    let val = self.gen_soa_elem_load(i64_ty.into(), src_col, ic);
+                    let (dst_col, _) = self.gen_soa_col_ptr(struct_ptr_raw, current_idx as u64);
+                    self.gen_soa_elem_store(i64_ty.into(), dst_col, ic, val);
+                }
+            }
+            let next_ic = self
+                .builder
+                .build_int_add(ic, i64_ty.const_int(1, false), "next_ic")
+                .unwrap();
+            self.builder.build_store(i_ptr_copy, next_ic).unwrap();
+            self.builder.build_unconditional_branch(copy_loop_bb).unwrap();
+
+            self.builder.position_at_end(copy_after_bb);
+        }
+
+        new_inst_ptr_int.into()
     }
 
-    pub fn translate_to_opencl(&self, func_name: &str) -> Option<String> {
-        let templates = self.templates.borrow();
-        let (params, body) = templates.get(func_name)?;
-        
-        let mut stack_names = Vec::new();
-        for i in 0..params.len() {
-            stack_names.push(format!("param_{}", i));
+    fn emit_soa_filter(
+        &self,
+        inst: LocalId,
+        field_count: usize,
+        field_is_f64: &[bool],
+        pred_name: Option<&str>,
+        unwind_drops: &[crate::compiler::hir::UnwindDrop],
+        locals: &[Option<BasicValueEnum<'ctx>>],
+    ) -> BasicValueEnum<'ctx> {
+        let i64_ty = self.context.i64_type();
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let inst_ptr_int = self.as_int(self.local_val(locals, inst));
+        let inst_ptr = self
+            .builder
+            .build_int_to_ptr(inst_ptr_int, ptr_ty, "inst_ptr")
+            .unwrap();
+        let count_val = self.builder.build_load(i64_ty, inst_ptr, "count").unwrap();
+        let count = self.as_int(count_val);
+
+        let parent_func = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let count_loop_bb = self
+            .context
+            .append_basic_block(parent_func, "filter_count_loop");
+        let count_after_bb = self
+            .context
+            .append_basic_block(parent_func, "after_filter_count");
+        let matching_count_ptr = self
+            .builder
+            .build_alloca(i64_ty, "matching_count")
+            .unwrap();
+        self.builder
+            .build_store(matching_count_ptr, i64_ty.const_int(0, false))
+            .unwrap();
+        let i_ptr = self.builder.build_alloca(i64_ty, "i").unwrap();
+        self.builder
+            .build_store(i_ptr, i64_ty.const_int(0, false))
+            .unwrap();
+        self.builder.build_unconditional_branch(count_loop_bb).unwrap();
+
+        self.builder.position_at_end(count_loop_bb);
+        let i = self.as_int(self.builder.build_load(i64_ty, i_ptr, "i_val").unwrap());
+        let cond = self
+            .builder
+            .build_int_compare(inkwell::IntPredicate::SLT, i, count, "loopcond")
+            .unwrap();
+        let count_body_bb = self
+            .context
+            .append_basic_block(parent_func, "filter_count_body");
+        self.builder
+            .build_conditional_branch(cond, count_body_bb, count_after_bb)
+            .unwrap();
+
+        self.builder.position_at_end(count_body_bb);
+        let row_vals = self.gen_soa_row_load(inst_ptr, field_is_f64, i);
+        let matched = self.gen_soa_predicate(pred_name, &row_vals, unwind_drops, locals, &[]);
+        let cur_matching = self.as_int(
+            self.builder
+                .build_load(i64_ty, matching_count_ptr, "c")
+                .unwrap(),
+        );
+        let inc = self
+            .builder
+            .build_int_z_extend(matched, i64_ty, "inc")
+            .unwrap();
+        self.builder
+            .build_store(
+                matching_count_ptr,
+                self.builder.build_int_add(cur_matching, inc, "new_c").unwrap(),
+            )
+            .unwrap();
+        self.builder
+            .build_store(
+                i_ptr,
+                self.builder
+                    .build_int_add(i, i64_ty.const_int(1, false), "next_i")
+                    .unwrap(),
+            )
+            .unwrap();
+        self.builder.build_unconditional_branch(count_loop_bb).unwrap();
+
+        self.builder.position_at_end(count_after_bb);
+        let final_matching_count = self.as_int(
+            self.builder
+                .build_load(i64_ty, matching_count_ptr, "final_c")
+                .unwrap(),
+        );
+        let (struct_ptr_raw, new_inst_ptr_int) =
+            self.gen_soa_alloc(final_matching_count, field_count);
+
+        let copy_loop_bb = self
+            .context
+            .append_basic_block(parent_func, "filter_copy_loop");
+        let copy_after_bb = self
+            .context
+            .append_basic_block(parent_func, "after_filter_copy");
+        let next_dst_idx_ptr = self.builder.build_alloca(i64_ty, "dst_idx").unwrap();
+        self.builder
+            .build_store(next_dst_idx_ptr, i64_ty.const_int(0, false))
+            .unwrap();
+        self.builder
+            .build_store(i_ptr, i64_ty.const_int(0, false))
+            .unwrap();
+        self.builder.build_unconditional_branch(copy_loop_bb).unwrap();
+
+        self.builder.position_at_end(copy_loop_bb);
+        let i2 = self.as_int(self.builder.build_load(i64_ty, i_ptr, "i_val").unwrap());
+        let cond2 = self
+            .builder
+            .build_int_compare(inkwell::IntPredicate::SLT, i2, count, "loopcond")
+            .unwrap();
+        let copy_body_bb = self
+            .context
+            .append_basic_block(parent_func, "filter_copy_body");
+        self.builder
+            .build_conditional_branch(cond2, copy_body_bb, copy_after_bb)
+            .unwrap();
+
+        self.builder.position_at_end(copy_body_bb);
+        let row_vals2 = self.gen_soa_row_load(inst_ptr, field_is_f64, i2);
+        let extra = [(
+            new_inst_ptr_int.into(),
+            DropKind::Soa { field_count },
+        )];
+        let matched2 =
+            self.gen_soa_predicate(pred_name, &row_vals2, unwind_drops, locals, &extra);
+        let then_copy_bb = self.context.append_basic_block(parent_func, "then_copy");
+        let end_copy_bb = self.context.append_basic_block(parent_func, "end_copy");
+        self.builder
+            .build_conditional_branch(matched2, then_copy_bb, end_copy_bb)
+            .unwrap();
+
+        self.builder.position_at_end(then_copy_bb);
+        let dst_idx = self.as_int(
+            self.builder
+                .build_load(i64_ty, next_dst_idx_ptr, "d")
+                .unwrap(),
+        );
+        for (idx, &is_f64) in field_is_f64.iter().enumerate() {
+            let (dst_col, _) = self.gen_soa_col_ptr(struct_ptr_raw, (idx + 1) as u64);
+            let elem_ty: BasicTypeEnum = if is_f64 {
+                self.context.f64_type().into()
+            } else {
+                i64_ty.into()
+            };
+            self.gen_soa_elem_store(elem_ty, dst_col, dst_idx, row_vals2[idx]);
         }
-        
-        fn translate_expr(expr: &Expr, stack_names: &mut Vec<String>) -> Result<String, String> {
-            match expr {
-                Expr::Integer(i) => Ok(i.to_string()),
-                Expr::Float(f) => Ok(f.to_string()),
-                Expr::DeBruijn(idx) => {
-                    if *idx >= stack_names.len() {
-                        return Err("Invalid DeBruijn index".to_string());
-                    }
-                    let actual_idx = stack_names.len() - 1 - idx;
-                    Ok(stack_names[actual_idx].clone())
-                }
-                Expr::BinaryOp(op, left, right) => {
-                    let l = translate_expr(left, stack_names)?;
-                    let r = translate_expr(right, stack_names)?;
-                    let op_str = match op {
-                        Token::Add => "+",
-                        Token::Sub => "-",
-                        Token::Mul => "*",
-                        Token::Div => "/",
-                        Token::Eq => "==",
-                        Token::Lt => "<",
-                        Token::Gt => ">",
-                        _ => return Err(format!("Unsupported operator {:?}", op)),
-                    };
-                    Ok(format!("({} {} {})", l, op_str, r))
-                }
-                Expr::Let(name, val_expr, body_expr) => {
-                    let val = translate_expr(val_expr, stack_names)?;
-                    let local_name = format!("local_{}", name);
-                    stack_names.push(local_name.clone());
-                    let body_str = translate_expr(body_expr, stack_names)?;
-                    stack_names.pop();
-                    // Use GNU C statement expression
-                    Ok(format!("({{ long {} = {}; {}; }})", local_name, val, body_str))
-                }
-                Expr::If(cond, true_branch, false_branch) => {
-                    let c = translate_expr(cond, stack_names)?;
-                    let t = translate_expr(true_branch, stack_names)?;
-                    let f = translate_expr(false_branch, stack_names)?;
-                    Ok(format!("(({}) ? ({}) : ({}))", c, t, f))
-                }
-                _ => Err(format!("Unsupported expression in OpenCL translator: {:?}", expr)),
-            }
-        }
-        
-        let expr_str = translate_expr(body, &mut stack_names).ok()?;
-        
-        // Construct the full kernel source
-        let mut kernel = String::new();
-        kernel.push_str("__kernel void map_kernel(__global const long* input, __global long* output, const long count) {\n");
-        kernel.push_str("    int id = get_global_id(0);\n");
-        kernel.push_str("    if (id < count) {\n");
-        kernel.push_str("        long param_0 = input[id];\n");
-        kernel.push_str(&format!("        output[id] = {};\n", expr_str));
-        kernel.push_str("    }\n");
-        kernel.push_str("}\n");
-        
-        Some(kernel)
+        self.builder
+            .build_store(
+                next_dst_idx_ptr,
+                self.builder
+                    .build_int_add(dst_idx, i64_ty.const_int(1, false), "next_d")
+                    .unwrap(),
+            )
+            .unwrap();
+        self.builder.build_unconditional_branch(end_copy_bb).unwrap();
+
+        self.builder.position_at_end(end_copy_bb);
+        self.builder
+            .build_store(
+                i_ptr,
+                self.builder
+                    .build_int_add(i2, i64_ty.const_int(1, false), "next_i")
+                    .unwrap(),
+            )
+            .unwrap();
+        self.builder.build_unconditional_branch(copy_loop_bb).unwrap();
+
+        self.builder.position_at_end(copy_after_bb);
+        new_inst_ptr_int.into()
     }
 }
-

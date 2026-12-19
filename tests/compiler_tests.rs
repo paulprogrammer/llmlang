@@ -1280,16 +1280,18 @@ fn test_handle_param_type_checking() {
 
 #[test]
 fn test_user_fn_suffix_not_misclassified_as_ptr() {
-    let context = Context::create();
+    use llmlang::compiler::hir::{lower::lower_module, HirStmt, LowerOptions};
     // A user function ending in `_get` returning `int` must not be treated as returning a pointer.
     let input = ": total_get:int x:int\n    + $ x 1\n: main:int\n    @1 total_get 41\n";
     let mut parser = new_parser(Lexer::new(input), "suffix.llm".to_string());
     let exprs = parser.parse_module().unwrap();
-    let codegen = CodeGen::new(&context, "suffix.llm", llmlang::Config::default());
-    codegen.analyze_module_types(&exprs);
-    assert_eq!(codegen.fn_returns_ptr.borrow().get("total_get"), Some(&false));
-    let call_expr = Expr::Apply(Box::new(Expr::Identifier("total_get".into())), vec![Expr::Integer(1)]);
-    assert!(!call_expr.returns_ptr_with_stack(&[], &codegen.fn_returns_ptr.borrow()));
+    let hir = lower_module(&exprs, &LowerOptions::default()).unwrap();
+    let main_fn = hir.functions.iter().find(|f| f.name == "main").unwrap();
+    assert!(!main_fn.body.stmts.iter().any(|s| matches!(s, HirStmt::Drop { .. })));
+    let ir = compile_ir_module(input);
+    let main_ir = extract_fn_ir(&ir, "main");
+    assert!(!main_ir.contains("llm_drop"), "unexpected llm_drop on scalar return:\n{}", main_ir);
+    assert!(!main_ir.contains("llm_dup"), "unexpected llm_dup on scalar return:\n{}", main_ir);
 }
 
 #[test]

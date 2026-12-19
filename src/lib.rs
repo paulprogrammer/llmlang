@@ -4,6 +4,7 @@ pub mod compiler {
     pub mod ast;
     pub mod parser;
     pub mod analysis;
+    pub mod hir;
     // Code generation needs inkwell (LLVM); the `codegen` feature, which
     // every target-* feature enables, compiles it in. llm-mcp builds
     // without it (parser, AST, verifier and patching only).

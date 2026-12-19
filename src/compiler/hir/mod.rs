@@ -1,0 +1,398 @@
+use crate::compiler::ast::{FieldType, ParamType};
+use crate::compiler::lexer::Token;
+use std::collections::{HashMap, HashSet};
+
+pub mod lower;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LocalId(pub u32);
+
+/// Deterministic static value type of every expression and binding in HIR.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HirType {
+    Int,
+    Money,
+    F64,
+    Bool,
+    Str,
+    Bytes,
+    Handle,
+    Shape(String),
+    FnRef(String),
+    /// Result of `(` (`Expr::Read`): either `str` (file/stdin) or `handle` (accepted HTTP request).
+    DynRef,
+    Never,
+}
+
+impl HirType {
+    pub fn from_field_type(ft: FieldType) -> Self {
+        match ft {
+            FieldType::Int => HirType::Int,
+            FieldType::Money => HirType::Money,
+            FieldType::F64 => HirType::F64,
+            FieldType::Bool => HirType::Bool,
+            FieldType::Str => HirType::Str,
+            FieldType::Bytes => HirType::Bytes,
+        }
+    }
+
+    pub fn from_param_type(pt: &ParamType) -> Self {
+        match pt {
+            ParamType::Kind(k) => Self::from_field_type(*k),
+            ParamType::Handle => HirType::Handle,
+            ParamType::Shape(s) => HirType::Shape(s.clone()),
+            ParamType::AnyShape => HirType::Shape(String::new()),
+        }
+    }
+
+    pub fn to_param_type(&self) -> Option<ParamType> {
+        match self {
+            HirType::Int => Some(ParamType::Kind(FieldType::Int)),
+            HirType::Money => Some(ParamType::Kind(FieldType::Money)),
+            HirType::F64 => Some(ParamType::Kind(FieldType::F64)),
+            HirType::Bool => Some(ParamType::Kind(FieldType::Bool)),
+            HirType::Str => Some(ParamType::Kind(FieldType::Str)),
+            HirType::Bytes => Some(ParamType::Kind(FieldType::Bytes)),
+            HirType::Handle => Some(ParamType::Handle),
+            HirType::Shape(s) if s.is_empty() => Some(ParamType::AnyShape),
+            HirType::Shape(s) => Some(ParamType::Shape(s.clone())),
+            HirType::FnRef(_) | HirType::DynRef | HirType::Never => None,
+        }
+    }
+
+    pub fn is_f64(&self) -> bool {
+        matches!(self, HirType::F64)
+    }
+
+    pub fn is_refcounted(&self) -> bool {
+        matches!(
+            self,
+            HirType::Str | HirType::Bytes | HirType::Handle | HirType::DynRef
+        )
+    }
+
+    pub fn is_shape(&self) -> bool {
+        matches!(self, HirType::Shape(_))
+    }
+
+    pub fn is_pointer_like(&self) -> bool {
+        self.is_refcounted() || self.is_shape()
+    }
+
+    pub fn drop_kind(&self, shape_field_counts: &HashMap<String, usize>) -> Option<DropKind> {
+        match self {
+            HirType::Str | HirType::Bytes | HirType::Handle | HirType::DynRef => {
+                Some(DropKind::RtValue)
+            }
+            HirType::Shape(s) => shape_field_counts
+                .get(s)
+                .copied()
+                .map(|field_count| DropKind::Soa { field_count }),
+            _ => None,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            HirType::Int => "int",
+            HirType::Money => "money",
+            HirType::F64 => "f64",
+            HirType::Bool => "bool",
+            HirType::Str => "str",
+            HirType::Bytes => "bytes",
+            HirType::Handle => "handle",
+            HirType::Shape(s) if s.is_empty() => "any_shape",
+            HirType::Shape(s) => s,
+            HirType::FnRef(_) => "fn",
+            HirType::DynRef => "str|handle",
+            HirType::Never => "never",
+        }
+    }
+
+    pub fn accepts(&self, given: &HirType) -> bool {
+        match (self, given) {
+            (HirType::Shape(w), HirType::Shape(g)) => w.is_empty() || w == g,
+            (HirType::Handle, HirType::Handle) => true,
+            (HirType::Str | HirType::Handle, HirType::DynRef) => true,
+            (HirType::Money, HirType::Int) | (HirType::Int, HirType::Money) => true,
+            (HirType::Bool, HirType::Int) | (HirType::Int, HirType::Bool) => true,
+            // Function references (FFI callbacks / router dispatchers) pass as i64 `int`.
+            (HirType::Int, HirType::FnRef(_)) => true,
+            (a, b) if a == b => true,
+            _ => false,
+        }
+    }
+}
+
+/// Ownership state of a lowered value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ownership {
+    /// Non-pointer scalar value (`int`, `money`, `f64`, `bool`, `FnRef`, `Never`) or null `0`.
+    Scalar,
+    /// Immortal static string literal emitted by the compiler.
+    Static,
+    /// Borrowed reference whose lifetime is guaranteed by an active outer binding or container.
+    Borrowed,
+    /// Owned reference or SoA instance that must be consumed or explicitly dropped.
+    Owned,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropKind {
+    RtValue,
+    Soa { field_count: usize },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnwindDrop {
+    pub local: LocalId,
+    pub kind: DropKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Capture {
+    pub outer: LocalId,
+    pub inner: LocalId,
+    pub ty: HirType,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirModule {
+    pub shapes: Vec<HirShape>,
+    pub imports: Vec<HirImport>,
+    pub functions: Vec<HirFunction>,
+    pub exported_templates: Vec<HirTemplateSig>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirShape {
+    pub name: String,
+    pub fields: Vec<String>,
+    pub types: Vec<FieldType>,
+    pub exported: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirImport {
+    pub module: String,
+    pub symbol: String,
+    pub mangled_name: String,
+    pub param_types: Vec<ParamType>,
+    pub return_type: ParamType,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirTemplateSig {
+    pub name: String,
+    pub params: Vec<(String, ParamType)>,
+    pub return_type: ParamType,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirParam {
+    pub id: LocalId,
+    pub name: String,
+    pub ty: HirType,
+    pub param_ty: ParamType,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirFunction {
+    pub name: String,
+    pub final_name: String,
+    pub exported: bool,
+    pub is_main: bool,
+    pub params: Vec<HirParam>,
+    pub return_type: ParamType,
+    pub hir_return_type: HirType,
+    pub otel_span: Option<String>,
+    pub num_locals: u32,
+    pub body: HirBlock,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirBlock {
+    pub stmts: Vec<HirStmt>,
+    pub result: LocalId,
+    pub result_ty: HirType,
+}
+
+#[derive(Debug, Clone)]
+pub enum HirStmt {
+    Let {
+        id: LocalId,
+        ty: HirType,
+        rvalue: HirRvalue,
+    },
+    Drop {
+        local: LocalId,
+        kind: DropKind,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeOp {
+    StrLen,
+    StrCat,
+    StrSub,
+    StrLoc,
+    StrReg,
+    StrSplit,
+    IntToStr,
+    FloatToStr,
+    MoneyToStr,
+    IoRead,
+    IoWrite,
+    FileOpen,
+    EnvGet,
+    TimeNow,
+    TimeNano,
+    TimeGet,
+    TimeSet,
+    TimeZone,
+    HttpClient,
+    HttpServer,
+    HttpHeader,
+    OtelEmit,
+    AsyncHttp,
+    JsonPack,
+    JsonUnpack,
+    ShapeJoin,
+}
+
+#[derive(Debug, Clone)]
+pub enum HirRvalue {
+    IntConst(i64),
+    FloatConst(f64),
+    StrConst(String),
+    FnRef(String),
+    Use(LocalId),
+    Dup(LocalId),
+    IntToFloat(LocalId),
+    ToInt(LocalId),
+    IntBinOp {
+        op: Token,
+        lhs: LocalId,
+        rhs: LocalId,
+    },
+    FloatBinOp {
+        op: Token,
+        lhs: LocalId,
+        rhs: LocalId,
+    },
+    MoneyOp {
+        op: Token,
+        lhs: LocalId,
+        rhs: LocalId,
+    },
+    TimeOp {
+        op: Token,
+        lhs: LocalId,
+        rhs: LocalId,
+    },
+    RuntimeCall {
+        op: RuntimeOp,
+        args: Vec<LocalId>,
+    },
+    SoaNew {
+        field_count: usize,
+        count: LocalId,
+    },
+    SoaLen {
+        inst: LocalId,
+    },
+    SoaGet {
+        inst: LocalId,
+        field_idx: u64,
+        is_f64: bool,
+        index: LocalId,
+    },
+    SoaSet {
+        inst: LocalId,
+        field_idx: u64,
+        is_f64: bool,
+        index: LocalId,
+        val: LocalId,
+        adopt: bool,
+    },
+    SoaMap {
+        inst: LocalId,
+        field_count: usize,
+        field_idx: usize,
+        is_f64_col: bool,
+        func_name: Option<String>,
+        ocl_kernel: Option<String>,
+        unwind_drops: Vec<UnwindDrop>,
+    },
+    SoaFilter {
+        inst: LocalId,
+        field_count: usize,
+        field_is_f64: Vec<bool>,
+        pred_name: Option<String>,
+        unwind_drops: Vec<UnwindDrop>,
+    },
+    Call {
+        callee: String,
+        args: Vec<LocalId>,
+        is_ffi: bool,
+        unwind_drops: Vec<UnwindDrop>,
+    },
+    If {
+        cond: LocalId,
+        then_block: HirBlock,
+        else_block: HirBlock,
+    },
+    Panic {
+        msg: LocalId,
+        unwind_drops: Vec<UnwindDrop>,
+    },
+    Trap {
+        captures: Vec<Capture>,
+        try_num_locals: u32,
+        try_block: HirBlock,
+        fallback_num_locals: u32,
+        fallback_block: HirBlock,
+        result_is_f64: bool,
+        unwind_drops: Vec<UnwindDrop>,
+    },
+    ParallelFork {
+        captures: Vec<Capture>,
+        num_locals: u32,
+        body: HirBlock,
+        result_is_f64: bool,
+    },
+    ParallelJoin {
+        handle: LocalId,
+        result_is_f64: bool,
+        unwind_drops: Vec<UnwindDrop>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct LowerOptions {
+    pub filename: String,
+    pub module_name: String,
+    pub mangle_prefix: String,
+    pub parallel_threshold: usize,
+    pub max_parallel_depth: usize,
+    pub strip_tests: bool,
+    pub ffi_modules: HashSet<String>,
+    pub imported_params: HashMap<String, Vec<ParamType>>,
+    pub imported_returns: HashMap<String, ParamType>,
+}
+
+impl Default for LowerOptions {
+    fn default() -> Self {
+        Self {
+            filename: "main.llm".to_string(),
+            module_name: "main".to_string(),
+            mangle_prefix: String::new(),
+            parallel_threshold: 50,
+            max_parallel_depth: 64,
+            strip_tests: false,
+            ffi_modules: HashSet::new(),
+            imported_params: HashMap::new(),
+            imported_returns: HashMap::new(),
+        }
+    }
+}

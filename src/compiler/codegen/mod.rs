@@ -1,45 +1,23 @@
+use crate::compiler::ast::{Expr, Param, ParamType};
+use crate::compiler::hir::{DropKind, LowerOptions, UnwindDrop};
+use crate::Config;
+use inkwell::builder::Builder;
 use inkwell::context::Context;
 use inkwell::module::Module;
-use inkwell::builder::Builder;
 use inkwell::types::{BasicMetadataTypeEnum, BasicTypeEnum};
-use inkwell::values::{FunctionValue, BasicValueEnum, IntValue, PointerValue};
-use crate::compiler::ast::{Expr, Param, ParamType};
-use std::collections::HashMap;
-use crate::Config;
+use inkwell::values::{BasicValueEnum, FunctionValue, IntValue, PointerValue};
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 pub mod expr;
-pub mod symbol;
-pub mod shape;
 pub mod parallel;
+pub mod shape;
 pub mod soa;
-
-pub use crate::compiler::analysis::VariableState;
+pub mod symbol;
 
 /// Fixed-point scale for the Money type (4 decimal places); must match
 /// `LLM_MONEY_SCALE` in `src/runtime/common.h`.
 pub const MONEY_SCALE: u64 = 10000;
-
-pub struct StackItem<'ctx> {
-    pub value: BasicValueEnum<'ctx>,
-    pub state: VariableState,
-    pub shape: Option<String>,
-    pub is_ptr: bool,
-    /// This frame releases the value when it leaves scope (and so must
-    /// release it when a panic unwinds through the frame). False for
-    /// captures and for template parameters bound to borrowed arguments.
-    pub owned: bool,
-}
-
-/// An owned value produced by an expression that has not consumed it yet
-/// (an earlier argument while a later one is evaluated, a result instance
-/// while a map calls its function). A panic unwinding through the frame
-/// at that moment releases it.
-#[derive(Clone)]
-pub struct PendingOwned<'ctx> {
-    pub value: BasicValueEnum<'ctx>,
-    pub shape: Option<String>,
-}
 
 fn get_stack_info() -> (usize, usize) {
     #[cfg(target_os = "macos")]
@@ -74,8 +52,6 @@ pub struct CodeGen<'ctx> {
     /// Declared field types per shape, parallel to `shapes`.
     pub shape_types: std::cell::RefCell<HashMap<String, Vec<crate::compiler::ast::FieldType>>>,
     pub templates: std::cell::RefCell<HashMap<String, (Vec<Param>, Expr)>>,
-    /// Result shape of each user function (analysis::function_result_shapes).
-    pub fn_result_shapes: std::cell::RefCell<HashMap<String, String>>,
     /// global name -> original content, so a 64-bit hash collision between
     /// two different string constants gets a disambiguated name instead of
     /// silently aliasing them (see `gen_string_constant`).
@@ -90,40 +66,41 @@ pub struct CodeGen<'ctx> {
     pub exports: std::cell::RefCell<Vec<String>>,
     pub imports: std::cell::RefCell<HashMap<String, String>>,
     /// Modules declared `@ffi` in their `.llmi` (C component libraries).
-    pub ffi_modules: std::cell::RefCell<std::collections::HashSet<String>>,
-    pub fn_returns_ptr: std::cell::RefCell<HashMap<String, bool>>,
+    pub ffi_modules: std::cell::RefCell<HashSet<String>>,
+    /// Functions whose caller treats the returned handle/instance as owned.
+    pub fn_returns_owned: std::cell::RefCell<HashMap<String, bool>>,
     /// Declared parameter types of this module's functions (under the
     /// plain, mangled and resolved names).
-    pub fn_param_decl: std::cell::RefCell<HashMap<String, Vec<crate::compiler::ast::ParamType>>>,
+    pub fn_param_decl: std::cell::RefCell<HashMap<String, Vec<ParamType>>>,
     /// Parameter names of typed functions, for `.llmi` signatures.
     pub fn_param_names: std::cell::RefCell<HashMap<String, Vec<String>>>,
     /// Declared parameter types of imported functions, from `.llmi`
     /// signatures (under the symbol and module_symbol names).
-    pub import_param_decl: std::cell::RefCell<HashMap<String, Vec<crate::compiler::ast::ParamType>>>,
+    pub import_param_decl: std::cell::RefCell<HashMap<String, Vec<ParamType>>>,
     /// Declared return types of this module's functions (under plain,
     /// mangled and resolved names).
     pub fn_return_types: std::cell::RefCell<HashMap<String, ParamType>>,
     /// Declared return types of imported functions, from `.llmi`
     /// signatures (under symbol and module_symbol names).
     pub import_return_types: std::cell::RefCell<HashMap<String, ParamType>>,
-    pub parallel_depth: std::cell::Cell<usize>,
     pub max_parallel_depth: usize,
     pub stack_bottom: usize,
     /// Monotonic counter for naming synthesized trap/parallel functions.
     pub synth_id: std::cell::Cell<usize>,
-    /// Owned temporaries of the expression being generated, innermost last.
-    pub pending_owned: std::cell::RefCell<Vec<PendingOwned<'ctx>>>,
 }
 
 impl<'ctx> CodeGen<'ctx> {
     /// Registers which imported modules are declared `@ffi` in their `.llmi`.
-    pub fn register_component_imports(&self, ffi_modules: &std::collections::HashSet<String>) {
+    pub fn register_component_imports(&self, ffi_modules: &HashSet<String>) {
         self.ffi_modules.borrow_mut().extend(ffi_modules.iter().cloned());
     }
 
     /// Registers declared parameter types of imported functions, keyed by
     /// symbol, with the module each comes from.
-    pub fn register_imported_params(&self, params: &HashMap<String, (String, Vec<crate::compiler::ast::ParamType>)>) {
+    pub fn register_imported_params(
+        &self,
+        params: &HashMap<String, (String, Vec<ParamType>)>,
+    ) {
         let mut decl = self.import_param_decl.borrow_mut();
         for (symbol, (module, types)) in params {
             decl.insert(symbol.clone(), types.clone());
@@ -135,20 +112,44 @@ impl<'ctx> CodeGen<'ctx> {
     /// `.llmi` signatures (`-> type`).
     pub fn register_imported_returns(&self, returns: &HashMap<String, (String, ParamType)>) {
         let mut r = self.import_return_types.borrow_mut();
-        let mut ret_ptr = self.fn_returns_ptr.borrow_mut();
+        let mut owned = self.fn_returns_owned.borrow_mut();
         for (symbol, (module, ty)) in returns {
             r.insert(symbol.clone(), ty.clone());
             let full = format!("{}_{}", module, symbol);
             r.insert(full.clone(), ty.clone());
-            let is_ptr = ty.returns_ptr();
-            ret_ptr.insert(symbol.clone(), is_ptr);
-            ret_ptr.insert(full, is_ptr);
+            let is_owned = ty.returns_ptr();
+            owned.insert(symbol.clone(), is_owned);
+            owned.insert(full, is_owned);
+        }
+    }
+
+    pub fn lower_options(
+        &self,
+        strip_tests: bool,
+        imported_params: HashMap<String, Vec<ParamType>>,
+        imported_returns: HashMap<String, ParamType>,
+    ) -> LowerOptions {
+        LowerOptions {
+            filename: self.input_path.clone(),
+            module_name: self.module_name.clone(),
+            mangle_prefix: self.mangle_prefix.clone(),
+            parallel_threshold: self.config.parallel_threshold,
+            max_parallel_depth: self.max_parallel_depth,
+            strip_tests,
+            ffi_modules: self.ffi_modules.borrow().clone(),
+            imported_params,
+            imported_returns,
         }
     }
 
     /// Builds the LLVM `FunctionType` for a user or imported function, using
     /// `f64` for `f64`-typed parameters and `f64` return types (never `main`).
-    pub fn llvm_fn_type(&self, name: &str, final_name: &str, arity: usize) -> inkwell::types::FunctionType<'ctx> {
+    pub fn llvm_fn_type(
+        &self,
+        name: &str,
+        final_name: &str,
+        arity: usize,
+    ) -> inkwell::types::FunctionType<'ctx> {
         let i64_ty: BasicMetadataTypeEnum<'ctx> = self.context.i64_type().into();
         let f64_ty: BasicMetadataTypeEnum<'ctx> = self.context.f64_type().into();
         let param_decl = {
@@ -191,6 +192,25 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
 
+    pub fn llvm_fn_type_from_sig(
+        &self,
+        param_types: &[ParamType],
+        return_type: &ParamType,
+        is_main: bool,
+    ) -> inkwell::types::FunctionType<'ctx> {
+        let i64_ty: BasicMetadataTypeEnum<'ctx> = self.context.i64_type().into();
+        let f64_ty: BasicMetadataTypeEnum<'ctx> = self.context.f64_type().into();
+        let args: Vec<BasicMetadataTypeEnum<'ctx>> = param_types
+            .iter()
+            .map(|t| if t.is_f64() { f64_ty } else { i64_ty })
+            .collect();
+        if !is_main && return_type.is_f64() {
+            self.context.f64_type().fn_type(&args, false)
+        } else {
+            self.context.i64_type().fn_type(&args, false)
+        }
+    }
+
     /// Unique ID for synthesized helper functions (trap try/fallback,
     /// parallel tasks). Shared across both so names never collide.
     pub fn next_synth_id(&self) -> usize {
@@ -205,7 +225,6 @@ impl<'ctx> CodeGen<'ctx> {
         }
         let local_var = 0;
         let current_sp = &local_var as *const _ as usize;
-        // Require at least 256 KB of remaining stack space to continue hoisting
         let min_safe_remaining = 256 * 1024;
         current_sp > self.stack_bottom + min_safe_remaining
     }
@@ -213,8 +232,7 @@ impl<'ctx> CodeGen<'ctx> {
     pub fn new(context: &'ctx Context, module_name: &str, config: Config) -> Self {
         let module = context.create_module(module_name);
         let builder = context.create_builder();
-        
-        // Emit runtime configuration as global constants with WeakODR linkage
+
         let i64_type = context.i64_type();
         let threads_global = module.add_global(i64_type, None, "llm_max_threads");
         threads_global.set_initializer(&i64_type.const_int(config.max_threads as u64, false));
@@ -226,8 +244,6 @@ impl<'ctx> CodeGen<'ctx> {
         queue_global.set_constant(true);
         queue_global.set_linkage(inkwell::module::Linkage::WeakODR);
 
-        let fn_returns_ptr = HashMap::new();
-
         let (stack_bottom, stack_size) = get_stack_info();
         let max_parallel_depth = (stack_size / 32768).max(1);
 
@@ -237,20 +253,18 @@ impl<'ctx> CodeGen<'ctx> {
             .unwrap_or("main")
             .to_string();
         let mangle_prefix = {
-            use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             module_name.hash(&mut hasher);
             format!("__llm_{:x}_", hasher.finish())
         };
 
         Self {
-            context, 
-            module, 
+            context,
+            module,
             builder,
             shapes: std::cell::RefCell::new(HashMap::new()),
             shape_types: std::cell::RefCell::new(HashMap::new()),
             templates: std::cell::RefCell::new(HashMap::new()),
-            fn_result_shapes: std::cell::RefCell::new(HashMap::new()),
             string_constants: std::cell::RefCell::new(HashMap::new()),
             config,
             input_path: module_name.to_string(),
@@ -259,36 +273,17 @@ impl<'ctx> CodeGen<'ctx> {
             has_exports: std::cell::Cell::new(false),
             exports: std::cell::RefCell::new(Vec::new()),
             imports: std::cell::RefCell::new(HashMap::new()),
-            ffi_modules: std::cell::RefCell::new(std::collections::HashSet::new()),
-            fn_returns_ptr: std::cell::RefCell::new(fn_returns_ptr),
+            ffi_modules: std::cell::RefCell::new(HashSet::new()),
+            fn_returns_owned: std::cell::RefCell::new(HashMap::new()),
             fn_param_decl: std::cell::RefCell::new(HashMap::new()),
             fn_param_names: std::cell::RefCell::new(HashMap::new()),
             import_param_decl: std::cell::RefCell::new(HashMap::new()),
             fn_return_types: std::cell::RefCell::new(HashMap::new()),
             import_return_types: std::cell::RefCell::new(HashMap::new()),
-            parallel_depth: std::cell::Cell::new(0),
             max_parallel_depth,
             stack_bottom,
             synth_id: std::cell::Cell::new(0),
-            pending_owned: std::cell::RefCell::new(Vec::new()),
         }
-    }
-
-    /// Holds an owned temporary while sibling expressions are generated;
-    /// returns the depth to pass to `release_hold`.
-    pub(crate) fn hold(&self, value: BasicValueEnum<'ctx>, shape: Option<String>) -> usize {
-        let mut p = self.pending_owned.borrow_mut();
-        p.push(PendingOwned { value, shape });
-        p.len() - 1
-    }
-
-    /// Stops holding everything from `depth` on (the values were consumed).
-    pub(crate) fn release_hold(&self, depth: usize) {
-        self.pending_owned.borrow_mut().truncate(depth);
-    }
-
-    pub(crate) fn hold_depth(&self) -> usize {
-        self.pending_owned.borrow().len()
     }
 
     /// The cleanup-only personality from libgcc / compiler-rt / libunwind.
@@ -297,27 +292,29 @@ impl<'ctx> CodeGen<'ctx> {
         self.get_or_add_external_fn("__gcc_personality_v0", ty)
     }
 
-    /// Calls `function`, which may panic. If this frame owns anything at
-    /// this point (live owned locals, pending temporaries, `extra`), the
-    /// call becomes an invoke whose cleanup releases them all and resumes
-    /// the unwind (SPEC-panic-unwinding.md); otherwise a plain call.
+    /// Calls `function`, which may panic. If HIR recorded any live owned
+    /// locals (`unwind_drops`) or `extra` temporaries, emits an invoke with a
+    /// cleanup landing pad that drops them all and resumes unwinding.
     pub(crate) fn build_unwinding_call(
         &self,
         function: FunctionValue<'ctx>,
         args: &[BasicValueEnum<'ctx>],
         name: &str,
-        stack: &[StackItem<'ctx>],
-        extra: &[PendingOwned<'ctx>],
+        unwind_drops: &[UnwindDrop],
+        locals: &[Option<BasicValueEnum<'ctx>>],
+        extra: &[(BasicValueEnum<'ctx>, DropKind)],
     ) -> inkwell::values::CallSiteValue<'ctx> {
-        let mut owned: Vec<PendingOwned<'ctx>> = stack
-            .iter()
-            .filter(|i| i.state == VariableState::Available && i.is_ptr && i.owned)
-            .map(|i| PendingOwned { value: i.value, shape: i.shape.clone() })
-            .collect();
-        owned.extend(self.pending_owned.borrow().iter().cloned());
-        owned.extend(extra.iter().cloned());
-        if owned.is_empty() {
-            let meta: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> = args.iter().map(|a| (*a).into()).collect();
+        let mut drops: Vec<(BasicValueEnum<'ctx>, DropKind)> =
+            Vec::with_capacity(unwind_drops.len() + extra.len());
+        for d in unwind_drops {
+            if let Some(val) = locals.get(d.local.0 as usize).copied().flatten() {
+                drops.push((val, d.kind));
+            }
+        }
+        drops.extend(extra.iter().copied());
+        if drops.is_empty() {
+            let meta: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
+                args.iter().map(|a| (*a).into()).collect();
             return self.builder.build_call(function, &meta, name).unwrap();
         }
         let parent = self.builder.get_insert_block().unwrap().get_parent().unwrap();
@@ -328,16 +325,28 @@ impl<'ctx> CodeGen<'ctx> {
         parent.set_personality_function(personality);
         self.builder.position_at_end(cleanup);
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
-        let lp_ty = self.context.struct_type(&[ptr_ty.into(), self.context.i32_type().into()], false);
-        let lp = self.builder.build_landing_pad(lp_ty, personality, &[], true, "unwind").unwrap();
-        for o in &owned {
-            let v = if o.value.is_pointer_value() {
-                self.builder.build_ptr_to_int(o.value.into_pointer_value(), self.context.i64_type(), "unwind_ptr").unwrap().into()
+        let lp_ty = self
+            .context
+            .struct_type(&[ptr_ty.into(), self.context.i32_type().into()], false);
+        let lp = self
+            .builder
+            .build_landing_pad(lp_ty, personality, &[], true, "unwind")
+            .unwrap();
+        for (val, kind) in drops {
+            let v = if val.is_pointer_value() {
+                self.builder
+                    .build_ptr_to_int(
+                        val.into_pointer_value(),
+                        self.context.i64_type(),
+                        "unwind_ptr",
+                    )
+                    .unwrap()
+                    .into()
             } else {
-                o.value
+                val
             };
             if v.is_int_value() {
-                self.emit_auto_drop(v, o.shape.as_deref(), true);
+                self.emit_drop(v, kind);
             }
         }
         self.builder.build_resume(lp).unwrap();
@@ -345,15 +354,11 @@ impl<'ctx> CodeGen<'ctx> {
         call
     }
 
-    fn get_llvm_type(&self, name: &str) -> inkwell::types::BasicTypeEnum<'ctx> {
-        match name {
-            "i64" => self.context.i64_type().into(),
-            "f64" => self.context.f64_type().into(),
-            _ => self.context.i64_type().into(),
-        }
-    }
-
-    fn get_or_add_external_fn(&self, name: &str, fn_type: inkwell::types::FunctionType<'ctx>) -> FunctionValue<'ctx> {
+    fn get_or_add_external_fn(
+        &self,
+        name: &str,
+        fn_type: inkwell::types::FunctionType<'ctx>,
+    ) -> FunctionValue<'ctx> {
         if let Some(f) = self.module.get_function(name) {
             f
         } else {
@@ -362,7 +367,9 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     fn get_call_res(&self, call: inkwell::values::CallSiteValue<'ctx>) -> BasicValueEnum<'ctx> {
-        call.try_as_basic_value().basic().expect("expected non-void call result")
+        call.try_as_basic_value()
+            .basic()
+            .expect("expected non-void call result")
     }
 
     fn build_gep_elem(
@@ -385,9 +392,17 @@ impl<'ctx> CodeGen<'ctx> {
         if val.is_int_value() {
             val.into_int_value()
         } else if val.is_pointer_value() {
-            self.builder.build_ptr_to_int(val.into_pointer_value(), self.context.i64_type(), "ptr_to_int").unwrap()
+            self.builder
+                .build_ptr_to_int(
+                    val.into_pointer_value(),
+                    self.context.i64_type(),
+                    "ptr_to_int",
+                )
+                .unwrap()
         } else if val.is_float_value() {
-            self.builder.build_float_to_signed_int(val.into_float_value(), self.context.i64_type(), "f_to_i").unwrap()
+            self.builder
+                .build_float_to_signed_int(val.into_float_value(), self.context.i64_type(), "f_to_i")
+                .unwrap()
         } else {
             panic!("E996: Expected integer-convertible value");
         }
@@ -424,16 +439,18 @@ impl<'ctx> CodeGen<'ctx> {
 
         // Must mirror LlmRtHeader in src/runtime/common.h: {magic: u32,
         // type: u32, ref_cnt: atomic u32} — three 4-byte fields, no padding.
-        let header_type = self.context.struct_type(&[
-            self.context.i32_type().into(),
-            self.context.i32_type().into(),
-            self.context.i32_type().into(),
-        ], false);
+        let header_type = self.context.struct_type(
+            &[
+                self.context.i32_type().into(),
+                self.context.i32_type().into(),
+                self.context.i32_type().into(),
+            ],
+            false,
+        );
 
-        let struct_type = self.context.struct_type(&[
-            header_type.into(),
-            string_val.get_type().into(),
-        ], false);
+        let struct_type = self
+            .context
+            .struct_type(&[header_type.into(), string_val.get_type().into()], false);
 
         let global = if let Some(g) = self.module.get_global(&global_name) {
             g
@@ -448,10 +465,8 @@ impl<'ctx> CodeGen<'ctx> {
                 ref_cnt_val.into(),
             ]);
 
-            let global_val = struct_type.const_named_struct(&[
-                header_val.into(),
-                string_val.into(),
-            ]);
+            let global_val =
+                struct_type.const_named_struct(&[header_val.into(), string_val.into()]);
 
             let g = self.module.add_global(struct_type, None, &global_name);
             g.set_initializer(&global_val);
@@ -461,8 +476,14 @@ impl<'ctx> CodeGen<'ctx> {
         };
 
         let ptr = global.as_pointer_value();
-        let str_ptr = self.builder.build_struct_gep(struct_type, ptr, 1, "str_ptr").unwrap();
-        let ptr_int = self.builder.build_ptr_to_int(str_ptr, self.context.i64_type(), "str_ptr_int").unwrap();
+        let str_ptr = self
+            .builder
+            .build_struct_gep(struct_type, ptr, 1, "str_ptr")
+            .unwrap();
+        let ptr_int = self
+            .builder
+            .build_ptr_to_int(str_ptr, self.context.i64_type(), "str_ptr_int")
+            .unwrap();
         ptr_int.into()
     }
 
@@ -498,7 +519,9 @@ impl<'ctx> CodeGen<'ctx> {
         }
 
         let arr_val = ptr_type.const_array(&ptrs);
-        let arr_global = self.module.add_global(arr_val.get_type(), None, "__llm_str_ptrs");
+        let arr_global = self
+            .module
+            .add_global(arr_val.get_type(), None, "__llm_str_ptrs");
         arr_global.set_initializer(&arr_val);
         arr_global.set_constant(true);
         arr_global.set_linkage(inkwell::module::Linkage::Private);
@@ -523,7 +546,9 @@ impl<'ctx> CodeGen<'ctx> {
             zero.into(),
             zero.into(),
         ]);
-        let node_global = self.module.add_global(node_ty, None, "__llm_str_node");
+        let node_global = self
+            .module
+            .add_global(node_ty, None, "__llm_str_node");
         node_global.set_initializer(&node_val);
         node_global.set_linkage(inkwell::module::Linkage::Private);
 
@@ -560,19 +585,42 @@ impl<'ctx> CodeGen<'ctx> {
         ctors_g.set_linkage(inkwell::module::Linkage::Appending);
     }
 
-    fn emit_auto_drop(&self, val: BasicValueEnum<'ctx>, shape: Option<&str>, is_ptr: bool) {
-        if !is_ptr || val.is_float_value() { return; }
-        if let Some(s) = shape {
-            let shapes = self.shapes.borrow();
-            let fields = shapes.get(s).expect("E006");
-            let field_count = fields.len() as u64;
-            let fn_type = self.context.void_type().fn_type(&[self.context.i64_type().into(), self.context.i64_type().into()], false);
-            let func = self.get_or_add_external_fn("llm_drop_soa", fn_type);
-            self.builder.build_call(func, &[val.into(), self.context.i64_type().const_int(field_count, false).into()], "").unwrap();
-        } else {
-            let fn_type = self.context.void_type().fn_type(&[self.context.i64_type().into()], false);
-            let func = self.get_or_add_external_fn("llm_drop", fn_type);
-            self.builder.build_call(func, &[val.into()], "").unwrap();
+    pub(crate) fn emit_drop(&self, val: BasicValueEnum<'ctx>, kind: DropKind) {
+        if val.is_float_value() {
+            return;
+        }
+        match kind {
+            DropKind::RtValue => {
+                let fn_type = self
+                    .context
+                    .void_type()
+                    .fn_type(&[self.context.i64_type().into()], false);
+                let func = self.get_or_add_external_fn("llm_drop", fn_type);
+                self.builder.build_call(func, &[val.into()], "").unwrap();
+            }
+            DropKind::Soa { field_count } => {
+                let fn_type = self.context.void_type().fn_type(
+                    &[
+                        self.context.i64_type().into(),
+                        self.context.i64_type().into(),
+                    ],
+                    false,
+                );
+                let func = self.get_or_add_external_fn("llm_drop_soa", fn_type);
+                self.builder
+                    .build_call(
+                        func,
+                        &[
+                            val.into(),
+                            self.context
+                                .i64_type()
+                                .const_int(field_count as u64, false)
+                                .into(),
+                        ],
+                        "",
+                    )
+                    .unwrap();
+            }
         }
     }
 }

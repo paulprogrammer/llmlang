@@ -1,12 +1,11 @@
-use crate::compiler::ast::Expr;
-use crate::compiler::codegen::{CodeGen, StackItem};
-use inkwell::types::BasicTypeEnum;
+use crate::compiler::codegen::CodeGen;
+use crate::compiler::hir::{DropKind, UnwindDrop};
+use inkwell::types::{BasicMetadataTypeEnum, BasicTypeEnum};
 use inkwell::values::{BasicValue, BasicValueEnum, IntValue, PointerValue};
 
-// SoA (structure-of-arrays) codegen shared by the New/Map/Filter/Get/Set
-// arms in expr.rs. Descriptor layout: [count, col_ptr_0, col_ptr_1, ...],
-// one SOA_SLOT_BYTES slot per entry; each column is a `count`-element array
-// of SOA_SLOT_BYTES slots.
+// SoA (structure-of-arrays) codegen shared by the Soa* HIR arms in expr.rs.
+// Descriptor layout: [count, col_ptr_0, col_ptr_1, ...], one SOA_SLOT_BYTES
+// slot per entry; each column is a `count`-element array of SOA_SLOT_BYTES slots.
 const SOA_SLOT_BYTES: u64 = 8;
 
 impl<'ctx> CodeGen<'ctx> {
@@ -46,7 +45,11 @@ impl<'ctx> CodeGen<'ctx> {
         let struct_size = (members.len() as u64) * SOA_SLOT_BYTES;
         let call = self
             .builder
-            .build_call(alloc_fn, &[i64_type.const_int(struct_size, false).into()], "struct_ptr_raw")
+            .build_call(
+                alloc_fn,
+                &[i64_type.const_int(struct_size, false).into()],
+                "struct_ptr_raw",
+            )
             .unwrap();
         let struct_ptr_raw = self.get_call_res(call).into_pointer_value();
         let struct_ptr_int = self
@@ -60,28 +63,6 @@ impl<'ctx> CodeGen<'ctx> {
         (struct_ptr_raw, struct_ptr_int)
     }
 
-    /// Resolve `field_name` on the SoA instance `instance_expr` to its
-    /// descriptor slot (1-based; slot 0 holds the count) and field name.
-    /// Panics with E007 when no shape has it.
-    pub fn resolve_soa_field(
-        &self,
-        instance_expr: &Expr,
-        field_name: &str,
-        stack: &[StackItem<'ctx>],
-        expand_map: &std::collections::HashMap<String, usize>,
-    ) -> (u64, String) {
-        let shapes = self.shapes.borrow();
-        let inferred = self.infer_shape_in(instance_expr, stack, expand_map);
-        if let Some(ref shape_name) = inferred {
-            if let Some(fields) = shapes.get(shape_name) {
-                if let Some(idx) = fields.iter().position(|f| f == field_name) {
-                    return ((idx + 1) as u64, fields[idx].clone());
-                }
-            }
-        }
-        panic!("E007: field '{}' not found in shape '{:?}'", field_name, inferred);
-    }
-
     /// Load column `field_idx`'s base pointer out of a SoA descriptor.
     /// Returns (pointer, i64) forms of the column base.
     pub fn gen_soa_col_ptr(
@@ -91,11 +72,18 @@ impl<'ctx> CodeGen<'ctx> {
     ) -> (PointerValue<'ctx>, IntValue<'ctx>) {
         let i64_type = self.context.i64_type();
         let col_ptr_ptr = self.build_gep_i64(struct_ptr, field_idx, "col_ptr_ptr");
-        let col_ptr_int_val = self.builder.build_load(i64_type, col_ptr_ptr, "col_ptr_int").unwrap();
+        let col_ptr_int_val = self
+            .builder
+            .build_load(i64_type, col_ptr_ptr, "col_ptr_int")
+            .unwrap();
         let col_ptr_int = self.as_int(col_ptr_int_val);
         let col_ptr = self
             .builder
-            .build_int_to_ptr(col_ptr_int, self.context.ptr_type(inkwell::AddressSpace::default()), "col_ptr")
+            .build_int_to_ptr(
+                col_ptr_int,
+                self.context.ptr_type(inkwell::AddressSpace::default()),
+                "col_ptr",
+            )
             .unwrap();
         (col_ptr, col_ptr_int)
     }
@@ -132,34 +120,64 @@ impl<'ctx> CodeGen<'ctx> {
     pub fn gen_soa_row_load(
         &self,
         inst_ptr: PointerValue<'ctx>,
-        fields: &[String],
+        field_is_f64: &[bool],
         index: IntValue<'ctx>,
     ) -> Vec<BasicValueEnum<'ctx>> {
-        fields
+        field_is_f64
             .iter()
             .enumerate()
-            .map(|(idx, field_type_name)| {
+            .map(|(idx, &is_f64)| {
                 let (col_ptr, _) = self.gen_soa_col_ptr(inst_ptr, (idx + 1) as u64);
-                let llvm_type = self.get_llvm_type(field_type_name);
+                let llvm_type: BasicTypeEnum = if is_f64 {
+                    self.context.f64_type().into()
+                } else {
+                    self.context.i64_type().into()
+                };
                 self.gen_soa_elem_load(llvm_type, col_ptr, index)
             })
             .collect()
     }
 
-    /// Evaluate a Filter predicate on one row: calls `func_expr` (an
-    /// identifier naming a function) with the row values and returns an i1
-    /// that is true when the row matches. Non-identifier predicates match
-    /// every row.
+    /// Evaluate a Filter predicate on one row: calls `pred_name` with the row
+    /// values and returns an i1 that is true when the row matches.
     pub fn gen_soa_predicate(
         &self,
-        func_expr: &Expr,
+        pred_name: Option<&str>,
         row_vals: &[BasicValueEnum<'ctx>],
-        stack: &[super::StackItem<'ctx>],
+        unwind_drops: &[UnwindDrop],
+        locals: &[Option<BasicValueEnum<'ctx>>],
+        extra: &[(BasicValueEnum<'ctx>, DropKind)],
     ) -> IntValue<'ctx> {
-        if let Expr::Identifier(ref name) = *func_expr {
-            let resolved = self.resolve_func_name(name);
-            let function = self.module.get_function(&resolved).expect("E010");
-            let res_val = self.get_call_res(self.build_unwinding_call(function, row_vals, "pred", stack, &[]));
+        if let Some(resolved) = pred_name {
+            let function = self.module.get_function(resolved).expect("E010");
+            let param_types = function.get_type().get_param_types();
+            let coerced: Vec<BasicValueEnum<'ctx>> = row_vals
+                .iter()
+                .enumerate()
+                .map(|(i, &val)| match param_types.get(i).copied() {
+                    Some(BasicMetadataTypeEnum::FloatType(_)) if !val.is_float_value() => self
+                        .builder
+                        .build_signed_int_to_float(
+                            self.as_int(val),
+                            self.context.f64_type(),
+                            "pred_f64",
+                        )
+                        .unwrap()
+                        .into(),
+                    Some(BasicMetadataTypeEnum::IntType(_)) if !val.is_int_value() => {
+                        self.as_int(val).into()
+                    }
+                    _ => val,
+                })
+                .collect();
+            let res_val = self.get_call_res(self.build_unwinding_call(
+                function,
+                &coerced,
+                "pred",
+                unwind_drops,
+                locals,
+                extra,
+            ));
             let res = self.as_int(res_val);
             self.builder
                 .build_int_compare(

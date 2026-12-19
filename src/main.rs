@@ -1,6 +1,5 @@
 use llmlang::compiler::lexer::Lexer;
 use llmlang::compiler::parser::Parser;
-use llmlang::compiler::ast::Expr;
 use llmlang::compiler::codegen::CodeGen;
 use inkwell::context::Context;
 use std::env;
@@ -440,41 +439,15 @@ fn main() {
     // 2. Dead Function Elimination (DFE)
     let expressions = llmlang::compiler::analysis::prune_dead_code(expressions);
 
-    codegen.analyze_module_types(&expressions);
-
-    for expr in expressions {
-        match expr {
-            Expr::Shape(name, fields, exported, types) => {
-                codegen.gen_shape(&name, &fields, &types, exported);
-            }
-            Expr::Define(name, params, body, exported, ret_ty) => {
-                if let Err(err) = codegen.gen_function_typed(&name, params, &body, exported, ret_ty, None) {
-                    eprintln!("{}", err);
-                    process::exit(1);
-                }
-            }
-            meta @ Expr::Metadata(..) => {
-                let (tags, inner) = meta.metadata_chain();
-                // M "test" definitions are isolated to the test harness
-                // (llmlang test) and stripped from the production target.
-                if tags.iter().any(|(t, _)| *t == "test") {
-                    continue;
-                }
-                // Any other tags (otel, doc...) annotate the function; it is
-                // generated either way.
-                if let Expr::Define(name, params, body, exported, ret_ty) = inner {
-                    if let Err(err) = codegen.gen_function_typed(name, params.clone(), body, *exported, ret_ty.clone(), meta.otel_span()) {
-                        eprintln!("{}", err);
-                        process::exit(1);
-                    }
-                }
-            }
-            Expr::Import(module, symbol, arity) => {
-                codegen.gen_import(&module, &symbol, arity);
-            }
-            _ => {}
+    let lower_opts = codegen.lower_options(true, imported_params, imported_returns);
+    let hir = match llmlang::compiler::hir::lower::lower_module(&expressions, &lower_opts) {
+        Ok(hir) => hir,
+        Err(err) => {
+            eprintln!("{}", err);
+            process::exit(1);
         }
-    }
+    };
+    codegen.emit_hir_module(&hir);
 
     if emit_sig || (output_path.is_some() && codegen.has_exports.get()) {
         let sig = codegen.emit_signature_file();

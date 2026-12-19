@@ -230,44 +230,22 @@ fn compile_harness(
     let mut all_imported_returns = imports.imported_returns.clone();
     all_imported_returns.extend(main_parser.imported_returns);
 
-    // Affine/ownership verification runs over the full module including the
-    // test tree; the sandbox does not bypass consume-once constraints.
+    // Affine/ownership verification and HIR lowering run over the full module
+    // including the test tree; the sandbox does not bypass consume-once constraints.
     let imported_params: std::collections::HashMap<_, _> =
         all_imported_params.iter().map(|(sym, (_, types))| (sym.clone(), types.clone())).collect();
     let imported_returns: std::collections::HashMap<_, _> =
         all_imported_returns.iter().map(|(sym, (_, ty))| (sym.clone(), ty.clone())).collect();
-    crate::compiler::analysis::verify::verify_module_with(&exprs, source_path, &imported_params, &imported_returns)
-        .map_err(|e| e.to_string())?;
 
     let context = Context::create();
     let codegen = crate::compiler::codegen::CodeGen::new(&context, source_path, Config::default());
     codegen.register_component_imports(&ffi_modules);
     codegen.register_imported_params(&all_imported_params);
     codegen.register_imported_returns(&all_imported_returns);
-    codegen.analyze_module_types(&exprs);
-    for expr in exprs {
-        match expr {
-            Expr::Shape(name, fields, exported, types) => {
-                codegen.gen_shape(&name, &fields, &types, exported);
-            }
-            Expr::Define(name, params, body, exported, ret_ty) => {
-                codegen
-                    .gen_function_typed(&name, params, &body, exported, ret_ty, None)
-                    .map_err(|e| e.to_string())?;
-            }
-            meta @ Expr::Metadata(..) => {
-                if let Expr::Define(name, params, body, exported, ret_ty) = meta.metadata_chain().1 {
-                    codegen
-                        .gen_function_typed(name, params.clone(), body, *exported, ret_ty.clone(), meta.otel_span())
-                        .map_err(|e| e.to_string())?;
-                }
-            }
-            Expr::Import(module, symbol, arity) => {
-                codegen.gen_import(&module, &symbol, arity);
-            }
-            _ => {}
-        }
-    }
+    let lower_opts = codegen.lower_options(false, imported_params, imported_returns);
+    let hir = crate::compiler::hir::lower::lower_module(&exprs, &lower_opts)
+        .map_err(|e| e.to_string())?;
+    codegen.emit_hir_module(&hir);
 
     let obj_path = work_dir.join("llmtest_harness.o");
     let bin_path = work_dir.join("llmtest_harness_bin");
