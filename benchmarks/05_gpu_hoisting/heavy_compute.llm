@@ -1,7 +1,9 @@
 // High Arithmetic Intensity Benchmark (llmlang)
-# Data val
+I io stdout
 
-: heavy_compute x
+# Data val:int
+
+: heavy_compute:int x:int
     L x0 / + * $ x $ x $ x 2
     L x1 / + * $ x0 $ x0 $ x0 2
     L x2 / + * $ x1 $ x1 $ x1 2
@@ -504,7 +506,7 @@
     L x499 / + * $ x498 $ x498 $ x498 2
     $ x499
 
-: main
+: main:int
     L count 2000000
     L data N Data $ count
 
@@ -512,5 +514,5 @@
     L dummy1 map $ data "val" heavy_compute
     L end tns
 
-    . ) 1 sc "Compute Time: " sc str / - $ end $ start 1000000 "ms\n"
+    . ) @0 stdout sc "Compute Time: " sc str / - $ end $ start 1000000 "ms\n"
     0

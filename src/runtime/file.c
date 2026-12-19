@@ -26,6 +26,19 @@ long file_open(long path, long mode) {
 }
 
 long file_close(long handle) {
-    llm_drop(handle);
+    if (!handle) {
+        return 0;
+    }
+    LlmRtHeader* header = (LlmRtHeader*)(handle - sizeof(LlmRtHeader));
+    if (header->magic == LLM_RT_MAGIC && header->type == RT_TYPE_FILE) {
+        if (atomic_load(&header->ref_cnt) == LLM_RT_IMMORTAL) {
+            return 0;
+        }
+        LlmFile* lf = (LlmFile*)handle;
+        if (lf->fp) {
+            fclose(lf->fp);
+            lf->fp = NULL;
+        }
+    }
     return 0;
 }

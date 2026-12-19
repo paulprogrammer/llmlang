@@ -2,7 +2,7 @@
 I file open
 I file close
 
-: main
+: main:int
     L path "test_file.txt"
     . L wh fo $ path "w"
         . ) $ wh "Hello File I/O\n"

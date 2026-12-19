@@ -3,12 +3,12 @@
 // would compile and run unprotected.
 I http reply
 
-: iap req
+: iap:int req:handle
     1
 
 M "guard" "iapp"
-: h_invoice req
+: h_invoice:int req:handle
     @4 reply > req 200 "" "ok"
 
-: main
+: main:int
     0

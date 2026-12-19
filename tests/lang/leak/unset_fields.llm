@@ -2,9 +2,9 @@
 // as leftover heap contents (valgrind, run by llm-test, reports any read
 // of uninitialized memory). A vendor import fills only the columns the
 // source file has: no tax id, no credit limit.
-# Vendor id:int name:str tax_id:str credit:money active:bool note
+# Vendor id:int name:str tax_id:str credit:money active:bool note:int
 
-: main
+: main:int
     L v N Vendor 3
     . S $ v id 0 17
     . S $ v name 0 "Acme Industrial"

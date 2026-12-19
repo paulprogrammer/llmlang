@@ -5,14 +5,14 @@ I db query 4
 I db exec 3
 I db error 1
 
-X # User id name age
-X # QueryParams min_age
-X # DummyParams val
+X # User id:int name:str age:int
+X # QueryParams min_age:int
+X # DummyParams val:int
 
-X # RedisResult key value
-X # DocResult id
+X # RedisResult key:str value:str
+X # DocResult id:str
 
-: h_db req
+: h_db:int req:handle
     L conn @2 connect "sqlite" "sqlite://test.db"
     
     // Create Table
@@ -66,9 +66,9 @@ X # DocResult id
     
     ) > req $ body
 
-: h_fallback req
+: h_fallback:int req:handle
     ) > req "404 Not Found"
 
-: main
+: main:int
     rt "8085" 1 "GET" "/test-db" h_db h_fallback
     0

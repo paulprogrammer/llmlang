@@ -1,15 +1,15 @@
 // Complex Ownership, Borrowing, and Trapping
 
-: process_val val
+: process_val:int val:int
     + $ val 10
 
-: consume_val val
+: consume_val:int val:int
     + > val 5
 
-: fail_func
+: fail_func:int
     ! "Expected failure"
 
-: main
+: main:int
     L x 42
     L first @1 process_val $ x
     . ? = $ first 52 0 ! "First process failed"

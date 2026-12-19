@@ -53,45 +53,51 @@ static long reg_str(const char* s) {
 
 // --- core-fd-handles ---------------------------------------------------------
 
-static void test_high_fd_is_not_a_pointer(void) {
-    // A busy server easily has descriptors above 1000; the old runtime
-    // dereferenced them as object headers.
-    struct rlimit rl;
-    getrlimit(RLIMIT_NOFILE, &rl);
-    if (rl.rlim_cur < 2048 && rl.rlim_max >= 2048) {
-        rl.rlim_cur = 2048;
-        setrlimit(RLIMIT_NOFILE, &rl);
-    }
+static void test_io_handles_and_file_write(void) {
     char path[] = "/tmp/llm_fd_testXXXXXX";
     int fd = mkstemp(path);
     CHECK(fd >= 0, "mkstemp");
-    int high = 1500;
-    CHECK(dup2(fd, high) == high, "dup2 to fd 1500 (rlimit %ld)", (long)rl.rlim_cur);
-    long n = llm_write(high, (long)"audit: payment captured\n");
-    CHECK(n == 24, "write via raw fd 1500 returned %ld", n);
-    close(high);
     close(fd);
+
+    long path_v = reg_str(path);
+    long mode_v = reg_str("w");
+    long fh = llm_file_open(path_v, mode_v);
+    CHECK(fh != 0, "llm_file_open");
+    CHECK(llm_rt_is_type(fh, RT_TYPE_FILE), "file handle has RT_TYPE_FILE");
+    long n = llm_write(fh, reg_str("audit: payment captured\n"));
+    CHECK(n == 24, "write via file handle returned %ld", n);
+    file_close(fh);
+    llm_drop(fh);
+
     FILE* f = fopen(path, "r");
     char buf[64] = {0};
     CHECK(f && fgets(buf, sizeof(buf), f), "read back");
-    CHECK_STR(buf, "audit: payment captured\n", "fd 1500 content");
+    CHECK_STR(buf, "audit: payment captured\n", "file handle content");
     if (f) fclose(f);
     unlink(path);
 
-    // llm_drop / llm_dup on integers must be no-ops, never dereferences.
-    // The floor derives from the RLIMIT_NOFILE hard limit, so probe relative
-    // to it: anything below must be an integer, never dereferenced.
-    CHECK(llm_ptr_floor >= 65536, "floor %lu covers every possible fd", llm_ptr_floor);
+    long in_h = io_stdin();
+    long out_h = io_stdout();
+    long err_h = io_stderr();
+    CHECK(llm_rt_is_type(in_h, RT_TYPE_FILE), "io_stdin is RT_TYPE_FILE");
+    CHECK(llm_rt_is_type(out_h, RT_TYPE_FILE), "io_stdout is RT_TYPE_FILE");
+    CHECK(llm_rt_is_type(err_h, RT_TYPE_FILE), "io_stderr is RT_TYPE_FILE");
+    CHECK(llm_dup(in_h) == in_h && llm_dup(out_h) == out_h, "dup on stdio handles is identity");
+    file_close(in_h);
+    llm_drop(in_h);
+    llm_drop(out_h);
+    llm_drop(err_h);
+    CHECK(llm_rt_is_type(in_h, RT_TYPE_FILE), "immortal stdio survives close and drop");
+
+    // llm_drop / llm_dup on arbitrary integers must be no-ops, never dereferences.
     llm_drop(1500);
     llm_drop(65535);
-    llm_drop((long)llm_ptr_floor - 1);
     CHECK(llm_dup(1500) == 1500, "dup on integer is identity");
-    CHECK(llm_rt_header(4096) == NULL, "integer below floor has no header");
+    CHECK(llm_rt_header(4096) == NULL, "integer has no header");
 }
 
 static void test_managed_pointer_detection(void) {
     char* s = llm_rt_strdup("customer-17");
-    CHECK(LLM_MAYBE_PTR(s), "heap pointers are above the floor");
     CHECK(llm_rt_is_type((long)s, RT_TYPE_STRING), "string recognized");
     CHECK(!llm_rt_is_type((long)s, RT_TYPE_BYTES), "string is not bytes");
     llm_drop((long)s);
@@ -312,7 +318,7 @@ static void test_bytes_files(void) {
 }
 
 int main(void) {
-    RUN(test_high_fd_is_not_a_pointer);
+    RUN(test_io_handles_and_file_write);
     RUN(test_managed_pointer_detection);
     RUN(test_type_registry);
     RUN(test_bytes_binary_roundtrip);

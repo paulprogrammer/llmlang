@@ -7,7 +7,7 @@ I json parse
 I json get_str
 I json get_obj
 
-: main
+: main:int
     // Bind constant strings to ensure zero memory leaks under auto-drop
     L get_url "http://127.0.0.1:8080/json/get"
     L post_url "http://127.0.0.1:8080/json/post"

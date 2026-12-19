@@ -45,21 +45,11 @@ typedef enum {
 // in src/compiler/codegen/mod.rs.
 #define LLM_MONEY_SCALE 10000L
 
-// Managed-pointer discrimination (core-fd-handles).
-//
-// llmlang values are untyped i64s: the same slot may hold an integer, a raw
-// file descriptor (`) 1 "text"`) or a pointer to a managed object. A file
-// descriptor is always below the process's hard RLIMIT_NOFILE (and below
-// 2^31, since fds are C ints). Every binary is linked as PIE, so the heap,
-// stacks and mapped data sit far above that line (even under valgrind, which
-// loads programs at 64 MiB). llm_ptr_floor is computed at startup from the
-// hard fd limit; llm_rt_selfcheck() aborts if any address falls below it.
-// Nothing below the floor is ever dereferenced as an object header.
-extern unsigned long llm_ptr_floor;
-// A ref_cnt of LLM_RT_IMMORTAL marks a static object (the DB NULL sentinel):
-// llm_dup and llm_drop leave it alone.
+// Managed runtime object headers (LlmRtHeader): every heap object has a
+// 16-byte prefix containing {magic, type, ref_cnt}. Built-in handles
+// (stdin/stdout/stderr, DB NULL) use LLM_RT_IMMORTAL so llm_dup and
+// llm_drop leave them untouched.
 #define LLM_RT_IMMORTAL 0xFFFFFFFFu
-#define LLM_MAYBE_PTR(v) ((unsigned long)(v) >= llm_ptr_floor)
 
 // Layout note: this header is also materialized by the compiler for string
 // constants (gen_string_constant in codegen/mod.rs emits {i32, i32, i32}),
@@ -287,14 +277,12 @@ int llm_error_code(void);
 const char* llm_error_msg(void); // "" when none
 void llm_drop(long s);
 long llm_dup(long s);
-// Shape (SoA) instances do not own their cells in general: an integer cell
-// above llm_ptr_floor is indistinguishable from a pointer, so dropping
-// cells blindly could dereference money amounts. A producer that knows
-// which cells it allocated (a database driver building a result set, ju
-// building string cells) hands them to the instance with
-// llm_soa_adopt_cells; llm_drop_soa drops exactly those values when the
-// instance is freed, even if the program overwrote the cell with S. vals is
-// copied; n may be 0.
+long io_stdin(void);
+long io_stdout(void);
+long io_stderr(void);
+// Shape (SoA) instances hold adopted cell pointers tracked per-instance
+// via llm_soa_adopt_cells / llm_soa_adopt; llm_drop_soa releases them when
+// the instance is freed, even if overwritten via S. vals is copied; n may be 0.
 void llm_soa_adopt_cells(long* instance, const long* vals, long n);
 void llm_soa_adopt(long instance, long val);
 void llm_drop_soa(long* instance, long field_count);

@@ -1,0 +1,7 @@
+// expect: E022
+// Every function parameter must declare a type (`x:int`, etc.).
+: add_one:int x
+    + $ x 1
+
+: main:int
+    @1 add_one 1

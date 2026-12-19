@@ -1,17 +1,18 @@
 // HTTP Native Router Test
+I io stdout
 
-: h_first req
-    . ) 1 "Handler first called\n"
+: h_first:int req:handle
+    . ) @0 stdout "Handler first called\n"
     ) > req "Response from first handler"
 
-: h_second req
-    . ) 1 "Handler second called\n"
+: h_second:int req:handle
+    . ) @0 stdout "Handler second called\n"
     ) > req "{\"route\":\"second\"}"
 
-: h_fallback req
-    . ) 1 "Fallback handler called\n"
+: h_fallback:int req:handle
+    . ) @0 stdout "Fallback handler called\n"
     ) > req "404 Not Found"
 
-: main
+: main:int
     rt "8082" 2 "GET" "/first" h_first "POST" "/second" h_second h_fallback
     0

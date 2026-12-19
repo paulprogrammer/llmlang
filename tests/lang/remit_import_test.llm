@@ -1,21 +1,18 @@
-// Remittance references through an imported library whose functions
-// borrow some arguments and release others (lib_remit). The caller must
-// follow each parameter's contract from the .llmi: a moved string passed
-// to a borrowing function used to leak, and a borrowed one passed to an
-// untyped import got a reference nobody released. Checked for leaks by
-// llm-test's sanitizer stage; 200 rounds.
+// Remittance references through an imported library whose parameters
+// declare explicit types (lib_remit). Checked for leaks by llm-test's
+// sanitizer stage; 200 rounds.
 I lib_remit wire_ref
 I lib_remit stamp
 I lib_remit ref_len
 
-: same s want
+: same:int s:str want:str
     ? = sl $ s sl $ want
         ? = sf $ s $ want 0
             1
             0
         0
 
-: round i ok
+: round:int i:int ok:int
     ? lt $ i 200
         L ref sc "INV-" str + 4400 $ i
         L moved sc "INV-" str + 4400 $ i
@@ -41,7 +38,7 @@ I lib_remit ref_len
         @2 round + $ i 1 + $ ok $ hit
         $ ok
 
-: main
+: main:int
     ? = @2 round 0 0 200
         0
         1

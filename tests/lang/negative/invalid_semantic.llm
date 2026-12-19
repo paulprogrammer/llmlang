@@ -1,2 +1,2 @@
-X : main x
+X : main:int x:int
   + > x $ x

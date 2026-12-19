@@ -1,20 +1,22 @@
 // Vector Add Benchmark (llmlang)
-# Vector val
+I io stdout
 
-: init_loop i a b c
+# Vector val:int
+
+: init_loop:int i:int a:Vector b:Vector c:int
     ? < $ i $ c
         . S $ a val $ i $ i
         . S $ b val $ i * $ i 2
         @4 init_loop + $ i 1 $ a $ b $ c
         0
 
-: add_loop i a b res c
+: add_loop:int i:int a:Vector b:Vector res:Vector c:int
     ? < $ i $ c
         . S $ res val $ i + G $ a val $ i G $ b val $ i
         @5 add_loop + $ i 1 $ a $ b $ res $ c
         0
 
-: main
+: main:int
     L count 2000000
     L a N Vector $ count
     L b N Vector $ count
@@ -26,5 +28,5 @@
     L dummy2 @5 add_loop 0 $ a $ b $ res $ count
     L end tns
 
-    . ) 1 sc "Vector Add Time: " sc str / - $ end $ start 1000000 "ms\n"
+    . ) @0 stdout sc "Vector Add Time: " sc str / - $ end $ start 1000000 "ms\n"
     0

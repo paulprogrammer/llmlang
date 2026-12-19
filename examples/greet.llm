@@ -1,9 +1,10 @@
 // greet.llm
 // Simple stdio interaction
-// ( 0: Read from stdin
-// ) 1: Write to stdout
+I io stdin
+I io stdout
 
-: main
-    ) 1 "Enter your name: "
-    L name ( 0
-    ) 1 sc "Hello, " sc > name "`\n"
+: main:int
+    . ) @0 stdout "Enter your name: "
+    L name ( @0 stdin
+    . ) @0 stdout sc "Hello, " sc > name "`\n"
+    0

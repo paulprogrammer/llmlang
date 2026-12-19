@@ -11,7 +11,7 @@ I db get
 I err code
 I err msg
 
-# Ddl unused
+# Ddl unused:int
 # PoLine po:str line_no:int sku:str qty:int unit_cents:int
 # ByPo po:str
 # ByPoLine po:str line_no:int
@@ -20,23 +20,23 @@ I err msg
 # Received sku:str qty_received:int
 # Tally sku:str qty_received:int qty:int unit_cents:int
 # Vendor id:int name:str
-# Bill vendor_id:int cents:int ref:str
-# BillVendor ref:str name:str cents:int
+# Bill vendor_id:int cents:money ref:str
+# BillVendor ref:str name:str cents:money
 # Pick sku:str
 
-: same s want
+: same:int s:str want:str
     ? = sl $ s sl $ want
         ? = sf $ s $ want 0
             1
             0
         0
 
-: schema db
+: schema:int db:handle
     L z N Ddl 1
     . S $ z unused 0 0
     @3 exec $ db "CREATE TABLE po_lines (po TEXT NOT NULL, line_no INTEGER NOT NULL, sku TEXT NOT NULL, qty INTEGER NOT NULL CHECK (qty > 0), unit_cents INTEGER NOT NULL, PRIMARY KEY (po, line_no))" $ z
 
-: order_lines
+: order_lines:PoLine
     L l N PoLine 3
     . S $ l po 0 "PO-24017"
     . S $ l line_no 0 1
@@ -56,7 +56,7 @@ I err msg
     > l
 
 // Batch insert, then fetch by PO and by (PO, line).
-: inserts_and_gets db
+: inserts_and_gets:int db:handle
     L n @3 insert $ db "po_lines" @0 order_lines
     L k N ByPo 1
     . S $ k po 0 "PO-24017"
@@ -87,7 +87,7 @@ I err msg
 // Dock receipt (JSON) joined to the ordered lines by SKU. An unknown SKU
 // and an unreceived line both drop out (inner join); output follows the
 // receipt's order.
-: receiving db
+: receiving:int db:handle
     L k N ByPo 1
     . S $ k po 0 "PO-24017"
     L ordered @4 get $ db "po_lines" "Ordered" $ k
@@ -111,7 +111,7 @@ I err msg
 
 // Integer keys with differently named fields ("vendor_id=id"); several
 // bills for one vendor keep their order; vendor 0 (unset) never matches.
-: vendor_join
+: vendor_join:int
     L v N Vendor 2
     . S $ v id 0 7
     . S $ v name 0 "Acme Industrial"
@@ -147,7 +147,7 @@ I err msg
 
 // Text keys compare by content, not by pointer: keys built at runtime
 // match literals.
-: content_keys
+: content_keys:int
     L wid sc "WID-" "100"
     L a N Pick 1
     . S $ a sku 0 $ wid
@@ -163,7 +163,7 @@ I err msg
 
 // Line 2 of this batch duplicates (PO-24017, 1): rows before it stay, the
 // call reports the failing row with the driver's 409.
-: duplicate_mid_batch db
+: duplicate_mid_batch:int db:handle
     L l N PoLine 3
     . S $ l po 0 "PO-24018"
     . S $ l line_no 0 1
@@ -198,7 +198,7 @@ I err msg
 
 // The same failure inside BEGIN/ROLLBACK leaves nothing behind. The CHECK
 // (qty > 0) rejects row 1.
-: atomic_batch db
+: atomic_batch:int db:handle
     L z N Ddl 1
     . S $ z unused 0 0
     L l N PoLine 2
@@ -224,7 +224,7 @@ I err msg
             62
         61
 
-: main
+: main:int
     L db @2 connect "sqlite" ":memory:"
     . @1 schema $ db
     L a @1 inserts_and_gets $ db

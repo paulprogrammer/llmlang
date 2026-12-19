@@ -2,8 +2,8 @@
 // A misspelled shape name in a parameter type.
 # Receipt number:str cents:money
 
-: first_cents r:Reciept
+: first_cents:money r:Reciept
     G $ r cents 0
 
-: main
+: main:int
     0

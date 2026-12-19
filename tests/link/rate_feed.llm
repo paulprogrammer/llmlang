@@ -1,5 +1,5 @@
 // Pulls an FX rate feed with the http expression: links fetch (OpenSSL, no libcurl).
-: main
+: main:int
     L feed http "GET" env "RATE_URL" ""
     ? = $ feed 0
         1

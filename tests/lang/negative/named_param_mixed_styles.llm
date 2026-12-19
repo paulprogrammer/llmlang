@@ -4,9 +4,9 @@
 I db connect
 I db exec
 
-# Payoff ref cents
+# Payoff ref:str cents:money
 
-: main
+: main:int
     L db @2 connect "sqlite" ":memory:"
     L s N Payoff 1
     . S $ s ref 0 "PAY-1001"

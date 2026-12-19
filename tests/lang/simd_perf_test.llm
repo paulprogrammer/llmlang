@@ -1,11 +1,13 @@
 // SIMD & OpenCL SoA Map Integration Test
 
-X # Data val
+I io stdout
 
-: add_one x
+X # Data val:int
+
+: add_one:int x:int
     + x 1
 
-: main
+: main:int
     // Create large dataset of 20,000 elements
     L size 20000
     L data N Data $ size
@@ -27,9 +29,9 @@ X # Data val
     
     // Print verify statement
     L out str $ success
-    . ) 1 $ out 0
+    . ) @0 stdout $ out 0
 
-: fill_impl data idx count
+: fill_impl:Data data:Data idx:int count:int
     L cond lt $ idx $ count
     ? $ cond
         . S $ data val $ idx $ idx

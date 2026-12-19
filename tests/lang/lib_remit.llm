@@ -1,17 +1,14 @@
-// Library module: lib_remit. Untyped helpers with both ownership
-// contracts, so importers rely on the .llmi markers: `name:_` (this
-// function releases the argument) and `name:&` (it only borrows it).
+// Library module: lib_remit. Typed helpers with strict parameter types:
+// the caller handles ownership deterministically from the .llmi signature.
 
 I bytes b64url
+I bytes from_str
 
-// Borrows: the reference only reaches an @ffi call, which never releases.
-X : wire_ref ref
-    @1 b64url $ ref
+X : wire_ref:str ref:str
+    @1 b64url @1 from_str $ ref
 
-// Releases: the reference is consumed by sc.
-X : stamp ref
+X : stamp:str ref:str
     sc "RMT-" > ref
 
-// Borrows: only its length is read.
-X : ref_len ref
+X : ref_len:int ref:str
     sl $ ref

@@ -2,10 +2,10 @@
 // The whole bill passed where its amount is expected.
 # Bill number:str cents:money
 
-: over_limit cents:money limit:money
+: over_limit:bool cents:money limit:money
     gt $ cents $ limit
 
-: main
+: main:int
     L b N Bill 1
     . S $ b cents 0 612345
     @2 over_limit $ b 500000

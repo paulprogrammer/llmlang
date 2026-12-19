@@ -1,7 +1,7 @@
 // Edge criteria: the test sandbox must not bypass affine memory rules.
 // This test moves a binding twice; compilation must fail with E004/E005.
 
-M "test" "double move is rejected" : test_double_move
+M "test" "double move is rejected" : test_double_move:int
     L x "hello"
     . > x
     sl > x

@@ -2,16 +2,16 @@
 // A deny handler must take exactly one parameter (req).
 I http reply
 
-: iap req
+: iap:int req:handle
     1
 
-: bad_deny req extra
+: bad_deny:int req:handle extra:str
     @4 reply > req 403 "" $ extra
 
 M "guard" "iap"
 M "deny" "bad_deny"
-: h_invoice req
+: h_invoice:int req:handle
     @4 reply > req 200 "" "ok"
 
-: main
+: main:int
     0

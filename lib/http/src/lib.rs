@@ -288,10 +288,16 @@ impl Drop for HttpConn {
     }
 }
 
+enum CtxVal {
+    Int(i64),
+    Str { raw: c_long, _owned: Option<rt::RtVal> },
+    Bytes { raw: c_long, _owned: Option<rt::RtVal> },
+    Handle { raw: c_long, _owned: Option<rt::RtVal> },
+}
+
 struct CtxEntry {
     key: Vec<u8>,
-    value: c_long,
-    _owned: Option<rt::RtVal>,
+    val: CtxVal,
 }
 
 struct HttpRequest {
@@ -1656,33 +1662,67 @@ pub extern "C" fn http_set_limit(server_ptr: c_long, name_ptr: c_long, value: c_
 // Request context and guards (SPEC-guards.md)
 // ---------------------------------------------------------------------------
 
-/// `http set_ctx req key value` -> 1 (0 for a bad request or reserved `conn.*` key)
-#[no_mangle]
-pub extern "C" fn http_set_ctx(req_ptr: c_long, key_ptr: c_long, value: c_long) -> c_long {
+fn retain_ctx_ptr(value: c_long) -> Option<rt::RtVal> {
+    if rt::probe_value(value as i64) >= 0 {
+        rt::dup_value(value as i64);
+        Some(rt::RtVal::from_raw(value as i64))
+    } else {
+        None
+    }
+}
+
+fn set_ctx_val(req_ptr: c_long, key_ptr: c_long, make_val: impl FnOnce() -> CtxVal) -> c_long {
     with_request(req_ptr, |req| {
         rt::with_arg_cstr_bytes(key_ptr as i64, |key| {
             if key.starts_with(b"conn.") {
                 return 0; // reserved read-only transport metadata
             }
-            let owned = if rt::probe_value(value as i64) >= 0 {
-                rt::dup_value(value as i64);
-                Some(rt::RtVal::from_raw(value as i64))
-            } else {
-                None
-            };
+            let val = make_val();
             for e in &mut req.ctx {
                 if e.key.as_slice() == key {
-                    e.value = value;
-                    e._owned = owned;
+                    e.val = val;
                     return 1;
                 }
             }
-            req.ctx.push(CtxEntry { key: key.to_vec(), value, _owned: owned });
+            req.ctx.push(CtxEntry { key: key.to_vec(), val });
             1
         })
         .unwrap_or(0)
     })
     .unwrap_or(0)
+}
+
+/// `http set_ctx_int req key value` -> 1 (0 for a bad request or `conn.*` key)
+#[no_mangle]
+pub extern "C" fn http_set_ctx_int(req_ptr: c_long, key_ptr: c_long, value: c_long) -> c_long {
+    set_ctx_val(req_ptr, key_ptr, || CtxVal::Int(value as i64))
+}
+
+/// `http set_ctx_str req key value` -> 1 (0 for a bad request or `conn.*` key)
+#[no_mangle]
+pub extern "C" fn http_set_ctx_str(req_ptr: c_long, key_ptr: c_long, value: c_long) -> c_long {
+    set_ctx_val(req_ptr, key_ptr, || CtxVal::Str {
+        raw: value,
+        _owned: retain_ctx_ptr(value),
+    })
+}
+
+/// `http set_ctx_bytes req key value` -> 1 (0 for a bad request or `conn.*` key)
+#[no_mangle]
+pub extern "C" fn http_set_ctx_bytes(req_ptr: c_long, key_ptr: c_long, value: c_long) -> c_long {
+    set_ctx_val(req_ptr, key_ptr, || CtxVal::Bytes {
+        raw: value,
+        _owned: retain_ctx_ptr(value),
+    })
+}
+
+/// `http set_ctx_handle req key value` -> 1 (0 for a bad request or `conn.*` key)
+#[no_mangle]
+pub extern "C" fn http_set_ctx_handle(req_ptr: c_long, key_ptr: c_long, value: c_long) -> c_long {
+    set_ctx_val(req_ptr, key_ptr, || CtxVal::Handle {
+        raw: value,
+        _owned: retain_ctx_ptr(value),
+    })
 }
 
 fn ctx_cache_str(req: &mut HttpRequest, key: &[u8], val: &str) -> c_long {
@@ -1695,18 +1735,18 @@ fn ctx_cache_str(req: &mut HttpRequest, key: &[u8], val: &str) -> c_long {
     }
     req.ctx.push(CtxEntry {
         key: key.to_vec(),
-        value: dup as c_long,
-        _owned: Some(rt::RtVal::from_raw(dup)),
+        val: CtxVal::Str {
+            raw: dup as c_long,
+            _owned: Some(rt::RtVal::from_raw(dup)),
+        },
     });
     dup as c_long
 }
 
-fn conn_ctx_get(req: &mut HttpRequest, key: &[u8]) -> c_long {
+fn conn_ctx_str(req: &mut HttpRequest, key: &[u8]) -> c_long {
     let Some(c) = req.conn() else {
         return 0;
     };
-    let peer_port = c.peer_port;
-    let local_port = c.local_port;
     let has_tls = !c.tls_ctx.is_null();
     let proto_major = c.protocol_major;
     match &key[5..] {
@@ -1714,9 +1754,6 @@ fn conn_ctx_get(req: &mut HttpRequest, key: &[u8]) -> c_long {
             let ip = c.peer_ip.clone();
             ctx_cache_str(req, key, &ip)
         }
-        b"peer_port" => peer_port as c_long,
-        b"local_port" => local_port as c_long,
-        b"tls" => c_long::from(has_tls),
         b"scheme" => ctx_cache_str(req, key, if has_tls { "https" } else { "http" }),
         b"protocol" => {
             let proto = match proto_major {
@@ -1731,18 +1768,98 @@ fn conn_ctx_get(req: &mut HttpRequest, key: &[u8]) -> c_long {
     }
 }
 
-/// `http ctx req key` -> a new reference to the stored value (or 0)
+fn conn_ctx_int(req: &HttpRequest, key: &[u8]) -> c_long {
+    let Some(c) = req.conn() else {
+        return 0;
+    };
+    match &key[5..] {
+        b"peer_port" => c.peer_port as c_long,
+        b"local_port" => c.local_port as c_long,
+        b"tls" => c_long::from(!c.tls_ctx.is_null()),
+        _ => 0,
+    }
+}
+
+/// `http ctx_int req key` -> integer context entry or `conn.*` integer metadata (0 if unset)
 #[no_mangle]
-pub extern "C" fn http_ctx(req_ptr: c_long, key_ptr: c_long) -> c_long {
+pub extern "C" fn http_ctx_int(req_ptr: c_long, key_ptr: c_long) -> c_long {
+    with_request(req_ptr, |req| {
+        rt::with_arg_cstr_bytes(key_ptr as i64, |key| {
+            if let Some(entry) = req.ctx.iter().find(|e| e.key.as_slice() == key) {
+                match entry.val {
+                    CtxVal::Int(n) => n as c_long,
+                    _ => 0,
+                }
+            } else if key.starts_with(b"conn.") {
+                conn_ctx_int(req, key)
+            } else {
+                0
+            }
+        })
+        .unwrap_or(0)
+    })
+    .unwrap_or(0)
+}
+
+/// `http ctx_str req key` -> owned string reference (or `conn.*` string metadata), or 0
+#[no_mangle]
+pub extern "C" fn http_ctx_str(req_ptr: c_long, key_ptr: c_long) -> c_long {
     with_request(req_ptr, |req| {
         rt::with_arg_cstr_bytes(key_ptr as i64, |key| {
             let val = if let Some(entry) = req.ctx.iter().find(|e| e.key.as_slice() == key) {
-                entry.value
+                match entry.val {
+                    CtxVal::Str { raw, .. } => raw,
+                    _ => 0,
+                }
             } else if key.starts_with(b"conn.") {
-                conn_ctx_get(req, key)
+                conn_ctx_str(req, key)
             } else {
                 0
             };
+            rt::dup_value(val as i64);
+            val
+        })
+        .unwrap_or(0)
+    })
+    .unwrap_or(0)
+}
+
+/// `http ctx_bytes req key` -> owned Bytes reference or 0
+#[no_mangle]
+pub extern "C" fn http_ctx_bytes(req_ptr: c_long, key_ptr: c_long) -> c_long {
+    with_request(req_ptr, |req| {
+        rt::with_arg_cstr_bytes(key_ptr as i64, |key| {
+            let val = req
+                .ctx
+                .iter()
+                .find(|e| e.key.as_slice() == key)
+                .and_then(|e| match e.val {
+                    CtxVal::Bytes { raw, .. } => Some(raw),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            rt::dup_value(val as i64);
+            val
+        })
+        .unwrap_or(0)
+    })
+    .unwrap_or(0)
+}
+
+/// `http ctx_handle req key` -> owned handle reference or 0
+#[no_mangle]
+pub extern "C" fn http_ctx_handle(req_ptr: c_long, key_ptr: c_long) -> c_long {
+    with_request(req_ptr, |req| {
+        rt::with_arg_cstr_bytes(key_ptr as i64, |key| {
+            let val = req
+                .ctx
+                .iter()
+                .find(|e| e.key.as_slice() == key)
+                .and_then(|e| match e.val {
+                    CtxVal::Handle { raw, .. } => Some(raw),
+                    _ => None,
+                })
+                .unwrap_or(0);
             rt::dup_value(val as i64);
             val
         })
@@ -1831,7 +1948,18 @@ pub extern "C-unwind" fn http_guard_deny(req_ptr: c_long) -> c_long {
 // Public llmlang entry points
 // ---------------------------------------------------------------------------
 
-/// `http reply req status headers body` (body: string or Bytes)
+fn reply_with_body(req_ptr: c_long, status: c_long, headers_ptr: c_long, body: &[u8]) -> c_long {
+    let headers = rt::with_arg_cstr_bytes(headers_ptr as i64, <[u8]>::to_vec);
+    with_request(req_ptr, |req| {
+        let Some(c) = req.conn_mut() else {
+            return 0;
+        };
+        c_long::from(conn_reply(c, status as c_int, headers.as_deref(), body, false))
+    })
+    .unwrap_or(0)
+}
+
+/// `http reply req status headers body` (body: str)
 #[no_mangle]
 pub extern "C" fn http_reply(
     req_ptr: c_long,
@@ -1839,15 +1967,20 @@ pub extern "C" fn http_reply(
     headers_ptr: c_long,
     body_ptr: c_long,
 ) -> c_long {
+    let body = rt::with_arg_cstr_bytes(body_ptr as i64, <[u8]>::to_vec).unwrap_or_default();
+    reply_with_body(req_ptr, status, headers_ptr, &body)
+}
+
+/// `http reply_bytes req status headers body` (body: bytes)
+#[no_mangle]
+pub extern "C" fn http_reply_bytes(
+    req_ptr: c_long,
+    status: c_long,
+    headers_ptr: c_long,
+    body_ptr: c_long,
+) -> c_long {
     let body = rt::arg_bytes_vec(body_ptr as i64).unwrap_or_default();
-    let headers = rt::with_arg_cstr_bytes(headers_ptr as i64, <[u8]>::to_vec);
-    with_request(req_ptr, |req| {
-        let Some(c) = req.conn_mut() else {
-            return 0;
-        };
-        c_long::from(conn_reply(c, status as c_int, headers.as_deref(), &body, false))
-    })
-    .unwrap_or(0)
+    reply_with_body(req_ptr, status, headers_ptr, &body)
 }
 
 /// `http body req`: the whole request body as Bytes (0 on error).

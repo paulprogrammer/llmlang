@@ -1,4 +1,4 @@
-# Point x y
+# Point x:int y:int
 
-: main x y
+: main:int x:int y:int
     * $ x $ y

@@ -12,40 +12,99 @@ pub struct FsSignatureResolver;
 
 impl SignatureResolver for FsSignatureResolver {
     fn resolve(&self, module: &str, import_paths: &[String], filename: &str) -> Result<String, String> {
+        if module == "io" {
+            return Ok("@ffi\n: stdin 0 -> handle\n: stdout 0 -> handle\n: stderr 0 -> handle\n".to_string());
+        }
         if module == "http" {
-            return Ok(": get 1 -> str\n: post 2 -> str\n: serve 1 -> handle\n: https_serve 4 -> handle\n: accept 1 -> handle\n: respond 2 -> int\n: decode 1 -> str\n: get_header 2 -> str\n\
-: serve_rt 2 -> int\n: set_limit 3 -> int\n: reply 4 -> int\n: body 1 owned -> bytes\n: read_body 2 owned -> bytes\n: body_error 1 -> int\n: fetch 4 owned -> str\n\
-: ctx 2 owned\n: set_ctx 3 -> int\n: guard_reset 0 -> int\n: guard_deny 1 -> int\n: set_guard_deny 1 -> int\n".to_string());
+            return Ok("@ffi\n\
+: get 1 -> str url:str\n\
+: post 2 -> str url:str body:str\n\
+: serve 1 -> handle port:str\n\
+: https_serve 4 -> handle port:str cert:str key:str legacy:int\n\
+: accept 1 -> handle srv:handle\n\
+: respond 2 -> int req:handle data:str\n\
+: decode 1 -> str s:str\n\
+: get_header 2 -> str req:handle name:str\n\
+: serve_rt 2 -> int srv:handle dispatch:int\n\
+: set_limit 3 -> int srv:handle name:str value:int\n\
+: reply 4 -> int req:handle status:int headers:str body:str\n\
+: reply_bytes 4 -> int req:handle status:int headers:str body:bytes\n\
+: body 1 -> bytes req:handle\n\
+: read_body 2 -> bytes req:handle max:int\n\
+: body_error 1 -> int req:handle\n\
+: fetch 4 -> str method:str url:str headers:str body:str\n\
+: ctx_int 2 -> int req:handle key:str\n\
+: ctx_str 2 -> str req:handle key:str\n\
+: ctx_bytes 2 -> bytes req:handle key:str\n\
+: ctx_handle 2 -> handle req:handle key:str\n\
+: set_ctx_int 3 -> int req:handle key:str value:int\n\
+: set_ctx_str 3 -> int req:handle key:str value:str\n\
+: set_ctx_bytes 3 -> int req:handle key:str value:bytes\n\
+: set_ctx_handle 3 -> int req:handle key:str value:handle\n\
+: guard_reset 0 -> int\n\
+: guard_deny 1 -> int req:handle\n\
+: set_guard_deny 1 -> int fn_ptr:int\n".to_string());
         }
         if module == "db" {
-            return Ok(": connect 2 -> handle\n: connect_binding 2 -> handle\n: query 4\n: exec 3 -> int\n: insert 3 -> int\n: get 4\n: error 1 -> str\n: null 0\n: is_null 1 -> bool\n".to_string());
+            return Ok("@ffi\n\
+: connect 2 -> handle driver:str conn:str\n\
+: connect_binding 2 -> handle driver:str binding:str\n\
+: query 4 -> any_shape db:handle sql:str shape:str params:any_shape\n\
+: exec 3 -> int db:handle sql:str params:any_shape\n\
+: insert 3 -> int db:handle table:str rows:any_shape\n\
+: get 4 -> any_shape db:handle table:str shape:str key:any_shape\n\
+: error 1 -> str db:handle\n\
+: null 0 -> str\n\
+: is_null 1 -> bool v:str\n".to_string());
         }
         if module == "json" {
-            return Ok(": parse 1 -> handle\n: stringify 1 -> str\n: get_int 2 -> int\n: get_float 2 -> f64\n: get_str 2 -> str\n: get_obj 2 owned -> handle\n: get_arr 2 owned -> handle\n: arr_len 1 -> int\n: arr_get 2 owned -> handle\n".to_string());
+            return Ok("@ffi\n\
+: parse 1 -> handle s:str\n\
+: stringify 1 -> str h:handle\n\
+: get_int 2 -> int h:handle key:str\n\
+: get_float 2 -> f64 h:handle key:str\n\
+: get_str 2 -> str h:handle key:str\n\
+: get_obj 2 -> handle h:handle key:str\n\
+: get_arr 2 -> handle h:handle key:str\n\
+: arr_len 1 -> int h:handle\n\
+: arr_get 2 -> handle h:handle idx:int\n".to_string());
         }
         if module == "file" {
-            return Ok(": open 2 -> handle\n: close 1 -> int\n".to_string());
+            return Ok("@ffi\n: open 2 -> handle path:str mode:str\n: close 1 -> int h:handle\n".to_string());
         }
         if module == "crypto" {
-            return Ok(": sign 2 -> str\n: verify 3 -> int\n: encrypt 2 -> str\n: decrypt 2 -> str\n".to_string());
+            return Ok("@ffi\n: sign 2 -> str data:str key:str\n: verify 3 -> int data:str sig:str key:str\n: encrypt 2 -> str data:str key:str\n: decrypt 2 -> str data:str key:str\n".to_string());
         }
         if module == "cms" {
-            return Ok(": unwrap 2 -> str\n".to_string());
+            return Ok("@ffi\n: unwrap 2 -> str data:str key:str\n".to_string());
         }
         if module == "num" {
-            return Ok("@ffi\n: int 1 -> int\n: float 1 -> f64\n: money 1 -> money\n: to_money 1 -> money x:f64\n: to_float 1 -> f64 m:money\n".to_string());
+            return Ok("@ffi\n: int 1 -> int s:str\n: float 1 -> f64 s:str\n: money 1 -> money s:str\n: to_money 1 -> money x:f64\n: to_float 1 -> f64 m:money\n".to_string());
         }
         if module == "err" {
             // Per-task last error set by components (see errors.c).
-            return Ok("@ffi\n: code 0 -> int\n: msg 0 owned -> str\n: clear 0 -> int\n: fail 2 -> int\n".to_string());
+            return Ok("@ffi\n: code 0 -> int\n: msg 0 -> str\n: clear 0 -> int\n: fail 2 -> int code:int msg:str\n".to_string());
         }
         if module == "bytes" {
-            // core-bytes. `owned` marks functions that return a value the
-            // caller must drop (see core-component-abi).
+            // core-bytes. Return types determine ownership deterministically via returns_ptr().
             return Ok("@ffi\n\
-: from_str 1 owned -> bytes\n: to_str 1 owned -> str\n: len 1 -> int\n: at 2 -> int\n: slice 3 owned -> bytes\n\
-: concat 2 owned -> bytes\n: eq 2 -> bool\n: find 2 -> int\n: rfind 2 -> int\n: b64url 1 owned -> str\n: b64 1 owned -> str\n: from_b64url 1 owned -> bytes\n\
-: from_b64 1 owned -> bytes\n: hex 1 owned -> str\n: from_hex 1 owned -> bytes\n: read_file 2 owned -> bytes\n: write_file 2 -> int\n".to_string());
+: from_str 1 -> bytes s:str\n\
+: to_str 1 -> str b:bytes\n\
+: len 1 -> int b:bytes\n\
+: at 2 -> int b:bytes idx:int\n\
+: slice 3 -> bytes b:bytes off:int len:int\n\
+: concat 2 -> bytes a:bytes b:bytes\n\
+: eq 2 -> bool a:bytes b:bytes\n\
+: find 2 -> int hay:bytes needle:bytes\n\
+: rfind 2 -> int hay:bytes needle:bytes\n\
+: b64url 1 -> str b:bytes\n\
+: b64 1 -> str b:bytes\n\
+: from_b64url 1 -> bytes s:str\n\
+: from_b64 1 -> bytes s:str\n\
+: hex 1 -> str b:bytes\n\
+: from_hex 1 -> bytes s:str\n\
+: read_file 2 -> bytes path:str max_len:int\n\
+: write_file 2 -> int path:str b:bytes\n".to_string());
         }
         use std::path::Path;
         let sig_filename = format!("{}.llmi", module);
@@ -92,83 +151,104 @@ impl SignatureResolver for FsSignatureResolver {
     }
 }
 
-/// Parses `.llmi` text. Function lines are `: name arity [owned] [-> ret_type] [param:type ...]`;
-/// shape lines are `# Name field...`; a `@ffi` line marks a C component module.
-pub fn parse_signature(content: &str) -> Signature {
+/// Parses `.llmi` text. Function lines are `: name arity -> ret_type [param:type ...]`;
+/// shape lines are `# Name field:type ...`; a `@ffi` line marks a C component module.
+pub fn parse_signature(content: &str) -> Result<Signature, String> {
     let mut funcs = Vec::new();
     let mut shapes = Vec::new();
     let mut params = std::collections::HashMap::new();
-    let mut borrows = std::collections::HashMap::new();
     let mut returns = std::collections::HashMap::new();
     let mut ffi = false;
-    for line in content.lines() {
-        let line = line.trim();
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
         if line == "@ffi" {
             ffi = true;
         } else if let Some(rest) = line.strip_prefix(':') {
             let parts: Vec<&str> = rest.split_whitespace().collect();
-            if parts.len() >= 2 {
-                if let Ok(arity) = parts[1].parse::<usize>() {
-                    let mut owned = false;
-                    let mut typed: Vec<&str> = Vec::new();
-                    let mut k = 2;
-                    while k < parts.len() {
-                        let tok = parts[k];
-                        if tok == "owned" {
-                            owned = true;
-                        } else if tok == "->" && k + 1 < parts.len() {
-                            if let Some(rt) = ParamType::parse(parts[k + 1]) {
-                                returns.insert(parts[0].to_string(), rt);
-                            }
-                            k += 1;
-                        } else if tok.contains(':') {
-                            typed.push(tok);
-                        }
-                        k += 1;
-                    }
-                    funcs.push((parts[0].to_string(), arity, owned));
-                    // Declared parameter types: one `name:type` per parameter
-                    // (`name:_` when untyped). Partial or unreadable lists
-                    // are ignored (interfaces are trusted, not verified).
-                    if typed.len() == arity && arity > 0 {
-                        let types: Vec<Option<ParamType>> = typed
-                            .iter()
-                            .map(|p| p.split_once(':').and_then(|(_, t)| ParamType::parse(t)))
-                            .collect();
-                        params.insert(parts[0].to_string(), types);
-                        // `name:&`: untyped, and the callee only borrows it.
-                        let borrowed: Vec<bool> = typed.iter().map(|p| p.ends_with(":&")).collect();
-                        if borrowed.iter().any(|b| *b) {
-                            borrows.insert(parts[0].to_string(), borrowed);
-                        }
-                    }
-                }
+            if parts.len() < 2 {
+                eprintln!("note: malformed interface entry ':{}'", rest);
+                return Err("E022".to_string());
             }
+            let Ok(arity) = parts[1].parse::<usize>() else {
+                eprintln!("note: invalid arity in interface entry ':{}'", rest);
+                return Err("E022".to_string());
+            };
+            let mut ret_ty: Option<ParamType> = None;
+            let mut typed: Vec<&str> = Vec::new();
+            let mut k = 2;
+            while k < parts.len() {
+                let tok = parts[k];
+                if tok == "->" && k + 1 < parts.len() {
+                    let Some(rt) = ParamType::parse_builtin(parts[k + 1]) else {
+                        eprintln!("note: unknown return type '{}' in interface '{}'", parts[k + 1], parts[0]);
+                        return Err("E022".to_string());
+                    };
+                    ret_ty = Some(rt);
+                    k += 1;
+                } else if tok.contains(':') {
+                    typed.push(tok);
+                } else {
+                    eprintln!("note: unexpected token '{}' in interface '{}'", tok, parts[0]);
+                    return Err("E022".to_string());
+                }
+                k += 1;
+            }
+            let Some(rt) = ret_ty else {
+                eprintln!("note: interface function '{}' must declare a return type (-> type)", parts[0]);
+                return Err("E022".to_string());
+            };
+            if typed.len() != arity {
+                eprintln!(
+                    "note: interface function '{}' (arity {}) must declare param:type for every parameter",
+                    parts[0], arity
+                );
+                return Err("E022".to_string());
+            }
+            let mut param_types = Vec::with_capacity(arity);
+            for p in &typed {
+                let Some((pname, t)) = p.split_once(':') else {
+                    return Err("E022".to_string());
+                };
+                let Some(pt) = ParamType::parse_builtin(t) else {
+                    eprintln!("note: interface parameter '{}:{}' of '{}' has unknown type", pname, t, parts[0]);
+                    return Err("E022".to_string());
+                };
+                param_types.push(pt);
+            }
+            funcs.push((parts[0].to_string(), arity));
+            params.insert(parts[0].to_string(), param_types);
+            returns.insert(parts[0].to_string(), rt);
         } else if line.starts_with('#') {
             let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 2 {
-                let name = parts[1].to_string();
-                // `field` or `field:type`; an unknown type leaves the field
-                // untyped (interfaces are trusted, not verified).
-                let mut fields = Vec::new();
-                let mut types = Vec::new();
-                for p in &parts[2..] {
-                    match p.split_once(':') {
-                        Some((f, t)) => {
-                            fields.push(f.to_string());
-                            types.push(FieldType::parse(t));
-                        }
-                        None => {
-                            fields.push(p.to_string());
-                            types.push(None);
-                        }
-                    }
-                }
-                shapes.push((name, fields, types));
+            if parts.len() < 2 {
+                eprintln!("note: malformed shape interface entry '{}'", line);
+                return Err("E022".to_string());
             }
+            let name = parts[1].to_string();
+            let mut fields = Vec::new();
+            let mut types = Vec::new();
+            for p in &parts[2..] {
+                let Some((f, t)) = p.split_once(':') else {
+                    eprintln!("note: interface field '{}' on '{}' must declare a type (field:type)", p, name);
+                    return Err("E022".to_string());
+                };
+                let Some(ft) = FieldType::parse(t) else {
+                    eprintln!("note: interface field '{}:{}' on '{}' has unknown type", f, t, name);
+                    return Err("E022".to_string());
+                };
+                fields.push(f.to_string());
+                types.push(ft);
+            }
+            shapes.push((name, fields, types));
+        } else {
+            eprintln!("note: unexpected line in interface file: '{}'", line);
+            return Err("E022".to_string());
         }
     }
-    Signature { funcs, shapes, ffi, params, borrows, returns }
+    Ok(Signature { funcs, shapes, ffi, params, returns })
 }
 
 pub struct Parser {
@@ -180,9 +260,6 @@ pub struct Parser {
     pub imported_shapes: Vec<(String, String)>,
     pub resolver: Box<dyn SignatureResolver>,
     pub generated_funcs: Vec<Expr>,
-    /// Imported functions whose `.llmi` entry is annotated `owned`: they
-    /// return a managed value the caller must drop.
-    pub owned_imports: Vec<(String, String)>,
     /// Modules whose `.llmi` declares `@ffi`: C component libraries that
     /// borrow their arguments (the caller keeps ownership and drops).
     pub ffi_modules: std::collections::HashSet<String>,
@@ -194,11 +271,9 @@ pub struct Parser {
     imported_fns: std::collections::HashMap<String, String>,
     /// Imported function name -> (module, declared parameter types). Shape
     /// types name the importer's copy of the shape (`module_Name`).
-    pub imported_params: std::collections::HashMap<String, (String, Vec<Option<ParamType>>)>,
-    /// Untyped parameters of imported functions that the callee borrows.
-    pub imported_borrows: std::collections::HashMap<String, (String, Vec<bool>)>,
-    /// Declared or inferred return types of imported functions, from `.llmi`
-    /// signatures (shape types rewritten to `module_Name`).
+    pub imported_params: std::collections::HashMap<String, (String, Vec<ParamType>)>,
+    /// Declared return types of imported functions, from `.llmi` signatures
+    /// (shape types rewritten to `module_Name`).
     pub imported_returns: std::collections::HashMap<String, (String, ParamType)>,
     /// Emit stdout trace lines (`raw_path:`, `path:`, `method:`) in generated
     /// HTTP router dispatchers (`--debug-router` or `LLM_DEBUG_ROUTER=1`).
@@ -209,14 +284,12 @@ pub struct Parser {
 
 /// One parsed `.llmi` signature file.
 pub struct Signature {
-    pub funcs: Vec<(String, usize, bool)>,
-    pub shapes: Vec<(String, Vec<String>, Vec<Option<FieldType>>)>,
+    pub funcs: Vec<(String, usize)>,
+    pub shapes: Vec<(String, Vec<String>, Vec<FieldType>)>,
     pub ffi: bool,
-    /// Declared parameter types per function, when the signature has them.
-    pub params: std::collections::HashMap<String, Vec<Option<ParamType>>>,
-    /// Untyped parameters the callee only borrows (`name:&`), per function.
-    pub borrows: std::collections::HashMap<String, Vec<bool>>,
-    /// Declared or inferred return type per function (`-> type`).
+    /// Declared parameter types per function.
+    pub params: std::collections::HashMap<String, Vec<ParamType>>,
+    /// Declared return type per function (`-> type`).
     pub returns: std::collections::HashMap<String, ParamType>,
 }
 
@@ -234,13 +307,11 @@ impl Parser {
             resolver: Box::new(FsSignatureResolver),
             generated_funcs: Vec::new(),
             body_depth: 0,
-            owned_imports: Vec::new(),
             ffi_modules: std::collections::HashSet::new(),
             guard_sites: Vec::new(),
             deny_sites: Vec::new(),
             imported_fns: std::collections::HashMap::new(),
             imported_params: std::collections::HashMap::new(),
-            imported_borrows: std::collections::HashMap::new(),
             imported_returns: std::collections::HashMap::new(),
             debug_router: false,
         })
@@ -286,7 +357,61 @@ impl Parser {
         let content = self.resolver.resolve(module, &self.import_paths, &self.filename).map_err(|err_code| {
             self.error(&err_code)
         })?;
-        Ok(parse_signature(&content))
+        parse_signature(&content).map_err(|err_code| self.error(&err_code))
+    }
+
+    fn import_symbol(&mut self, module: String, symbol: String) -> Result<Expr, CompileError> {
+        let sig = self.load_signature(&module)?;
+        if sig.ffi {
+            self.ffi_modules.insert(module.clone());
+        }
+
+        // If the symbol is a shape, return it as a Shape expr so codegen registers it
+        if let Some((name, fields, types)) = sig.shapes.iter().find(|(name, _, _)| name == &symbol) {
+            self.imported_shapes.push((name.clone(), module.clone()));
+            let mangled_name = format!("{}_{}", module, name);
+            Ok(Expr::Shape(mangled_name, fields.clone(), false, types.clone()))
+        } else if let Some((_, arity)) = sig.funcs.iter().find(|(name, _)| name == &symbol) {
+            if let Some(prev) = self.imported_fns.get(&symbol) {
+                if prev != &module {
+                    eprintln!("note: '{}' is imported from both '{}' and '{}'; a call cannot tell them apart. Keep one import and use the other module's longer form (db query for db get, http fetch for http get)", symbol, prev, module);
+                    return Err(self.error("E028"));
+                }
+            }
+            self.imported_fns.insert(symbol.clone(), module.clone());
+            let exported_shapes: Vec<&String> = sig.shapes.iter().map(|(n, _, _)| n).collect();
+            if let Some(types) = sig.params.get(&symbol) {
+                let types = types
+                    .iter()
+                    .map(|t| match t {
+                        ParamType::Shape(n) if exported_shapes.contains(&n) => {
+                            ParamType::Shape(format!("{}_{}", module, n))
+                        }
+                        other => other.clone(),
+                    })
+                    .collect();
+                self.imported_params.insert(symbol.clone(), (module.clone(), types));
+            }
+            if let Some(ret_ty) = sig.returns.get(&symbol) {
+                let ret_ty = match ret_ty {
+                    ParamType::Shape(n) if exported_shapes.contains(&n) => {
+                        ParamType::Shape(format!("{}_{}", module, n))
+                    }
+                    other => other.clone(),
+                };
+                self.imported_returns.insert(symbol.clone(), (module.clone(), ret_ty));
+            }
+            Ok(Expr::Import(module, symbol, *arity))
+        } else {
+            Err(self.error("E018"))
+        }
+    }
+
+    fn ensure_builtin_import(&mut self, module: &str, symbol: &str) -> Result<Option<Expr>, CompileError> {
+        if self.imported_fns.contains_key(symbol) {
+            return Ok(None);
+        }
+        Ok(Some(self.import_symbol(module.to_string(), symbol.to_string())?))
     }
 
     fn error(&self, code: &str) -> CompileError {
@@ -386,10 +511,13 @@ impl Parser {
                 }
                 self.consume()?;
                 let (name, ret_ty) = match self.consume()? {
-                    Token::Identifier(s) => (s, None),
+                    Token::Identifier(s) => {
+                        eprintln!("note: function '{}' must declare a return type (e.g. ': {}:int ...')", s, s);
+                        return Err(self.error("E022"));
+                    }
                     Token::TypedName(s, t) => match ParamType::parse(&t) {
-                        Some(ParamType::Shape(n)) => (s, Some(ParamType::Shape(self.resolve_shape_name(n)))),
-                        Some(ty) => (s, Some(ty)),
+                        Some(ParamType::Shape(n)) => (s, ParamType::Shape(self.resolve_shape_name(n))),
+                        Some(ty) => (s, ty),
                         None => {
                             eprintln!("note: return type '{}:{}': unknown type '{}' (expected {}, handle or a shape name)", s, t, t, FieldType::NAMES);
                             return Err(self.error("E022"));
@@ -400,14 +528,15 @@ impl Parser {
                 self.push_scope();
                 let mut params = Vec::new();
                 loop {
-                    // `name` or `name:type` (int, money, f64, bool, str,
-                    // bytes, handle, or a shape name).
                     let (p_name, ty) = match &self.current_token {
-                        Token::Identifier(p) => (p.clone(), None),
+                        Token::Identifier(p) => {
+                            eprintln!("note: parameter '{}' of '{}' must declare a type (e.g. '{}:int', '{}:str', '{}:handle', or '{}:<Shape>')", p, name, p, p, p, p);
+                            return Err(self.error("E022"));
+                        }
                         Token::TypedName(p, t) => match ParamType::parse(t) {
                             // An imported shape is named module_Shape here.
-                            Some(ParamType::Shape(n)) => (p.clone(), Some(ParamType::Shape(self.resolve_shape_name(n)))),
-                            Some(ty) => (p.clone(), Some(ty)),
+                            Some(ParamType::Shape(n)) => (p.clone(), ParamType::Shape(self.resolve_shape_name(n))),
+                            Some(ty) => (p.clone(), ty),
                             None => {
                                 eprintln!("note: parameter '{}:{}' of '{}': unknown type '{}' (expected {}, handle or a shape name)", p, t, name, t, FieldType::NAMES);
                                 return Err(self.error("E022"));
@@ -438,9 +567,12 @@ impl Parser {
                 let mut types = Vec::new();
                 loop {
                     let (field, ty) = match &self.current_token {
-                        Token::Identifier(f) => (f.clone(), None),
+                        Token::Identifier(f) => {
+                            eprintln!("note: field '{}' of shape '{}' must declare a type (types: {})", f, name, FieldType::NAMES);
+                            return Err(self.error("E022"));
+                        }
                         Token::TypedName(f, t) => match FieldType::parse(t) {
-                            Some(ft) => (f.clone(), Some(ft)),
+                            Some(ft) => (f.clone(), ft),
                             None => {
                                 eprintln!("note: field '{}' of shape '{}' has unknown type '{}' (types: {})", f, name, t, FieldType::NAMES);
                                 return Err(self.error("E022"));
@@ -611,56 +743,7 @@ impl Parser {
                     _ => return Err(self.error("E002")),
                 };
                 let symbol = if let Token::Identifier(s) = self.consume()? { s } else { return Err(self.error("E002")); };
-                let sig = self.load_signature(&module)?;
-                if sig.ffi {
-                    self.ffi_modules.insert(module.clone());
-                }
-
-                // If the symbol is a shape, return it as a Shape expr so codegen registers it
-                if let Some((name, fields, types)) = sig.shapes.iter().find(|(name, _, _)| name == &symbol) {
-                    self.imported_shapes.push((name.clone(), module.clone()));
-                    let mangled_name = format!("{}_{}", module, name);
-                    Expr::Shape(mangled_name, fields.clone(), false, types.clone())
-                } else if let Some((_, arity, owned)) = sig.funcs.iter().find(|(name, _, _)| name == &symbol) {
-                    if let Some(prev) = self.imported_fns.get(&symbol) {
-                        if prev != &module {
-                            eprintln!("note: '{}' is imported from both '{}' and '{}'; a call cannot tell them apart. Keep one import and use the other module's longer form (db query for db get, http fetch for http get)", symbol, prev, module);
-                            return Err(self.error("E028"));
-                        }
-                    }
-                    self.imported_fns.insert(symbol.clone(), module.clone());
-                    if *owned {
-                        self.owned_imports.push((module.clone(), symbol.clone()));
-                    }
-                    let exported_shapes: Vec<&String> = sig.shapes.iter().map(|(n, _, _)| n).collect();
-                    if let Some(types) = sig.params.get(&symbol) {
-                        let types = types
-                            .iter()
-                            .map(|t| match t {
-                                Some(ParamType::Shape(n)) if exported_shapes.contains(&n) => {
-                                    Some(ParamType::Shape(format!("{}_{}", module, n)))
-                                }
-                                other => other.clone(),
-                            })
-                            .collect();
-                        self.imported_params.insert(symbol.clone(), (module.clone(), types));
-                    }
-                    if let Some(ret_ty) = sig.returns.get(&symbol) {
-                        let ret_ty = match ret_ty {
-                            ParamType::Shape(n) if exported_shapes.contains(&n) => {
-                                ParamType::Shape(format!("{}_{}", module, n))
-                            }
-                            other => other.clone(),
-                        };
-                        self.imported_returns.insert(symbol.clone(), (module.clone(), ret_ty));
-                    }
-                    if let Some(b) = sig.borrows.get(&symbol) {
-                        self.imported_borrows.insert(symbol.clone(), (module.clone(), b.clone()));
-                    }
-                    Expr::Import(module, symbol, *arity)
-                } else {
-                    return Err(self.error("E018"));
-                }
+                self.import_symbol(module, symbol)?
             }
             Token::Apply(arity) => {
                 let arity = *arity;
@@ -957,17 +1040,21 @@ impl Parser {
         }
 
         let dispatch_tree = if self.debug_router {
+            if let Some(imp) = self.ensure_builtin_import("io", "stdout")? {
+                self.generated_funcs.push(imp);
+            }
+            let stdout_handle = || Box::new(Expr::Apply(Box::new(Expr::Identifier("stdout".to_string())), vec![]));
             let log_raw = Expr::Seq(
-                Box::new(Expr::Write(Box::new(Expr::Integer(1)), Box::new(Expr::Cat(Box::new(Expr::String("raw_path: ".to_string())), Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(2)))))))),
-                Box::new(Expr::Write(Box::new(Expr::Integer(1)), Box::new(Expr::String("\n".to_string()))))
+                Box::new(Expr::Write(stdout_handle(), Box::new(Expr::Cat(Box::new(Expr::String("raw_path: ".to_string())), Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(2)))))))),
+                Box::new(Expr::Write(stdout_handle(), Box::new(Expr::String("\n".to_string()))))
             );
             let log_path = Expr::Seq(
-                Box::new(Expr::Write(Box::new(Expr::Integer(1)), Box::new(Expr::Cat(Box::new(Expr::String("path: ".to_string())), Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(1)))))))),
-                Box::new(Expr::Write(Box::new(Expr::Integer(1)), Box::new(Expr::String("\n".to_string()))))
+                Box::new(Expr::Write(stdout_handle(), Box::new(Expr::Cat(Box::new(Expr::String("path: ".to_string())), Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(1)))))))),
+                Box::new(Expr::Write(stdout_handle(), Box::new(Expr::String("\n".to_string()))))
             );
             let log_method = Expr::Seq(
-                Box::new(Expr::Write(Box::new(Expr::Integer(1)), Box::new(Expr::Cat(Box::new(Expr::String("method: ".to_string())), Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(0)))))))),
-                Box::new(Expr::Write(Box::new(Expr::Integer(1)), Box::new(Expr::String("\n".to_string()))))
+                Box::new(Expr::Write(stdout_handle(), Box::new(Expr::Cat(Box::new(Expr::String("method: ".to_string())), Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(0)))))))),
+                Box::new(Expr::Write(stdout_handle(), Box::new(Expr::String("\n".to_string()))))
             );
             let debug_prints = Expr::Seq(Box::new(log_raw), Box::new(Expr::Seq(Box::new(log_path), Box::new(log_method))));
             Expr::Seq(Box::new(debug_prints), Box::new(dispatch_tree))
@@ -999,12 +1086,14 @@ impl Parser {
 
         let dispatch_def = Expr::Define(
             loop_name.clone(),
-            vec![Param { name: "req".to_string(), expand: false, ty: Some(ParamType::Handle) }],
+            vec![Param { name: "req".to_string(), expand: false, ty: ParamType::Handle }],
             Box::new(raw_path_let),
             false,
-            None,
+            ParamType::Kind(FieldType::Int),
         );
-        self.generated_funcs.push(Expr::Import("http".to_string(), "serve_rt".to_string(), 2));
+        if let Some(imp) = self.ensure_builtin_import("http", "serve_rt")? {
+            self.generated_funcs.push(imp);
+        }
         self.generated_funcs.push(dispatch_def);
 
         // L s srv 0 port  @2 serve_rt > s _rt_dispatch_N
@@ -1036,6 +1125,14 @@ impl Parser {
         }
         let sites = std::mem::take(&mut self.guard_sites);
         let deny_sites = std::mem::take(&mut self.deny_sites);
-        guards::desugar(expressions, &self.filename, &sites, &deny_sites)
+        let expressions = guards::desugar(expressions, &self.filename, &sites, &deny_sites)?;
+        for e in &expressions {
+            if let Expr::Import(m, s, _) = e {
+                if !self.imported_fns.contains_key(s) {
+                    let _ = self.import_symbol(m.clone(), s.clone())?;
+                }
+            }
+        }
+        Ok(expressions)
     }
 }

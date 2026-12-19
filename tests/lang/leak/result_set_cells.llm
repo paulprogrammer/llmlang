@@ -8,18 +8,18 @@ I db exec
 I db null
 I db is_null
 
-# VendorIn id name note
-# VendorOut id name note
-# EmptyArgs unused_field
+# VendorIn id:int name:str note:str
+# VendorOut id:int name:str note:str
+# EmptyArgs unused_field:int
 
 // Drops its pointer parameter on return.
-: label s
+: label:str s:str
     sc "vendor: " $ s
 
-: open
+: open:handle
     @2 connect "sqlite" ":memory:"
 
-: main
+: main:int
     L db @0 open
     L ddl @3 exec $ db "CREATE TABLE vendors (id INTEGER, name TEXT, note TEXT)" N EmptyArgs 1
     L p N VendorIn 1

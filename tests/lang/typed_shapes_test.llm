@@ -5,25 +5,24 @@
 I db connect
 I db query
 
-# Bill number:str vendor:str cents:money qty:int paid:bool fx:f64 memo
-# Approval approver:str level:int note
+# Bill number:str vendor:str cents:money qty:int paid:bool fx:f64 memo:str
+# Approval approver:str level:int note:str
 # KeyRow pdf_key:str
-# OneParam val
+# OneParam val:int
 
-: lookup db
+: lookup:KeyRow db:handle
     L p N OneParam 1
     . S $ p val 0 0
     @4 query $ db "SELECT 'bills/INV-7731.pdf'" "KeyRow" $ p
 
-// Untyped parameter: any value is accepted, as before.
-: approve bill who
+: approve:Approval bill:Bill who:str
     L a N Approval 1
     . S $ a approver 0 $ who
     . S $ a level 0 ? gt G $ bill cents 0 500000 2 1
     . S $ a note 0 "auto"
     > a
 
-: main
+: main:int
     L bill N Bill 1
     . S $ bill number 0 "INV-7731"
     . S $ bill vendor 0 sc "Acme " "Industrial"
@@ -31,8 +30,6 @@ I db query
     . S $ bill qty 0 * 3 4
     . S $ bill paid 0 = 1 0
     . S $ bill fx 0 1.0825
-    // memo is untyped: a number today, text tomorrow.
-    . S $ bill memo 0 42
     . S $ bill memo 0 "net 30"
     // Copy between fields of the same type, through a let binding.
     L vendor G $ bill vendor 0

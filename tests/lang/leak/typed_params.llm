@@ -11,7 +11,7 @@
 # Vendor id:int name:str
 # BillVendor number:str name:str cents:money
 
-: same s:str want:str
+: same:int s:str want:str
     ? = sl $ s sl $ want
         ? = sf $ s $ want 0
             1
@@ -19,22 +19,22 @@
         0
 
 // Audit hook: records nothing, returns the code it was given.
-: audited memo:str code:int
+: audited:int memo:str code:int
     $ code
 
-: over_limit cents:money limit:money
+: over_limit:bool cents:money limit:money
     gt $ cents $ limit
 
-: total_from b:Bill i:int n:int acc:money
+: total_from:money b:Bill i:int n:int acc:money
     ? = $ i $ n
         $ acc
         @4 total_from $ b + $ i 1 $ n + $ acc G $ b cents $ i
 
-: matched b:Bill v:Vendor
+: matched:int b:Bill v:Vendor
     L bv jn $ b $ v "vendor_id=id" "BillVendor"
     @2 same G $ bv name 0 "Acme Industrial"
 
-: round i:int hits:int
+: round:int i:int hits:int
     ? lt $ i 200
         L ref sc "INV-" str + 7000 $ i
         L b N Bill 2
@@ -56,7 +56,7 @@
         @2 round + $ i 1 + $ hits + + + + + $ a $ c $ d $ e $ f $ g
         $ hits
 
-: main
+: main:int
     L hits @2 round 0 0
     // a matches once (i = 0); c, d, e, f and g every round.
     ? = $ hits 1001

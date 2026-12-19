@@ -3,12 +3,12 @@
 // only the request.
 I http reply
 
-: role req wanted
+: role:int req:handle wanted:str
     1
 
 M "guard" "role"
-: h_approve req id
+: h_approve:int req:handle id:str
     @4 reply > req 200 "" $ id
 
-: main
+: main:int
     0

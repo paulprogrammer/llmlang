@@ -14,27 +14,27 @@ I err msg
 // have no known shape) resolves the same against either shape.
 # PayRow vendor:str cents:money ref:str urgent:bool
 # VendorFilter min_cents:money vendor:str
-# EmptyArgs unused
+# EmptyArgs unused:int
 
 // 1 when `s` is exactly `want`.
-: same s want
+: same:int s:str want:str
     ? = sl $ s sl $ want
         ? = sf $ s $ want 0
             1
             0
         0
 
-: setup db
+: setup:int db:handle
     @3 exec $ db "CREATE TABLE payments (ref TEXT PRIMARY KEY, vendor TEXT, payee TEXT, cents INTEGER, urgent INTEGER)" N EmptyArgs 1
 
 // payee repeats :vendor; the SQL lists fields in its own order.
-: record db req
+: record:int db:handle req:PayReq
     @3 exec $ db "INSERT INTO payments (urgent, cents, ref, vendor, payee) VALUES (:urgent, :cents, :ref, :vendor, :vendor)" $ req
 
-: for_vendor db filter
+: for_vendor:PayRow db:handle filter:VendorFilter
     @4 query $ db "SELECT vendor, cents, ref, urgent FROM payments WHERE vendor = :vendor AND payee = :vendor AND cents >= :min_cents ORDER BY ref" "PayRow" $ filter
 
-: main
+: main:int
     L db @2 connect "sqlite" ":memory:"
     L t @1 setup $ db
     // One payment per request (db exec binds row 0 of its params).

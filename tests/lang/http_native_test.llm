@@ -1,6 +1,6 @@
 // HTTP Native Client Test
 
-: main
+: main:int
     L url_get "http://127.0.0.1:8080/get"
     L res_get http "GET" $ url_get ""
     . ? sr $ res_get "Hello.*" 0 ! "GET response mismatch"

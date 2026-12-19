@@ -1,6 +1,7 @@
 // Accounts-payable ledger on PostgreSQL: the server under test for
 // test_pg.py. Schema is created by the test (see SCHEMA there).
 I http reply
+I http reply_bytes
 I http body
 I pg enabled
 I pg begin
@@ -18,21 +19,21 @@ I db insert
 I db get
 I bytes to_str
 
-# VendorRow id name
-# BillIn number vendor cents note
-# BillRow number vendor cents total note approved
-# ByNumber number
-# ApproveIn approver number
-# AuditIn number actor
-# PdfIn scan number
-# PdfRow scan
-# DelayIn ms
-# DelayRow slept
-# TotalsRow invoices cents
-# ByVendor vendor
+# VendorRow id:int name:str
+# BillIn number:str vendor:int cents:int note:str
+# BillRow number:str vendor:int cents:int total:str note:str approved:bool
+# ByNumber number:str
+# ApproveIn approver:str number:str
+# AuditIn number:str actor:str
+# PdfIn scan:bytes number:str
+# PdfRow scan:bytes
+# DelayIn ms:int
+# DelayRow slept:str
+# TotalsRow invoices:int cents:int
+# ByVendor vendor:int
 // Named parameters: the SQL uses :vendor_id and :min_cents but not :note,
 // so $1 is never referenced (sent as typed NULL). Rows come back typed for jp.
-# BigFilter note min_cents vendor_id
+# BigFilter note:str min_cents:int vendor_id:int
 # BigRow number:str amount_cents:int approved:bool note:str
 // Remittance advice (SPEC-db-helpers.md): lines from the vendor's JSON,
 // joined to the vendor's invoices, inserted in one transaction.
@@ -43,15 +44,15 @@ I bytes to_str
 # RemitKey vendor_id:int ref:str
 # RemitView number:str paid_cents:int
 
-: deny req
+: deny:int req:handle
     L c @0 code
     L m @0 msg
     @4 reply > req $ c "Content-Type: text/plain" $ m
 
-: db_open
+: db_open:handle
     @2 connect "postgresql" env "PG_URL"
 
-: h_vendor req id
+: h_vendor:int req:handle id:str
     L db @0 db_open
     L p N VendorRow 1
     . S $ p id 0 @1 int $ id
@@ -62,7 +63,7 @@ I bytes to_str
         @4 reply > req 201 "" "vendor created"
 
 // An empty X-Note is stored as SQL NULL.
-: h_invoice req
+: h_invoice:int req:handle
     L db @0 db_open
     L note hdr $ req "X-Note"
     L cents @1 int hdr $ req "X-Cents"
@@ -78,7 +79,7 @@ I bytes to_str
             @1 deny > req
             @4 reply > req 201 "" "invoice recorded"
 
-: h_get_invoice req no
+: h_get_invoice:int req:handle no:str
     L db @0 db_open
     L p N ByNumber 1
     . S $ p number 0 $ no
@@ -95,7 +96,7 @@ I bytes to_str
 // Approval: mark the invoice approved, draw down the vendor's budget (a
 // CHECK keeps it non-negative) and write an audit row, atomically. Any
 // failure returns early; dropping tx rolls the whole thing back.
-: h_approve req no
+: h_approve:int req:handle no:str
     L db @0 db_open
     L tx @1 begin $ db
     ? = $ tx 0
@@ -125,7 +126,7 @@ I bytes to_str
                                 @4 reply > req 200 "" "approved"
                                 @1 deny > req
 
-: h_put_scan req no
+: h_put_scan:int req:handle no:str
     L db @0 db_open
     L data @1 body $ req
     L p N PdfIn 1
@@ -138,7 +139,7 @@ I bytes to_str
             @4 reply > req 404 "" "no such invoice"
             @4 reply > req 204 "" ""
 
-: h_get_scan req no
+: h_get_scan:int req:handle no:str
     L db @0 db_open
     L p N ByNumber 1
     . S $ p number 0 $ no
@@ -147,9 +148,9 @@ I bytes to_str
         @1 deny > req
         ? = sl $ rows 0
             @4 reply > req 404 "" "no scan on file"
-            @4 reply > req 200 "Content-Type: application/pdf" G $ rows scan 0
+            @4 reply_bytes > req 200 "Content-Type: application/pdf" G $ rows scan 0
 
-: h_totals req vendor
+: h_totals:int req:handle vendor:str
     L db @0 db_open
     L p N ByVendor 1
     . S $ p vendor 0 @1 int $ vendor
@@ -158,7 +159,7 @@ I bytes to_str
         @1 deny > req
         @4 reply > req 200 "" sc str G $ rows invoices 0 sc " " str G $ rows cents 0
 
-: large_for req vendor min
+: large_for:int req:handle vendor:str min:int
     L db @0 db_open
     L p N BigFilter 1
     . S $ p vendor_id 0 @1 int $ vendor
@@ -171,14 +172,14 @@ I bytes to_str
         @4 reply > req 200 "Content-Type: application/json" jp $ rows
 
 // Invoices of a vendor at or above an amount, as typed JSON.
-: h_large req vendor min
+: h_large:int req:handle vendor:str min:str
     L m @1 int $ min
     ? @0 code
         @1 deny > req
         @3 large_for > req $ vendor $ m
 
 // Simulates a slow report query; used for pool and timeout behavior.
-: h_slow req ms
+: h_slow:int req:handle ms:str
     L db @0 db_open
     L p N DelayIn 1
     . S $ p ms 0 @1 int $ ms
@@ -188,14 +189,14 @@ I bytes to_str
         @4 reply > req 200 "" "slept"
 
 // Arbitrary SQL from a header: probes error mapping and transaction guard.
-: h_raw req
+: h_raw:int req:handle
     L db @0 db_open
     L n @3 exec $ db hdr $ req "X-SQL" 0
     ? lt $ n 0
         @1 deny > req
         @4 reply > req 200 "" str $ n
 
-: h_stats req
+: h_stats:int req:handle
     L db @0 db_open
     @4 reply > req 200 "Content-Type: application/json" @1 stats $ db
 
@@ -204,7 +205,7 @@ I bytes to_str
 // the batch is all-or-nothing (a CHECK or duplicate failure rolls it back).
 // Rows passed as a parameter have no known shape, so the JSON is decoded
 // here, next to the jn that needs its fields.
-: remit_for req vendor text
+: remit_for:int req:handle vendor:int text:str
     L lines ju $ text "RemitLine"
     ? = $ lines 0
         @1 deny > req
@@ -227,7 +228,7 @@ I bytes to_str
                             @1 deny > req
                 @4 reply > req 422 "" sc str - sl $ lines sl $ matched " line(s) do not match an invoice of this vendor"
 
-: h_remit req vendor
+: h_remit:int req:handle vendor:str
     L v @1 int $ vendor
     ? @0 code
         @1 deny > req
@@ -236,7 +237,7 @@ I bytes to_str
         @3 remit_for > req $ v $ text
 
 // GET /vendors/:vendor/remittances/:ref: a two-field key lookup.
-: h_remitted req vendor ref
+: h_remitted:int req:handle vendor:str ref:str
     L db @0 db_open
     L k N RemitKey 1
     . S $ k vendor_id 0 @1 int $ vendor
@@ -246,13 +247,13 @@ I bytes to_str
         @1 deny > req
         @4 reply > req 200 "Content-Type: application/json" jp $ rows
 
-: h_ping req
+: h_ping:int req:handle
     @4 reply > req 200 "" "pong"
 
-: h_fallback req
+: h_fallback:int req:handle
     @4 reply > req 404 "" "no such route"
 
-: main
+: main:int
     .
         rt env "APP_PORT" 14
             "PUT" "/vendors/:id" h_vendor

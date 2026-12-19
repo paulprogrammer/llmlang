@@ -9,7 +9,7 @@ I lib_ap bill_total
 I lib_ap memo_len
 I lib_ap fee_bp
 
-: main
+: main:int
     L b N Bill 2
     . S $ b number 0 "INV-7731"
     . S $ b cents 0 99000000000

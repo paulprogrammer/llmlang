@@ -1,11 +1,12 @@
 // Parallelism Test
+I io stdout
 
-: fib n
+: fib:int n:int
     ? < $ n 2
         > n
         + @ fib - $ n 1 @ fib - > n 2
 
-: main
+: main:int
     L res @ fib 20
-    . ) 1 sc "Fib 20: " sc str > res "\n"
+    . ) @0 stdout sc "Fib 20: " sc str > res "\n"
     0

@@ -1,8 +1,8 @@
 @ffi
-: parse 1 owned -> handle
-: field 2 owned -> str
-: file 2 owned -> handle
-: filename 2 owned -> str
-: content_type 2 owned -> str
-: part_size 2 -> int
-: count 1 -> int
+: parse 1 -> handle req:handle
+: field 2 -> str form:handle name:str
+: file 2 -> handle form:handle name:str
+: filename 2 -> str form:handle name:str
+: content_type 2 -> str form:handle name:str
+: part_size 2 -> int form:handle name:str
+: count 1 -> int form:handle

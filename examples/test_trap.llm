@@ -1,6 +1,8 @@
-: main
+I io stdout
+
+: main:int
     ^
-        . ) 1 "Try\n"
+        . ) @0 stdout "Try\n"
           ! "Error"
-        . ) 1 "Catch\n"
+        . ) @0 stdout "Catch\n"
           0

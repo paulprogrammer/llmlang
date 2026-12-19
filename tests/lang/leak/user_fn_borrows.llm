@@ -7,10 +7,10 @@
 //   - a shape cell (G) passed to a function that compares strings
 //   - a shape instance passed through recursive helpers
 //   - a jp result compared by a helper
-# Pay ref cents
+# Pay ref:str cents:money
 
 // 1 when s and want have the same length and s contains want.
-: same s want
+: same:int s:str want:str
     ? = sl $ s sl $ want
         ? = sf $ s $ want 0
             1
@@ -18,15 +18,15 @@
         0
 
 // Audit hook: ignores the reference it is given.
-: audited ref note
+: audited:int ref:str note:int
     + $ note 1
 
-: total p n i acc
+: total:money p:Pay n:int i:int acc:money
     ? lt $ i $ n
         @4 total $ p $ n + $ i 1 + $ acc G $ p cents $ i
         $ acc
 
-: round i hits
+: round:int i:int hits:int
     ? lt $ i 200
         L ref sc "PAY-" str + 1000 $ i
         L p N Pay 2
@@ -44,7 +44,7 @@
         @2 round + $ i 1 + $ hits + + + $ a $ d $ f ? = $ e 129100 1 0
         $ hits
 
-: main
+: main:int
     L hits @2 round 0 0
     // a matches once (i = 0), d and e every round; f never matches (the
     // refs are string constants, which jp writes as numbers).

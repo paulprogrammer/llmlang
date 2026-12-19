@@ -2,10 +2,13 @@
 // Demonstrates automatic parallelism pass
 // The compiler will lift heavy pure sub-trees into threads.
 
-: heavy_math n
+I io stdout
+
+: heavy_math:int n:int
     + + + + + + + + + + ^0 ^0 ^0 ^0 ^0 ^0 ^0 ^0 ^0 ^0 ^0
 
-: main
+: main:int
     // This addition of heavy functions will be auto-parallelized
     L result + @ heavy_math 100 @ heavy_math 200
-    ) 1 sc "Result: " sc str > result "\n"
+    . ) @0 stdout sc "Result: " sc str > result "\n"
+    0

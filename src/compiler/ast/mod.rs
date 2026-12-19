@@ -5,19 +5,19 @@ use crate::compiler::lexer::Token;
 pub struct Param {
     pub name: String,
     pub expand: bool, // true if marked with a backtick (expand`)
-    /// Declared type (`: late_fee inv:Invoice days:int`); None is untyped.
-    #[serde(default)]
-    pub ty: Option<ParamType>,
+    pub ty: ParamType,
 }
 
 /// Declared type of a function parameter or return value: a value kind (the
-/// shape field types), a managed resource handle (`handle`), or a shape, whose
-/// instances are always borrowed.
+/// shape field types), a managed resource handle (`handle`), a shape, whose
+/// instances are always borrowed, or internal `AnyShape` for polymorphic `db`
+/// builtins.
 #[derive(Debug, PartialEq, Eq, Clone, serde::Serialize, serde::Deserialize)]
 pub enum ParamType {
     Kind(FieldType),
     Handle,
     Shape(String),
+    AnyShape,
 }
 
 impl ParamType {
@@ -36,11 +36,21 @@ impl ParamType {
         None
     }
 
+    /// Parses builtin `.llmi` parameter/return types, including internal `any_shape`.
+    pub fn parse_builtin(name: &str) -> Option<ParamType> {
+        if name == "any_shape" {
+            Some(ParamType::AnyShape)
+        } else {
+            Self::parse(name)
+        }
+    }
+
     pub fn name(&self) -> &str {
         match self {
             ParamType::Kind(k) => k.name(),
             ParamType::Handle => "handle",
             ParamType::Shape(s) => s,
+            ParamType::AnyShape => "any_shape",
         }
     }
 
@@ -63,6 +73,7 @@ impl ParamType {
                 | ParamType::Kind(FieldType::Bytes)
                 | ParamType::Handle
                 | ParamType::Shape(_)
+                | ParamType::AnyShape
         )
     }
 
@@ -76,29 +87,28 @@ impl ParamType {
         match (self, given) {
             (ParamType::Kind(w), ParamType::Kind(g)) => w.accepts(*g),
             (ParamType::Handle, ParamType::Handle) => true,
-            // Raw file descriptors and the null handle sentinel (0) are ints.
-            (ParamType::Handle, ParamType::Kind(FieldType::Int)) => true,
             (ParamType::Shape(w), ParamType::Shape(g)) => w == g,
+            (ParamType::AnyShape, ParamType::Shape(_) | ParamType::AnyShape) => true,
             _ => false,
         }
     }
 }
 
 impl Param {
-    pub fn new(name: &str) -> Param {
-        Param { name: name.to_string(), expand: false, ty: None }
+    pub fn new(name: &str, ty: ParamType) -> Param {
+        Param { name: name.to_string(), expand: false, ty }
     }
 
     pub fn kind(&self) -> Option<FieldType> {
         match &self.ty {
-            Some(ParamType::Kind(k)) => Some(*k),
+            ParamType::Kind(k) => Some(*k),
             _ => None,
         }
     }
 
     pub fn shape(&self) -> Option<&str> {
         match &self.ty {
-            Some(ParamType::Shape(s)) => Some(s),
+            ParamType::Shape(s) => Some(s),
             _ => None,
         }
     }
@@ -191,8 +201,8 @@ pub enum Expr {
     Move(Box<Expr>),                       // > expr
     Borrow(Box<Expr>),                     // $ expr
     MutBorrow(Box<Expr>),                  // ~ expr
-    Define(String, Vec<Param>, Box<Expr>, bool, Option<ParamType>), // : name[:ret] (args) body, exported?, ret_ty
-    Shape(String, Vec<String>, bool, Vec<Option<FieldType>>), // # name field[:type] ..., exported?, field types
+    Define(String, Vec<Param>, Box<Expr>, bool, ParamType), // : name:ret (args) body, exported?, ret_ty
+    Shape(String, Vec<String>, bool, Vec<FieldType>), // # name field:type ..., exported?, field types
     New(String, Box<Expr>),                 // N shape_name count
     Get(Box<Expr>, String, Box<Expr>),      // G instance field index
     Set(Box<Expr>, String, Box<Expr>, Box<Expr>), // S instance field index value
@@ -245,11 +255,24 @@ pub fn infer_shape_from_stack(
     stack_shapes: &[Option<String>],
     fn_shapes: &std::collections::HashMap<String, String>,
 ) -> Option<String> {
+    let empty = std::collections::HashMap::new();
+    infer_shape_from_stack_with_expand(expr, stack_shapes, fn_shapes, &empty)
+}
+
+pub fn infer_shape_from_stack_with_expand(
+    expr: &Expr,
+    stack_shapes: &[Option<String>],
+    fn_shapes: &std::collections::HashMap<String, String>,
+    expand_map: &std::collections::HashMap<String, usize>,
+) -> Option<String> {
     match expr {
         Expr::New(name, _) => Some(name.clone()),
         Expr::Unpack(_, name) | Expr::Join(_, _, _, name) => Some(name.clone()),
-        Expr::Map(e, _, _) => infer_shape_from_stack(e, stack_shapes, fn_shapes),
-        Expr::Filter(e, _) => infer_shape_from_stack(e, stack_shapes, fn_shapes),
+        Expr::Map(e, _, _) => infer_shape_from_stack_with_expand(e, stack_shapes, fn_shapes, expand_map),
+        Expr::Filter(e, _) => infer_shape_from_stack_with_expand(e, stack_shapes, fn_shapes, expand_map),
+        Expr::Expand(name) => expand_map
+            .get(name)
+            .and_then(|&idx| stack_shapes.get(idx).cloned().flatten()),
         Expr::DeBruijn(idx) => {
             if *idx < stack_shapes.len() {
                 stack_shapes[stack_shapes.len() - 1 - idx].clone()
@@ -258,7 +281,7 @@ pub fn infer_shape_from_stack(
             }
         }
         Expr::Move(inner) | Expr::Borrow(inner) | Expr::MutBorrow(inner) => {
-            infer_shape_from_stack(inner, stack_shapes, fn_shapes)
+            infer_shape_from_stack_with_expand(inner, stack_shapes, fn_shapes, expand_map)
         }
         // `db query conn sql "Shape" params` and `db get` return rows of that shape.
         Expr::Apply(f, args) => match (&**f, args.get(2)) {

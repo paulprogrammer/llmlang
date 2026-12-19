@@ -59,6 +59,7 @@ pub mod raw {
         pub fn llm_task_get_data(t: *mut c_void) -> *mut c_void;
         pub fn llm_task_set_data(t: *mut c_void, data: *mut c_void);
         pub fn db_param_kind(v: c_long) -> c_int;
+        pub fn llm_db_is_null(v: c_long) -> c_int;
     }
 }
 
@@ -78,11 +79,9 @@ pub const DB_PARAM_TEXT: c_int = 1;
 pub const DB_PARAM_BYTES: c_int = 2;
 pub const DB_PARAM_NULL: c_int = 3;
 
-/// True when `v` is above `llm_ptr_floor` and may be a pointer rather than a
-/// small integer or file descriptor (`LLM_MAYBE_PTR` in common.h).
 #[inline]
-pub fn maybe_ptr(v: i64) -> bool {
-    llm_memory::maybe_ptr(v)
+pub fn is_db_null(v: i64) -> bool {
+    unsafe { raw::llm_db_is_null(v as c_long) != 0 }
 }
 
 #[inline]
@@ -306,11 +305,11 @@ pub struct SoaView {
 
 impl SoaView {
     /// # Safety
-    /// If `inst` is above `llm_ptr_floor`, it must point to a live SoA layout
+    /// If non-zero, `inst` must point to a live SoA layout
     /// `[count, col_0, ...]` for the duration of any column reads.
     #[inline]
     pub unsafe fn from_raw(inst: i64) -> Option<Self> {
-        if !maybe_ptr(inst) {
+        if inst == 0 {
             return None;
         }
         let base = inst as *const c_long;

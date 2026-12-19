@@ -1,16 +1,18 @@
-: risky i
+I io stdout
+
+: risky:int i:int
     ? = $ i 3
         . ! "Failure at 3" $ i
         $ i
 
-: loop i
+: loop:int i:int
     ? < $ i 5
         L res ^
             @ risky $ i
             0
-          . ) 1 sc "Value: " sc str > res "\n"
+          . ) @0 stdout sc "Value: " sc str > res "\n"
             @ loop + $ i 1
         0
 
-: main
+: main:int
     @ loop 0

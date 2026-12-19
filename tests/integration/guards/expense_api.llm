@@ -6,8 +6,10 @@
 //   role    x-roles (set by the upstream proxy) must list the role named
 //           after the colon: M "guard" "role:approver"
 I http reply
-I http ctx
-I http set_ctx
+I http ctx_str
+I http ctx_int
+I http set_ctx_str
+I http set_ctx_int
 I http guard_deny
 I http set_guard_deny
 I err code
@@ -16,7 +18,7 @@ I err fail
 I num int
 
 // 1 when `s` is exactly `want`.
-: same s want
+: same:int s:str want:str
     ? = sl $ s sl $ want
         ? = sf $ s $ want 0
             1
@@ -25,33 +27,33 @@ I num int
 
 // A malformed x-caller-id is tolerated (stored as 0): it leaves error 400
 // set, which must not leak into a later guard's denial.
-: svc req
+: svc:int req:handle
     L key hdr $ req "x-api-key"
     ? = sl $ key 0
         @2 fail 401 "missing API key"
         ? @2 same $ key env "API_KEY"
             .
-                @3 set_ctx $ req "caller" "anonymous"
+                @3 set_ctx_str $ req "caller" "anonymous"
                 .
                     ? gt sl hdr $ req "x-caller" 0
-                        @3 set_ctx $ req "caller" hdr $ req "x-caller"
+                        @3 set_ctx_str $ req "caller" hdr $ req "x-caller"
                         0
                     .
-                        @3 set_ctx $ req "caller_id" @1 int hdr $ req "x-caller-id"
+                        @3 set_ctx_int $ req "caller_id" @1 int hdr $ req "x-caller-id"
                         1
             @2 fail 401 "invalid API key"
 
 // Denies without setting an error: the response is the default 403.
-: tenant req
+: tenant:int req:handle
     L t hdr $ req "x-tenant"
     ? = sl $ t 0
         0
         ? lt sf sc sc "," env "TENANTS" "," sc sc "," $ t "," 0
             0
-            @3 set_ctx $ req "tenant" $ t
+            @3 set_ctx_str $ req "tenant" $ t
 
 // x-roles is a comma list; "approvers" does not grant "approver".
-: role req wanted
+: role:int req:handle wanted:str
     L roles sc sc "," hdr $ req "x-roles" ","
     ? lt sf $ roles sc sc "," $ wanted "," 0
         @2 fail 403 sc "requires role " $ wanted
@@ -59,59 +61,59 @@ I num int
 
 // Per-handler custom deny (M "deny" "custom_deny"): emits a custom problem+json
 // type with connection metadata and WWW-Authenticate on 401.
-: custom_deny req
+: custom_deny:int req:handle
     L c @0 code
     L status ? lt $ c 400 403 $ c
     L m @0 msg
     L detail ? = sl $ m 0 "forbidden" $ m
     L hdrs ? = $ status 401 "Content-Type: application/problem+json\nWWW-Authenticate: Bearer realm=\"expenses\"" "Content-Type: application/problem+json"
-    L body sc "{\"type\":\"https://api.example/problems/auth\",\"status\":" sc str $ status sc ",\"detail\":\"" sc $ detail sc "\",\"peer_ip\":\"" sc @2 ctx $ req "conn.peer_ip" "\"}"
+    L body sc "{\"type\":\"https://api.example/problems/auth\",\"status\":" sc str $ status sc ",\"detail\":\"" sc $ detail sc "\",\"peer_ip\":\"" sc @2 ctx_str $ req "conn.peer_ip" "\"}"
     @4 reply > req $ status $ hdrs > body
 
 // Process-wide deny hook (installed when GLOBAL_DENY=1): customizes 401 with
 // WWW-Authenticate and delegates all other codes back to built-in guard_deny.
-: global_deny req
+: global_deny:int req:handle
     L c @0 code
     ? = $ c 401
         L body sc "{\"type\":\"https://api.example/problems/api-key\",\"status\":401,\"detail\":\"" sc @0 msg "\"}"
         @4 reply > req 401 "Content-Type: application/problem+json\nWWW-Authenticate: ApiKey" > body
         @1 guard_deny > req
 
-: h_health req
+: h_health:int req:handle
     @4 reply > req 200 "" "ok"
 
 // Exposes read-only conn.* metadata and verifies set_ctx cannot overwrite it.
-: h_conn req
-    L spoof @3 set_ctx $ req "conn.peer_ip" "9.9.9.9"
-    L bogus @2 ctx $ req "conn.unknown"
-    L body sc @2 ctx $ req "conn.peer_ip"
-        sc "|" sc str @2 ctx $ req "conn.peer_port"
-        sc "|" sc str @2 ctx $ req "conn.local_port"
-        sc "|" sc @2 ctx $ req "conn.protocol"
-        sc "|" sc @2 ctx $ req "conn.scheme"
-        sc "|" sc str @2 ctx $ req "conn.tls"
+: h_conn:int req:handle
+    L spoof @3 set_ctx_str $ req "conn.peer_ip" "9.9.9.9"
+    L bogus @2 ctx_int $ req "conn.unknown"
+    L body sc @2 ctx_str $ req "conn.peer_ip"
+        sc "|" sc str @2 ctx_int $ req "conn.peer_port"
+        sc "|" sc str @2 ctx_int $ req "conn.local_port"
+        sc "|" sc @2 ctx_str $ req "conn.protocol"
+        sc "|" sc @2 ctx_str $ req "conn.scheme"
+        sc "|" sc str @2 ctx_int $ req "conn.tls"
         sc "|" sc str $ spoof
         sc "|" str $ bogus
     @4 reply > req 200 "" > body
 
 M "guard" "svc"
 M "deny" "custom_deny"
-: h_custom req id
-    L body sc @2 ctx $ req "caller" sc "|" $ id
+: h_custom:int req:handle id:str
+    L body sc @2 ctx_str $ req "caller" sc "|" $ id
     @4 reply > req 200 "" > body
 
 M "guard" "svc"
 M "guard" "tenant"
-: h_expense req id
-    L body sc @2 ctx $ req "tenant" sc "|" sc @2 ctx $ req "caller" sc "|" $ id
+: h_expense:int req:handle id:str
+    L body sc @2 ctx_str $ req "tenant" sc "|" sc @2 ctx_str $ req "caller" sc "|" $ id
     @4 reply > req 200 "" > body
 
 M "otel" "approve_expense"
 M "guard" "svc"
 M "guard" "tenant"
 M "guard" "role:approver"
-: h_approve req id
-    L msg sc "approved " sc $ id sc " by " sc @2 ctx $ req "caller" sc " for " @2 ctx $ req "tenant"
+: h_approve:int req:handle id:str
+    L msg sc "approved " sc $ id sc " by " sc @2 ctx_str $ req "caller" sc " for " @2 ctx_str $ req "tenant"
     @4 reply > req 200 "" > msg
 
 // Typed :str helper exercising borrowed ctx local -> owned param (issue #18).
@@ -119,27 +121,27 @@ M "guard" "role:approver"
     sl $ uid
 
 M "guard" "svc"
-: h_whoami req
-    L who sc @2 ctx $ req "caller" sc "#" str @2 ctx $ req "caller_id"
+: h_whoami:int req:handle
+    L who sc @2 ctx_str $ req "caller" sc "#" str @2 ctx_int $ req "caller_id"
     @4 reply > req 200 "" > who
 
 M "guard" "svc"
-: h_ctx_helper req:handle
-    L uid @2 ctx $ req "caller"
+: h_ctx_helper:int req:handle
+    L uid @2 ctx_str $ req "caller"
     L n @1 ctx_helper_len $ uid
-    . @3 set_ctx $ req "caller" "overwritten"
-    L has_new ? = @2 ctx $ req "caller" 0 0 1
+    . @3 set_ctx_str $ req "caller" "overwritten"
+    L has_new ? = @2 ctx_str $ req "caller" 0 0 1
     L body sc $ uid sc "|" sc str $ n sc "|" str $ has_new
     @4 reply > req 200 "" > body
 
 // Unguarded route calling a guarded handler: the guards still run.
-: h_summary req id
+: h_summary:int req:handle id:str
     @2 h_expense > req $ id
 
-: h_fallback req
+: h_fallback:int req:handle
     @4 reply > req 404 "" "not found"
 
-: main
+: main:int
     .
         ? @2 same env "GLOBAL_DENY" "1"
             @1 set_guard_deny global_deny

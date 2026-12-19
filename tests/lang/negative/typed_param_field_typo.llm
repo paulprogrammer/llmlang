@@ -3,8 +3,8 @@
 // With an untyped parameter this compiled; the declared shape catches it.
 # Bill number:str cents:money
 
-: first_amount b:Bill
+: first_amount:money b:Bill
     G $ b amount 0
 
-: main
+: main:int
     0

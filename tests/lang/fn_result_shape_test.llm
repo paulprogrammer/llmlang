@@ -4,16 +4,16 @@
 I db connect
 I db query
 
-# FilingIn number vendor cents pdf_key
-# KeyRow pdf_key
-# OneParam val
+# FilingIn number:str vendor:int cents:money pdf_key:str
+# KeyRow pdf_key:str
+# OneParam val:int
 
-: lookup db
+: lookup:KeyRow db:handle
     L p N OneParam 1
     . S $ p val 0 0
     @4 query $ db "SELECT 'invoices/INV-7.pdf'" "KeyRow" $ p
 
-: main
+: main:int
     L db @2 connect "sqlite" ":memory:"
     L f N FilingIn 1
     . S $ f pdf_key 0 "unused"

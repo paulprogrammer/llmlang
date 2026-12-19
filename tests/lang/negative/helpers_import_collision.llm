@@ -4,5 +4,5 @@
 I http get
 I db get
 
-: main
+: main:int
     0

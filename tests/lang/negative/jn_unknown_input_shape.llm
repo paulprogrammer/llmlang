@@ -1,14 +1,13 @@
 // expect: E027
 // The left input is a parameter: its shape is unknown.
-# Vendor id name
-# Bill vendor_id cents
-# BillVendor name
+# Vendor id:int name:str
+# Bill vendor_id:int cents:money
+# BillVendor name:str cents:money
 
-: label bills
+: label:BillVendor bills:int
     L v N Vendor 1
     jn $ bills $ v "vendor_id=id" "BillVendor"
 
-: main
-    L b N Bill 1
-    L j @1 label $ b
+: main:int
+    L j @1 label 0
     0

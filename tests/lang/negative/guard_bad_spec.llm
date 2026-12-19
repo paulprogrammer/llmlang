@@ -2,12 +2,12 @@
 // The guard name must be an identifier.
 I http reply
 
-: svc req
+: svc:int req:handle
     1
 
 M "guard" "svc check"
-: h_report req
+: h_report:int req:handle
     @4 reply > req 200 "" "ok"
 
-: main
+: main:int
     0

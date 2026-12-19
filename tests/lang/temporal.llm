@@ -1,6 +1,6 @@
 // Temporal Logic
 
-: main
+: main:int
     L t2 ts 2024 1 1 0 0 0
     . ? = tg $ t2 0 2024 0 ! "Year mismatch"
     . ? = tg $ t2 1 1 0 ! "Month mismatch"

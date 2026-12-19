@@ -23,7 +23,7 @@
 * **Exact Value Tracking:** Heap-allocated strings, `Bytes`, shapes, JSON handles, and component objects are managed via atomic reference counting in a sharded Rust registry (`lib/memory`), while compiler string literals are registered at startup via `@llvm.global_ctors` — eliminating raw pointer probing and pointer-floor guessing.
 
 ## 4. Module & Scope Structure
-* **LLM Interface Files (`.llmi`):** The compiler generates high-density interface files containing only signatures (shapes with field types, function arities, `owned`/`@ffi` markers, parameter types `name:type`, and declared/inferred return types `-> type`). Both the compiler and consuming LLMs use `.llmi` files for cross-module type checking and ABI matching without reading implementation bodies.
+* **LLM Interface Files (`.llmi`):** The compiler generates high-density interface files containing only signatures (shapes with mandatory field types, function arities, `@ffi` markers, mandatory parameter types `name:type`, and return types `-> type`). Both the compiler and consuming LLMs use `.llmi` files for cross-module type checking and ABI matching without reading implementation bodies.
 
 ## 5. Data Layout (Data-Oriented)
 * **Struct of Arrays (SoA):** The language natively enforces a columnar memory layout with 64-byte alignment.

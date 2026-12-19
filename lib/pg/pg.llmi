@@ -1,6 +1,6 @@
 @ffi
 : enabled 0 -> int
-: begin 1 owned -> handle
-: commit 1 -> int
-: rollback 1 -> int
-: stats 1 owned -> str
+: begin 1 -> handle db:handle
+: commit 1 -> int tx:handle
+: rollback 1 -> int tx:handle
+: stats 1 -> str db:handle

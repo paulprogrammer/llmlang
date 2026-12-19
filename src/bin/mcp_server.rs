@@ -138,14 +138,11 @@ impl CodebaseIndex {
                     count += 1;
                 }
                 Expr::Shape(name, fields, _, types) => {
-                    // Typed fields read as `name:type`, as declared.
+                    // Fields read as `name:type`, as declared.
                     let shown = fields
                         .iter()
                         .enumerate()
-                        .map(|(i, f)| match types.get(i).copied().flatten() {
-                            Some(t) => format!("{}:{}", f, t.name()),
-                            None => f.clone(),
-                        })
+                        .map(|(i, f)| format!("{}:{}", f, types[i].name()))
                         .collect();
                     self.shapes.insert(name, (shown, path.to_string(), 0));
                 }
@@ -696,7 +693,7 @@ mod tests {
     #[test]
     fn reindexing_a_file_does_not_duplicate_entries() {
         let mut index = CodebaseIndex::new();
-        let src = "# Point x y\n: main x y\n    + $ x $ y";
+        let src = "# Point x:int y:int\n: main:int x:int y:int\n    + $ x $ y";
         for _ in 0..3 {
             index_source(&mut index, "a.llm", src);
         }
@@ -707,8 +704,8 @@ mod tests {
     #[test]
     fn reindexing_drops_renamed_and_deleted_symbols() {
         let mut index = CodebaseIndex::new();
-        index_source(&mut index, "a.llm", ": old_name x\n    $ x\n: gone x\n    $ x");
-        index_source(&mut index, "a.llm", ": new_name x\n    $ x");
+        index_source(&mut index, "a.llm", ": old_name:int x:int\n    $ x\n: gone:int x:int\n    $ x");
+        index_source(&mut index, "a.llm", ": new_name:int x:int\n    $ x");
         assert!(index.functions.get("old_name").is_none());
         assert!(index.functions.get("gone").is_none());
         assert!(index.functions.get("new_name").is_some());
@@ -717,9 +714,9 @@ mod tests {
     #[test]
     fn purge_only_affects_the_reindexed_file() {
         let mut index = CodebaseIndex::new();
-        index_source(&mut index, "a.llm", ": main\n    1");
-        index_source(&mut index, "b.llm", ": main\n    2");
-        index_source(&mut index, "a.llm", ": main\n    3");
+        index_source(&mut index, "a.llm", ": main:int\n    1");
+        index_source(&mut index, "b.llm", ": main:int\n    2");
+        index_source(&mut index, "a.llm", ": main:int\n    3");
         let paths: Vec<&str> = index.functions["main"].iter().map(|m| m.path.as_str()).collect();
         assert_eq!(paths.len(), 2);
         assert!(paths.contains(&"a.llm") && paths.contains(&"b.llm"));
@@ -728,8 +725,8 @@ mod tests {
     #[test]
     fn resolve_function_disambiguates_by_path() {
         let mut index = CodebaseIndex::new();
-        index_source(&mut index, "a.llm", ": main\n    1\n: only_here\n    1");
-        index_source(&mut index, "b.llm", ": main\n    2");
+        index_source(&mut index, "a.llm", ": main:int\n    1\n: only_here:int\n    1");
+        index_source(&mut index, "b.llm", ": main:int\n    2");
 
         // Unique name resolves without a path.
         assert_eq!(index.resolve_function("only_here", None).unwrap().path, "a.llm");

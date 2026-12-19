@@ -1,0 +1,5 @@
+// expect: E024
+// ) requires an I/O handle (from io stdout/stderr or file open), never a raw fd integer.
+: main:int
+    . ) 1 "hello\n"
+    0

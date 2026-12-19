@@ -1,21 +1,22 @@
 // HTTP Native Server Test
+I io stdout
 
-: main
+: main:int
     L server srv 0 "8081"
-    . ) 1 "Server started on 8081\n"
+    . ) @0 stdout "Server started on 8081\n"
 
     L req1 ( $ server
     L path1 srv 2 $ req1
     L suffix1 sc $ path1 "\n"
     L log1 sc "Received request for: " $ suffix1
-    . ) 1 $ log1
+    . ) @0 stdout $ log1
     . ) > req1 "Hello from llmlang server"
 
     L req2 ( $ server
     L path2 srv 2 $ req2
     L suffix2 sc $ path2 "\n"
     L log2 sc "Received request for: " $ suffix2
-    . ) 1 $ log2
+    . ) @0 stdout $ log2
     . ) > req2 "{\"status\":\"ok\"}"
 
     . srv 4 > server

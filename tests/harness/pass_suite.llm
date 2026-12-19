@@ -1,20 +1,20 @@
 // Collocated production code and harness tests: all tests here pass.
 // Run: llmlang test tests/harness/pass_suite.llm --test-data-dir tests/harness/data
 
-: add a b
+: add:int a:int b:int
     + $ a $ b
 
-# Config value
+# Config value:int
 
 // Success path: valid arithmetic, no panics.
-M "test" "addition works" : test_add_ok
+M "test" "addition works" : test_add_ok:int
     ? = @2 add 2 3 5
         0
         ! "math broken"
 
 // Data resolution path: reads external mock data via env "TEST_DATA_DIR",
 // unmarshals the JSON with ju, and asserts a value.
-M "test" "loads external mock data" : test_data_load
+M "test" "loads external mock data" : test_data_load:int
     L path sc env "TEST_DATA_DIR" "/config.json"
     L h fo $ path "r"
     ? = $ h 0

@@ -8,7 +8,7 @@ impl<'ctx> CodeGen<'ctx> {
         let mut captures = Vec::with_capacity(stack.len());
         for (i, item) in stack.iter().enumerate() {
             let live = item.state == VariableState::Available || item.state == VariableState::Borrowed;
-            captures.push((i, item.value, item.shape.clone(), item.is_ptr, item.known_non_ptr, live));
+            captures.push((i, item.value, item.shape.clone(), item.is_ptr, live));
         }
 
         let i64_ptr = self.context.ptr_type(inkwell::AddressSpace::default());
@@ -23,7 +23,7 @@ impl<'ctx> CodeGen<'ctx> {
 
         let env_ptr = task_fn.get_nth_param(0).unwrap().into_pointer_value();
         let mut task_stack = Vec::with_capacity(captures.len());
-        for (i, (_orig_idx, orig_val, shape, is_ptr, known_non_ptr, live)) in captures.iter().enumerate() {
+        for (i, (_orig_idx, orig_val, shape, is_ptr, live)) in captures.iter().enumerate() {
             if !live {
                 task_stack.push(StackItem {
                     value: self.context.i64_type().const_zero().into(),
@@ -31,7 +31,6 @@ impl<'ctx> CodeGen<'ctx> {
                     shape: shape.clone(),
                     is_ptr: *is_ptr,
                     owned: false,
-                    known_non_ptr: *known_non_ptr,
                 });
                 continue;
             }
@@ -42,7 +41,7 @@ impl<'ctx> CodeGen<'ctx> {
             } else {
                 loaded
             };
-            task_stack.push(StackItem { value: loaded, state: VariableState::Borrowed, shape: shape.clone(), is_ptr: *is_ptr, owned: false, known_non_ptr: *known_non_ptr });
+            task_stack.push(StackItem { value: loaded, state: VariableState::Borrowed, shape: shape.clone(), is_ptr: *is_ptr, owned: false });
         }
 
         let old_depth = self.parallel_depth.get();
@@ -63,7 +62,7 @@ impl<'ctx> CodeGen<'ctx> {
         self.builder.position_at_end(current_bb);
 
         let env_alloc = self.builder.build_array_alloca(self.context.i64_type(), self.context.i64_type().const_int(captures.len() as u64, false), "env").unwrap();
-        for (i, (_orig_idx, val, _shape, _is_ptr, _known_non_ptr, live)) in captures.iter().enumerate() {
+        for (i, (_orig_idx, val, _shape, _is_ptr, live)) in captures.iter().enumerate() {
             if !live {
                 continue;
             }
@@ -84,7 +83,7 @@ impl<'ctx> CodeGen<'ctx> {
         (self.get_call_res(call), res_is_f64)
     }
 
-    pub fn gen_trap_sub_fn(&self, expr: &Expr, _stack: &mut Vec<StackItem<'ctx>>, expand_map: &HashMap<String, usize>, captures: &[(usize, BasicValueEnum<'ctx>, Option<String>, bool, bool, bool)], name: &str, whole_owned: bool) -> (FunctionValue<'ctx>, bool) {
+    pub fn gen_trap_sub_fn(&self, expr: &Expr, _stack: &mut Vec<StackItem<'ctx>>, expand_map: &HashMap<String, usize>, captures: &[(usize, BasicValueEnum<'ctx>, Option<String>, bool, bool)], name: &str, whole_owned: bool) -> (FunctionValue<'ctx>, bool) {
         let i64_ptr = self.context.ptr_type(inkwell::AddressSpace::default());
         let task_fn_type = self.context.i64_type().fn_type(&[i64_ptr.into()], false);
         let task_fn = self.module.add_function(name, task_fn_type, None);
@@ -95,7 +94,7 @@ impl<'ctx> CodeGen<'ctx> {
 
         let env_ptr = task_fn.get_nth_param(0).unwrap().into_pointer_value();
         let mut task_stack = Vec::with_capacity(captures.len());
-        for (i, (_orig_idx, orig_val, shape, is_ptr, known_non_ptr, live)) in captures.iter().enumerate() {
+        for (i, (_orig_idx, orig_val, shape, is_ptr, live)) in captures.iter().enumerate() {
             if !live {
                 task_stack.push(StackItem {
                     value: self.context.i64_type().const_zero().into(),
@@ -103,7 +102,6 @@ impl<'ctx> CodeGen<'ctx> {
                     shape: shape.clone(),
                     is_ptr: *is_ptr,
                     owned: false,
-                    known_non_ptr: *known_non_ptr,
                 });
                 continue;
             }
@@ -114,7 +112,7 @@ impl<'ctx> CodeGen<'ctx> {
             } else {
                 loaded
             };
-            task_stack.push(StackItem { value: loaded, state: VariableState::Borrowed, shape: shape.clone(), is_ptr: *is_ptr, owned: false, known_non_ptr: *known_non_ptr });
+            task_stack.push(StackItem { value: loaded, state: VariableState::Borrowed, shape: shape.clone(), is_ptr: *is_ptr, owned: false });
         }
 
         // A separate function: the enclosing expression's held temporaries
@@ -126,7 +124,7 @@ impl<'ctx> CodeGen<'ctx> {
             && res.is_int_value()
             && self.infer_shape(expr, &task_stack).is_none()
             && !self.is_owned_ptr(expr, &task_stack)
-            && !self.is_known_non_ptr(expr, &task_stack)
+            && !crate::compiler::analysis::is_null_sentinel(expr)
         {
             res = self.own_branch_value(res, false);
         }

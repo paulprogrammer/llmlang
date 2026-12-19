@@ -1,6 +1,6 @@
 // String Operations
 
-: main
+: main:int
     L s1 "Hello "
     L s2 "World"
     L s3 sc $ s1 $ s2

@@ -6,6 +6,6 @@ I json get_float
 : charge:money amt:money
     $ amt
 
-: main
+: main:int
     L doc @1 parse "{\"price\":12.50}"
     @1 charge @2 get_float $ doc "price"

@@ -49,30 +49,6 @@ impl Expr {
                     if let Some(&ret) = fn_returns_ptr.get(name) {
                         return ret;
                     }
-                    let is_ptr_fn = match name.as_str() {
-                        "http_get" | "http_post" | "get" | "post" |
-                        "json_parse" | "parse" |
-                        "json_stringify" | "stringify" |
-                        "json_get_str" | "get_str" |
-                        "sign" | "encrypt" | "decrypt" | "unwrap" |
-                        "serve" | "https_serve" | "accept" |
-                        "decode" | "encode_b64url" | "decode_b64url" | "greet" |
-                        "connect" | "connect_binding" | "query" | "error" |
-                        "db_connect" | "db_connect_binding" | "db_query" | "db_error" => true,
-                        _ => name.ends_with("_get") || name.ends_with("_post") ||
-                             name.ends_with("_parse") || name.ends_with("_stringify") ||
-                             name.ends_with("_get_str") || name.ends_with("_sign") ||
-                             name.ends_with("_encrypt") || name.ends_with("_decrypt") ||
-                             name.ends_with("_unwrap") || name.ends_with("_serve") ||
-                             name.ends_with("_https_serve") || name.ends_with("_accept") ||
-                             name.ends_with("_decode") || name.ends_with("_encode_b64url") ||
-                             name.ends_with("_decode_b64url") || name.ends_with("_greet") ||
-                             name.ends_with("_connect") || name.ends_with("_connect_binding") ||
-                             name.ends_with("_query") || name.ends_with("_error")
-                    };
-                    if is_ptr_fn {
-                        return true;
-                    }
                 }
                 false
             }
@@ -303,7 +279,7 @@ impl Expr {
                 s.push_str("#");
                 for i in 0..fields.len() {
                     s.push_str("t");
-                    if let Some(Some(t)) = types.get(i) {
+                    if let Some(t) = types.get(i) {
                         s.push_str(t.name());
                     }
                 }
@@ -422,7 +398,7 @@ pub fn infer_expr_type(
     expr: &Expr,
     stack_types: &mut Vec<Option<ParamType>>,
     shapes: &HashMap<String, Vec<String>>,
-    shape_types: &HashMap<String, Vec<Option<FieldType>>>,
+    shape_types: &HashMap<String, Vec<FieldType>>,
     fn_returns: &HashMap<String, ParamType>,
 ) -> Option<ParamType> {
     use FieldType::*;
@@ -482,7 +458,7 @@ pub fn infer_expr_type(
             let Shape(shape_name) = inst_ty else { return None };
             let fields = shapes.get(&shape_name)?;
             let pos = fields.iter().position(|f| f == field)?;
-            shape_types.get(&shape_name)?.get(pos).copied().flatten().map(Kind)
+            shape_types.get(&shape_name)?.get(pos).copied().map(Kind)
         }
         Expr::Set(_, _, _, val) => {
             infer_expr_type(val, stack_types, shapes, shape_types, fn_returns)
@@ -525,58 +501,20 @@ pub fn infer_expr_type(
 }
 
 /// Computes the return type (`ParamType`) of every user and imported function
-/// in `exprs`: declared return types (`: fn:type`) are fixed immediately, and
-/// undeclared functions are inferred to a fixpoint from their bodies so a
-/// function result is known at the next call.
+/// in `exprs`: every user definition declares `: fn:type`, and imports carry
+/// their `.llmi` `-> type` declaration.
 pub fn function_result_types(
     exprs: &[Expr],
     imported_returns: &HashMap<String, ParamType>,
 ) -> HashMap<String, ParamType> {
-    let mut shapes: HashMap<String, Vec<String>> = HashMap::new();
-    let mut shape_types: HashMap<String, Vec<Option<FieldType>>> = HashMap::new();
-    let mut defs = Vec::new();
     let mut out = imported_returns.clone();
-    let mut declared = HashSet::new();
-
     for e in exprs {
         let actual = match e {
             Expr::Metadata(_, _, t) => &**t,
             _ => e,
         };
-        match actual {
-            Expr::Shape(name, fields, _, types) => {
-                shapes.insert(name.clone(), fields.clone());
-                shape_types.insert(name.clone(), types.clone());
-            }
-            Expr::Define(name, params, body, _, ret_ty) => {
-                if let Some(rt) = ret_ty {
-                    out.insert(name.clone(), rt.clone());
-                    declared.insert(name.clone());
-                } else {
-                    let seed: Vec<Option<ParamType>> = params.iter().map(|p| p.ty.clone()).collect();
-                    defs.push((name.clone(), seed, &**body));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    for _ in 0..8 {
-        let mut changed = false;
-        for (name, seed, body) in &defs {
-            if declared.contains(name) {
-                continue;
-            }
-            let mut stack = seed.clone();
-            if let Some(ty) = infer_expr_type(body, &mut stack, &shapes, &shape_types, &out) {
-                if out.get(name) != Some(&ty) {
-                    out.insert(name.clone(), ty);
-                    changed = true;
-                }
-            }
-        }
-        if !changed {
-            break;
+        if let Expr::Define(name, _, _, _, ret_ty) = actual {
+            out.insert(name.clone(), ret_ty.clone());
         }
     }
     out

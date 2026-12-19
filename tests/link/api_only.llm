@@ -2,13 +2,13 @@
 // libcurl, libsqlite3, mbedtls or OpenSSL.
 I http reply
 
-: h_health req
+: h_health:int req:handle
     @4 reply > req 200 "" "ok"
 
-: h_fallback req
+: h_fallback:int req:handle
     @4 reply > req 404 "" "no such route"
 
-: main
+: main:int
     .
         rt env "APP_PORT" 1
             "GET" "/health" h_health

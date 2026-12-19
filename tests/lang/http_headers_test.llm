@@ -1,6 +1,6 @@
 // HTTP Headers Integration Test
 
-: h_headers req
+: h_headers:int req:handle
     L auth hdr $ req "Authorization"
     L key hdr $ req "x-custom-key"
     L missing hdr $ req "X-Missing"
@@ -10,9 +10,9 @@
     L body sc $ part1 sc $ part2 $ part3
     ) > req $ body
 
-: h_fallback req
+: h_fallback:int req:handle
     ) > req "404 Not Found"
 
-: main
+: main:int
     rt "8084" 1 "GET" "/test-headers" h_headers h_fallback
     0

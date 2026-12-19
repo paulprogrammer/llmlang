@@ -11,7 +11,7 @@ I json get_arr
 I json arr_len
 I json arr_get
 
-: main
+: main:int
     L url "http://127.0.0.1:8080/json/post"
     L payload "data={\"code\":200,\"status\":\"ok\",\"data\":{\"user\":\"Alice\",\"hobbies\":[\"reading\",\"coding\"]}}"
 

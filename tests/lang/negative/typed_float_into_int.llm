@@ -2,7 +2,7 @@
 // A fractional quantity into an int field: the float's bits would be stored.
 # OrderLine sku:str qty:int
 
-: main
+: main:int
     L l N OrderLine 1
     . S $ l qty 0 2.5
     0

@@ -1,9 +1,11 @@
 // env_access.llm
 // Demonstrates native environment access via env
 
-: main
+I io stdout
+I io stderr
+
+: main:int
     L api_key env "API_KEY"
     ? sl $ api_key
-        ) 1 sc "API Key found: " > api_key
-    :
-        ) 2 "Error: API_KEY not set in environment.\n"
+        ) @0 stdout sc "API Key found: " $ api_key
+        ) @0 stderr "Error: API_KEY not set in environment.\n"

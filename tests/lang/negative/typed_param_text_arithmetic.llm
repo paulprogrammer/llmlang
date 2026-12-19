@@ -1,7 +1,7 @@
 // expect: E024
 // Arithmetic on a memo string.
-: double_memo memo:str
+: double_memo:int memo:str
     * $ memo 2
 
-: main
+: main:int
     0

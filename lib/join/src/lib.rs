@@ -18,21 +18,34 @@ use std::ffi::c_long;
 struct PlanCol {
     is_right: bool,
     col: usize,
+    is_ptr: bool,
 }
 
-fn parse_plan(plan: &str) -> Vec<PlanCol> {
+fn parse_plan(plan: &str) -> (bool, Vec<PlanCol>) {
+    let (key_is_text, cols_str) = match plan.split_once(';') {
+        Some((k, rest)) => (k == "K:s", rest),
+        None => (false, plan),
+    };
     let mut out = Vec::new();
-    for part in plan.split(',') {
-        let bytes = part.as_bytes();
+    for part in cols_str.split(',') {
+        let (spec, kind) = match part.split_once(':') {
+            Some((s, k)) => (s, k == "p"),
+            None => (part, false),
+        };
+        let bytes = spec.as_bytes();
         if bytes.len() < 2 {
             continue;
         }
         let is_right = bytes[0] == b'R';
-        if let Ok(col) = part[1..].parse::<usize>() {
-            out.push(PlanCol { is_right, col });
+        if let Ok(col) = spec[1..].parse::<usize>() {
+            out.push(PlanCol {
+                is_right,
+                col,
+                is_ptr: kind,
+            });
         }
     }
-    out
+    (key_is_text, out)
 }
 
 #[derive(Clone)]
@@ -43,18 +56,18 @@ enum JKey {
 }
 
 impl JKey {
-    fn of(v: c_long) -> Self {
-        let kind = rt::db_param_kind(v as i64);
-        if kind == rt::DB_PARAM_NULL {
+    fn of(v: c_long, is_text: bool) -> Self {
+        let n = v as i64;
+        if n == 0 || rt::is_db_null(n) {
             return JKey::Null;
         }
-        if kind == rt::DB_PARAM_TEXT || kind == rt::DB_PARAM_BYTES {
-            if let Some(bytes) = rt::arg_bytes_vec(v as i64) {
+        if is_text {
+            if let Some(bytes) = rt::arg_bytes_vec(n) {
                 return JKey::Text(bytes);
             }
+            return JKey::Null;
         }
-        let n = v as i64;
-        if n == 0 { JKey::Null } else { JKey::Int(n) }
+        JKey::Int(n)
     }
 
     fn is_null(&self) -> bool {
@@ -98,7 +111,7 @@ pub extern "C" fn llm_shape_join(
     rkey: c_long,
     plan_ptr: c_long,
 ) -> c_long {
-    let plan = rt::with_arg_cstr_str(plan_ptr as i64, parse_plan).unwrap_or_default();
+    let (key_is_text, plan) = rt::with_arg_cstr_str(plan_ptr as i64, parse_plan).unwrap_or((false, Vec::new()));
     let ncols = plan.len();
 
     // SAFETY: `left` and `right` are SoA shape instances (or 0/null).
@@ -122,7 +135,7 @@ pub extern "C" fn llm_shape_join(
         // SAFETY: `rkey_col` is validated by the compiler for `right`.
         let rcol = unsafe { rsoa.col(rkey_col) };
         for (r, &cell) in rcol.iter().enumerate() {
-            let k = JKey::of(cell);
+            let k = JKey::of(cell, key_is_text);
             let is_null = k.is_null();
             let h = k.hash();
             rk.push(k);
@@ -145,7 +158,7 @@ pub extern "C" fn llm_shape_join(
         // SAFETY: `lkey_col` is validated by the compiler for `left`.
         let lcol = unsafe { lsoa.col(lkey_col) };
         for (l, &cell) in lcol.iter().enumerate() {
-            let k = JKey::of(cell);
+            let k = JKey::of(cell, key_is_text);
             if k.is_null() {
                 continue;
             }
@@ -173,8 +186,7 @@ pub extern "C" fn llm_shape_join(
         for (i, &(l, r)) in pairs.iter().enumerate() {
             let row = if spec.is_right { r } else { l };
             let mut v = src_col[row];
-            let kind = rt::db_param_kind(v as i64);
-            if kind == rt::DB_PARAM_TEXT || kind == rt::DB_PARAM_BYTES {
+            if spec.is_ptr && v != 0 {
                 v = rt::dup_value(v as i64) as c_long;
                 owned.push(v);
             }
@@ -190,13 +202,14 @@ mod tests {
 
     #[test]
     fn parses_join_plan() {
-        let p = parse_plan("L0,R2,L1,R10");
+        let (key_is_text, p) = parse_plan("K:s;L0:p,R2:s,L1:s,R10:p");
+        assert!(key_is_text);
         assert_eq!(p.len(), 4);
-        assert!(!p[0].is_right && p[0].col == 0);
-        assert!(p[1].is_right && p[1].col == 2);
-        assert!(!p[2].is_right && p[2].col == 1);
-        assert!(p[3].is_right && p[3].col == 10);
-        assert!(parse_plan("").is_empty());
+        assert!(!p[0].is_right && p[0].col == 0 && p[0].is_ptr);
+        assert!(p[1].is_right && p[1].col == 2 && !p[1].is_ptr);
+        assert!(!p[2].is_right && p[2].col == 1 && !p[2].is_ptr);
+        assert!(p[3].is_right && p[3].col == 10 && p[3].is_ptr);
+        assert!(parse_plan("").1.is_empty());
     }
 
     #[test]

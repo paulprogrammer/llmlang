@@ -1,0 +1,7 @@
+// expect: E024
+// Parameters typed as handle reject integer values (only 0 sentinel or real handles work).
+: close_it:int h:handle
+    0
+
+: main:int
+    @1 close_it 1

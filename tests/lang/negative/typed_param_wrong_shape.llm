@@ -3,10 +3,10 @@
 # Bill number:str cents:money
 # Vendor id:int name:str
 
-: first_cents b:Bill
+: first_cents:money b:Bill
     G $ b cents 0
 
-: main
+: main:int
     L v N Vendor 1
     . S $ v id 0 17
     . S $ v name 0 "Acme Industrial"

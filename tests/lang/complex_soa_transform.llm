@@ -1,14 +1,14 @@
 // Complex SoA Transformations
 
-# Asset id qty price
+# Asset id:int qty:int price:money
 
-: discount_price p
+: discount_price:money p:money
     %* $ p %0.90
 
-: is_low_stock id qty price
+: is_low_stock:bool id:int qty:int price:money
     < $ qty 10
 
-: main
+: main:int
     L inv N Asset 3
     . S $ inv id 0 101
     . S $ inv qty 0 5

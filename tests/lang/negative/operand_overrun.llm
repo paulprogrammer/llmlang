@@ -2,10 +2,10 @@
 // `- 1` (with a space) is subtraction, so it takes the 7 as its second
 // operand and the if runs on into the next definition. This used to
 // compile to an object with no functions at all.
-: refund_due n
+: refund_due:int n:int
     ? = $ n - 1
         7
         9
 
-: main
+: main:int
     0

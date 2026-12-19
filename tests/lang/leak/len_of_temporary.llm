@@ -1,12 +1,12 @@
 // sl on a fresh string (a concatenation, a header read, a stringified
 // number) must free it: guards measure header values this way on every
 // request. Exits 0 with an empty heap.
-: count_up i acc
+: count_up:int i:int acc:int
     ? lt $ i 200
         @2 count_up + $ i 1 + $ acc sl sc "invoice-" str $ i
         $ acc
 
-: main
+: main:int
     L total @2 count_up 0 0
     ? = $ total 2090
         0

@@ -1,4 +1,6 @@
 // panic_test.llm
-: main
-    . ) 1 "Testing panic...\n"
+I io stdout
+
+: main:int
+    . ) @0 stdout "Testing panic...\n"
     ! "Critical Failure`"

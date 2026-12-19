@@ -3,5 +3,5 @@
 : bad_fee:money x:int
     "12.50"
 
-: main
+: main:int
     @1 bad_fee 1

@@ -1,7 +1,7 @@
 // expect: E022
 // float is not a type; the floating-point type is f64.
-: fx_convert cents:money rate:float
+: fx_convert:money cents:money rate:float
     $ cents
 
-: main
+: main:int
     0

@@ -6,9 +6,9 @@
 //     after the string's own binding is gone (the cell must not dangle)
 //   - a cell overwritten with a new computed value
 //   - a moved string handed to the instance
-# Remit ref:str memo:str cents:money note
+# Remit ref:str memo:str cents:money note:str
 
-: remit_for vendor:str n:int
+: remit_for:Remit vendor:str n:int
     L ref sc "RMT-" str $ n
     L tag sc "RMT-" str $ n
     L r N Remit 1
@@ -21,14 +21,14 @@
     . S $ r note 0 > tag
     > r
 
-: same s:str want:str
+: same:int s:str want:str
     ? = sl $ s sl $ want
         ? = sf $ s $ want 0
             1
             0
         0
 
-: round i:int hits:int
+: round:int i:int hits:int
     ? lt $ i 200
         L r @2 remit_for "Acme Industrial" + 5000 $ i
         L a @2 same G $ r memo 0 "paid Acme Industrial"
@@ -37,7 +37,7 @@
         @2 round + $ i 1 + $ hits + + $ a $ b $ c
         $ hits
 
-: main
+: main:int
     ? = @2 round 0 0 600
         0
         1

@@ -1,4 +1,4 @@
 // expect: E024
 // Money arithmetic rejects f64 operands; convert explicitly with `num to_money`.
-: main
+: main:int
     %+ 1.5 %1.00

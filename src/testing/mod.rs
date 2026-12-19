@@ -114,19 +114,21 @@ pub fn discover_tests(expressions: Vec<Expr>) -> Result<(Vec<DiscoveredTest>, Ve
 ///
 /// `__LLMTEST__:<1|0>:<duration_ns>:<panic_msg>__LLMTEST_END__`
 fn generate_harness_main(test_names: &[String]) -> String {
-    let mut src = String::from(": main\nL tname env \"LLM_TEST_NAME\"\n");
+    let mut src = String::from(
+        "I io stdout\nI io stderr\n: main:int\nL tname env \"LLM_TEST_NAME\"\n",
+    );
     for name in test_names {
         src.push_str(&format!("? sr $ tname \"^{}$\"\n", name));
         src.push_str(&format!(
             "L t0 tns\n\
              L ok ^ . @0 {} 1 0\n\
              L t1 tns\n\
-             . ) 1 sc \"\\n{}\" sc str $ ok sc \":\" sc str - $ t1 $ t0 sc \":\" sc env \"LLM_PANIC_MSG\" \"{}\\n\"\n\
+             . ) @0 stdout sc \"\\n{}\" sc str $ ok sc \":\" sc str - $ t1 $ t0 sc \":\" sc env \"LLM_PANIC_MSG\" \"{}\\n\"\n\
              ? = $ ok 1 0 1\n",
             name, RESULT_MARKER, RESULT_END_MARKER
         ));
     }
-    src.push_str(". ) 2 \"unknown test name\\n\" 1\n");
+    src.push_str(". ) @0 stderr \"unknown test name\\n\" 1\n");
     src
 }
 
@@ -159,10 +161,8 @@ fn find_llm_clang(source_path: &Path) -> Result<PathBuf, String> {
 }
 
 struct ParsedImports {
-    owned_imports: Vec<(String, String)>,
     ffi_modules: std::collections::HashSet<String>,
-    imported_params: std::collections::HashMap<String, (String, Vec<Option<crate::compiler::ast::ParamType>>)>,
-    imported_borrows: std::collections::HashMap<String, (String, Vec<bool>)>,
+    imported_params: std::collections::HashMap<String, (String, Vec<crate::compiler::ast::ParamType>)>,
     imported_returns: std::collections::HashMap<String, (String, crate::compiler::ast::ParamType)>,
 }
 
@@ -177,10 +177,8 @@ fn parse_module_with_imports(source_path: &str, import_paths: &[String]) -> Resu
     }
     let exprs = parser.parse_module().map_err(|e| e.to_string())?;
     let imports = ParsedImports {
-        owned_imports: parser.owned_imports,
         ffi_modules: parser.ffi_modules,
         imported_params: parser.imported_params,
-        imported_borrows: parser.imported_borrows,
         imported_returns: parser.imported_returns,
     };
     Ok((exprs, imports))
@@ -225,21 +223,27 @@ fn compile_harness(
         .map_err(|e| format!("harness generation error: {}", e))?;
     exprs.extend(main_exprs);
 
+    let mut ffi_modules = imports.ffi_modules.clone();
+    ffi_modules.extend(main_parser.ffi_modules);
+    let mut all_imported_params = imports.imported_params.clone();
+    all_imported_params.extend(main_parser.imported_params);
+    let mut all_imported_returns = imports.imported_returns.clone();
+    all_imported_returns.extend(main_parser.imported_returns);
+
     // Affine/ownership verification runs over the full module including the
     // test tree; the sandbox does not bypass consume-once constraints.
     let imported_params: std::collections::HashMap<_, _> =
-        imports.imported_params.iter().map(|(sym, (_, types))| (sym.clone(), types.clone())).collect();
+        all_imported_params.iter().map(|(sym, (_, types))| (sym.clone(), types.clone())).collect();
     let imported_returns: std::collections::HashMap<_, _> =
-        imports.imported_returns.iter().map(|(sym, (_, ty))| (sym.clone(), ty.clone())).collect();
+        all_imported_returns.iter().map(|(sym, (_, ty))| (sym.clone(), ty.clone())).collect();
     crate::compiler::analysis::verify::verify_module_with(&exprs, source_path, &imported_params, &imported_returns)
         .map_err(|e| e.to_string())?;
 
     let context = Context::create();
     let codegen = crate::compiler::codegen::CodeGen::new(&context, source_path, Config::default());
-    codegen.register_component_imports(&imports.owned_imports, &imports.ffi_modules);
-    codegen.register_imported_params(&imports.imported_params);
-    codegen.register_imported_borrows(&imports.imported_borrows);
-    codegen.register_imported_returns(&imports.imported_returns);
+    codegen.register_component_imports(&ffi_modules);
+    codegen.register_imported_params(&all_imported_params);
+    codegen.register_imported_returns(&all_imported_returns);
     codegen.analyze_module_types(&exprs);
     for expr in exprs {
         match expr {
@@ -409,9 +413,9 @@ mod tests {
     #[test]
     fn discovers_tagged_tests_and_strips_them_from_production() {
         let exprs = parse(
-            ": helper x + $ x 1\n\
-             M \"test\" \"arith\" : test_add ? = + 2 3 5 0 ! \"broken\"\n\
-             : main 0\n",
+            ": helper:int x:int + $ x 1\n\
+             M \"test\" \"arith\" : test_add:int ? = + 2 3 5 0 ! \"broken\"\n\
+             : main:int 0\n",
         );
         let (tests, production) = discover_tests(exprs).unwrap();
         assert_eq!(tests.len(), 1);
@@ -423,7 +427,7 @@ mod tests {
 
     #[test]
     fn empty_suite_discovers_zero_tests() {
-        let exprs = parse(": main 0\n");
+        let exprs = parse(": main:int 0\n");
         let (tests, production) = discover_tests(exprs).unwrap();
         assert!(tests.is_empty());
         assert_eq!(production.len(), 1);
@@ -442,7 +446,7 @@ mod tests {
 
     #[test]
     fn test_with_parameters_is_rejected() {
-        let exprs = parse("M \"test\" \"bad\" : test_param x $ x\n");
+        let exprs = parse("M \"test\" \"bad\" : test_param:int x:int $ x\n");
         let err = discover_tests(exprs).unwrap_err();
         assert!(err.contains("must take no parameters"));
     }
@@ -453,8 +457,8 @@ mod tests {
         let src = generate_harness_main(&names);
         let mut parser = Parser::new(Lexer::new(&src), "<harness>".to_string()).unwrap();
         let exprs = parser.parse_module().unwrap();
-        assert_eq!(exprs.len(), 1);
-        match &exprs[0] {
+        assert_eq!(exprs.len(), 3);
+        match &exprs[2] {
             Expr::Define(name, params, _, _, _) => {
                 assert_eq!(name, "main");
                 assert!(params.is_empty());

@@ -2,6 +2,6 @@
 // "decimal" is not a field type (money is the fixed-point type).
 # Bill number:str cents:decimal
 
-: main
+: main:int
     L b N Bill 1
     0

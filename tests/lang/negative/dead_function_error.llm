@@ -1,10 +1,10 @@
 // expect: E007
 // late_fee is not called yet, but its field typo (amount for cents) is
 // still an error. Dead functions used to be pruned before verification.
-# Bill cents due
+# Bill cents:money due:money
 
-: late_fee b
+: late_fee:money b:Bill
     / * G $ b amount 0 15 1000
 
-: main
+: main:int
     0

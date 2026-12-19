@@ -3,6 +3,6 @@
 // S would write the other.
 # Bill number:str vendor:str cents:money vendor:int
 
-: main
+: main:int
     L b N Bill 1
     0

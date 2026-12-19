@@ -17,7 +17,7 @@
 
 use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr};
 use std::mem::size_of;
-use std::sync::atomic::{AtomicIsize, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Mutex, RwLock};
 
 pub type DropFn = extern "C" fn(obj: c_long);
@@ -40,11 +40,6 @@ const RT_TYPE_FIRST_DYNAMIC: usize = 64;
 const RT_TYPE_MAX: usize = 256;
 
 #[inline]
-pub fn maybe_ptr(v: i64) -> bool {
-    (v as usize) >= llm_ptr_floor.load(Ordering::Relaxed)
-}
-
-#[inline]
 unsafe fn cstr_bytes<'a>(p: *const c_char) -> Option<&'a [u8]> {
     if p.is_null() {
         None
@@ -52,12 +47,6 @@ unsafe fn cstr_bytes<'a>(p: *const c_char) -> Option<&'a [u8]> {
         Some(CStr::from_ptr(p).to_bytes())
     }
 }
-
-/// Kept exported for C tests (`core_abi_test.c`) and remaining C runtime
-/// callers (`io.c`, `http_server.c`, `errors.c`). Value classification and
-/// refcounting no longer depend on this heuristic.
-#[no_mangle]
-pub static llm_ptr_floor: AtomicUsize = AtomicUsize::new(65536);
 
 #[repr(C)]
 pub struct LlmRtHeader {
@@ -870,7 +859,7 @@ fn release_adopted(inst: usize) {
 #[no_mangle]
 pub extern "C" fn llm_drop_soa(instance: *mut c_long, field_count: c_long) {
     let addr = instance as usize;
-    if !maybe_ptr(addr as i64) {
+    if addr == 0 {
         return;
     }
     release_adopted(addr);
@@ -878,7 +867,7 @@ pub extern "C" fn llm_drop_soa(instance: *mut c_long, field_count: c_long) {
     unsafe {
         for i in 0..(field_count.max(0) as usize) {
             let col = *instance.add(i + 1);
-            if maybe_ptr(col as i64) {
+            if col != 0 {
                 libc::free(col as *mut c_void);
             }
         }

@@ -416,9 +416,8 @@ fn main() {
         }
     };
 
-    codegen.register_component_imports(&parser.owned_imports, &parser.ffi_modules);
+    codegen.register_component_imports(&parser.ffi_modules);
     codegen.register_imported_params(&parser.imported_params);
-    codegen.register_imported_borrows(&parser.imported_borrows);
     codegen.register_imported_returns(&parser.imported_returns);
     let imported_params: std::collections::HashMap<_, _> =
         parser.imported_params.iter().map(|(sym, (_, types))| (sym.clone(), types.clone())).collect();

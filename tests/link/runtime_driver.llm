@@ -5,7 +5,7 @@ I db connect
 I err code
 I err msg
 
-: main
+: main:int
     L db @2 connect env "DB_DRIVER" ":memory:"
     ? = $ db 0
         ? = @0 code 501

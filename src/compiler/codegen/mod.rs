@@ -29,7 +29,6 @@ pub struct StackItem<'ctx> {
     /// release it when a panic unwinds through the frame). False for
     /// captures and for template parameters bound to borrowed arguments.
     pub owned: bool,
-    pub known_non_ptr: bool,
 }
 
 /// An owned value produced by an expression that has not consumed it yet
@@ -73,7 +72,7 @@ pub struct CodeGen<'ctx> {
     pub builder: Builder<'ctx>,
     pub shapes: std::cell::RefCell<HashMap<String, Vec<String>>>,
     /// Declared field types per shape, parallel to `shapes`.
-    pub shape_types: std::cell::RefCell<HashMap<String, Vec<Option<crate::compiler::ast::FieldType>>>>,
+    pub shape_types: std::cell::RefCell<HashMap<String, Vec<crate::compiler::ast::FieldType>>>,
     pub templates: std::cell::RefCell<HashMap<String, (Vec<Param>, Expr)>>,
     /// Result shape of each user function (analysis::function_result_shapes).
     pub fn_result_shapes: std::cell::RefCell<HashMap<String, String>>,
@@ -93,31 +92,20 @@ pub struct CodeGen<'ctx> {
     /// Modules declared `@ffi` in their `.llmi` (C component libraries).
     pub ffi_modules: std::cell::RefCell<std::collections::HashSet<String>>,
     pub fn_returns_ptr: std::cell::RefCell<HashMap<String, bool>>,
-    pub fn_param_ptrs: std::cell::RefCell<HashMap<String, Vec<bool>>>,
-    /// (callee, parameter index) pairs where some call site passes a pointer.
-    pub call_site_ptrs: std::cell::RefCell<Vec<(String, usize)>>,
     /// Declared parameter types of this module's functions (under the
-    /// plain, mangled and resolved names). A declared type is final:
-    /// ownership inference never overrides it.
-    pub fn_param_decl: std::cell::RefCell<HashMap<String, Vec<Option<crate::compiler::ast::ParamType>>>>,
+    /// plain, mangled and resolved names).
+    pub fn_param_decl: std::cell::RefCell<HashMap<String, Vec<crate::compiler::ast::ParamType>>>,
     /// Parameter names of typed functions, for `.llmi` signatures.
     pub fn_param_names: std::cell::RefCell<HashMap<String, Vec<String>>>,
     /// Declared parameter types of imported functions, from `.llmi`
     /// signatures (under the symbol and module_symbol names).
-    pub import_param_decl: std::cell::RefCell<HashMap<String, Vec<Option<crate::compiler::ast::ParamType>>>>,
-    /// Untyped parameters of imported functions that the callee only borrows.
-    pub import_param_borrowed: std::cell::RefCell<HashMap<String, Vec<bool>>>,
-    /// Declared or inferred return types of this module's functions (under
-    /// plain, mangled and resolved names).
+    pub import_param_decl: std::cell::RefCell<HashMap<String, Vec<crate::compiler::ast::ParamType>>>,
+    /// Declared return types of this module's functions (under plain,
+    /// mangled and resolved names).
     pub fn_return_types: std::cell::RefCell<HashMap<String, ParamType>>,
-    /// Declared or inferred return types of imported functions, from `.llmi`
+    /// Declared return types of imported functions, from `.llmi`
     /// signatures (under symbol and module_symbol names).
     pub import_return_types: std::cell::RefCell<HashMap<String, ParamType>>,
-    /// Parameters used as shape (SoA) instances. Instances have no reference
-    /// count, so they are never duplicated for or dropped by a callee.
-    pub fn_param_insts: std::cell::RefCell<HashMap<String, Vec<bool>>>,
-    /// Parameter indices of the function being analyzed seen used as instances.
-    pub inst_marks: std::cell::RefCell<Vec<usize>>,
     pub parallel_depth: std::cell::Cell<usize>,
     pub max_parallel_depth: usize,
     pub stack_bottom: usize,
@@ -128,21 +116,14 @@ pub struct CodeGen<'ctx> {
 }
 
 impl<'ctx> CodeGen<'ctx> {
-    /// Registers what the parser learned from `.llmi` annotations: which
-    /// imported functions return owned values and which modules are C
-    /// component libraries.
-    pub fn register_component_imports(&self, owned: &[(String, String)], ffi_modules: &std::collections::HashSet<String>) {
-        let mut returns = self.fn_returns_ptr.borrow_mut();
-        for (module, symbol) in owned {
-            returns.insert(symbol.clone(), true);
-            returns.insert(format!("{}_{}", module, symbol), true);
-        }
+    /// Registers which imported modules are declared `@ffi` in their `.llmi`.
+    pub fn register_component_imports(&self, ffi_modules: &std::collections::HashSet<String>) {
         self.ffi_modules.borrow_mut().extend(ffi_modules.iter().cloned());
     }
 
     /// Registers declared parameter types of imported functions, keyed by
     /// symbol, with the module each comes from.
-    pub fn register_imported_params(&self, params: &HashMap<String, (String, Vec<Option<crate::compiler::ast::ParamType>>)>) {
+    pub fn register_imported_params(&self, params: &HashMap<String, (String, Vec<crate::compiler::ast::ParamType>)>) {
         let mut decl = self.import_param_decl.borrow_mut();
         for (symbol, (module, types)) in params {
             decl.insert(symbol.clone(), types.clone());
@@ -150,18 +131,8 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
 
-    /// Registers which untyped parameters of imported functions the callee
-    /// only borrows (`name:&` in its .llmi).
-    pub fn register_imported_borrows(&self, borrows: &HashMap<String, (String, Vec<bool>)>) {
-        let mut b = self.import_param_borrowed.borrow_mut();
-        for (symbol, (module, flags)) in borrows {
-            b.insert(symbol.clone(), flags.clone());
-            b.insert(format!("{}_{}", module, symbol), flags.clone());
-        }
-    }
-
-    /// Registers declared or inferred return types of imported functions, from
-    /// their `.llmi` signatures (`-> type`).
+    /// Registers declared return types of imported functions, from their
+    /// `.llmi` signatures (`-> type`).
     pub fn register_imported_returns(&self, returns: &HashMap<String, (String, ParamType)>) {
         let mut r = self.import_return_types.borrow_mut();
         let mut ret_ptr = self.fn_returns_ptr.borrow_mut();
@@ -169,10 +140,9 @@ impl<'ctx> CodeGen<'ctx> {
             r.insert(symbol.clone(), ty.clone());
             let full = format!("{}_{}", module, symbol);
             r.insert(full.clone(), ty.clone());
-            if !ty.returns_ptr() {
-                ret_ptr.entry(symbol.clone()).or_insert(false);
-                ret_ptr.entry(full).or_insert(false);
-            }
+            let is_ptr = ty.returns_ptr();
+            ret_ptr.insert(symbol.clone(), is_ptr);
+            ret_ptr.insert(full, is_ptr);
         }
     }
 
@@ -196,7 +166,6 @@ impl<'ctx> CodeGen<'ctx> {
                 if param_decl
                     .as_ref()
                     .and_then(|v| v.get(i))
-                    .and_then(|o| o.as_ref())
                     .is_some_and(|t| t.is_f64())
                 {
                     f64_ty
@@ -257,21 +226,7 @@ impl<'ctx> CodeGen<'ctx> {
         queue_global.set_constant(true);
         queue_global.set_linkage(inkwell::module::Linkage::WeakODR);
 
-        // Prepopulate with built-in/FFI functions that return pointers
-        let mut fn_returns_ptr = HashMap::new();
-        let ffi_funcs = vec![
-            "http_get", "http_post", "get", "post",
-            "json_parse", "parse",
-            "json_stringify", "stringify",
-            "json_get_str", "get_str",
-            "sign", "encrypt", "decrypt", "unwrap",
-            "serve", "https_serve", "accept",
-            "connect", "connect_binding", "query", "error",
-            "db_connect", "db_connect_binding", "db_query", "db_error"
-        ];
-        for f in ffi_funcs {
-            fn_returns_ptr.insert(f.to_string(), true);
-        }
+        let fn_returns_ptr = HashMap::new();
 
         let (stack_bottom, stack_size) = get_stack_info();
         let max_parallel_depth = (stack_size / 32768).max(1);
@@ -306,16 +261,11 @@ impl<'ctx> CodeGen<'ctx> {
             imports: std::cell::RefCell::new(HashMap::new()),
             ffi_modules: std::cell::RefCell::new(std::collections::HashSet::new()),
             fn_returns_ptr: std::cell::RefCell::new(fn_returns_ptr),
-            fn_param_ptrs: std::cell::RefCell::new(HashMap::new()),
-            call_site_ptrs: std::cell::RefCell::new(Vec::new()),
             fn_param_decl: std::cell::RefCell::new(HashMap::new()),
             fn_param_names: std::cell::RefCell::new(HashMap::new()),
             import_param_decl: std::cell::RefCell::new(HashMap::new()),
-            import_param_borrowed: std::cell::RefCell::new(HashMap::new()),
             fn_return_types: std::cell::RefCell::new(HashMap::new()),
             import_return_types: std::cell::RefCell::new(HashMap::new()),
-            fn_param_insts: std::cell::RefCell::new(HashMap::new()),
-            inst_marks: std::cell::RefCell::new(Vec::new()),
             parallel_depth: std::cell::Cell::new(0),
             max_parallel_depth,
             stack_bottom,

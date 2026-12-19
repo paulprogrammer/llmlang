@@ -1,4 +1,4 @@
-use crate::compiler::ast::{Expr, FieldType};
+use crate::compiler::ast::{Expr, FieldType, ParamType};
 use crate::compiler::lexer::Token;
 use crate::compiler::codegen::{CodeGen, StackItem, VariableState};
 use inkwell::values::BasicValueEnum;
@@ -163,9 +163,9 @@ impl<'ctx> CodeGen<'ctx> {
                 let index_val = self.gen_expr(index_expr, stack, expand_map);
                 self.release_hold(operand_hold);
                 let index = self.as_int(index_val);
-                let (field_idx, field_type_name) = self.resolve_soa_field(instance_expr, field_name, stack);
+                let (field_idx, field_type_name) = self.resolve_soa_field(instance_expr, field_name, stack, expand_map);
                 // A typed f64 field holds IEEE bits: load it as a double.
-                let inferred = self.infer_shape(instance_expr, stack);
+                let inferred = self.infer_shape_in(instance_expr, stack, expand_map);
                 let llvm_field_type = if self.field_type_at(inferred.as_deref(), field_idx as usize) == Some(FieldType::F64) {
                     self.context.f64_type().into()
                 } else {
@@ -187,10 +187,10 @@ impl<'ctx> CodeGen<'ctx> {
                 let index = self.as_int(index_val);
                 let value = self.gen_expr(value_expr, stack, expand_map);
                 self.release_hold(operand_hold);
-                let (field_idx, field_type_name) = self.resolve_soa_field(instance_expr, field_name, stack);
+                let (field_idx, field_type_name) = self.resolve_soa_field(instance_expr, field_name, stack, expand_map);
                 // A typed f64 field holds IEEE bits; an integer value (a
                 // parameter, say) is converted rather than stored raw.
-                let inferred = self.infer_shape(instance_expr, stack);
+                let inferred = self.infer_shape_in(instance_expr, stack, expand_map);
                 let (llvm_field_type, value) = if self.field_type_at(inferred.as_deref(), field_idx as usize) == Some(FieldType::F64) {
                     let v = if value.is_int_value() {
                         self.builder.build_signed_int_to_float(value.into_int_value(), self.context.f64_type(), "to_f64").unwrap().into()
@@ -205,18 +205,17 @@ impl<'ctx> CodeGen<'ctx> {
                     (self.get_llvm_type(&field_type_name), value)
                 };
                 let (col_ptr, _) = self.gen_soa_col_ptr(struct_ptr, field_idx);
-                // The instance owns what S stores when it is a runtime
-                // string or buffer: a fresh or moved owned value is handed
-                // over, while any non-owned value that may be a runtime pointer
-                // (borrow, G cell, non-owned FFI call) gets a reference of its own.
-                // Numeric-typed fields and nested instances are never adopted.
+                // The instance owns what S stores when it is a str or bytes
+                // field: a fresh or moved owned value is handed over, while a
+                // non-owned value gets a reference of its own. Non-zero check
+                // keeps null sentinels untouched.
                 let field_kind = self.field_type_at(inferred.as_deref(), field_idx as usize);
-                let numeric_field = matches!(field_kind, Some(FieldType::Int | FieldType::Money | FieldType::F64 | FieldType::Bool));
-                let value_may_be_ptr = value.is_int_value()
-                    && !self.is_known_non_ptr(value_expr, stack)
-                    && self.infer_shape(value_expr, stack).is_none();
+                let text_or_bytes_field = matches!(field_kind, Some(FieldType::Str | FieldType::Bytes));
                 let mut stored = value;
-                if value_may_be_ptr && !numeric_field {
+                if text_or_bytes_field
+                    && value.is_int_value()
+                    && !crate::compiler::analysis::is_null_sentinel(value_expr)
+                {
                     let i64_type = self.context.i64_type();
                     if !self.is_owned_ptr(value_expr, stack) {
                         let dup_fn = self.get_or_add_external_fn("llm_dup", i64_type.fn_type(&[i64_type.into()], false));
@@ -423,12 +422,11 @@ impl<'ctx> CodeGen<'ctx> {
                                 let is_ptr = arg_expr.returns_ptr_with_stack(&stack_ptrs, &self.fn_returns_ptr.borrow());
                                 let shape = self.infer_shape(arg_expr, stack);
                                 let owned = self.is_owned_ptr(arg_expr, stack);
-                                let known_non_ptr = self.is_known_non_ptr(arg_expr, stack);
-                                (param, val, shape, is_ptr, owned, known_non_ptr)
+                                (param, val, shape, is_ptr, owned)
                             })
                             .collect();
-                        for (param, val, shape, is_ptr, owned, known_non_ptr) in prepared {
-                            stack.push(StackItem { value: val, state: VariableState::Available, shape, is_ptr, owned, known_non_ptr });
+                        for (param, val, shape, is_ptr, owned) in prepared {
+                            stack.push(StackItem { value: val, state: VariableState::Available, shape, is_ptr, owned });
                             is_owned.push(owned);
                             if param.expand {
                                 new_expand_map.insert(param.name.clone(), stack.len() - 1);
@@ -445,10 +443,14 @@ impl<'ctx> CodeGen<'ctx> {
                         let function = if let Some(f) = self.module.get_function(&final_func_name) {
                             f
                         } else {
-                            let fn_param_ptrs = self.fn_param_ptrs.borrow();
-                            let arity = fn_param_ptrs.get(name)
-                                .or_else(|| fn_param_ptrs.get(&final_func_name))
-                                .map(|ptrs| ptrs.len());
+                            let fn_decl = self.fn_param_decl.borrow();
+                            let imp_decl = self.import_param_decl.borrow();
+                            let arity = fn_decl
+                                .get(name)
+                                .or_else(|| fn_decl.get(&final_func_name))
+                                .or_else(|| imp_decl.get(name))
+                                .or_else(|| imp_decl.get(&final_func_name))
+                                .map(|v| v.len());
                             if let Some(arg_count) = arity {
                                 let fn_type = self.llvm_fn_type(name, &final_func_name, arg_count);
                                 self.module.add_function(&final_func_name, fn_type, None)
@@ -457,59 +459,34 @@ impl<'ctx> CodeGen<'ctx> {
                             }
                         };
                         let mut call_args = Vec::new();
-                        
-                        let is_ffi = if let Some(module) = self.imports.borrow().get(name) {
-                            module == "crypto" || module == "cms" || module == "file" || module == "http" || module == "json" || module == "db"
-                                || module == "bytes" || module == "err" || module == "num" || self.ffi_modules.borrow().contains(module)
-                        } else {
-                            false
-                        };
+
+                        let is_ffi = self
+                            .imports
+                            .borrow()
+                            .get(name)
+                            .is_some_and(|module| self.ffi_modules.borrow().contains(module));
                         let is_user_defined = !is_ffi;
 
-                        // A borrowed pointer gets its own reference only when the
-                        // callee drops that parameter (its analysis marked it a
-                        // pointer); otherwise the reference would never be freed.
-                        // None: a callee from another module, with no analysis here.
-                        let callee_drops: Option<Vec<bool>> = {
-                            let fpp = self.fn_param_ptrs.borrow();
-                            let fpi = self.fn_param_insts.borrow();
-                            let insts = fpi.get(&final_func_name).or_else(|| fpi.get(name)).cloned().unwrap_or_default();
-                            // An instance parameter is never dropped by the callee.
-                            fpp.get(&final_func_name).or_else(|| fpp.get(name)).map(|p| {
-                                p.iter().enumerate().map(|(i, d)| *d && !insts.get(i).copied().unwrap_or(false)).collect()
-                            })
+                        let param_decls: Option<Vec<ParamType>> = {
+                            let fn_decl = self.fn_param_decl.borrow();
+                            let imp_decl = self.import_param_decl.borrow();
+                            fn_decl
+                                .get(&final_func_name)
+                                .or_else(|| fn_decl.get(name))
+                                .or_else(|| imp_decl.get(&final_func_name))
+                                .or_else(|| imp_decl.get(name))
+                                .cloned()
                         };
                         // Owned arguments (moved or fresh) to parameters the
                         // callee only borrows: the caller still holds them and
-                        // releases them after the call. An imported function
-                        // whose .llmi marks a parameter `&` used to leak a
-                        // moved string. Instances are left alone, since the
-                        // callee may return the same instance.
+                        // releases them after the call. Shapes are excluded,
+                        // since the callee may return the same instance.
                         let mut release_after: Vec<usize> = Vec::new();
                         for (i, (arg, val)) in args.iter().zip(args_vals.clone().into_iter()).enumerate() {
                             let mut final_val = val;
-                            let import_decl = if callee_drops.is_none() {
-                                let d = self.import_param_decl.borrow();
-                                d.get(&final_func_name).or_else(|| d.get(name)).and_then(|v| v.get(i).cloned()).flatten()
-                            } else {
-                                None
-                            };
-                            let param_dropped = match (&callee_drops, import_decl) {
-                                (Some(p), _) => p.get(i).copied().unwrap_or(false),
-                                // An imported function with a declared type here.
-                                (None, Some(t)) => t.callee_drops(),
-                                (None, None) => {
-                                    let b = self.import_param_borrowed.borrow();
-                                    let borrowed = b.get(&final_func_name).or_else(|| b.get(name)).and_then(|v| v.get(i).copied()).unwrap_or(false);
-                                    !borrowed
-                                }
-                            };
-                            // The callee drops this parameter: give it a reference
-                            // of its own unless the caller hands over one it owns
-                            // (a moved owned binding or a fresh owned temporary)
-                            // or the argument is provably not a pointer. Instances
-                            // are left alone, since the callee does not drop them.
-                            let is_instance = self.infer_shape(arg, stack).is_some();
+                            let param_ty = param_decls.as_ref().and_then(|v| v.get(i));
+                            let param_dropped = param_ty.is_some_and(|t| t.callee_drops());
+                            let is_instance = matches!(param_ty, Some(ParamType::Shape(_) | ParamType::AnyShape));
                             if is_user_defined && !param_dropped && !is_instance {
                                 release_after.push(i);
                             }
@@ -518,7 +495,7 @@ impl<'ctx> CodeGen<'ctx> {
                                 && !is_instance
                                 && val.is_int_value()
                                 && !self.is_owned_ptr(arg, stack)
-                                && !self.is_known_non_ptr(arg, stack)
+                                && !crate::compiler::analysis::is_null_sentinel(arg)
                             {
                                 let dup_fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into()], false);
                                 let dup_fn = self.get_or_add_external_fn("llm_dup", dup_fn_type);
@@ -586,8 +563,7 @@ impl<'ctx> CodeGen<'ctx> {
                 let shape = self.infer_shape(val_expr, stack);
                 let stack_ptrs: Vec<bool> = stack.iter().map(|item| item.is_ptr).collect();
                 let is_ptr = val_expr.returns_ptr_with_stack(&stack_ptrs, &self.fn_returns_ptr.borrow());
-                let known_non_ptr = self.is_known_non_ptr(val_expr, stack);
-                stack.push(StackItem { value: val, state: VariableState::Available, shape, is_ptr, owned: true, known_non_ptr });
+                stack.push(StackItem { value: val, state: VariableState::Available, shape, is_ptr, owned: true });
                 let mut res = self.gen_expr(body_expr, stack, expand_map);
                 let mut body_stack_ptrs = stack_ptrs;
                 body_stack_ptrs.push(is_ptr);
@@ -595,7 +571,7 @@ impl<'ctx> CodeGen<'ctx> {
                     && body_expr.returns_ptr_with_stack(&body_stack_ptrs, &self.fn_returns_ptr.borrow())
                     && self.infer_shape(body_expr, stack).is_none()
                     && !self.is_owned_ptr(body_expr, stack)
-                    && !self.is_known_non_ptr(body_expr, stack)
+                    && !crate::compiler::analysis::is_null_sentinel(body_expr)
                 {
                     let dup_fn_type = self.context.i64_type().fn_type(&[self.context.i64_type().into()], false);
                     let dup_fn = self.get_or_add_external_fn("llm_dup", dup_fn_type);
@@ -988,9 +964,18 @@ impl<'ctx> CodeGen<'ctx> {
             }
             Expr::Join(left, right, key, out) => {
                 let shapes = self.shapes.borrow().clone();
-                let fields_of = |e: &Expr| self.infer_shape(e, stack).and_then(|s| shapes.get(&s).cloned()).expect("E027");
+                let shape_types = self.shape_types.borrow().clone();
+                let info_of = |e: &Expr| {
+                    let s = self.infer_shape(e, stack).expect("E027");
+                    (
+                        shapes.get(&s).cloned().expect("E027"),
+                        shape_types.get(&s).cloned().expect("E027"),
+                    )
+                };
+                let (lf, lt) = info_of(left);
+                let (rf, rt) = info_of(right);
                 let plan = crate::compiler::analysis::db_helpers::join_plan(
-                    &fields_of(left), &fields_of(right), key, shapes.get(out).expect("E027"),
+                    &lf, &lt, &rf, &rt, key, shapes.get(out).expect("E027"),
                 ).expect("E027");
                 // Owned operands are held while later ones run (a panic there
                 // releases them); the runtime call below consumes them.
@@ -1338,7 +1323,7 @@ impl<'ctx> CodeGen<'ctx> {
                 let mut captures = Vec::with_capacity(stack.len());
                 for (i, item) in stack.iter().enumerate() {
                     let live = item.state == VariableState::Available || item.state == VariableState::Borrowed;
-                    captures.push((i, item.value, item.shape.clone(), item.is_ptr, item.known_non_ptr, live));
+                    captures.push((i, item.value, item.shape.clone(), item.is_ptr, live));
                 }
 
                 let trap_id = self.next_synth_id();
@@ -1349,7 +1334,7 @@ impl<'ctx> CodeGen<'ctx> {
                 let (fallback_fn, fall_is_f64) = self.gen_trap_sub_fn(fallback_expr, stack, expand_map, &captures, &fallback_name, whole_owned);
 
                 let env_alloc = self.builder.build_array_alloca(self.context.i64_type(), self.context.i64_type().const_int(captures.len() as u64, false), "env").unwrap();
-                for (i, (_orig_idx, val, _shape, _is_ptr, _known_non_ptr, live)) in captures.iter().enumerate() {
+                for (i, (_orig_idx, val, _shape, _is_ptr, live)) in captures.iter().enumerate() {
                     if !live {
                         continue;
                     }
@@ -1392,78 +1377,6 @@ impl<'ctx> CodeGen<'ctx> {
     fn hold_operand(&self, expr: &Expr, val: BasicValueEnum<'ctx>, stack: &[StackItem<'ctx>]) {
         if self.is_owned_ptr(expr, stack) {
             self.hold(val, self.infer_shape(expr, stack));
-        }
-    }
-
-    pub(super) fn is_known_non_ptr(&self, expr: &Expr, stack: &[StackItem<'ctx>]) -> bool {
-        match expr {
-            Expr::Integer(_)
-            | Expr::Float(_)
-            | Expr::Identifier(_)
-            | Expr::BinaryOp(..)
-            | Expr::MoneyOp(..)
-            | Expr::TimeOp(..)
-            | Expr::Len(_)
-            | Expr::Loc(..)
-            | Expr::Reg(..)
-            | Expr::Write(..)
-            | Expr::TimeNow
-            | Expr::TimeNano
-            | Expr::TimeGet(..)
-            | Expr::TimeSet(..)
-            | Expr::OtelEmit(..)
-            | Expr::Shape(..)
-            | Expr::Import(..)
-            | Expr::Define(..)
-            | Expr::Panic(_) => true,
-            Expr::HttpServer(op, _) => matches!(&**op, Expr::Integer(4)),
-            Expr::Metadata(_, _, t)
-            | Expr::Seq(_, t)
-            | Expr::Move(t)
-            | Expr::Borrow(t)
-            | Expr::MutBorrow(t) => self.is_known_non_ptr(t, stack),
-            Expr::Set(_, _, _, v) => self.is_known_non_ptr(v, stack),
-            Expr::If(_, t, f) | Expr::Trap(t, f) => {
-                self.is_known_non_ptr(t, stack) && self.is_known_non_ptr(f, stack)
-            }
-            Expr::DeBruijn(idx) => {
-                *idx < stack.len() && stack[stack.len() - 1 - idx].known_non_ptr
-            }
-            Expr::Get(inst, field, _) => {
-                let Some(shape) = self.infer_shape(inst, stack) else {
-                    return false;
-                };
-                let pos = {
-                    let shapes = self.shapes.borrow();
-                    let Some(fields) = shapes.get(&shape) else {
-                        return false;
-                    };
-                    let Some(pos) = fields.iter().position(|f| f == field) else {
-                        return false;
-                    };
-                    pos
-                };
-                matches!(
-                    self.field_type_at(Some(&shape), pos + 1),
-                    Some(FieldType::Int | FieldType::Money | FieldType::F64 | FieldType::Bool)
-                )
-            }
-            Expr::Apply(f, _) => {
-                if let Expr::Identifier(name) = &**f {
-                    let resolved = self.resolve_func_name(name);
-                    let fn_ret = self.fn_return_types.borrow();
-                    let imp_ret = self.import_return_types.borrow();
-                    let rt = fn_ret
-                        .get(&resolved)
-                        .or_else(|| fn_ret.get(name))
-                        .or_else(|| imp_ret.get(&resolved))
-                        .or_else(|| imp_ret.get(name));
-                    rt.is_some_and(|t| !t.returns_ptr())
-                } else {
-                    false
-                }
-            }
-            _ => false,
         }
     }
 

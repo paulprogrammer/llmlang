@@ -6,24 +6,24 @@
 // Daily ledger: 31 day totals filled, then the month summed, 50 times.
 # DayBook cents:money
 
-: fill_days rows i:int n:int
+: fill_days:DayBook rows:DayBook i:int n:int
     ? lt $ i $ n
         . S $ rows cents $ i * + $ i 1 1000
         @3 fill_days $ rows + $ i 1 $ n
         $ rows
 
-: fill_typed rows:DayBook i:int n:int
+: fill_typed:DayBook rows:DayBook i:int n:int
     ? lt $ i $ n
         . S $ rows cents $ i 500
         @3 fill_typed $ rows + $ i 1 $ n
         $ rows
 
-: month_total rows:DayBook i:int n:int acc:int
+: month_total:money rows:DayBook i:int n:int acc:money
     ? lt $ i $ n
         @4 month_total $ rows + $ i 1 $ n + $ acc G $ rows cents $ i
         $ acc
 
-: round k:int ok:int
+: round:int k:int ok:int
     ? lt $ k 50
         L month N DayBook 31
         L filled @3 fill_days $ month 0 31
@@ -35,7 +35,7 @@
         @2 round + $ k 1 + $ ok $ hit
         $ ok
 
-: main
+: main:int
     ? = @2 round 0 0 50
         0
         1

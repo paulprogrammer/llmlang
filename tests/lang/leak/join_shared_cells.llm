@@ -5,17 +5,17 @@
 I db connect
 I db query
 
-# Unused0 val
-# Quote sku unit_cents
+# Unused0 val:int
+# Quote sku:str unit_cents:money
 # Want sku:str qty:int
-# Order sku qty unit_cents
+# Order sku:str qty:int unit_cents:money
 
-: prices db
+: prices:Quote db:handle
     L z N Unused0 1
     . S $ z val 0 0
     @4 query $ db "SELECT 'WID-100', 1250 UNION ALL SELECT 'GAD-900', 89900 UNION ALL SELECT 'BRK-7', 35" "Quote" $ z
 
-: main
+: main:int
     L db @2 connect "sqlite" ":memory:"
     L want ju "{\"sku\":[\"GAD-900\",\"BRK-7\",\"GAD-900\"],\"qty\":[1,400,2]}" "Want"
     L lines jn > want @1 prices $ db "sku" "Order"

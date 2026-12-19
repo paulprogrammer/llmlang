@@ -1,13 +1,14 @@
 // functional_test.llm
-# User id age
+I io stdout
+# User id:int age:int
 
-: double x
+: double:int x:int
     * > x 2
 
-: is_old id age
+: is_old:bool id:int age:int
     gt > age 35
 
-: main
+: main:int
     L u N User 2
     . S $ u id 0 101
     . S $ u id 1 102
@@ -16,27 +17,27 @@
     
     // 1. Map: double the age
     L u2 map $ u "age" double
-    . ) 1 sc "Mapped Age 0: " sc str G $ u2 age 0 "\n"
-    . ) 1 sc "Mapped Age 1: " sc str G $ u2 age 1 "\n"
+    . ) @0 stdout sc "Mapped Age 0: " sc str G $ u2 age 0 "\n"
+    . ) @0 stdout sc "Mapped Age 1: " sc str G $ u2 age 1 "\n"
     
     // 2. Filter: only age gt 35 (the original u had one: age 40)
     L u3 flt $ u is_old
-    . ) 1 sc "Filtered count: " sc str sl $ u3 "\n"
-    . ) 1 sc "Filtered ID 0: " sc str G $ u3 id 0 "\n"
+    . ) @0 stdout sc "Filtered count: " sc str sl $ u3 "\n"
+    . ) @0 stdout sc "Filtered ID 0: " sc str G $ u3 id 0 "\n"
     
     // 3. Money: 10.50 * 2
     L m1 105000 // 10.5000
     L m2 %* $ m1 20000 // * 2.0000
-    . ) 1 sc "Money (10.5 * 2): " sc %str $ m2 "\n"
+    . ) @0 stdout sc "Money (10.5 * 2): " sc %str $ m2 "\n"
     
     // 4. Money Sum: 10.50 + 20.00
     L m3 %+ $ m1 200000 // + 20.0000
-    . ) 1 sc "Money Sum: " sc %str > m3 "\n"
+    . ) @0 stdout sc "Money Sum: " sc %str > m3 "\n"
     
     // 5. Time: Now + 3 days
     L t1 tn
     L t2 tn+ $ t1 259200 // 3 * 86400
-    . ) 1 sc "TZ: " sc tz "\n"
-    . ) 1 sc "Today Year: " sc str tg $ t1 0 "\n"
-    . ) 1 sc "Future Year: " sc str tg > t2 0 "\n"
+    . ) @0 stdout sc "TZ: " sc tz "\n"
+    . ) @0 stdout sc "Today Year: " sc str tg $ t1 0 "\n"
+    . ) @0 stdout sc "Future Year: " sc str tg > t2 0 "\n"
     0

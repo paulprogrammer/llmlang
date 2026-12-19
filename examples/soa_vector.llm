@@ -2,12 +2,12 @@
 // Uses: Shape (#), Allocation (new), Set (set), Get (get)
 
 // Define 3D Vector Shape
-# Vector3 x y z
+# Vector3 x:int y:int z:int
 
 // Define a function to initialize a vector at index 0
-: init_vec n
+: init_vec:int n:int
     L v N Vector3 > ^0
-    S $ v x 0 10
-    S $ v y 0 20
-    S $ v z 0 30
+    . S $ v x 0 10
+    . S $ v y 0 20
+    . S $ v z 0 30
     G > v x 0

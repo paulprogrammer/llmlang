@@ -1,9 +1,9 @@
 // Regression: `. S $ p field 0 $ x` must not drop x. The value is read back
 // through the shape and through x after the store; under valgrind the old
 // code reported invalid reads of freed memory.
-# Draft title body
+# Draft title:str body:str
 
-: main
+: main:int
     L t sc "Quarterly " "close"
     L b sc "Accrual " "review"
     L p N Draft 1

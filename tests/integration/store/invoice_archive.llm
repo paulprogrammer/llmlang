@@ -2,6 +2,7 @@
 // test_store.py. The same program runs on file:// (dev, CI) and gs://
 // (production); only STORE_URL differs.
 I http reply
+I http reply_bytes
 I store open
 I store put_file
 I store put_bytes
@@ -34,16 +35,16 @@ I err code
 I err msg
 I num int
 
-: deny req
+: deny:int req:handle
     L c @0 code
     L m @0 msg
     @4 reply > req $ c "Content-Type: text/plain" $ m
 
-: inv_key id
+: inv_key:str id:str
     sc "invoices/" sc $ id ".pdf"
 
 // Scanner appliances PUT the PDF as the raw body.
-: h_put req id
+: h_put:int req:handle id:str
     L st @1 open env "STORE_URL"
     L scan @1 from_body $ req
     ? = $ scan 0
@@ -54,7 +55,7 @@ I num int
             @4 reply > req 201 "" "stored"
 
 // Browser uploads: multipart form with a "pdf" file part.
-: h_upload req id
+: h_upload:int req:handle id:str
     L st @1 open env "STORE_URL"
     L form @1 parse $ req
     ? = $ form 0
@@ -65,39 +66,39 @@ I num int
             @1 deny > req
             @4 reply > req 201 "" "stored"
 
-: h_get req id
+: h_get:int req:handle id:str
     L st @1 open env "STORE_URL"
     L data @3 get_bytes $ st @1 inv_key $ id 0
     ? = $ data 0
         @1 deny > req
-        @4 reply > req 200 "Content-Type: application/pdf" $ data
+        @4 reply_bytes > req 200 "Content-Type: application/pdf" $ data
 
-: h_range req id off n
+: h_range:int req:handle id:str off:str n:str
     L st @1 open env "STORE_URL"
     L data @4 get_range $ st @1 inv_key $ id @1 int $ off @1 int $ n
     ? = $ data 0
         @1 deny > req
-        @4 reply > req 206 "Content-Type: application/octet-stream" $ data
+        @4 reply_bytes > req 206 "Content-Type: application/octet-stream" $ data
 
-: h_pinned req id off n
+: h_pinned:int req:handle id:str off:str n:str
     L st @1 open env "STORE_URL"
     L data @5 get_range_at $ st @1 inv_key $ id @1 int $ off @1 int $ n hdr $ req "X-Generation"
     ? = $ data 0
         @1 deny > req
-        @4 reply > req 206 "Content-Type: application/octet-stream" $ data
+        @4 reply_bytes > req 206 "Content-Type: application/octet-stream" $ data
 
-: h_tail req id n
+: h_tail:int req:handle id:str n:str
     L st @1 open env "STORE_URL"
     L data @3 get_tail $ st @1 inv_key $ id @1 int $ n
     ? = $ data 0
         @1 deny > req
-        @4 reply > req 206 "Content-Type: application/octet-stream" $ data
+        @4 reply_bytes > req 206 "Content-Type: application/octet-stream" $ data
 
 // PDF cross-reference lookup: the trailer's startxref (in the last 1 KiB)
 // gives the offset of the xref table. Both reads come from one pinned
 // version, so a concurrent re-upload cannot pair one file's trailer with
 // another file's body.
-: h_xref req id
+: h_xref:int req:handle id:str
     L st @1 open env "STORE_URL"
     L r @2 reader $ st @1 inv_key $ id
     ? = $ r 0
@@ -105,7 +106,7 @@ I num int
         L tail @2 read_tail $ r 1024
         ? = $ tail 0
             @1 deny > req
-            L pos @2 rfind $ tail "startxref"
+            L pos @2 rfind $ tail @1 from_str "startxref"
             ? lt $ pos 0
                 @4 reply > req 422 "Content-Type: text/plain" "no startxref in the last 1024 bytes"
                 L start + $ pos 9
@@ -125,7 +126,7 @@ I num int
 // Streams an export looking for needle, one chunk in memory at a time.
 // carry holds the end of the previous window so a match spanning a chunk
 // boundary is found. Returns the offset, -1 when absent, -2 on a read error.
-: find_in r needle carry base
+: find_in:int r:handle needle:bytes carry:bytes base:int
     L chunk @1 next_chunk $ r
     ? = $ chunk 0
         - 0 2
@@ -135,18 +136,18 @@ I num int
             L pos @2 find $ window $ needle
             ? lt $ pos 0
                 L wl @1 len $ window
-                L k0 - sl $ needle 1
+                L k0 - @1 len $ needle 1
                 L k ? gt $ k0 $ wl $ wl $ k0
                 L rest @3 slice $ window - $ wl $ k $ k
                 @4 find_in $ r $ needle > rest + $ base - $ wl $ k
                 + $ base $ pos
 
-: h_find req id needle
+: h_find:int req:handle id:str needle:str
     L st @1 open env "STORE_URL"
     L r @2 reader $ st sc "exports/" sc $ id ".csv"
     ? = $ r 0
         @1 deny > req
-        L want @1 decode $ needle
+        L want @1 from_str @1 decode $ needle
         L pos @4 find_in $ r $ want @1 from_str "" 0
         ? lt $ pos - 0 1
             @1 deny > req
@@ -154,7 +155,7 @@ I num int
                 @4 reply > req 404 "Content-Type: text/plain" "not found"
                 @4 reply > req 200 "Content-Type: text/plain" sc "offset " str $ pos
 
-: total_of r acc
+: total_of:int r:handle acc:int
     L chunk @1 next_chunk $ r
     ? = $ chunk 0
         - 0 1
@@ -164,7 +165,7 @@ I num int
             @2 total_of $ r + $ acc $ cl
 
 // Reads a whole export chunk by chunk; returns the byte count.
-: h_total req id
+: h_total:int req:handle id:str
     L st @1 open env "STORE_URL"
     L r @2 reader $ st sc "exports/" sc $ id ".csv"
     ? = $ r 0
@@ -174,28 +175,28 @@ I num int
             @1 deny > req
             @4 reply > req 200 "Content-Type: text/plain" str $ total
 
-: h_meta req id
+: h_meta:int req:handle id:str
     L st @1 open env "STORE_URL"
     L meta @2 stat $ st @1 inv_key $ id
     ? = $ meta 0
         @1 deny > req
         @4 reply > req 200 "Content-Type: application/json" $ meta
 
-: h_list req
+: h_list:int req:handle
     L st @1 open env "STORE_URL"
     L page @3 list $ st hdr $ req "X-Prefix" hdr $ req "X-Page-Token"
     ? = $ page 0
         @1 deny > req
         @4 reply > req 200 "Content-Type: application/json" $ page
 
-: h_delete req id
+: h_delete:int req:handle id:str
     L st @1 open env "STORE_URL"
     L ok @2 delete $ st @1 inv_key $ id
     ? = $ ok 0
         @1 deny > req
         @4 reply > req 204 "" ""
 
-: h_link req id
+: h_link:int req:handle id:str
     L st @1 open env "STORE_URL"
     L url @4 signed_url $ st @1 inv_key $ id "GET" 900
     ? = $ url 0
@@ -203,17 +204,17 @@ I num int
         @4 reply > req 200 "" $ url
 
 // Arbitrary keys from a header: used to probe key validation.
-: h_raw_key req
+: h_raw_key:int req:handle
     L st @1 open env "STORE_URL"
-    L ok @4 put_bytes $ st hdr $ req "X-Key" "probe" "text/plain"
+    L ok @4 put_bytes $ st hdr $ req "X-Key" @1 from_str "probe" "text/plain"
     ? = $ ok 0
         @1 deny > req
         @4 reply > req 201 "" "stored"
 
-: h_fallback req
+: h_fallback:int req:handle
     @4 reply > req 404 "" "no such route"
 
-: main
+: main:int
     .
         rt env "APP_PORT" 14
             "PUT" "/invoices/:id" h_put

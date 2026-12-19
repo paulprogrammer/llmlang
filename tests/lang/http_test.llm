@@ -3,7 +3,7 @@
 I http get
 I http post
 
-: main
+: main:int
     L url_get "http://127.0.0.1:8080/get"
     L res_get @1 get $ url_get
     . ? sr $ res_get "Hello.*" 0 ! "GET response mismatch"

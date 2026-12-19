@@ -22,8 +22,8 @@ I err code
 : read_rate:f64 doc:handle key:str
     @2 get_float $ doc $ key
 
-// Inferred f64 return type (no declared `:f64`).
-: half_rate rate:f64
+// Declared f64 helper return type.
+: half_rate:f64 rate:f64
     / $ rate 2.0
 
 // Declared money return type taking money and f64 explicitly.
@@ -39,7 +39,7 @@ I err code
         @2 read_rate $ doc "fx"
         0
 
-: main
+: main:int
     L doc @1 parse "{\"fx\":1.0825,\"neg\":-0.5,\"whole\":42,\"big\":12345.6789,\"text\":\"nope\"}"
 
     // 1. json get_float returns a true IEEE f64 (not truncated to int).

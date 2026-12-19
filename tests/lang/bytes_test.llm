@@ -15,11 +15,12 @@ I bytes hex
 I bytes from_hex
 I bytes read_file
 I bytes write_file
+I io stdout
 
-: check ok msg
+: check:int ok:bool msg:str
     ? $ ok 0 ! $ msg
 
-: main
+: main:int
     // 1. Binary payload with embedded NULs survives write/read/encode.
     //    89 50 4E 47 0D 0A 1A 0A 00 00 00 0D is a PNG signature + chunk length.
     L png @1 from_hex "89504e470d0a1a0a0000000d"
@@ -37,7 +38,7 @@ I bytes write_file
     L dec @1 from_b64url $ enc
     . @2 check @2 eq $ dec $ png "base64url round trip"
     . @2 check = @1 from_b64url "iVBOR$w0K" 0 "invalid base64url rejected"
-    . @2 check sr @1 b64 "Net 30" "^TmV0IDMw$" "standard base64 of text"
+    . @2 check sr @1 b64 @1 from_str "Net 30" "^TmV0IDMw$" "standard base64 of text"
 
     // 3. Slicing an invoice record and reassembling it.
     L rec @1 from_str "INV-2026-000123|USD|1999.00"
@@ -45,10 +46,10 @@ I bytes write_file
     L id_s @1 to_str $ id
     . @2 check sr $ id_s "^INV-2026-000123$" "slice invoice id"
     . @2 check = @3 slice $ rec 20 100 0 "slice past end rejected"
-    L paid @2 concat $ id "-PAID"
+    L paid @2 concat $ id @1 from_str "-PAID"
     L paid_s @1 to_str $ paid
     . @2 check sr $ paid_s "^INV-2026-000123-PAID$" "concat"
-    . @2 check = @2 eq $ id "INV-2026-000124" 0 "eq detects different invoice"
+    . @2 check = @2 eq $ id @1 from_str "INV-2026-000124" 0 "eq detects different invoice"
     . @2 check sr @1 hex @1 from_str "ok" "^6f6b$" "hex encoding"
-    . ) 1 "bytes_test: all checks passed\n"
+    . ) @0 stdout "bytes_test: all checks passed\n"
     0

@@ -1,0 +1,4 @@
+// expect: E022
+// Every function definition must declare its return type (`: main:int`).
+: main
+    0

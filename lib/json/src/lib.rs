@@ -84,7 +84,6 @@ const MAX_FIELDS: usize = 32;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum FieldType {
-    Untyped,
     Int,
     Money,
     F64,
@@ -94,21 +93,20 @@ enum FieldType {
 }
 
 impl FieldType {
-    fn from_tag(tag: &str) -> Self {
+    fn from_tag(tag: &str) -> Option<Self> {
         match tag {
-            "int" => FieldType::Int,
-            "money" => FieldType::Money,
-            "f64" => FieldType::F64,
-            "bool" => FieldType::Bool,
-            "str" => FieldType::Str,
-            "bytes" => FieldType::Bytes,
-            _ => FieldType::Untyped,
+            "int" => Some(FieldType::Int),
+            "money" => Some(FieldType::Money),
+            "f64" => Some(FieldType::F64),
+            "bool" => Some(FieldType::Bool),
+            "str" => Some(FieldType::Str),
+            "bytes" => Some(FieldType::Bytes),
+            _ => None,
         }
     }
 
     fn name(self) -> &'static str {
         match self {
-            FieldType::Untyped => "untyped",
             FieldType::Int => "int",
             FieldType::Money => "money",
             FieldType::F64 => "f64",
@@ -128,11 +126,11 @@ fn parse_fields(csv: &str) -> Vec<(&str, FieldType)> {
         if out.len() >= MAX_FIELDS {
             break;
         }
-        let (name, ty) = match tok.split_once(':') {
-            Some((n, t)) => (n, FieldType::from_tag(t)),
-            None => (tok, FieldType::Untyped),
-        };
-        out.push((name, ty));
+        if let Some((n, t)) = tok.split_once(':') {
+            if let Some(ty) = FieldType::from_tag(t) {
+                out.push((n, ty));
+            }
+        }
     }
     out
 }
@@ -306,7 +304,6 @@ fn pack_cell(t: FieldType, v: c_long, out: &mut String) {
                 out.push_str("null");
             }
         }
-        FieldType::Untyped => out.push_str(&(v as i64).to_string()),
     }
 }
 
@@ -322,7 +319,6 @@ pub extern "C" fn llm_pack(instance: *mut c_long, fields_csv: *const c_char) -> 
         };
         let count = soa.len();
         let csv = rt::arg_cstr_string(fields_csv as i64).unwrap_or_default();
-        let adopted = rt::soa_adopted_sorted(instance);
         let fields = parse_fields(&csv);
 
         let mut out = String::with_capacity(64 + fields.len() * count * 8);
@@ -339,19 +335,7 @@ pub extern "C" fn llm_pack(instance: *mut c_long, fields_csv: *const c_char) -> 
                 if j > 0 {
                     out.push(',');
                 }
-                if ty == FieldType::Untyped
-                    && !adopted.is_empty()
-                    && adopted.binary_search(&v).is_ok()
-                    && rt::db_param_kind(v as i64) == rt::DB_PARAM_TEXT
-                {
-                    let s = rt::with_arg_cstr_bytes(v as i64, |b| {
-                        String::from_utf8_lossy(b).into_owned()
-                    })
-                    .unwrap_or_default();
-                    push_json_str(&mut out, &s);
-                } else {
-                    pack_cell(ty, v, &mut out);
-                }
+                pack_cell(ty, v, &mut out);
             }
             out.push(']');
         }
@@ -385,18 +369,6 @@ fn unpack_cell(
         return Ok((0, false));
     }
     match t {
-        FieldType::Untyped => match item {
-            Value::Number(n) => {
-                let v = n
-                    .as_i64()
-                    .or_else(|| n.as_f64().map(|d| d as i64))
-                    .unwrap_or(0);
-                return Ok((v as c_long, false));
-            }
-            Value::Bool(b) => return Ok((c_long::from(*b), false)),
-            Value::String(s) => return Ok((rt::new_string(s) as c_long, true)),
-            _ => return Ok((0, false)),
-        },
         FieldType::Int => {
             if let Value::Number(n) = item {
                 if let Some(v) = n.as_i64() {
@@ -705,8 +677,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_fields_typed_and_untyped() {
-        let f = parse_fields("vendor:str,cents:money,qty:int,ok:bool,fx:f64,raw:bytes,memo");
+    fn parse_fields_typed() {
+        let f = parse_fields("vendor:str,cents:money,qty:int,ok:bool,fx:f64,raw:bytes,ignored");
         assert_eq!(
             f,
             vec![
@@ -716,7 +688,6 @@ mod tests {
                 ("ok", FieldType::Bool),
                 ("fx", FieldType::F64),
                 ("raw", FieldType::Bytes),
-                ("memo", FieldType::Untyped),
             ]
         );
     }

@@ -61,26 +61,19 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     /// Resolve `field_name` on the SoA instance `instance_expr` to its
-    /// descriptor slot (1-based; slot 0 holds the count) and field type
-    /// name. Uses the inferred shape when available, otherwise falls back
-    /// to the first shape containing the field. Panics with E007 when no
-    /// shape has it.
+    /// descriptor slot (1-based; slot 0 holds the count) and field name.
+    /// Panics with E007 when no shape has it.
     pub fn resolve_soa_field(
         &self,
         instance_expr: &Expr,
         field_name: &str,
         stack: &[StackItem<'ctx>],
+        expand_map: &std::collections::HashMap<String, usize>,
     ) -> (u64, String) {
         let shapes = self.shapes.borrow();
-        let inferred = self.infer_shape(instance_expr, stack);
+        let inferred = self.infer_shape_in(instance_expr, stack, expand_map);
         if let Some(ref shape_name) = inferred {
             if let Some(fields) = shapes.get(shape_name) {
-                if let Some(idx) = fields.iter().position(|f| f == field_name) {
-                    return ((idx + 1) as u64, fields[idx].clone());
-                }
-            }
-        } else {
-            for (_, fields) in shapes.iter() {
                 if let Some(idx) = fields.iter().position(|f| f == field_name) {
                     return ((idx + 1) as u64, fields[idx].clone());
                 }

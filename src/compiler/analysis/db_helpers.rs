@@ -31,28 +31,52 @@ pub fn get_sql(table: &str, out_fields: &[String], key_fields: &[String]) -> Str
     sql
 }
 
+use crate::compiler::ast::FieldType;
+
 /// Where each output column of a join comes from.
 #[derive(Debug, PartialEq)]
 pub struct JoinPlan {
     pub left_key: usize,
     pub right_key: usize,
-    /// (side, column): side 0 = left, 1 = right.
-    pub columns: Vec<(u8, usize)>,
+    pub key_is_text: bool,
+    /// (side, column, is_ptr): side 0 = left, 1 = right; is_ptr = Str or Bytes.
+    pub columns: Vec<(u8, usize, bool)>,
 }
 
 impl JoinPlan {
-    /// "L0,R2,L1": the form the runtime reads.
+    /// `"K:s;L0:p,L1:s,R0:s"` (key kind `s`/`i`, then side/col/ptr`:p` or `:s`).
     pub fn encode(&self) -> String {
-        self.columns
+        let key_kind = if self.key_is_text { 's' } else { 'i' };
+        let cols = self
+            .columns
             .iter()
-            .map(|(side, col)| format!("{}{}", if *side == 0 { 'L' } else { 'R' }, col))
+            .map(|(side, col, is_ptr)| {
+                format!(
+                    "{}{}:{}",
+                    if *side == 0 { 'L' } else { 'R' },
+                    col,
+                    if *is_ptr { 'p' } else { 's' }
+                )
+            })
             .collect::<Vec<_>>()
-            .join(",")
+            .join(",");
+        format!("K:{};{}", key_kind, cols)
     }
 }
 
+fn is_text_or_bytes(ty: FieldType) -> bool {
+    matches!(ty, FieldType::Str | FieldType::Bytes)
+}
+
 /// Plans `jn left right "key" "Out"` (or `"lkey=rkey"`).
-pub fn join_plan(left: &[String], right: &[String], key: &str, out: &[String]) -> Result<JoinPlan, String> {
+pub fn join_plan(
+    left: &[String],
+    left_types: &[FieldType],
+    right: &[String],
+    right_types: &[FieldType],
+    key: &str,
+    out: &[String],
+) -> Result<JoinPlan, String> {
     let (lk, rk) = match key.split_once('=') {
         Some((a, b)) => (a.trim(), b.trim()),
         None => (key.trim(), key.trim()),
@@ -65,17 +89,29 @@ pub fn join_plan(left: &[String], right: &[String], key: &str, out: &[String]) -
         .iter()
         .position(|f| f == rk)
         .ok_or_else(|| format!("jn key '{}' is not a field of the right input (fields: {})", rk, right.join(" ")))?;
+    let l_text = left_types.get(left_key).copied().is_some_and(is_text_or_bytes);
+    let r_text = right_types.get(right_key).copied().is_some_and(is_text_or_bytes);
+    if l_text != r_text {
+        return Err(format!("jn key '{}' has mismatched text vs scalar types across inputs", key));
+    }
     let mut columns = Vec::with_capacity(out.len());
     for f in out {
         if let Some(i) = left.iter().position(|x| x == f) {
-            columns.push((0, i));
+            let is_ptr = left_types.get(i).copied().is_some_and(is_text_or_bytes);
+            columns.push((0, i, is_ptr));
         } else if let Some(i) = right.iter().position(|x| x == f) {
-            columns.push((1, i));
+            let is_ptr = right_types.get(i).copied().is_some_and(is_text_or_bytes);
+            columns.push((1, i, is_ptr));
         } else {
             return Err(format!("jn output field '{}' is on neither input", f));
         }
     }
-    Ok(JoinPlan { left_key, right_key, columns })
+    Ok(JoinPlan {
+        left_key,
+        right_key,
+        key_is_text: l_text,
+        columns,
+    })
 }
 
 #[cfg(test)]
@@ -111,12 +147,29 @@ mod tests {
 
     #[test]
     fn join_plans() {
-        let p = join_plan(&f(&["sku", "qty"]), &f(&["unit", "sku"]), "sku", &f(&["sku", "qty", "unit"])).unwrap();
-        assert_eq!((p.left_key, p.right_key), (0, 1));
-        assert_eq!(p.encode(), "L0,L1,R0");
-        let p = join_plan(&f(&["vendor_id", "cents"]), &f(&["id", "name"]), "vendor_id=id", &f(&["name", "cents"])).unwrap();
-        assert_eq!((p.left_key, p.right_key, p.encode()), (0, 0, "R1,L1".to_string()));
-        assert!(join_plan(&f(&["a"]), &f(&["b"]), "a", &f(&["a"])).unwrap_err().contains("right input"));
-        assert!(join_plan(&f(&["a"]), &f(&["a"]), "a", &f(&["a", "z"])).unwrap_err().contains("'z'"));
+        use FieldType::*;
+        let p = join_plan(
+            &f(&["sku", "qty"]),
+            &[Str, Int],
+            &f(&["unit", "sku"]),
+            &[Money, Str],
+            "sku",
+            &f(&["sku", "qty", "unit"]),
+        )
+        .unwrap();
+        assert_eq!((p.left_key, p.right_key, p.key_is_text), (0, 1, true));
+        assert_eq!(p.encode(), "K:s;L0:p,L1:s,R0:s");
+        let p = join_plan(
+            &f(&["vendor_id", "cents"]),
+            &[Int, Money],
+            &f(&["id", "name"]),
+            &[Int, Str],
+            "vendor_id=id",
+            &f(&["name", "cents"]),
+        )
+        .unwrap();
+        assert_eq!((p.left_key, p.right_key, p.encode()), (0, 0, "K:i;R1:p,L1:s".to_string()));
+        assert!(join_plan(&f(&["a"]), &[Int], &f(&["b"]), &[Int], "a", &f(&["a"])).unwrap_err().contains("right input"));
+        assert!(join_plan(&f(&["a"]), &[Int], &f(&["a"]), &[Int], "a", &f(&["a", "z"])).unwrap_err().contains("'z'"));
     }
 }

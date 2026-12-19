@@ -1,9 +1,9 @@
 // Regression: a function called only inside an sc (string concat) chain
 // must survive dead-code pruning.
-: suffix n
+: suffix:str n:int
     sc "#" str $ n
 
-: main
+: main:int
     L label sc "order " @1 suffix 4417
     . ? sr $ label "^order #4417$" 0 ! "concat call result wrong"
     0

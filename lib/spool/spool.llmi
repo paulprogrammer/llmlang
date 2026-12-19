@@ -1,7 +1,7 @@
 @ffi
-: create 0 owned -> handle
-: from_body 1 owned -> handle
-: write 2 -> int
-: size 1 -> int
-: path 1 owned -> str
-: contents 2 owned -> bytes
+: create 0 -> handle
+: from_body 1 -> handle req:handle
+: write 2 -> int h:handle data:bytes
+: size 1 -> int h:handle
+: path 1 -> str h:handle
+: contents 2 -> bytes h:handle max:int

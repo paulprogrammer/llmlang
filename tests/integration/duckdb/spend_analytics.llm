@@ -2,6 +2,7 @@
 // test_duckdb.py. Payments arrive one at a time or as a bank CSV export;
 // finance reads vendor totals, top vendors and monthly spend.
 I http reply
+I http reply_bytes
 I http body
 I http decode
 I duckdb enabled
@@ -14,36 +15,36 @@ I err code
 I err msg
 I num int
 
-# PaymentIn id vendor amount paid_on memo
-# ByVendor vendor
-# VendorSpend supplier payments total last_paid
-# TopQ limit
-# PerMonth month payments total
-# PathQ path
-# ReceiptIn id image
-# ByIdQ id
-# ReceiptRow image
-# WorkQ rows
-# WorkRow checksum
-# PaymentRow id payee amount paid_on memo
-# EmptyQ unused
+# PaymentIn id:int vendor:str amount:str paid_on:str memo:str
+# ByVendor vendor:str
+# VendorSpend supplier:str payments:int total:str last_paid:str
+# TopQ limit:int
+# PerMonth month:str payments:int total:str
+# PathQ path:str
+# ReceiptIn id:int image:bytes
+# ByIdQ id:int
+# ReceiptRow image:bytes
+# WorkQ rows:int
+# WorkRow checksum:str
+# PaymentRow id:int payee:str amount:str paid_on:str memo:str
+# EmptyQ unused:int
 // Named parameters: :vendor twice, :since once, :note never (so the
 // statement has no ?1); rows come back typed for jp.
-# FromMonthQ note vendor since
+# FromMonthQ note:str vendor:str since:str
 # VendorSince paid_count:int paid_total:money
 
-: deny req
+: deny:int req:handle
     L c @0 code
     L m @0 msg
     @4 reply > req $ c "Content-Type: text/plain" $ m
 
-: db_open
+: db_open:handle
     @2 connect "duckdb" env "DUCK_URL"
 
-: run_ddl db sql
+: run_ddl:int db:handle sql:str
     @3 exec $ db $ sql N EmptyQ 1
 
-: h_setup req
+: h_setup:int req:handle
     L db @0 db_open
     L a @2 run_ddl $ db "CREATE TABLE IF NOT EXISTS payments (id INTEGER PRIMARY KEY, vendor VARCHAR NOT NULL, amount DECIMAL(14,2) NOT NULL CHECK (amount > 0), paid_on DATE NOT NULL, memo VARCHAR)"
     ? lt $ a 0
@@ -55,7 +56,7 @@ I num int
 
 // Amounts arrive as decimal text ("6123.45") and are stored as
 // DECIMAL(14,2); an empty X-Memo is stored as NULL.
-: h_payment req
+: h_payment:int req:handle
     L db @0 db_open
     L id @1 int hdr $ req "X-Id"
     ? @0 code
@@ -73,7 +74,7 @@ I num int
             @4 reply > req 201 "" "payment recorded"
 
 // A batch is all-or-nothing: two payments in one transaction.
-: h_batch req
+: h_batch:int req:handle
     L db @0 db_open
     L b @3 exec $ db "BEGIN TRANSACTION" N EmptyQ 1
     L p1 N PaymentIn 1
@@ -100,7 +101,7 @@ I num int
                 @4 reply > req 201 "" "batch recorded"
 
 // Bulk load from a bank export (CSV with a header row).
-: h_import req
+: h_import:int req:handle
     L db @0 db_open
     L p N PathQ 1
     . S $ p path 0 hdr $ req "X-Path"
@@ -111,23 +112,23 @@ I num int
 
 // Result sets render as one "a|b|c" line per row (jp would print text
 // cells as numbers until typed jp lands).
-: spend_lines rows i n acc
+: spend_lines:str rows:VendorSpend i:int n:int acc:str
     ? lt $ i $ n
         @4 spend_lines $ rows + $ i 1 $ n sc > acc sc G $ rows supplier $ i sc "|" sc str G $ rows payments $ i sc "|" sc G $ rows total $ i sc "|" sc G $ rows last_paid $ i "\n"
         > acc
 
-: month_lines rows i n acc
+: month_lines:str rows:PerMonth i:int n:int acc:str
     ? lt $ i $ n
         @4 month_lines $ rows + $ i 1 $ n sc > acc sc G $ rows month $ i sc "|" sc str G $ rows payments $ i sc "|" sc G $ rows total $ i "\n"
         > acc
 
 // NULL memos render as <null>; an empty memo cannot be stored (it becomes NULL).
-: payment_lines rows i n acc
+: payment_lines:str rows:PaymentRow i:int n:int acc:str
     ? lt $ i $ n
         @4 payment_lines $ rows + $ i 1 $ n sc > acc sc str G $ rows id $ i sc "|" sc G $ rows payee $ i sc "|" sc G $ rows amount $ i sc "|" sc G $ rows paid_on $ i sc "|" sc ? @1 is_null G $ rows memo $ i "<null>" G $ rows memo $ i "\n"
         > acc
 
-: h_vendor req vendor
+: h_vendor:int req:handle vendor:str
     L db @0 db_open
     L p N ByVendor 1
     . S $ p vendor 0 @1 decode $ vendor
@@ -138,7 +139,7 @@ I num int
             @4 reply > req 404 "" "no payments for vendor"
             @4 reply > req 200 "" @4 spend_lines $ rows 0 sl $ rows ""
 
-: h_since req vendor since
+: h_since:int req:handle vendor:str since:str
     L db @0 db_open
     L p N FromMonthQ 1
     . S $ p vendor 0 @1 decode $ vendor
@@ -148,7 +149,7 @@ I num int
         @1 deny > req
         @4 reply > req 200 "Content-Type: application/json" jp $ rows
 
-: h_top req n
+: h_top:int req:handle n:str
     L db @0 db_open
     L limit @1 int $ n
     ? @0 code
@@ -160,21 +161,21 @@ I num int
             @1 deny > req
             @4 reply > req 200 "" @4 spend_lines $ rows 0 sl $ rows ""
 
-: h_monthly req
+: h_monthly:int req:handle
     L db @0 db_open
     L rows @4 query $ db "SELECT strftime(paid_on, '%Y-%m'), count(*), sum(amount) FROM payments GROUP BY 1 ORDER BY 1" "PerMonth" N EmptyQ 1
     ? = $ rows 0
         @1 deny > req
         @4 reply > req 200 "" @4 month_lines $ rows 0 sl $ rows ""
 
-: h_all req
+: h_all:int req:handle
     L db @0 db_open
     L rows @4 query $ db "SELECT id, vendor, amount, paid_on, memo FROM payments ORDER BY id" "PaymentRow" N EmptyQ 1
     ? = $ rows 0
         @1 deny > req
         @4 reply > req 200 "" @4 payment_lines $ rows 0 sl $ rows ""
 
-: h_put_receipt req id
+: h_put_receipt:int req:handle id:str
     L db @0 db_open
     L img @1 body $ req
     ? = $ img 0
@@ -187,7 +188,7 @@ I num int
             @1 deny > req
             @4 reply > req 201 "" "receipt stored"
 
-: h_get_receipt req id
+: h_get_receipt:int req:handle id:str
     L db @0 db_open
     L p N ByIdQ 1
     . S $ p id 0 @1 int $ id
@@ -196,11 +197,11 @@ I num int
         @1 deny > req
         ? = sl $ rows 0
             @4 reply > req 404 "" "no receipt"
-            @4 reply > req 200 "Content-Type: image/png" G $ rows image 0
+            @4 reply_bytes > req 200 "Content-Type: image/png" G $ rows image 0
 
 // A deliberately heavy aggregation (reconciliation-sized), used for the
 // timeout and blocking-pool tests.
-: h_work req rows
+: h_work:int req:handle rows:str
     L db @0 db_open
     L p N WorkQ 1
     . S $ p rows 0 @1 int $ rows
@@ -209,13 +210,13 @@ I num int
         @1 deny > req
         @4 reply > req 200 "" G $ out checksum 0
 
-: h_health req
+: h_health:int req:handle
     @4 reply > req 200 "" "ok"
 
-: h_fallback req
+: h_fallback:int req:handle
     @4 reply > req 404 "" "no such route"
 
-: main
+: main:int
     .
         rt env "APP_PORT" 13
             "POST" "/setup" h_setup

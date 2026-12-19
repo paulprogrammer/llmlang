@@ -2,17 +2,17 @@
 
 I http decode 1
 
-: h_user req id
+: h_user:int req:handle id:str
     L body sc "User profile: " > id
     ) > req $ body
 
-: h_comment req post_id comment_id
+: h_comment:int req:handle post_id:str comment_id:str
     L part1 sc "Post: " > post_id
     L part2 sc ", Comment: " > comment_id
     L body sc $ part1 > part2
     ) > req $ body
 
-: find_query_param query key index
+: find_query_param:str query:str key:str index:int
     L pair sp $ query "&" $ index
     ? = sl $ pair 0
         ""
@@ -21,21 +21,21 @@ I http decode 1
             @3 find_query_param $ query $ key + $ index 1
 
 // Helper function to extract query value from raw_path
-: get_query raw_path key
+: get_query:str raw_path:str key:str
     L q_idx sf $ raw_path "?"
     ? = $ q_idx - 0 1
         ""
         L query ss $ raw_path + $ q_idx 1 - - sl $ raw_path $ q_idx 1
         @3 find_query_param $ query $ key 0
 
-: h_search req
+: h_search:int req:handle
     L raw_path srv 2 $ req
     L q_val @2 get_query $ raw_path "q"
     L decoded @1 decode > q_val
     L body sc "Search results for: " > decoded
     ) > req $ body
 
-: h_group req groupid
+: h_group:int req:handle groupid:str
     L raw_path srv 2 $ req
     L search_val @2 get_query $ raw_path "search"
     L decoded @1 decode > search_val
@@ -44,12 +44,12 @@ I http decode 1
     L body sc $ part1 > part2
     ) > req $ body
 
-: h_home req
+: h_home:int req:handle
     ) > req "Home Page"
 
-: h_fallback req
+: h_fallback:int req:handle
     ) > req "404 Not Found"
 
-: main
+: main:int
     rt "8083" 5 "GET" "/user/:id" h_user "POST" "/posts/:id/comments/:comment_id" h_comment "GET" "/search" h_search "GET" "/groups/:groupid" h_group "GET" "/home" h_home h_fallback
     0

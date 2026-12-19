@@ -5,8 +5,8 @@ import os
 # Create a dummy .llm file for patching
 os.makedirs("tests/lang", exist_ok=True)
 dummy_code = """
-# Point x y
-: main x y
+# Point x:int y:int
+: main:int x:int y:int
     + $ x $ y
 """
 with open("tests/lang/patch_test.llm", "w") as f:

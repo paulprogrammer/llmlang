@@ -1,7 +1,7 @@
-: risky_failure
+: risky_failure:int
     ! "Intentional failure"
 
-: main
+: main:int
     . L caught ^ @0 risky_failure 0
       ? $ caught ! "Trap failed" 0
     . L success ^ 42 0

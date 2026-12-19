@@ -1,10 +1,10 @@
 // expect: E026
 // Guards attach to function definitions only.
-: svc req
+: svc:int req:handle
     1
 
 M "guard" "svc"
-# Expense id cents
+# Expense id:int cents:money
 
-: main
+: main:int
     0

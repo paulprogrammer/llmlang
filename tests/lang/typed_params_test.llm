@@ -13,16 +13,16 @@ I db query
 # Vendor id:int name:str terms_days:int
 # BillVendor number:str name:str cents:money terms_days:int
 # CountRow n:int
-# Ddl unused
+# Ddl unused:int
 
-: same s:str want:str
+: same:int s:str want:str
     ? = sl $ s sl $ want
         ? = sf $ s $ want 0
             1
             0
         0
 
-: bills
+: bills:Bill
     L b N Bill 3
     . S $ b number 0 "INV-7731"
     . S $ b vendor_id 0 17
@@ -38,7 +38,7 @@ I db query
     . S $ b days_late 2 90
     > b
 
-: vendors
+: vendors:Vendor
     L v N Vendor 2
     . S $ v id 0 17
     . S $ v name 0 "Acme Industrial"
@@ -50,13 +50,13 @@ I db query
 
 // Recursion over a shape parameter: the instance is borrowed all the way
 // down and never freed by a callee.
-: total_from b:Bill i:int n:int acc:money
+: total_from:money b:Bill i:int n:int acc:money
     ? = $ i $ n
         $ acc
         @4 total_from $ b + $ i 1 $ n + $ acc G $ b cents $ i
 
 // 1.5% per started 30 days late on row i (fixed point, truncated).
-: late_fee b:Bill i:int
+: late_fee:money b:Bill i:int
     L days G $ b days_late $ i
     ? gt $ days 0
         / * * G $ b cents $ i 15 + / - $ days 1 30 1 1000
@@ -64,29 +64,28 @@ I db query
 
 // jn on two shape parameters: before typed parameters this was E027-style
 // guesswork (the rows' shapes were unknown inside a helper).
-: with_vendor b:Bill v:Vendor
+: with_vendor:BillVendor b:Bill v:Vendor
     jn $ b $ v "vendor_id=id" "BillVendor"
 
 // insert from a shape parameter.
-: archive db b:Bill
+: archive:int db:handle b:Bill
     @3 insert $ db "bills" $ b
 
 // A label from a string and an int: the int is never treated as a
 // pointer, however large.
-: label who:str n:int
+: label:str who:str n:int
     sc $ who sc "/" str $ n
 
 // The memo is a string the body never reads; it is still released here.
-: ack memo:str code:int
+: ack:int memo:str code:int
     $ code
 
-// Untyped parameters beside typed ones keep the old inference.
-: pick flag a b
+: pick:str flag:int a:str b:str
     ? $ flag
         $ a
         $ b
 
-: main
+: main:int
     L b @0 bills
     L v @0 vendors
     L total @4 total_from $ b 0 3 0

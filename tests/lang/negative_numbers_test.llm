@@ -3,23 +3,22 @@
 // found" sentinel, and a balance can go below zero. Exit 0 on success; each
 // failed check has its own code.
 
-# Entry ref cents
+# Entry ref:int cents:money
 
-// Index of the first of the n entries with `cents`, or -1. (A parameter
-// has no known shape, so the row count comes from the caller.)
-: find_amount e n i cents
+// Index of the first of the n entries with `cents`, or -1.
+: find_amount:int e:Entry n:int i:int cents:money
     ? lt $ i $ n
         ? = G $ e cents $ i $ cents
             $ i
             @4 find_amount $ e $ n + $ i 1 $ cents
         -1
 
-: balance e n i acc
+: balance:money e:Entry n:int i:int acc:money
     ? lt $ i $ n
         @4 balance $ e $ n + $ i 1 + $ acc G $ e cents $ i
         $ acc
 
-: main
+: main:int
     L e N Entry 3
     . S $ e ref 0 1001
     . S $ e cents 0 125000

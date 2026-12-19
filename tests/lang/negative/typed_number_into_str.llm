@@ -3,7 +3,7 @@
 // number as a pointer.
 # Bill number:str vendor:str
 
-: main
+: main:int
     L b N Bill 1
     . S $ b vendor 0 1042
     0

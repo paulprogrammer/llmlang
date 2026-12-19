@@ -9,8 +9,9 @@
 // the original PDF; a storage failure drops the transaction, so the ledger
 // never references a document that does not exist.
 I http reply
-I http ctx
-I http set_ctx
+I http reply_bytes
+I http ctx_str
+I http set_ctx_str
 I jose verify_iap
 I jose claim
 I multipart parse
@@ -31,13 +32,13 @@ I err code
 I err msg
 I num int
 
-# FilingIn number vendor cents key who
-# ApproveIn approver number
-# AuditIn number actor
-# ByNumber number
-# KeyRow key
+# FilingIn number:str vendor:int cents:int key:str who:str
+# ApproveIn approver:str number:str
+# AuditIn number:str actor:str
+# ByNumber number:str
+# KeyRow key:str
 
-: deny req
+: deny:int req:handle
     L c @0 code
     L m @0 msg
     @4 reply > req $ c "Content-Type: text/plain" $ m
@@ -45,18 +46,18 @@ I num int
 // Guard for every route (M "guard" "iap"): verifies the IAP assertion and
 // stores the caller's email in the request context. A missing or invalid
 // assertion denies with jose's error (401) before any handler code runs.
-: iap req
+: iap:int req:handle
     L claims @2 verify_iap hdr $ req "x-goog-iap-jwt-assertion" env "IAP_AUDIENCE"
     ? = $ claims 0
         0
         L email @2 claim $ claims "email"
         ? = $ email 0
             0
-            @3 set_ctx $ req "email" $ email
+            @3 set_ctx_str $ req "email" $ email
 
 M "guard" "iap"
-: h_submit req
-    L who @2 ctx $ req "email"
+: h_submit:int req:handle
+    L who @2 ctx_str $ req "email"
     L form @1 parse $ req
     ? = $ form 0
         @1 deny > req
@@ -96,8 +97,8 @@ M "guard" "iap"
 // Approval draws down the vendor budget and writes the audit trail in one
 // transaction. The approver comes from IAP, never from the request body.
 M "guard" "iap"
-: h_approve req no
-    L who @2 ctx $ req "email"
+: h_approve:int req:handle no:str
+    L who @2 ctx_str $ req "email"
     L db @2 connect "postgresql" env "PG_URL"
     L tx @1 begin $ db
     ? = $ tx 0
@@ -127,14 +128,14 @@ M "guard" "iap"
                                 @4 reply > req 200 "" "approved"
                                 @1 deny > req
 
-: pdf_key_of no
+: pdf_key_of:KeyRow no:str
     L db @2 connect "postgresql" env "PG_URL"
     L p N ByNumber 1
     . S $ p number 0 $ no
     @4 query $ db "SELECT pdf_key FROM submissions WHERE number = ?" "KeyRow" $ p
 
 M "guard" "iap"
-: h_pdf req no
+: h_pdf:int req:handle no:str
     L rows @1 pdf_key_of $ no
     ? = $ rows 0
         @1 deny > req
@@ -144,11 +145,11 @@ M "guard" "iap"
             L data @3 get_bytes $ st G $ rows key 0 0
             ? = $ data 0
                 @1 deny > req
-                @4 reply > req 200 "Content-Type: application/pdf" $ data
+                @4 reply_bytes > req 200 "Content-Type: application/pdf" $ data
 
 // A 15-minute V4 signed URL, for handing the document to an auditor.
 M "guard" "iap"
-: h_link req no
+: h_link:int req:handle no:str
     L rows @1 pdf_key_of $ no
     ? = $ rows 0
         @1 deny > req
@@ -160,10 +161,10 @@ M "guard" "iap"
                 @1 deny > req
                 @4 reply > req 200 "" $ url
 
-: h_fallback req
+: h_fallback:int req:handle
     @4 reply > req 404 "" "no such route"
 
-: main
+: main:int
     .
         rt env "APP_PORT" 4
             "POST" "/payables/invoices" h_submit

@@ -14,15 +14,15 @@ const ELF_RISCV: u16 = 0xF3;
 // A small payables program: a helper, recursion and string building, so the
 // object has real code and relocations, not just an empty main.
 const PROGRAM: &str = r#"// Sum of invoice line amounts in cents.
-: total n acc
+: total:int n:int acc:int
     ? = $ n 0
         $ acc
         @2 total - $ n 1 + $ acc * $ n 1250
 
-: label cents
+: label:str cents:int
     sc "total due: " str $ cents
 
-: main
+: main:int
     L t @2 total 12 0
     L s @1 label $ t
     ? = sl $ s 17

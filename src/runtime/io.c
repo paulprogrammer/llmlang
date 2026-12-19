@@ -1,79 +1,115 @@
 #include "common.h"
 #include <errno.h>
+#include <pthread.h>
+#include <stddef.h>
 #include <unwind.h>
 
-// Read one line from a raw fd byte-by-byte. stdio would be faster, but a
-// FILE* here either leaks (fresh fdopen per call) or reads ahead past the
-// newline and loses the buffered remainder when it is dropped. Reading
-// byte-wise consumes exactly one line, so consecutive calls see
-// consecutive lines and unread data stays available on the fd.
-static long read_line_from_fd(int fd) {
-    char stack_buf[4096];
-    size_t len = 0;
-    int saw_any = 0;
-    while (len < sizeof(stack_buf) - 1) {
-        char c;
-        ssize_t n = read(fd, &c, 1);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break; // EOF or error
-        saw_any = 1;
-        if (c == '\n') break;
-        stack_buf[len++] = c;
-    }
-    if (!saw_any) return 0;
-    stack_buf[len] = 0;
-    return (long)llm_rt_strdup(stack_buf);
+typedef struct {
+    unsigned char pad[LLM_RT_PREFIX - sizeof(LlmRtHeader)];
+    LlmRtHeader hdr;
+    LlmFile file;
+} StaticLlmFile;
+
+_Static_assert(offsetof(StaticLlmFile, file) - offsetof(StaticLlmFile, hdr) == sizeof(LlmRtHeader),
+               "StaticLlmFile header must sit directly before LlmFile");
+
+_Alignas(16) static StaticLlmFile g_stdin_handle = {
+    .hdr = {LLM_RT_MAGIC, RT_TYPE_FILE, LLM_RT_IMMORTAL},
+    .file = {NULL},
+};
+_Alignas(16) static StaticLlmFile g_stdout_handle = {
+    .hdr = {LLM_RT_MAGIC, RT_TYPE_FILE, LLM_RT_IMMORTAL},
+    .file = {NULL},
+};
+_Alignas(16) static StaticLlmFile g_stderr_handle = {
+    .hdr = {LLM_RT_MAGIC, RT_TYPE_FILE, LLM_RT_IMMORTAL},
+    .file = {NULL},
+};
+static pthread_once_t g_stdio_once = PTHREAD_ONCE_INIT;
+
+void llm_rt_register_immortal(const void* ptr, unsigned int ty);
+
+static void init_stdio_handles(void) {
+    g_stdin_handle.file.fp = stdin;
+    g_stdout_handle.file.fp = stdout;
+    g_stderr_handle.file.fp = stderr;
+    llm_rt_register_immortal(&g_stdin_handle.file, RT_TYPE_FILE);
+    llm_rt_register_immortal(&g_stdout_handle.file, RT_TYPE_FILE);
+    llm_rt_register_immortal(&g_stderr_handle.file, RT_TYPE_FILE);
+}
+
+long io_stdin(void) {
+    pthread_once(&g_stdio_once, init_stdio_handles);
+    return (long)&g_stdin_handle.file;
+}
+
+long io_stdout(void) {
+    pthread_once(&g_stdio_once, init_stdio_handles);
+    return (long)&g_stdout_handle.file;
+}
+
+long io_stderr(void) {
+    pthread_once(&g_stdio_once, init_stdio_handles);
+    return (long)&g_stderr_handle.file;
 }
 
 long llm_read(long handle) {
-    if (LLM_MAYBE_PTR(handle)) {
-        LlmRtHeader* header = (LlmRtHeader*)(handle - sizeof(LlmRtHeader));
-        if (header->magic == LLM_RT_MAGIC && header->type == RT_TYPE_SOCKET) {
-            int* sub_type = (int*)handle;
-            if (*sub_type == 1) { // HttpServer
-                if (llm_http_server_accept) {
-                    return llm_http_server_accept((HttpServer*)handle);
-                }
-                return 0;
-            }
-        }
-        if (header->magic == LLM_RT_MAGIC && header->type == RT_TYPE_FILE) {
-            LlmFile* lf = (LlmFile*)handle;
-            char stack_buf[4096];
-            if (!fgets(stack_buf, sizeof(stack_buf), lf->fp)) {
-                return 0;
-            }
-            stack_buf[strcspn(stack_buf, "\n")] = 0;
-            return (long)llm_rt_strdup(stack_buf);
-        }
+    if (!handle) {
+        return 0;
     }
-    return read_line_from_fd((int)handle);
+    LlmRtHeader* header = (LlmRtHeader*)(handle - sizeof(LlmRtHeader));
+    if (header->magic == LLM_RT_MAGIC && header->type == RT_TYPE_SOCKET) {
+        int* sub_type = (int*)handle;
+        if (*sub_type == 1) { // HttpServer
+            if (llm_http_server_accept) {
+                return llm_http_server_accept((HttpServer*)handle);
+            }
+        }
+        return 0;
+    }
+    if (header->magic == LLM_RT_MAGIC && header->type == RT_TYPE_FILE) {
+        LlmFile* lf = (LlmFile*)handle;
+        if (!lf->fp) {
+            return 0;
+        }
+        char stack_buf[4096];
+        if (!fgets(stack_buf, sizeof(stack_buf), lf->fp)) {
+            return 0;
+        }
+        stack_buf[strcspn(stack_buf, "\n")] = 0;
+        return (long)llm_rt_strdup(stack_buf);
+    }
+    return 0;
 }
 
 long llm_write(long handle, long s) {
-    if (LLM_MAYBE_PTR(handle)) {
-        LlmRtHeader* header = (LlmRtHeader*)(handle - sizeof(LlmRtHeader));
-        if (header->magic == LLM_RT_MAGIC && header->type == RT_TYPE_SOCKET) {
-            int* sub_type = (int*)handle;
-            if (*sub_type == 2) { // HttpRequest
-                if (llm_http_server_respond) {
-                    return llm_http_server_respond((HttpRequest*)handle, (char*)s);
-                }
-                return 0;
+    if (!handle || !s) {
+        return 0;
+    }
+    LlmRtHeader* header = (LlmRtHeader*)(handle - sizeof(LlmRtHeader));
+    if (header->magic == LLM_RT_MAGIC && header->type == RT_TYPE_SOCKET) {
+        int* sub_type = (int*)handle;
+        if (*sub_type == 2) { // HttpRequest
+            if (llm_http_server_respond) {
+                return llm_http_server_respond((HttpRequest*)handle, (char*)s);
             }
         }
-        if (header->magic == LLM_RT_MAGIC && header->type == RT_TYPE_FILE) {
-            LlmFile* lf = (LlmFile*)handle;
-            char* src = (char*)s;
-            if (!src) return 0;
-            size_t len = strlen(src);
-            size_t written = fwrite(src, 1, len, lf->fp);
-            return (long)written;
-        }
+        return 0;
     }
-    char* src = (char*)s;
-    if (!src) return 0;
-    return (long)write((int)handle, src, strlen(src));
+    if (header->magic == LLM_RT_MAGIC && header->type == RT_TYPE_FILE) {
+        LlmFile* lf = (LlmFile*)handle;
+        if (!lf->fp) {
+            return 0;
+        }
+        char* src = (char*)s;
+        size_t len = strlen(src);
+        size_t written = fwrite(src, 1, len, lf->fp);
+        if (lf->fp == stdout || lf->fp == stderr) {
+            fflush(lf->fp);
+        }
+        return (long)written;
+    }
+    return 0;
 }
 
 long llm_getenv(long k) {
@@ -121,7 +157,7 @@ static _Unwind_Reason_Code panic_stop(int version, _Unwind_Action actions,
 }
 
 void llm_panic(long msg) {
-    char* s = LLM_MAYBE_PTR(msg) ? (char*)msg : NULL;
+    char* s = (char*)msg;
     // Record the message so trap fallbacks can recover it via
     // `env "LLM_PANIC_MSG"`. Per thread (and per task, swapped by
     // core-tasks): setenv is not safe once requests run concurrently.

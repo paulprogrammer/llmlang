@@ -75,15 +75,9 @@ impl<'a> fmt::Display for PrettyExpr<'a> {
             Expr::MutBorrow(expr) => write!(f, "~ {}", PrettyExpr::new(expr, self.depth)),
             Expr::Define(name, params, body, exported, ret_ty) => {
                 let exp = if *exported { "X " } else { "" };
-                write!(f, "{}: {}", exp, name)?;
-                if let Some(rt) = ret_ty {
-                    write!(f, ":{}", rt.name())?;
-                }
+                write!(f, "{}: {}:{}", exp, name, ret_ty.name())?;
                 for p in params {
-                    write!(f, " {}", p.name)?;
-                    if let Some(t) = &p.ty {
-                        write!(f, ":{}", t.name())?;
-                    }
+                    write!(f, " {}:{}", p.name, p.ty.name())?;
                     if p.expand {
                         write!(f, "`")?;
                     }
@@ -94,10 +88,7 @@ impl<'a> fmt::Display for PrettyExpr<'a> {
                 let exp = if *exported { "X " } else { "" };
                 write!(f, "{}# {}", exp, name)?;
                 for (i, field) in fields.iter().enumerate() {
-                    match types.get(i).copied().flatten() {
-                        Some(t) => write!(f, " {}:{}", field, t.name())?,
-                        None => write!(f, " {}", field)?,
-                    }
+                    write!(f, " {}:{}", field, types[i].name())?;
                 }
                 Ok(())
             }
@@ -197,7 +188,7 @@ mod tests {
     #[test]
     fn roundtrip_debruijn_in_function_body() {
         // Bound params become DeBruijn indices and must print as ^N, not DN.
-        assert_roundtrip(": add2 x y\n    + $ x $ y");
+        assert_roundtrip(": add2:int x:int y:int\n    + $ x $ y");
     }
 
     #[test]
@@ -219,15 +210,15 @@ mod tests {
 
     #[test]
     fn roundtrip_expand_param_and_reference() {
-        assert_roundtrip(": variadic xs`\n    `xs");
+        assert_roundtrip(": variadic:int xs:int`\n    `xs");
     }
 
     #[test]
     fn roundtrip_exported_define_and_shape() {
-        assert_roundtrip("X : pub_fn x\n    $ x");
+        assert_roundtrip("X : pub_fn:int x:int\n    $ x");
         assert_roundtrip("X : typed_fn:money db:handle x:f64\n    %0.00");
-        assert_roundtrip("X # Point x y");
-        assert_roundtrip("# Private a b");
+        assert_roundtrip("X # Point x:int y:int");
+        assert_roundtrip("# Private a:int b:str");
     }
 
     #[test]
@@ -262,12 +253,12 @@ mod tests {
         assert_roundtrip("L x 1\n+ $ x 1");
         assert_roundtrip("? = 1 1 10 20");
         assert_roundtrip("@2 f 1 2");
-        assert_roundtrip(". ) 1 \"hi\" 0");
+        assert_roundtrip("I io stdin\nI io stdout\n. ) @0 stdout \"hi\" 0");
         assert_roundtrip("> 1");
         assert_roundtrip("~ 1");
-        assert_roundtrip("M \"doc\" \"note\" : f x\n    $ x");
-        assert_roundtrip("# P v\nL p N P 3\nS $ p v 0 9");
-        assert_roundtrip("# P v\nL p N P 3\nG $ p v 0");
+        assert_roundtrip("M \"doc\" \"note\" : f:int x:int\n    $ x");
+        assert_roundtrip("# P v:int\nL p N P 3\nS $ p v 0 9");
+        assert_roundtrip("# P v:int\nL p N P 3\nG $ p v 0");
         assert_roundtrip("map x \"f\" g");
         assert_roundtrip("flt x g");
         assert_roundtrip("% + 1 2");
@@ -280,7 +271,7 @@ mod tests {
         assert_roundtrip("sr \"abc\" \"^a\"");
         assert_roundtrip("sp \"a,b\" \",\" 0");
         assert_roundtrip("str 42");
-        assert_roundtrip("( 0");
+        assert_roundtrip("I io stdin\n( @0 stdin");
         assert_roundtrip("env \"HOME\"");
         assert_roundtrip("jp 1");
         assert_roundtrip("tns");

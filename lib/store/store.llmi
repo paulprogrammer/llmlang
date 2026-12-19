@@ -1,20 +1,20 @@
 @ffi
-: open 1 owned -> handle
-: open_binding 1 owned -> handle
-: put_file 4 -> int
-: put_bytes 4 -> int
-: get_bytes 3 owned -> bytes
-: get_range 4 owned -> bytes
-: get_file 2 owned -> str
-: stat 2 owned -> str
-: list 3 owned -> str
-: delete 2 -> int
-: signed_url 4 owned -> str
-: get_range_at 5 owned -> bytes
-: get_tail 3 owned -> bytes
-: reader 2 owned -> handle
-: next_chunk 1 owned -> bytes
-: read_at 3 owned -> bytes
-: read_tail 2 owned -> bytes
-: reader_size 1 -> int
-: reader_generation 1 owned -> str
+: open 1 -> handle url:str
+: open_binding 1 -> handle name:str
+: put_file 4 -> int st:handle key:str spool:handle content_type:str
+: put_bytes 4 -> int st:handle key:str data:bytes content_type:str
+: get_bytes 3 -> bytes st:handle key:str max:int
+: get_range 4 -> bytes st:handle key:str offset:int len:int
+: get_file 2 -> str st:handle key:str
+: stat 2 -> str st:handle key:str
+: list 3 -> str st:handle prefix:str token:str
+: delete 2 -> int st:handle key:str
+: signed_url 4 -> str st:handle key:str method:str expires_s:int
+: get_range_at 5 -> bytes st:handle key:str offset:int len:int gen:str
+: get_tail 3 -> bytes st:handle key:str n:int
+: reader 2 -> handle st:handle key:str
+: next_chunk 1 -> bytes h:handle
+: read_at 3 -> bytes h:handle offset:int len:int
+: read_tail 2 -> bytes h:handle n:int
+: reader_size 1 -> int h:handle
+: reader_generation 1 -> str h:handle

@@ -2,7 +2,7 @@
 // Money concatenated as if it were text; % str formats it.
 # Bill number:str cents:money
 
-: main
+: main:int
     L b N Bill 1
     . S $ b cents 0 612345
     L line sc "Total: " G $ b cents 0

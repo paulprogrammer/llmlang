@@ -2,8 +2,8 @@
 // A bill count passed where the bills themselves are expected.
 # Bill number:str cents:money
 
-: first_cents b:Bill
+: first_cents:money b:Bill
     G $ b cents 0
 
-: main
+: main:int
     @1 first_cents 3

@@ -1,6 +1,6 @@
-# Data val i64
+# Data val:int
 
-: main
+: main:int
     L x 10
     L _ ~ $ x
     . ? = $ x 10 0 ! "Mut"

@@ -4,13 +4,15 @@
 // Requires piped input — llm-test runs it as:
 //   printf 'alpha\nbeta\ngamma\n' | stdin_multiline_test_bin
 
-: main
-    . L a ( 0
+I io stdin
+
+: main:int
+    . L a ( @0 stdin
       ? sr $ a "^alpha$" 0 ! "line 1 mismatch"
-    . L b ( 0
+    . L b ( @0 stdin
       ? sr $ b "^beta$" 0 ! "line 2 mismatch"
-    . L c ( 0
+    . L c ( @0 stdin
       ? sr $ c "^gamma$" 0 ! "line 3 mismatch"
-    . L eof ( 0
+    . L eof ( @0 stdin
       ? = $ eof 0 0 ! "expected EOF after third line"
     0

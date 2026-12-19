@@ -1,1 +1,1 @@
-# OrderView id status
+# OrderView id:int status:str

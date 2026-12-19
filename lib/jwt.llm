@@ -14,11 +14,12 @@ I jose legacy_sign
 I jose legacy_verify
 I jose legacy_decode
 I bytes b64url
+I bytes from_str
 I bytes from_b64url
 I bytes to_str
 
 X : encode_b64url:str s:str
-    @1 b64url $ s
+    @1 b64url @1 from_str $ s
 
 X : decode_b64url:str s:str
     L raw @1 from_b64url $ s

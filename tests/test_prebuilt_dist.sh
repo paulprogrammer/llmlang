@@ -97,10 +97,11 @@ run_in_work() {
 
 # 1. Core-only program (compiled from outside the repo without -I flags)
 cat > "$WORK/hello.llm" <<'EOF'
+I io stdout
 I json stringify
 
-: main
-    . ) 1 "hello prebuilt\n"
+: main:int
+    . ) @0 stdout "hello prebuilt\n"
     0
 EOF
 run_in_work "$SYM_BIN/llm-clang" "$WORK/hello.llm" -o "$WORK/hello"
@@ -141,10 +142,10 @@ fi
 
 # 7. llmlang test harness using symlinked read-only install
 cat > "$WORK/unit.llm" <<'EOF'
-: double x:int
+: double:int x:int
     * $ x 2
 
-M "test" "math" : test_double
+M "test" "math" : test_double:int
     L r @ double 21
     ? = $ r 42 0 ! "expected 42"
     0

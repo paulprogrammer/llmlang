@@ -16,14 +16,14 @@ I bytes b64
 I err code
 I err msg
 
-: deny req
+: deny:int req:handle
     L c @0 code
     L m @0 msg
     @4 reply > req $ c "Content-Type: text/plain" $ m
 
 // {"filename":..,"type":..,"size":..,"b64":..} for one file part. Small
 // files are echoed back in full so the test can compare every byte.
-: describe form name
+: describe:str form:handle name:str
     L f @2 file $ form $ name
     ? = $ f 0
         "null"
@@ -33,7 +33,7 @@ I err msg
         L ftype @2 content_type $ form $ name
         sc "{\"filename\":\"" sc $ fname sc "\",\"type\":\"" sc $ ftype sc "\",\"size\":" sc str @2 part_size $ form $ name sc ",\"b64\":\"" sc $ enc "\"}"
 
-: h_documents req vendor_id
+: h_documents:int req:handle vendor_id:str
     L form @1 parse $ req
     ? = $ form 0
         @1 deny > req
@@ -46,7 +46,7 @@ I err msg
             @4 reply > req 201 "Content-Type: application/json" sc "{\"vendor\":\"" sc $ vendor_id sc "\",\"name\":\"" sc $ name sc "\",\"tax_id\":\"" sc $ tax sc "\",\"parts\":" sc str @1 count $ form sc ",\"w9\":" sc $ w9 sc ",\"insurance\":" sc $ ins "}"
 
 // Second take of the same file part must fail cleanly.
-: h_double_take req
+: h_double_take:int req:handle
     L form @1 parse $ req
     ? = $ form 0
         @1 deny > req
@@ -55,16 +55,16 @@ I err msg
         @4 reply > req 200 "" sc "first=" sc str gt $ first 0 sc " second=" str $ second
 
 // Raw body straight to a spool file (scanner appliances POST the PDF).
-: h_raw req
+: h_raw:int req:handle
     L scan @1 from_body $ req
     ? = $ scan 0
         @1 deny > req
         @4 reply > req 200 "" str @1 size $ scan
 
-: h_fallback req
+: h_fallback:int req:handle
     @4 reply > req 404 "" "no such route"
 
-: main
+: main:int
     .
         rt env "APP_PORT" 3
             "POST" "/vendors/:id/documents" h_documents

@@ -2,13 +2,12 @@
 // Uses: Expansion (`), Structural Duck Typing
 
 // Define two different shapes with an 'x' field
-# Point x y
-# Player id x health
+# Point x:int y:int
+# Player id:int x:int health:int
 
-// Generic function that doesn't care about the type
-// as long as it has field 'x'
-: get_x `obj
-    G `obj x 0
+// Generic function using expansion (`): monomorphized at call sites
+: get_x:int obj:Point`
+    G $ ` obj x 0
 
 // Test calls (handled by compiler monomorphization)
 // @ get_x N Point 1

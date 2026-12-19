@@ -19,64 +19,64 @@
 //      panics
 //   k  a trap inside an argument while an earlier owned argument is
 //      held (the trap body is a function of its own)
-# Bill cents
+# Bill cents:int
 
-: check_amount cents
+: check_amount:int cents:int
     ? lt $ cents 0
         ! "invoice amount is negative"
         $ cents
 
-: post_line ref cents
+: post_line:int ref:str cents:int
     L memo sc "AP memo " $ ref
     L label sc $ memo " / 6100"
     + @1 check_amount $ cents sl $ label
 
-: post_invoice i cents
+: post_invoice:int i:int cents:int
     L ref sc "INV-" str $ i
     @2 post_line $ ref $ cents
 
-: describe i cents
+: describe:int i:int cents:int
     sl sc sc "INV-" str $ i str @1 check_amount $ cents
 
-: two_args a b
+: two_args:int a:str b:int
     + sl $ a $ b
 
-: held_arg i cents
+: held_arg:int i:int cents:int
     @2 two_args sc "VENDOR-" str $ i @1 check_amount $ cents
 
-: ignore_then_check note cents
+: ignore_then_check:int note:str cents:int
     @1 check_amount $ cents
 
-: moved_arg i cents
+: moved_arg:int i:int cents:int
     L note sc "hold for review " str $ i
     @2 ignore_then_check > note $ cents
 
-: map_panics cents
+: map_panics:int cents:int
     L p N Bill 2
     . S $ p cents 0 100
     . S $ p cents 1 $ cents
     L q map $ p "cents" check_amount
     G $ q cents 0
 
-: filter_panics cents
+: filter_panics:int cents:int
     L p N Bill 2
     . S $ p cents 0 100
     . S $ p cents 1 $ cents
     L q flt $ p check_amount
     G $ q cents 0
 
-: segment i cents
+: segment:str i:int cents:int
     sp sc "AP/INV-" str $ i "/" @1 check_amount $ cents
 
-: make_bill cents
+: make_bill:Bill cents:int
     L p N Bill 1
     . S $ p cents 0 $ cents
     > p
 
-: read_bill cents
+: read_bill:int cents:int
     G @1 make_bill 250 cents @1 check_amount $ cents
 
-: round i hits
+: round:int i:int hits:int
     ? lt $ i 300
         L a ^ @2 post_invoice $ i - 0 500 999
         L b ^ @2 post_invoice $ i 500 999
@@ -93,7 +93,7 @@
         @2 round + $ i 1 + $ hits $ ok
         $ hits
 
-: main
+: main:int
     L hits @2 round 0 0
     ? = $ hits 3300
         0

@@ -1,0 +1,6 @@
+// expect: E022
+// Every shape field must declare a type (`x:int`, etc.).
+# Point x y
+
+: main:int
+    0

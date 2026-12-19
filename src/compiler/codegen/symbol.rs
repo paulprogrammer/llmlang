@@ -1,4 +1,4 @@
-use crate::compiler::ast::{Expr, Param, ParamType};
+use crate::compiler::ast::{Expr, FieldType, Param, ParamType};
 use crate::compiler::codegen::{CodeGen, StackItem, VariableState};
 use crate::compiler::error::CompileError;
 use inkwell::values::FunctionValue;
@@ -62,7 +62,7 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     pub fn gen_function(&self, name: &str, params: Vec<Param>, body: &Expr, exported: bool, otel_span_name: Option<String>) -> Result<FunctionValue<'ctx>, CompileError> {
-        self.gen_function_typed(name, params, body, exported, None, otel_span_name)
+        self.gen_function_typed(name, params, body, exported, ParamType::Kind(FieldType::Int), otel_span_name)
     }
 
     pub fn gen_function_typed(
@@ -71,7 +71,7 @@ impl<'ctx> CodeGen<'ctx> {
         params: Vec<Param>,
         body: &Expr,
         exported: bool,
-        ret_ty: Option<ParamType>,
+        ret_ty: ParamType,
         otel_span_name: Option<String>,
     ) -> Result<FunctionValue<'ctx>, CompileError> {
         // Run semantic verification
@@ -84,18 +84,18 @@ impl<'ctx> CodeGen<'ctx> {
             let mut functions = HashMap::new();
             for call_name in body.get_calls() {
                 let resolved = self.resolve_func_name(&call_name);
-                if self.module.get_function(&resolved).is_some() 
-                    || self.templates.borrow().contains_key(&resolved) 
-                    || self.module.get_function(&call_name).is_some() 
-                    || self.fn_param_ptrs.borrow().contains_key(&resolved)
-                    || self.fn_param_ptrs.borrow().contains_key(&call_name)
+                if self.module.get_function(&resolved).is_some()
+                    || self.templates.borrow().contains_key(&resolved)
+                    || self.module.get_function(&call_name).is_some()
+                    || self.fn_param_decl.borrow().contains_key(&resolved)
+                    || self.fn_param_decl.borrow().contains_key(&call_name)
                 {
                     functions.insert(call_name, 0);
                 }
             }
             functions.insert(name.to_string(), params.len());
 
-            if let Err(err_code) = crate::compiler::analysis::verify::check_param_shapes(name, &params, ret_ty.as_ref(), &shapes) {
+            if let Err(err_code) = crate::compiler::analysis::verify::check_param_shapes(name, &params, &ret_ty, &shapes) {
                 return Err(CompileError::new(&err_code, &self.input_path, 1));
             }
             let mut param_types = self.import_param_decl.borrow().clone();
@@ -122,7 +122,7 @@ impl<'ctx> CodeGen<'ctx> {
             if let Err(err_code) = crate::compiler::analysis::verify::verify_expr(body, &mut verify_ctx) {
                 return Err(CompileError::new(&err_code, &self.input_path, 1));
             }
-            if let Err(err_code) = crate::compiler::analysis::verify::check_return_type(name, ret_ty.as_ref(), body, &verify_ctx) {
+            if let Err(err_code) = crate::compiler::analysis::verify::check_return_type(name, &ret_ty, body, &verify_ctx) {
                 return Err(CompileError::new(&err_code, &self.input_path, 1));
             }
         }
@@ -164,22 +164,18 @@ impl<'ctx> CodeGen<'ctx> {
         let basic_block = self.context.append_basic_block(function, "entry");
         self.builder.position_at_end(basic_block);
         let mut stack = Vec::new();
-        let param_ptrs = self.fn_param_ptrs.borrow().get(name).cloned().unwrap_or_else(|| vec![false; arg_count]);
-        let insts_in = self.fn_param_insts.borrow().get(name).cloned().unwrap_or_default();
         for i in 0..arg_count {
             // An instance parameter is borrowed and has no reference count:
             // returning it or yielding it from an if hands back the caller's
-            // own instance, never a new reference (llm_dup on it read before
-            // the block, and the caller then dropped the result).
-            let is_ptr = param_ptrs.get(i).copied().unwrap_or(false) && !insts_in.get(i).copied().unwrap_or(false);
+            // own instance, never a new reference.
+            let is_ptr = params[i].ty.callee_drops();
             stack.push(StackItem {
                 value: function.get_nth_param(i as u32).unwrap(),
                 state: VariableState::Available,
                 // A shape-typed parameter carries its shape (G, S, jn, insert).
                 shape: params[i].shape().map(str::to_string),
                 is_ptr,
-                owned: true,
-                known_non_ptr: params[i].ty.as_ref().is_some_and(|t| !t.returns_ptr()),
+                owned: is_ptr,
             });
         }
         let mut start_time = None;
@@ -213,23 +209,21 @@ impl<'ctx> CodeGen<'ctx> {
             let exit_span_fn = self.get_or_add_external_fn("llm_otel_exit_span", self.context.void_type().fn_type(&[], false));
             self.builder.build_call(exit_span_fn, &[], "exit_span").unwrap();
         }
-        let fn_owns_ret = self.fn_returns_ptr.borrow().get(name).copied().unwrap_or(false);
+        let fn_owns_ret = !matches!(ret_ty, ParamType::Shape(_)) && ret_ty.returns_ptr();
         if fn_owns_ret
             && ret_val.is_int_value()
             && self.infer_shape(body, &stack).is_none()
             && !self.is_owned_ptr(body, &stack)
-            && !self.is_known_non_ptr(body, &stack)
+            && !crate::compiler::analysis::is_null_sentinel(body)
         {
             let i64_type = self.context.i64_type();
             let dup_fn = self.get_or_add_external_fn("llm_dup", i64_type.fn_type(&[i64_type.into()], false));
             let call = self.builder.build_call(dup_fn, &[ret_val.into()], "ret_ref").unwrap();
             ret_val = self.get_call_res(call);
         }
-        // Instance parameters arrive borrowed: an instance has no reference
-        // count, so the caller keeps (and frees) it.
-        let param_insts = self.fn_param_insts.borrow().get(name).cloned().unwrap_or_default();
+        // Shape parameters arrive borrowed; skip auto-dropping them.
         for (i, item) in stack.iter().enumerate() {
-            if param_insts.get(i).copied().unwrap_or(false) {
+            if params[i].shape().is_some() {
                 continue;
             }
             if item.state == VariableState::Available {
@@ -354,10 +348,7 @@ impl<'ctx> CodeGen<'ctx> {
                 let cols: Vec<String> = fields
                     .iter()
                     .enumerate()
-                    .map(|(i, f)| match types.get(i).copied().flatten() {
-                        Some(t) => format!("{}:{}", f, t.name()),
-                        None => f.clone(),
-                    })
+                    .map(|(i, f)| format!("{}:{}", f, types[i].name()))
                     .collect();
                 sig.push_str(&format!("# {} {}\n", clean_name, cols.join(" ")));
             }
@@ -373,44 +364,22 @@ impl<'ctx> CodeGen<'ctx> {
             if exports.contains(&name.to_string()) {
                 let param_count = func.count_params();
                 sig.push_str(&format!(": {} {}", name, param_count));
-                // `owned`: the result is a pointer the caller now owns. Without
-                // it an importer took the result for a plain number: it never
-                // released it, and passed it to functions that release their
-                // parameters without a reference of its own (use after free).
-                // Shape instances are left out (no header, not releasable as
-                // a value).
-                let returns_ptr = self.fn_returns_ptr.borrow().get(name).copied().unwrap_or(false);
-                let returns_shape = self.fn_result_shapes.borrow().contains_key(name);
-                let ret_ty = self.fn_return_types.borrow().get(name).cloned();
-                if returns_ptr && !returns_shape && ret_ty.as_ref().is_none_or(|t| t.returns_ptr()) {
-                    sig.push_str(" owned");
-                }
-                if let Some(rt) = ret_ty {
-                    let rt_name = match &rt {
+                if let Some(rt) = self.fn_return_types.borrow().get(name) {
+                    let rt_name = match rt {
                         ParamType::Shape(s) if !prefix.is_empty() && s.starts_with(&prefix) => &s[prefix.len()..],
                         other => other.name(),
                     };
                     sig.push_str(&format!(" -> {}", rt_name));
                 }
-                // One entry per parameter, so importers check calls and pass
-                // ownership the way this function expects: the declared type,
-                // or for an untyped parameter `_` when this function releases
-                // it and `&` when it only borrows it (passes it to @ffi
-                // calls, reads it, uses it as an instance). Without `&` an
-                // importer took a reference for the callee that nobody
-                // released.
                 let decl = self.fn_param_decl.borrow().get(name).cloned().unwrap_or_default();
                 let names = self.fn_param_names.borrow().get(name).cloned();
-                let drops = self.fn_param_ptrs.borrow().get(name).cloned().unwrap_or_default();
-                let insts = self.fn_param_insts.borrow().get(name).cloned().unwrap_or_default();
                 if let Some(names) = names.filter(|n| n.len() == param_count as usize) {
                     for (i, n) in names.iter().enumerate() {
-                        let ty = match decl.get(i).cloned().flatten() {
-                            Some(t) => t.name().to_string(),
-                            None if drops.get(i).copied().unwrap_or(false) && !insts.get(i).copied().unwrap_or(false) => "_".to_string(),
-                            None => "&".to_string(),
+                        let ty_name = match &decl[i] {
+                            ParamType::Shape(s) if !prefix.is_empty() && s.starts_with(&prefix) => &s[prefix.len()..],
+                            other => other.name(),
                         };
-                        sig.push_str(&format!(" {}:{}", n, ty));
+                        sig.push_str(&format!(" {}:{}", n, ty_name));
                     }
                 }
                 sig.push('\n');
@@ -423,16 +392,30 @@ impl<'ctx> CodeGen<'ctx> {
                 name
             };
             if exports.contains(&clean_name.to_string()) {
-                sig.push_str(&format!(": {} {}\n", clean_name, params.len()));
+                sig.push_str(&format!(": {} {}", clean_name, params.len()));
+                if let Some(rt) = self.fn_return_types.borrow().get(clean_name) {
+                    let rt_name = match rt {
+                        ParamType::Shape(s) if !prefix.is_empty() && s.starts_with(&prefix) => &s[prefix.len()..],
+                        other => other.name(),
+                    };
+                    sig.push_str(&format!(" -> {}", rt_name));
+                }
+                for p in params {
+                    let ty_name = match &p.ty {
+                        ParamType::Shape(s) if !prefix.is_empty() && s.starts_with(&prefix) => &s[prefix.len()..],
+                        other => other.name(),
+                    };
+                    sig.push_str(&format!(" {}:{}", p.name, ty_name));
+                }
+                sig.push('\n');
             }
         }
         sig
     }
 
     pub fn analyze_module_types(&self, exprs: &[Expr]) {
-        // Imports are generated in source order, after this analysis; record
-        // which module each imported symbol comes from now, so the analysis
-        // can recognize calls into db and the like.
+        // Imports are generated in source order; record which module each
+        // imported symbol comes from now so codegen and verification see them.
         for expr in exprs {
             if let Expr::Import(module, symbol, _) = expr {
                 self.imports.borrow_mut().insert(symbol.clone(), module.clone());
@@ -447,431 +430,62 @@ impl<'ctx> CodeGen<'ctx> {
                 _ => None,
             })
             .collect();
-        {
-            let mut fn_rets = self.fn_return_types.borrow_mut();
-            for (k, v) in &all_returns {
-                fn_rets.insert(k.clone(), v.clone());
-                fn_rets.insert(self.mangle_name(k), v.clone());
-                fn_rets.insert(self.resolve_func_name(k), v.clone());
+
+        let mod_name = self.get_module_name().to_string();
+        let mut fn_rets = self.fn_return_types.borrow_mut();
+        for (k, v) in &all_returns {
+            fn_rets.insert(k.clone(), v.clone());
+            fn_rets.insert(self.mangle_name(k), v.clone());
+            fn_rets.insert(self.resolve_func_name(k), v.clone());
+            if mod_name != "main" && mod_name != "test" {
+                fn_rets.insert(format!("{}_{}", mod_name, k), v.clone());
             }
         }
+        drop(fn_rets);
+
         let mut fn_returns_ptr = self.fn_returns_ptr.borrow_mut();
-        let mut fn_param_ptrs = self.fn_param_ptrs.borrow_mut();
-        
-        // 1. Initialize user-defined functions
+        let mut decls = self.fn_param_decl.borrow_mut();
+        let mut names_map = self.fn_param_names.borrow_mut();
+        let mut shape_fns = Vec::new();
         for expr in exprs {
             let actual_expr = match expr {
                 Expr::Metadata(_, _, t) => &**t,
                 _ => expr,
             };
-            if let Expr::Define(name, params, _, _, _) = actual_expr {
-                fn_returns_ptr.insert(name.clone(), false);
-                let mangled = self.mangle_name(name);
-                let resolved = self.resolve_func_name(name);
-                fn_returns_ptr.insert(mangled.clone(), false);
-                fn_returns_ptr.insert(resolved.clone(), false);
-                
-                // Declared types seed the flags; untyped parameters start
-                // as plain values and are inferred below.
-                let ptrs: Vec<bool> = params.iter().map(|p| p.ty.as_ref().is_some_and(|t| t.callee_drops())).collect();
-                let inst: Vec<bool> = params.iter().map(|p| p.shape().is_some()).collect();
-                let decl: Vec<Option<crate::compiler::ast::ParamType>> = params.iter().map(|p| p.ty.clone()).collect();
-                let mut insts = self.fn_param_insts.borrow_mut();
-                let mut decls = self.fn_param_decl.borrow_mut();
-                for k in [name.clone(), mangled.clone(), resolved.clone()] {
-                    fn_param_ptrs.insert(k.clone(), ptrs.clone());
-                    insts.insert(k.clone(), inst.clone());
-                    if decl.iter().any(Option::is_some) {
-                        decls.insert(k.clone(), decl.clone());
-                    }
-                    self.fn_param_names.borrow_mut().insert(k, params.iter().map(|p| p.name.clone()).collect());
+            if let Expr::Define(name, params, body, exported, ret_ty) = actual_expr {
+                let is_shape = matches!(ret_ty, ParamType::Shape(_));
+                let returns_ptr = if is_shape { false } else { ret_ty.returns_ptr() };
+                let decl: Vec<ParamType> = params.iter().map(|p| p.ty.clone()).collect();
+                let pnames: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+                let mut keys = vec![name.clone(), self.mangle_name(name), self.resolve_func_name(name)];
+                if *exported && mod_name != "main" && mod_name != "test" {
+                    keys.push(format!("{}_{}", mod_name, name));
+                }
+                for k in &keys {
+                    fn_returns_ptr.insert(k.clone(), returns_ptr);
+                    decls.insert(k.clone(), decl.clone());
+                    names_map.insert(k.clone(), pnames.clone());
+                }
+                if is_shape {
+                    shape_fns.push((keys, params, body));
                 }
             }
         }
-        
-        // 2. Iterate to fixed point
-        let mut changed = true;
-        let mut iterations = 0;
-        while changed && iterations < 100 {
-            changed = false;
-            iterations += 1;
-            
-            for expr in exprs {
-                let actual_expr = match expr {
-                    Expr::Metadata(_, _, t) => &**t,
-                    _ => expr,
-                };
-                if let Expr::Define(name, params, body, _, _) = actual_expr {
-                    let mangled = self.mangle_name(name);
-                    let resolved = self.resolve_func_name(name);
-                    
-                    let current_params = fn_param_ptrs.get(name).cloned().unwrap_or_else(|| vec![false; params.len()]);
-                    
-                    // Run a recursive constraints check on body
-                    let mut stack_ptrs = current_params.clone();
-                    let mut new_params = current_params.clone();
-                    
-                    self.infer_constraints(body, &mut stack_ptrs, &mut new_params, &fn_returns_ptr, &fn_param_ptrs);
-                    
-                    // Parameters this function uses as instances.
-                    let declared = self.fn_param_decl.borrow().get(name).cloned().unwrap_or_default();
-                    let is_declared = |i: usize| declared.get(i).is_some_and(Option::is_some);
-                    let marks: Vec<usize> = self.inst_marks.borrow_mut().drain(..).filter(|i| !is_declared(*i)).collect();
-                    if !marks.is_empty() {
-                        let mut insts = self.fn_param_insts.borrow_mut();
-                        let mut cur = insts.get(name).cloned().unwrap_or_else(|| vec![false; params.len()]);
-                        let before = cur.clone();
-                        for i in marks {
-                            if i < cur.len() { cur[i] = true; }
-                        }
-                        if cur != before {
-                            for k in [name.clone(), mangled.clone(), resolved.clone()] {
-                                insts.insert(k, cur.clone());
-                            }
-                            changed = true;
-                        }
+        loop {
+            let mut changed = false;
+            for (keys, params, body) in &shape_fns {
+                let ret_stack: Vec<bool> = params.iter().map(|p| p.ty.callee_drops()).collect();
+                let new_val = body.returns_ptr_with_stack(&ret_stack, &fn_returns_ptr);
+                if fn_returns_ptr.get(&keys[0]).copied() != Some(new_val) {
+                    for k in keys {
+                        fn_returns_ptr.insert(k.clone(), new_val);
                     }
-
-                    // Parameters some caller passes a pointer to.
-                    let site_ptrs: Vec<(String, usize)> = self.call_site_ptrs.borrow_mut().drain(..).collect();
-                    for (callee, i) in site_ptrs {
-                        let keys = [callee.clone(), self.mangle_name(&callee), self.resolve_func_name(&callee)];
-                        let callee_declared = keys.iter().find_map(|k| self.fn_param_decl.borrow().get(k).cloned());
-                        if callee_declared.is_some_and(|d| d.get(i).is_some_and(Option::is_some)) {
-                            continue; // a declared type is final
-                        }
-                        let mut updated = None;
-                        if let Some(p) = keys.iter().find_map(|k| fn_param_ptrs.get(k)) {
-                            if i < p.len() && !p[i] {
-                                let mut p = p.clone();
-                                p[i] = true;
-                                updated = Some(p);
-                            }
-                        }
-                        if let Some(p) = updated {
-                            for k in &keys {
-                                if fn_param_ptrs.contains_key(k) {
-                                    fn_param_ptrs.insert(k.clone(), p.clone());
-                                }
-                            }
-                            changed = true;
-                        }
-                    }
-                    // Keep flags a call site just set on this function (recursion).
-                    let mut new_params: Vec<bool> = match fn_param_ptrs.get(name) {
-                        Some(cur) => cur.iter().zip(new_params.iter()).map(|(a, b)| *a || *b).collect(),
-                        None => new_params,
-                    };
-                    for (i, t) in declared.iter().enumerate() {
-                        if let (Some(t), Some(flag)) = (t, new_params.get_mut(i)) {
-                            *flag = t.callee_drops();
-                        }
-                    }
-
-                    if new_params != current_params {
-                        fn_param_ptrs.insert(name.clone(), new_params.clone());
-                        fn_param_ptrs.insert(mangled.clone(), new_params.clone());
-                        fn_param_ptrs.insert(resolved.clone(), new_params.clone());
-                        changed = true;
-                    }
-                    
-                    // Determine if the body returns a pointer. Instance
-                    // parameters are borrowed, so returning one (fill the
-                    // instance, hand it back) is not an owned result.
-                    let insts_now = self.fn_param_insts.borrow().get(name).cloned().unwrap_or_default();
-                    let ret_stack: Vec<bool> = fn_param_ptrs.get(name).unwrap().iter().enumerate()
-                        .map(|(i, &p)| p && !insts_now.get(i).copied().unwrap_or(false))
-                        .collect();
-                    let returns_ptr = body.returns_ptr_with_stack(&ret_stack, &fn_returns_ptr);
-                    if returns_ptr {
-                        if fn_returns_ptr.get(name) != Some(&true) {
-                            fn_returns_ptr.insert(name.clone(), true);
-                            fn_returns_ptr.insert(mangled.clone(), true);
-                            fn_returns_ptr.insert(resolved.clone(), true);
-                            changed = true;
-                        }
-                    }
+                    changed = true;
                 }
             }
-        }
-    }
-
-    fn infer_constraints(
-        &self,
-        expr: &Expr,
-        stack_ptrs: &mut Vec<bool>,
-        param_ptrs: &mut Vec<bool>,
-        fn_returns_ptr: &HashMap<String, bool>,
-        fn_param_ptrs: &HashMap<String, Vec<bool>>,
-    ) {
-        match expr {
-            Expr::Let(_, val_expr, body_expr) => {
-                self.infer_constraints(val_expr, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-                let val_ptr = val_expr.returns_ptr_with_stack(stack_ptrs, fn_returns_ptr);
-                stack_ptrs.push(val_ptr);
-                self.infer_constraints(body_expr, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-                stack_ptrs.pop();
+            if !changed {
+                break;
             }
-            Expr::Seq(l, r) => {
-                self.infer_constraints(l, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-                self.infer_constraints(r, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-            }
-            Expr::If(c, t, f) => {
-                self.infer_constraints(c, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-                self.infer_constraints(t, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-                self.infer_constraints(f, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-            }
-            Expr::Move(e) | Expr::Borrow(e) | Expr::MutBorrow(e) => {
-                self.infer_constraints(e, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-            }
-            Expr::Trap(t, f) => {
-                self.infer_constraints(t, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-                self.infer_constraints(f, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-            }
-            Expr::Cat(l, r) => {
-                self.mark_as_ptr(l, stack_ptrs, param_ptrs);
-                self.mark_as_ptr(r, stack_ptrs, param_ptrs);
-                self.infer_constraints(l, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-                self.infer_constraints(r, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-            }
-            Expr::Sub(s, b, l) => {
-                self.mark_as_ptr(s, stack_ptrs, param_ptrs);
-                self.infer_constraints(s, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-                self.infer_constraints(b, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-                self.infer_constraints(l, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-            }
-            Expr::Len(e) => {
-                self.mark_as_ptr(e, stack_ptrs, param_ptrs);
-                self.infer_constraints(e, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-            }
-            Expr::Loc(s, p) => {
-                self.mark_as_ptr(s, stack_ptrs, param_ptrs);
-                self.mark_as_ptr(p, stack_ptrs, param_ptrs);
-                self.infer_constraints(s, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-                self.infer_constraints(p, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-            }
-            Expr::Reg(s, r) => {
-                self.mark_as_ptr(s, stack_ptrs, param_ptrs);
-                self.mark_as_ptr(r, stack_ptrs, param_ptrs);
-                self.infer_constraints(s, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-                self.infer_constraints(r, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-            }
-            Expr::Split(s, d, idx) => {
-                self.mark_as_ptr(s, stack_ptrs, param_ptrs);
-                self.mark_as_ptr(d, stack_ptrs, param_ptrs);
-                self.infer_constraints(s, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-                self.infer_constraints(d, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-                self.infer_constraints(idx, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-            }
-            Expr::Write(h, s) => {
-                self.mark_as_ptr(h, stack_ptrs, param_ptrs);
-                self.mark_as_ptr(s, stack_ptrs, param_ptrs);
-                self.infer_constraints(h, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-                self.infer_constraints(s, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-            }
-            Expr::Apply(f, args) => {
-                self.infer_constraints(f, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-                for arg in args {
-                    self.infer_constraints(arg, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-                }
-                if let Expr::Identifier(ref callee_name) = **f {
-                    let resolved = self.resolve_func_name(callee_name);
-                    // The parameter rows of db exec, query, insert and get are
-                    // shape instances: a parameter handed straight to one of
-                    // them is used as an instance even though the body never
-                    // reads a field (it was released as a string).
-                    let db_rows_arg = match self.imports.borrow().get(callee_name).map(String::as_str) {
-                        Some("db") => match callee_name.as_str() {
-                            "exec" | "insert" => Some(2),
-                            "query" | "get" => Some(3),
-                            _ => None,
-                        },
-                        _ => None,
-                    };
-                    if let Some(i) = db_rows_arg {
-                        if let Some(arg) = args.get(i) {
-                            self.mark_as_inst(arg, stack_ptrs.len(), param_ptrs.len());
-                        }
-                    }
-                    // HTTP builtins whose first argument is a request handle (pointer),
-                    // plus set_guard_deny whose callback takes a request handle.
-                    if self.imports.borrow().get(callee_name).map(String::as_str) == Some("http") {
-                        match callee_name.as_str() {
-                            "reply" | "respond" | "guard_deny" | "ctx" | "set_ctx"
-                            | "body" | "read_body" | "body_error" | "get_header" => {
-                                if let Some(arg) = args.first() {
-                                    self.mark_as_ptr(arg, stack_ptrs, param_ptrs);
-                                }
-                            }
-                            "set_guard_deny" => {
-                                if let Some(Expr::Identifier(cb)) = args.first() {
-                                    self.call_site_ptrs.borrow_mut().push((cb.clone(), 0));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    
-                    if resolved == "verify" || resolved == "crypto_verify" {
-                        if args.len() >= 3 {
-                            self.mark_as_ptr(&args[0], stack_ptrs, param_ptrs);
-                            self.mark_as_ptr(&args[1], stack_ptrs, param_ptrs);
-                            self.mark_as_ptr(&args[2], stack_ptrs, param_ptrs);
-                        }
-                    } else if resolved == "sign" || resolved == "crypto_sign" {
-                        if args.len() >= 2 {
-                            self.mark_as_ptr(&args[0], stack_ptrs, param_ptrs);
-                            self.mark_as_ptr(&args[1], stack_ptrs, param_ptrs);
-                        }
-                    } else if let Some(param_types) = fn_param_ptrs.get(&resolved).or_else(|| fn_param_ptrs.get(callee_name)) {
-                        let callee_insts = {
-                            let fpi = self.fn_param_insts.borrow();
-                            fpi.get(&resolved).or_else(|| fpi.get(callee_name)).cloned().unwrap_or_default()
-                        };
-                        for (i, arg) in args.iter().enumerate() {
-                            if callee_insts.get(i).copied().unwrap_or(false) {
-                                self.mark_as_inst(arg, stack_ptrs.len(), param_ptrs.len());
-                            }
-                        }
-                        for (i, (arg, &is_ptr)) in args.iter().zip(param_types.iter()).enumerate() {
-                            if is_ptr {
-                                self.mark_as_ptr(arg, stack_ptrs, param_ptrs);
-                            } else if arg.returns_ptr_with_stack(stack_ptrs, fn_returns_ptr) {
-                                // The caller passes a pointer here, so the callee
-                                // owns (and must drop) this parameter even if its
-                                // body never uses it as one.
-                                self.call_site_ptrs.borrow_mut().push((callee_name.clone(), i));
-                            }
-                        }
-                    }
-                }
-            }
-            Expr::Get(inst, _, idx) => {
-                self.mark_as_inst(inst, stack_ptrs.len(), param_ptrs.len());
-                self.mark_as_ptr(inst, stack_ptrs, param_ptrs);
-                self.infer_constraints(inst, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-                self.infer_constraints(idx, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-            }
-            Expr::Set(inst, _, idx, val) => {
-                self.mark_as_inst(inst, stack_ptrs.len(), param_ptrs.len());
-                self.mark_as_ptr(inst, stack_ptrs, param_ptrs);
-                self.infer_constraints(inst, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-                self.infer_constraints(idx, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-                self.infer_constraints(val, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-            }
-            Expr::Unpack(expr, _) => {
-                self.mark_as_ptr(expr, stack_ptrs, param_ptrs);
-                self.infer_constraints(expr, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-            }
-            Expr::Join(l, r, _, _) => {
-                self.mark_as_ptr(l, stack_ptrs, param_ptrs);
-                self.mark_as_ptr(r, stack_ptrs, param_ptrs);
-                self.infer_constraints(l, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-                self.infer_constraints(r, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-            }
-            Expr::Pack(expr) => {
-                self.mark_as_inst(expr, stack_ptrs.len(), param_ptrs.len());
-                self.mark_as_ptr(expr, stack_ptrs, param_ptrs);
-                self.infer_constraints(expr, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-            }
-            Expr::Map(inst, _, func) => {
-                self.mark_as_inst(inst, stack_ptrs.len(), param_ptrs.len());
-                self.mark_as_ptr(inst, stack_ptrs, param_ptrs);
-                self.infer_constraints(inst, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-                self.infer_constraints(func, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-            }
-            Expr::Filter(inst, func) => {
-                self.mark_as_inst(inst, stack_ptrs.len(), param_ptrs.len());
-                self.mark_as_ptr(inst, stack_ptrs, param_ptrs);
-                self.infer_constraints(inst, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-                self.infer_constraints(func, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-            }
-            Expr::HttpClient(m, u, b) => {
-                self.mark_as_ptr(m, stack_ptrs, param_ptrs);
-                self.mark_as_ptr(u, stack_ptrs, param_ptrs);
-                self.mark_as_ptr(b, stack_ptrs, param_ptrs);
-                self.infer_constraints(m, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-                self.infer_constraints(u, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-                self.infer_constraints(b, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-            }
-            Expr::HttpServer(_, arg) => {
-                self.mark_as_ptr(arg, stack_ptrs, param_ptrs);
-                self.infer_constraints(arg, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-            }
-            Expr::FileOpen(p, m) => {
-                self.mark_as_ptr(p, stack_ptrs, param_ptrs);
-                self.mark_as_ptr(m, stack_ptrs, param_ptrs);
-                self.infer_constraints(p, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-                self.infer_constraints(m, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-            }
-            // Text operands: the value is a string.
-            Expr::Env(e) | Expr::Panic(e) | Expr::Read(e) => {
-                self.mark_as_ptr(e, stack_ptrs, param_ptrs);
-                self.infer_constraints(e, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-            }
-            Expr::HttpHeader(r, n) => {
-                self.mark_as_ptr(r, stack_ptrs, param_ptrs);
-                self.mark_as_ptr(n, stack_ptrs, param_ptrs);
-                self.infer_constraints(r, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-                self.infer_constraints(n, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-            }
-            // Numeric operands: nothing to mark, but a parameter used further
-            // down (`= sl $ s 2`) must still be found.
-            Expr::BinaryOp(_, l, r) | Expr::MoneyOp(_, l, r) | Expr::TimeGet(l, r) => {
-                self.infer_constraints(l, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-                self.infer_constraints(r, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-            }
-            Expr::Str(e) | Expr::MoneyStr(e) | Expr::New(_, e) => {
-                self.infer_constraints(e, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-            }
-            Expr::TimeSet(a, b, c, d, e, f) => {
-                for x in [a, b, c, d, e, f] {
-                    self.infer_constraints(x, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-                }
-            }
-            Expr::OtelEmit(t, a, b, c) => {
-                for x in [t, a, b, c] {
-                    self.infer_constraints(x, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-                }
-            }
-            Expr::Metadata(_, _, t) => {
-                self.infer_constraints(t, stack_ptrs, param_ptrs, fn_returns_ptr, fn_param_ptrs);
-            }
-            _ => {}
-        }
-    }
-
-    /// Records that `expr`, if it names a parameter, is used as a shape instance.
-    fn mark_as_inst(&self, expr: &Expr, stack_len: usize, param_count: usize) {
-        match expr {
-            Expr::DeBruijn(idx) => {
-                if *idx < stack_len {
-                    let actual_idx = stack_len - 1 - idx;
-                    if actual_idx < param_count {
-                        self.inst_marks.borrow_mut().push(actual_idx);
-                    }
-                }
-            }
-            Expr::Move(e) | Expr::Borrow(e) | Expr::MutBorrow(e) => self.mark_as_inst(e, stack_len, param_count),
-            _ => {}
-        }
-    }
-
-    fn mark_as_ptr(&self, expr: &Expr, stack_ptrs: &mut [bool], param_ptrs: &mut [bool]) {
-        match expr {
-            Expr::DeBruijn(idx) => {
-                if *idx < stack_ptrs.len() {
-                    let actual_idx = stack_ptrs.len() - 1 - idx;
-                    stack_ptrs[actual_idx] = true;
-                    if actual_idx < param_ptrs.len() {
-                        param_ptrs[actual_idx] = true;
-                    }
-                }
-            }
-            Expr::Move(e) | Expr::Borrow(e) | Expr::MutBorrow(e) => {
-                self.mark_as_ptr(e, stack_ptrs, param_ptrs);
-            }
-            _ => {}
         }
     }
 }

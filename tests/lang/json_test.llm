@@ -9,7 +9,7 @@ I json get_arr
 I json arr_len
 I json arr_get
 
-: main
+: main:int
     L raw_json "{\"code\":200,\"status\":\"ok\",\"data\":{\"user\":\"Alice\",\"hobbies\":[\"reading\",\"coding\"]}}"
 
     // Bind keys to variables to ensure zero leaks in Valgrind (affine type auto-drop)

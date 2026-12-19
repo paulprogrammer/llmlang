@@ -3,9 +3,9 @@
 // instead of dangling on scope exit (run under valgrind and ASan/LSan by
 // llm-test: no invalid reads/frees, an empty heap at exit).
 # Row name:str
-# Box name
+# Box name:str
 
-: same s:str want:str
+: same:int s:str want:str
     ? = sl $ s sl $ want
         ? = sf $ s $ want 0
             1
@@ -16,8 +16,8 @@
 : take_str_len:int s:str
     sl $ s
 
-// Untyped param inferred as pointer via sc (drops s on return).
-: greet s
+// String param via sc (drops s on return).
+: greet:str s:str
     sc "hi " $ s
 
 // Returning $ s from a :str function dup's before dropping s.
@@ -35,7 +35,7 @@
     . S $ b name 0 $ cell
     > b
 
-: round i:int hits:int
+: round:int i:int hits:int
     ? lt $ i 200
         L expected sc "item-" str + 3000 $ i
         L rows N Row 1
@@ -62,7 +62,7 @@
         @2 round + $ i 1 + $ hits $ hit
         $ hits
 
-: main
+: main:int
     ? = @2 round 0 0 200
         0
         1

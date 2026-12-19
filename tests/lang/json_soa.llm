@@ -1,6 +1,6 @@
-# User id score
+# User id:int score:int
 
-: main
+: main:int
     L u N User 2
     . S $ u id 0 101
     . S $ u score 0 500

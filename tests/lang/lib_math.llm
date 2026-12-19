@@ -1,13 +1,13 @@
 // Library Module: lib_math
 // Defines shared shapes and functions
 
-X # Point x y
+X # Point x:int y:int
 
-X : add x y
+X : add:int x:int y:int
     + $ x $ y
 
-X : triple x
+X : triple:int x:int
     * $ x 3
 
-X : greet name
+X : greet:str name:str
     sc "Hello, " $ name

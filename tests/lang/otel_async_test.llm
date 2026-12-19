@@ -4,16 +4,18 @@
 //   2. The oe (otel_emit) operator pushes to the MPSC queue
 //   3. Nested spans propagate trace context
 
+I io stdout
+
 // Auto-instrumented inner function
-M "otel" "inner_work" : inner x
+M "otel" "inner_work" : inner:int x:int
   + $ x 1
 
 // Auto-instrumented outer function that calls inner
-M "otel" "outer_work" : outer x
+M "otel" "outer_work" : outer:int x:int
   L result @ inner $ x
   + > result 10
 
-: main
+: main:int
   L val @ outer 5
-  . ) 1 sc str > val "\n"
+  . ) @0 stdout sc str > val "\n"
   0

@@ -1,5 +1,5 @@
 // expect: E022
 // Field types belong in shape declarations; a let binding takes none.
-: main
+: main:int
     L total:int 5
     $ total

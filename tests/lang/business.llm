@@ -1,14 +1,14 @@
 // Business Primitives
 
-# Product id score price
+# Product id:int score:int price:money
 
-: double_price p
+: double_price:money p:money
     %* $ p %2.00
 
-: is_high_score id score price
+: is_high_score:bool id:int score:int price:money
     gt $ score 500
 
-: main
+: main:int
     L p N Product 3
     . S $ p id 0 1
     . S $ p score 0 100
