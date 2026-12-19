@@ -1,30 +1,24 @@
 //! Core memory management, atomic reference counting, exact runtime value
-//! tagging, component type registry, and SoA adopted-cell tracking.
+//! tagging, component type registry, and schema-driven SoA allocation/drops.
 //!
-//! Every heap object allocated via `llm_rt_alloc` is tracked in a 64-shard
-//! `LiveRegistry` (indexed by pointer hash, protected by per-shard `RwLock`)
-//! alongside its `LlmRtHeader` (`magic`, `type`, atomic `ref_cnt`).
-//!
-//! Because `llm_drop`, `llm_dup`, `llm_rt_header`, `llm_rt_is_type`, and
-//! `llm_rt_probe` consult `LiveRegistry` first, arbitrary 64-bit integers
-//! (including file descriptors, large money amounts, and `f64` bit patterns)
-//! are never dereferenced and no `process_vm_readv` / `mach_vm_read_overwrite`
-//! memory probes are needed.
-//!
-//! Compiler-emitted string constants register their payload pointers once at
-//! startup via `llm_rt_register_static_strs` into a zero-allocation intrusive
-//! linked list so `db_param_kind` recognizes string literals exactly.
+//! Every heap object allocated via `llm_rt_alloc` or `llm_soa_alloc` carries an
+//! `LlmRtHeader` (`magic`, `type`, atomic `ref_cnt`) 12 bytes before its
+//! payload. Immortal static strings emitted by the compiler, stdio handles,
+//! and DB NULL use `LLM_RT_IMMORTAL` in the same header layout so `llm_dup`,
+//! `llm_drop`, `llm_rt_header`, `llm_rt_is_type`, and `llm_rt_probe` operate
+//! directly via header loads and atomics without global lock tables.
 
 use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr};
-use std::mem::size_of;
-use std::sync::atomic::{AtomicIsize, AtomicPtr, AtomicU32, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::mem::{align_of, size_of};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
 
 pub type DropFn = extern "C" fn(obj: c_long);
 
-const LLM_RT_MAGIC: u32 = 0x4C4C_4D52;
-const LLM_RT_IMMORTAL: u32 = 0xFFFF_FFFF;
-const LLM_RT_PREFIX: usize = 16;
+pub const LLM_RT_MAGIC: u32 = 0x4C4C_4D52;
+pub const LLM_RT_IMMORTAL: u32 = 0xFFFF_FFFF;
+pub const LLM_RT_PREFIX: usize = 16;
+pub const LLM_SOA_PREFIX: usize = 32;
 
 pub const RT_TYPE_RAW: u32 = 0;
 pub const RT_TYPE_STRING: u32 = 1;
@@ -36,8 +30,14 @@ pub const RT_TYPE_TLS_CONFIG: u32 = 6;
 pub const RT_TYPE_TLS_CTX: u32 = 7;
 pub const RT_TYPE_CRYPTO_KEY: u32 = 8;
 pub const RT_TYPE_BYTES: u32 = 9;
+pub const RT_TYPE_SOA: u32 = 10;
 const RT_TYPE_FIRST_DYNAMIC: usize = 64;
 const RT_TYPE_MAX: usize = 256;
+
+pub const SOA_COL_INT: u8 = 0;
+pub const SOA_COL_F64: u8 = 1;
+pub const SOA_COL_STR: u8 = 2;
+pub const SOA_COL_BYTES: u8 = 3;
 
 #[inline]
 unsafe fn cstr_bytes<'a>(p: *const c_char) -> Option<&'a [u8]> {
@@ -55,300 +55,26 @@ pub struct LlmRtHeader {
     pub ref_cnt: AtomicU32,
 }
 
+#[repr(C)]
+pub struct LlmSoaPrefix {
+    pub ptr_mask: u64,
+    pub field_count: u32,
+    pub flags: u32,
+    pub _pad: u32,
+    pub header: LlmRtHeader,
+}
+
+const _: () = {
+    assert!(size_of::<LlmRtHeader>() == 12);
+    assert!(size_of::<LlmSoaPrefix>() == LLM_SOA_PREFIX);
+    assert!(LLM_SOA_PREFIX - std::mem::offset_of!(LlmSoaPrefix, header) == size_of::<LlmRtHeader>());
+};
+
 #[cfg(not(any(test, feature = "stubs")))]
 extern "C" {
     fn llm_drop_json(s: c_long);
     fn llm_drop_socket(s: c_long);
     fn llm_drop_db(s: c_long);
-}
-
-// ------------------------------------------------------------ exact live object table
-
-const NUM_SHARDS: usize = 64;
-const INLINE_CAP: usize = 8;
-
-/// Open-addressing hash table per shard. Keeps up to `INLINE_CAP` entries
-/// inline (zero heap allocations for small/medium programs) and frees its
-/// overflow `Vec` as soon as `live` returns to 0 so Valgrind sees 0 bytes in
-/// use at exit.
-struct ShardTable {
-    inline: [(usize, u32); INLINE_CAP],
-    inline_len: usize,
-    overflow: Vec<(usize, u32)>,
-    live: usize,
-    tombstones: usize,
-}
-
-impl ShardTable {
-    const fn new() -> Self {
-        ShardTable {
-            inline: [(0, 0); INLINE_CAP],
-            inline_len: 0,
-            overflow: Vec::new(),
-            live: 0,
-            tombstones: 0,
-        }
-    }
-
-    #[inline]
-    fn hash(ptr: usize) -> usize {
-        // Splitmix-style bit mix for 16-byte aligned pointers.
-        let mut x = (ptr >> 4) as u64;
-        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        (x ^ (x >> 31)) as usize
-    }
-
-    fn get(&self, ptr: usize) -> Option<u32> {
-        if ptr <= 1 {
-            return None;
-        }
-        if self.overflow.is_empty() {
-            for &(k, ty) in &self.inline[..self.inline_len] {
-                if k == ptr {
-                    return Some(ty);
-                }
-            }
-            return None;
-        }
-        let mask = self.overflow.len() - 1;
-        let mut idx = Self::hash(ptr) & mask;
-        loop {
-            let (k, ty) = self.overflow[idx];
-            if k == ptr {
-                return Some(ty);
-            }
-            if k == 0 {
-                return None;
-            }
-            idx = (idx + 1) & mask;
-        }
-    }
-
-    fn rehash(&mut self, new_cap: usize) {
-        let mut next = vec![(0usize, 0u32); new_cap];
-        let mask = new_cap - 1;
-        for &(k, ty) in &self.overflow {
-            if k > 1 {
-                let mut idx = Self::hash(k) & mask;
-                while next[idx].0 != 0 {
-                    idx = (idx + 1) & mask;
-                }
-                next[idx] = (k, ty);
-            }
-        }
-        self.overflow = next;
-        self.tombstones = 0;
-    }
-
-    fn insert(&mut self, ptr: usize, ty: u32) {
-        debug_assert!(ptr > 1);
-        if self.overflow.is_empty() {
-            for entry in &mut self.inline[..self.inline_len] {
-                if entry.0 == ptr {
-                    entry.1 = ty;
-                    return;
-                }
-            }
-            if self.inline_len < INLINE_CAP {
-                self.inline[self.inline_len] = (ptr, ty);
-                self.inline_len += 1;
-                self.live += 1;
-                return;
-            }
-            // Spill to overflow open-addressing table.
-            self.overflow = vec![(0usize, 0u32); 32];
-            let mask = 31;
-            for &(k, t) in &self.inline[..self.inline_len] {
-                let mut idx = Self::hash(k) & mask;
-                while self.overflow[idx].0 != 0 {
-                    idx = (idx + 1) & mask;
-                }
-                self.overflow[idx] = (k, t);
-            }
-            self.inline_len = 0;
-            self.tombstones = 0;
-        }
-
-        if (self.live + self.tombstones + 1) * 10 >= self.overflow.len() * 7 {
-            let target = (self.live * 2).next_power_of_two().max(32);
-            self.rehash(target);
-        }
-        let mask = self.overflow.len() - 1;
-        let mut idx = Self::hash(ptr) & mask;
-        let mut first_tomb: Option<usize> = None;
-        loop {
-            let (k, _) = self.overflow[idx];
-            if k == ptr {
-                self.overflow[idx].1 = ty;
-                return;
-            }
-            if k == 1 && first_tomb.is_none() {
-                first_tomb = Some(idx);
-            } else if k == 0 {
-                let slot = match first_tomb {
-                    Some(t) => {
-                        self.tombstones -= 1;
-                        t
-                    }
-                    None => idx,
-                };
-                self.overflow[slot] = (ptr, ty);
-                self.live += 1;
-                return;
-            }
-            idx = (idx + 1) & mask;
-        }
-    }
-
-    fn remove(&mut self, ptr: usize) -> Option<u32> {
-        if ptr <= 1 {
-            return None;
-        }
-        if self.overflow.is_empty() {
-            for i in 0..self.inline_len {
-                if self.inline[i].0 == ptr {
-                    let ty = self.inline[i].1;
-                    self.inline_len -= 1;
-                    self.inline[i] = self.inline[self.inline_len];
-                    self.live -= 1;
-                    return Some(ty);
-                }
-            }
-            return None;
-        }
-        let mask = self.overflow.len() - 1;
-        let mut idx = Self::hash(ptr) & mask;
-        loop {
-            let (k, ty) = self.overflow[idx];
-            if k == ptr {
-                self.overflow[idx] = (1, 0);
-                self.live -= 1;
-                self.tombstones += 1;
-                if self.live == 0 {
-                    // Release backing memory when shard becomes empty (Valgrind 0-byte exit).
-                    self.overflow = Vec::new();
-                    self.tombstones = 0;
-                }
-                return Some(ty);
-            }
-            if k == 0 {
-                return None;
-            }
-            idx = (idx + 1) & mask;
-        }
-    }
-}
-
-#[repr(align(64))]
-struct AlignedShard(RwLock<ShardTable>);
-
-const NEW_SHARD: AlignedShard = AlignedShard(RwLock::new(ShardTable::new()));
-static LIVE: [AlignedShard; NUM_SHARDS] = [NEW_SHARD; NUM_SHARDS];
-
-#[inline]
-fn shard_of(ptr: usize) -> &'static RwLock<ShardTable> {
-    let idx = ((ptr >> 4) ^ (ptr >> 12)) & (NUM_SHARDS - 1);
-    &LIVE[idx].0
-}
-
-// ------------------------------------------------------------ static string table
-
-/// Intrusive node emitted in `.data` by `CodeGen::emit_static_str_registration`
-/// (zero heap allocation).
-#[repr(C)]
-pub struct StaticStrNode {
-    pub next: *mut StaticStrNode,
-    pub ptrs: *const c_long,
-    pub len: usize,
-    pub min_addr: usize,
-    pub max_addr: usize,
-}
-
-static G_STATIC_STRS: AtomicPtr<StaticStrNode> = AtomicPtr::new(std::ptr::null_mut());
-
-#[no_mangle]
-pub extern "C" fn llm_rt_register_static_strs(node: *mut StaticStrNode) {
-    if node.is_null() {
-        return;
-    }
-    unsafe {
-        let len = (*node).len;
-        let ptrs = (*node).ptrs;
-        if len == 0 || ptrs.is_null() {
-            return;
-        }
-        let mut min_a = usize::MAX;
-        let mut max_a = 0usize;
-        for i in 0..len {
-            let p = *ptrs.add(i) as usize;
-            if p < min_a {
-                min_a = p;
-            }
-            if p > max_a {
-                max_a = p;
-            }
-        }
-        (*node).min_addr = min_a;
-        (*node).max_addr = max_a;
-        let mut head = G_STATIC_STRS.load(Ordering::Acquire);
-        loop {
-            (*node).next = head;
-            match G_STATIC_STRS.compare_exchange_weak(
-                head,
-                node,
-                Ordering::Release,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(h) => head = h,
-            }
-        }
-    }
-}
-
-pub fn rt_is_static_str(v: c_long) -> bool {
-    let addr = v as usize;
-    if addr == 0 {
-        return false;
-    }
-    let mut cur = G_STATIC_STRS.load(Ordering::Acquire);
-    while !cur.is_null() {
-        unsafe {
-            let n = &*cur;
-            if addr >= n.min_addr && addr <= n.max_addr {
-                for i in 0..n.len {
-                    if *n.ptrs.add(i) == v {
-                        return true;
-                    }
-                }
-            }
-            cur = n.next;
-        }
-    }
-    false
-}
-
-#[no_mangle]
-pub extern "C" fn llm_rt_is_static_str(v: c_long) -> c_int {
-    c_int::from(rt_is_static_str(v))
-}
-
-/// Registers an immortal static runtime object (such as the DB NULL sentinel)
-/// in `LiveRegistry` so `llm_rt_header` / `llm_rt_probe` / `llm_rt_is_type`
-/// recognize it without dereferencing unmapped memory.
-pub fn rt_register_immortal(ptr: *const c_void, ty: u32) {
-    let addr = ptr as usize;
-    if addr <= 1 {
-        return;
-    }
-    let mut g = shard_of(addr).write().unwrap_or_else(|e| e.into_inner());
-    g.insert(addr, ty);
-}
-
-#[no_mangle]
-pub extern "C" fn llm_rt_register_immortal(ptr: *const c_void, ty: c_uint) {
-    rt_register_immortal(ptr, ty);
 }
 
 // ------------------------------------------------------------ open type registry
@@ -402,7 +128,7 @@ impl TypeRegistry {
 
 static TYPES: Mutex<TypeRegistry> = Mutex::new(TypeRegistry::new());
 
-static BUILTIN_NAMES: [&CStr; 10] = [
+static BUILTIN_NAMES: [&CStr; 11] = [
     c"raw",
     c"string",
     c"json",
@@ -413,6 +139,7 @@ static BUILTIN_NAMES: [&CStr; 10] = [
     c"tls_ctx",
     c"crypto_key",
     c"bytes",
+    c"soa",
 ];
 
 #[no_mangle]
@@ -473,42 +200,51 @@ pub extern "C" fn llm_rt_type_name(ty: c_uint) -> *const c_char {
     c"unknown".as_ptr()
 }
 
-// ------------------------------------------------------------ probes & allocation
+// ------------------------------------------------------------ direct headers & allocation
 
-pub fn rt_probe(v: c_long) -> Option<u32> {
-    let addr = v as usize;
-    if addr <= 1 {
+#[inline]
+fn header_ptr(v: c_long) -> Option<*mut LlmRtHeader> {
+    if v == 0 {
         return None;
     }
-    let g = shard_of(addr).read().unwrap_or_else(|e| e.into_inner());
-    g.get(addr)
+    let addr = v as usize;
+    if addr < size_of::<LlmRtHeader>() || addr % align_of::<LlmRtHeader>() != 0 {
+        return None;
+    }
+    let hdr = (addr - size_of::<LlmRtHeader>()) as *mut LlmRtHeader;
+    // SAFETY: compiler type discipline guarantees any non-zero managed
+    // value points immediately after a 4-byte-aligned `LlmRtHeader`.
+    unsafe {
+        if (*hdr).magic == LLM_RT_MAGIC {
+            Some(hdr)
+        } else {
+            None
+        }
+    }
 }
 
-/// Atomically checks whether `v` is a live runtime object and, if so, acquires
-/// a reference while holding the shard read lock. Returns `Some((ty, needs_drop))`
-/// where `needs_drop` is `false` for immortal objects and `true` when the caller
-/// now owns one reference to release via [`drop_val`].
+pub fn rt_probe(v: c_long) -> Option<u32> {
+    header_ptr(v).map(|h| unsafe { (*h).ty })
+}
+
+/// Atomically checks whether `v` has a valid header and acquires a reference.
+/// Returns `Some((ty, needs_drop))` where `needs_drop` is `false` for immortal
+/// objects and `true` when the caller now owns one reference to release via
+/// [`drop_val`].
 pub fn rt_probe_and_dup(v: c_long) -> Option<(u32, bool)> {
-    let addr = v as usize;
-    if addr <= 1 {
-        return None;
-    }
-    let g = shard_of(addr).read().unwrap_or_else(|e| e.into_inner());
-    let ty = g.get(addr)?;
-    let header = header_ptr(addr) as *const LlmRtHeader;
-    // SAFETY: `addr` is in `LiveRegistry` and we hold the shard read lock, so
-    // `llm_drop` cannot remove or free the header until we drop `g`.
+    let hdr = header_ptr(v)?;
+    // SAFETY: `hdr` points to a valid `LlmRtHeader` with `LLM_RT_MAGIC`.
     unsafe {
-        let mut rc = (*header).ref_cnt.load(Ordering::Acquire);
+        let ty = (*hdr).ty;
+        let mut rc = (*hdr).ref_cnt.load(Ordering::Acquire);
         loop {
             if rc == LLM_RT_IMMORTAL {
                 return Some((ty, false));
             }
             if rc == 0 {
-                // Object is currently tearing down in `llm_drop`.
                 return None;
             }
-            match (*header).ref_cnt.compare_exchange_weak(
+            match (*hdr).ref_cnt.compare_exchange_weak(
                 rc,
                 rc + 1,
                 Ordering::AcqRel,
@@ -531,16 +267,7 @@ pub extern "C" fn llm_rt_probe(v: c_long) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn llm_rt_header(v: c_long) -> *mut LlmRtHeader {
-    let addr = v as usize;
-    if addr <= 1 {
-        return std::ptr::null_mut();
-    }
-    let g = shard_of(addr).read().unwrap_or_else(|e| e.into_inner());
-    if g.get(addr).is_some() {
-        (addr - size_of::<LlmRtHeader>()) as *mut LlmRtHeader
-    } else {
-        std::ptr::null_mut()
-    }
+    header_ptr(v).unwrap_or(std::ptr::null_mut())
 }
 
 pub fn rt_is_type(v: c_long, ty: u32) -> bool {
@@ -552,34 +279,23 @@ pub extern "C" fn llm_rt_is_type(v: c_long, ty: c_uint) -> c_int {
     c_int::from(rt_is_type(v, ty))
 }
 
-#[inline]
-fn header_ptr(addr: usize) -> *mut LlmRtHeader {
-    (addr - size_of::<LlmRtHeader>()) as *mut LlmRtHeader
-}
-
 pub fn rt_alloc(size: usize, ty: u32) -> *mut c_void {
     let Some(total) = LLM_RT_PREFIX.checked_add(size) else {
         return std::ptr::null_mut();
     };
     // SAFETY: allocates `LLM_RT_PREFIX + size` bytes and initializes the `LlmRtHeader` prefix.
-    let payload = unsafe {
+    unsafe {
         let base = libc::malloc(total) as *mut u8;
         if base.is_null() {
             return std::ptr::null_mut();
         }
         let payload = base.add(LLM_RT_PREFIX);
-        let header = header_ptr(payload as usize);
+        let header = (payload as usize - size_of::<LlmRtHeader>()) as *mut LlmRtHeader;
         (*header).magic = LLM_RT_MAGIC;
         (*header).ty = ty;
         (*header).ref_cnt = AtomicU32::new(1);
-        payload
-    };
-    let addr = payload as usize;
-    {
-        let mut g = shard_of(addr).write().unwrap_or_else(|e| e.into_inner());
-        g.insert(addr, ty);
+        payload as *mut c_void
     }
-    payload as *mut c_void
 }
 
 #[no_mangle]
@@ -614,22 +330,102 @@ pub extern "C" fn llm_rt_strdup(s: *const c_char) -> *mut c_char {
     alloc_string_bytes(bytes)
 }
 
+unsafe fn alloc_soa_inner(count: c_long, nfields: usize, col_types: *const u8) -> *mut c_long {
+    let nrows = count.max(0) as usize;
+    let Some(desc_bytes) = nfields
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(size_of::<c_long>()))
+    else {
+        return std::ptr::null_mut();
+    };
+    let Some(total) = LLM_SOA_PREFIX
+        .checked_add(desc_bytes)
+        .and_then(|n| n.checked_add(nfields))
+    else {
+        return std::ptr::null_mut();
+    };
+    let base = libc::malloc(total) as *mut u8;
+    if base.is_null() {
+        return std::ptr::null_mut();
+    }
+
+    let mut ptr_mask: u64 = 0;
+    if !col_types.is_null() {
+        for c in 0..nfields.min(64) {
+            let ct = *col_types.add(c);
+            if ct == SOA_COL_STR || ct == SOA_COL_BYTES {
+                ptr_mask |= 1u64 << c;
+            }
+        }
+    }
+
+    let prefix = base as *mut LlmSoaPrefix;
+    std::ptr::write(
+        prefix,
+        LlmSoaPrefix {
+            ptr_mask,
+            field_count: nfields as u32,
+            flags: 0,
+            _pad: 0,
+            header: LlmRtHeader {
+                magic: LLM_RT_MAGIC,
+                ty: RT_TYPE_SOA,
+                ref_cnt: AtomicU32::new(1),
+            },
+        },
+    );
+
+    let payload = base.add(LLM_SOA_PREFIX) as *mut c_long;
+    *payload = nrows as c_long;
+    let col_types_dst = (payload as *mut u8).add(desc_bytes);
+    if !col_types.is_null() {
+        if nfields > 0 {
+            std::ptr::copy_nonoverlapping(col_types, col_types_dst, nfields);
+        }
+    } else if nfields > 0 {
+        std::ptr::write_bytes(col_types_dst, SOA_COL_INT, nfields);
+    }
+
+    let alloc_rows = nrows.max(1);
+    let Some(col_bytes) = alloc_rows.checked_mul(size_of::<c_long>()) else {
+        libc::free(base as *mut c_void);
+        return std::ptr::null_mut();
+    };
+    for c in 0..nfields {
+        let mut col: *mut c_void = std::ptr::null_mut();
+        if libc::posix_memalign(&mut col, 64, col_bytes) != 0 || col.is_null() {
+            for prev in 0..c {
+                libc::free(*payload.add(1 + prev) as *mut c_void);
+            }
+            libc::free(base as *mut c_void);
+            return std::ptr::null_mut();
+        }
+        std::ptr::write_bytes(col as *mut u8, 0, col_bytes);
+        *payload.add(1 + c) = col as c_long;
+    }
+
+    payload
+}
+
+pub fn soa_alloc(count: usize, col_types: &[u8]) -> *mut c_long {
+    // SAFETY: `col_types` is valid for `col_types.len()` bytes.
+    unsafe { alloc_soa_inner(count as c_long, col_types.len(), col_types.as_ptr()) }
+}
+
 #[no_mangle]
-pub extern "C" fn llm_alloc(size: c_long) -> *mut c_void {
-    let mut ptr: *mut c_void = std::ptr::null_mut();
-    let alloc_sz = if size > 0 { size as usize } else { 1 };
-    // SAFETY: allocates 64-byte aligned memory and zeroes `size` bytes on success.
-    unsafe {
-        if size < 0 || libc::posix_memalign(&mut ptr, 64, alloc_sz) != 0 {
-            eprintln!(
-                "llmlang: out of memory allocating a shape instance ({} bytes)",
-                size
-            );
-            std::process::abort();
-        }
-        if size > 0 {
-            std::ptr::write_bytes(ptr as *mut u8, 0, size as usize);
-        }
+pub extern "C" fn llm_soa_alloc(
+    count: c_long,
+    field_count: c_long,
+    col_types: *const u8,
+) -> *mut c_long {
+    if count < 0 || field_count < 0 {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: caller guarantees `col_types` is null or readable for `field_count` bytes.
+    let ptr = unsafe { alloc_soa_inner(count, field_count as usize, col_types) };
+    if ptr.is_null() {
+        eprintln!("llmlang: out of memory allocating a shape instance");
+        std::process::abort();
     }
     ptr
 }
@@ -637,16 +433,11 @@ pub extern "C" fn llm_alloc(size: c_long) -> *mut c_void {
 // ------------------------------------------------------------ dup & drop
 
 pub fn dup(s: c_long) -> c_long {
-    let addr = s as usize;
-    if addr <= 1 {
-        return s;
-    }
-    let g = shard_of(addr).read().unwrap_or_else(|e| e.into_inner());
-    if g.get(addr).is_some() {
-        let header = (addr - size_of::<LlmRtHeader>()) as *const LlmRtHeader;
+    if let Some(hdr) = header_ptr(s) {
+        // SAFETY: `hdr` points to a valid `LlmRtHeader` with `LLM_RT_MAGIC`.
         unsafe {
-            if (*header).ref_cnt.load(Ordering::Relaxed) != LLM_RT_IMMORTAL {
-                (*header).ref_cnt.fetch_add(1, Ordering::Relaxed);
+            if (*hdr).ref_cnt.load(Ordering::Relaxed) != LLM_RT_IMMORTAL {
+                (*hdr).ref_cnt.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -667,39 +458,51 @@ fn lookup_drop_fn(ty: u32) -> Option<DropFn> {
     reg.entries[t].drop_fn
 }
 
-pub fn drop_val(s: c_long) {
-    let addr = s as usize;
-    if addr <= 1 {
-        return;
-    }
-    let ty = {
-        let g = shard_of(addr).read().unwrap_or_else(|e| e.into_inner());
-        let Some(ty) = g.get(addr) else {
-            return;
-        };
-        let header = (addr - size_of::<LlmRtHeader>()) as *const LlmRtHeader;
-        unsafe {
-            if (*header).ref_cnt.load(Ordering::Relaxed) == LLM_RT_IMMORTAL {
-                return;
+unsafe fn drop_soa_payload(addr: usize) {
+    let prefix = (addr - LLM_SOA_PREFIX) as *const LlmSoaPrefix;
+    let nfields = (*prefix).field_count as usize;
+    let base = addr as *const c_long;
+    let count = (*base).max(0) as usize;
+    let col_types = (addr + (1 + nfields) * size_of::<c_long>()) as *const u8;
+    for c in 0..nfields {
+        let col_ptr = *base.add(1 + c) as *mut c_long;
+        if !col_ptr.is_null() {
+            let ct = *col_types.add(c);
+            if ct == SOA_COL_STR || ct == SOA_COL_BYTES {
+                for r in 0..count {
+                    let cell = *col_ptr.add(r);
+                    if cell != 0 {
+                        drop_val(cell);
+                    }
+                }
             }
-            if (*header).ref_cnt.fetch_sub(1, Ordering::AcqRel) != 1 {
-                return;
-            }
+            libc::free(col_ptr as *mut c_void);
         }
+    }
+    libc::free(prefix as *mut c_void);
+}
+
+pub fn drop_val(s: c_long) {
+    let Some(header) = header_ptr(s) else {
+        return;
+    };
+    let addr = s as usize;
+    let ty = unsafe {
+        if (*header).ref_cnt.load(Ordering::Relaxed) == LLM_RT_IMMORTAL {
+            return;
+        }
+        if (*header).ref_cnt.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return;
+        }
+        let ty = (*header).ty;
+        (*header).magic = 0;
         ty
     };
 
-    // Remove under write lock before running destructor or freeing so no
-    // concurrent reader can observe freed memory and malloc address reuse
-    // cannot collide with this entry.
-    {
-        let mut g = shard_of(addr).write().unwrap_or_else(|e| e.into_inner());
-        g.remove(addr);
-    }
-
-    let header = (addr - size_of::<LlmRtHeader>()) as *mut LlmRtHeader;
-    unsafe {
-        (*header).magic = 0;
+    if ty == RT_TYPE_SOA {
+        // SAFETY: `addr` is an `RT_TYPE_SOA` payload allocated by `llm_soa_alloc` with refcount 0.
+        unsafe { drop_soa_payload(addr) };
+        return;
     }
 
     match ty {
@@ -765,116 +568,6 @@ pub extern "C" fn llm_drop(s: c_long) {
     drop_val(s);
 }
 
-// ------------------------------------------------------------ SoA adopted cells
-
-struct AdoptedEntry {
-    instance: usize,
-    vals: Vec<c_long>,
-}
-
-const ADOPT_SHARDS: usize = 64;
-#[repr(align(64))]
-struct AlignedAdoptShard(Mutex<Vec<AdoptedEntry>>);
-const NEW_ADOPT: AlignedAdoptShard = AlignedAdoptShard(Mutex::new(Vec::new()));
-static ADOPTED: [AlignedAdoptShard; ADOPT_SHARDS] = [NEW_ADOPT; ADOPT_SHARDS];
-static ADOPTED_LIVE: AtomicIsize = AtomicIsize::new(0);
-
-#[inline]
-fn adopt_shard_of(inst: usize) -> &'static Mutex<Vec<AdoptedEntry>> {
-    let idx = ((inst >> 4) ^ (inst >> 14)) & (ADOPT_SHARDS - 1);
-    &ADOPTED[idx].0
-}
-
-pub fn soa_adopt_slice(inst: usize, slice: &[c_long]) {
-    if inst == 0 || slice.is_empty() {
-        return;
-    }
-    let mut bucket = adopt_shard_of(inst).lock().unwrap_or_else(|e| e.into_inner());
-    for entry in bucket.iter_mut() {
-        if entry.instance == inst {
-            entry.vals.extend_from_slice(slice);
-            return;
-        }
-    }
-    bucket.push(AdoptedEntry {
-        instance: inst,
-        vals: slice.to_vec(),
-    });
-    ADOPTED_LIVE.fetch_add(1, Ordering::Relaxed);
-}
-
-#[no_mangle]
-pub extern "C" fn llm_soa_adopt_cells(instance: *mut c_void, vals: *const c_long, n: c_long) {
-    if instance.is_null() || vals.is_null() || n <= 0 {
-        return;
-    }
-    let slice = unsafe { std::slice::from_raw_parts(vals, n as usize) };
-    soa_adopt_slice(instance as usize, slice);
-}
-
-#[no_mangle]
-pub extern "C" fn llm_soa_adopt(instance: c_long, val: c_long) {
-    soa_adopt_slice(instance as usize, &[val]);
-}
-
-pub fn soa_adopted_sorted(inst: usize) -> Vec<c_long> {
-    if inst == 0 || ADOPTED_LIVE.load(Ordering::Relaxed) == 0 {
-        return Vec::new();
-    }
-    let mut copy: Vec<c_long> = {
-        let bucket = adopt_shard_of(inst).lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = bucket.iter().find(|e| e.instance == inst) else {
-            return Vec::new();
-        };
-        entry.vals.clone()
-    };
-    copy.sort_unstable();
-    copy
-}
-
-fn release_adopted(inst: usize) {
-    if ADOPTED_LIVE.load(Ordering::Relaxed) == 0 {
-        return;
-    }
-    let found = {
-        let mut bucket = adopt_shard_of(inst).lock().unwrap_or_else(|e| e.into_inner());
-        let pos = bucket.iter().position(|e| e.instance == inst);
-        pos.map(|idx| {
-            let entry = bucket.swap_remove(idx);
-            if bucket.is_empty() {
-                // Drop Vec capacity so Valgrind sees 0 bytes in use at exit.
-                *bucket = Vec::new();
-            }
-            ADOPTED_LIVE.fetch_sub(1, Ordering::Relaxed);
-            entry.vals
-        })
-    };
-    if let Some(vals) = found {
-        for v in vals {
-            drop_val(v);
-        }
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn llm_drop_soa(instance: *mut c_long, field_count: c_long) {
-    let addr = instance as usize;
-    if addr == 0 {
-        return;
-    }
-    release_adopted(addr);
-    // SAFETY: `instance` is a live SoA array `[count, col_0..]` whose columns and header were `malloc`'d.
-    unsafe {
-        for i in 0..(field_count.max(0) as usize) {
-            let col = *instance.add(i + 1);
-            if col != 0 {
-                libc::free(col as *mut c_void);
-            }
-        }
-        libc::free(instance as *mut c_void);
-    }
-}
-
 const BYTES_HDR_SIZE: usize = size_of::<usize>();
 
 struct DropGuard(c_long);
@@ -887,31 +580,24 @@ impl Drop for DropGuard {
 }
 
 fn with_arg_slice<R>(v: i64, allow_bytes: bool, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
-    if let Some((ty, owned)) = rt_probe_and_dup(v as c_long) {
-        let _guard = if owned { Some(DropGuard(v as c_long)) } else { None };
-        let slice = match ty {
-            RT_TYPE_BYTES if allow_bytes => {
-                // SAFETY: `v` is a live `RT_TYPE_BYTES` payload `[len: usize][data]` pinned by `_guard`.
-                unsafe {
-                    let p = v as *const u8;
-                    let len = (p as *const usize).read_unaligned();
-                    std::slice::from_raw_parts(p.add(BYTES_HDR_SIZE), len)
-                }
+    let (ty, owned) = rt_probe_and_dup(v as c_long)?;
+    let _guard = if owned { Some(DropGuard(v as c_long)) } else { None };
+    let slice = match ty {
+        RT_TYPE_BYTES if allow_bytes => {
+            // SAFETY: `v` is a live `RT_TYPE_BYTES` payload `[len: usize][data]` pinned by `_guard`.
+            unsafe {
+                let p = v as *const u8;
+                let len = (p as *const usize).read_unaligned();
+                std::slice::from_raw_parts(p.add(BYTES_HDR_SIZE), len)
             }
-            RT_TYPE_STRING => {
-                // SAFETY: `v` is a live NUL-terminated `RT_TYPE_STRING` pinned by `_guard`.
-                unsafe { std::ffi::CStr::from_ptr(v as *const c_char).to_bytes() }
-            }
-            _ => return None,
-        };
-        return Some(f(slice));
-    }
-    if rt_is_static_str(v as c_long) {
-        // SAFETY: `v` is a compiler-registered static NUL-terminated string literal.
-        let slice = unsafe { std::ffi::CStr::from_ptr(v as *const c_char).to_bytes() };
-        return Some(f(slice));
-    }
-    None
+        }
+        RT_TYPE_STRING => {
+            // SAFETY: `v` is a live NUL-terminated `RT_TYPE_STRING` pinned by `_guard`.
+            unsafe { std::ffi::CStr::from_ptr(v as *const c_char).to_bytes() }
+        }
+        _ => return None,
+    };
+    Some(f(slice))
 }
 
 /// Safely borrows the bytes of a runtime `Bytes`, runtime `String`, or
@@ -941,34 +627,40 @@ pub fn with_arg_cstr_str<R>(v: i64, f: impl FnOnce(&str) -> R) -> Option<R> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn shard_table_inline_spill_and_drain() {
-        let mut t = ShardTable::new();
-        for i in 1..=200usize {
-            let p = i * 16;
-            t.insert(p, (i % 10) as u32);
-        }
-        assert!(!t.overflow.is_empty());
-        for i in 1..=200usize {
-            assert_eq!(t.get(i * 16), Some((i % 10) as u32));
-        }
-        assert_eq!(t.get(0xdead_beef), None);
-        for i in 1..=200usize {
-            assert_eq!(t.remove(i * 16), Some((i % 10) as u32));
-        }
-        assert_eq!(t.live, 0);
-        assert!(t.overflow.is_empty(), "overflow should be freed when empty");
+    #[repr(C, align(4))]
+    struct StaticTestStr<const N: usize> {
+        header: LlmRtHeader,
+        bytes: [u8; N],
     }
 
     #[test]
-    fn arbitrary_integers_are_never_dereferenced() {
-        for v in [0i64, 1, 1500, 65535, 600_000, 0x7fff_1234_5678, i64::MAX, -1] {
+    fn null_and_misaligned_are_rejected() {
+        for v in [0i64, 1, 2, 3, 5, 7] {
             assert_eq!(llm_rt_probe(v as c_long), -1);
             assert!(llm_rt_header(v as c_long).is_null());
             assert_eq!(llm_rt_is_type(v as c_long, RT_TYPE_STRING), 0);
             assert_eq!(llm_dup(v as c_long), v as c_long);
             llm_drop(v as c_long);
         }
+    }
+
+    #[test]
+    fn immortal_static_str_direct_header() {
+        let s = StaticTestStr {
+            header: LlmRtHeader {
+                magic: LLM_RT_MAGIC,
+                ty: RT_TYPE_STRING,
+                ref_cnt: AtomicU32::new(LLM_RT_IMMORTAL),
+            },
+            bytes: *b"alpha\0",
+        };
+        let p = s.bytes.as_ptr() as c_long;
+        assert_eq!(llm_rt_probe(p), RT_TYPE_STRING as c_int);
+        assert_eq!(rt_probe_and_dup(p), Some((RT_TYPE_STRING, false)));
+        assert_eq!(llm_dup(p), p);
+        llm_drop(p);
+        assert_eq!(llm_rt_probe(p), RT_TYPE_STRING as c_int);
+        assert_eq!(with_arg_str(p as i64, |t| t == "alpha"), Some(true));
     }
 
     #[test]
@@ -994,38 +686,47 @@ mod tests {
             assert_eq!((*hdr).ref_cnt.load(Ordering::Relaxed), 1);
         }
         llm_drop(s);
-        assert_eq!(llm_rt_probe(s), -1);
     }
 
     #[test]
-    fn static_str_registration_lookup() {
-        let s1 = b"alpha\0";
-        let s2 = b"beta\0";
-        let ptrs = [s1.as_ptr() as c_long, s2.as_ptr() as c_long];
-        let mut node = StaticStrNode {
-            next: std::ptr::null_mut(),
-            ptrs: ptrs.as_ptr(),
-            len: ptrs.len(),
-            min_addr: 0,
-            max_addr: 0,
-        };
-        llm_rt_register_static_strs(&mut node);
-        assert_eq!(llm_rt_is_static_str(ptrs[0]), 1);
-        assert_eq!(llm_rt_is_static_str(ptrs[1]), 1);
-        assert_eq!(llm_rt_is_static_str(600_000), 0);
-        // Clean up global list before stack node drops!
-        G_STATIC_STRS.store(std::ptr::null_mut(), Ordering::SeqCst);
-    }
-
-    #[test]
-    fn probe_and_dup_acquires_ref_and_rejects_dropped() {
+    fn probe_and_dup_acquires_ref_and_releases() {
         let s = alloc_string_bytes(b"hello") as c_long;
         assert_eq!(rt_probe_and_dup(s), Some((RT_TYPE_STRING, true)));
-        assert_eq!(rt_probe_and_dup(12345), None);
+        assert_eq!(rt_probe_and_dup(0), None);
         drop_val(s);
         assert_eq!(rt_probe(s), Some(RT_TYPE_STRING));
         drop_val(s);
-        assert_eq!(rt_probe(s), None);
-        assert_eq!(rt_probe_and_dup(s), None);
+    }
+
+    #[test]
+    fn soa_alloc_and_schema_driven_drop() {
+        let s = alloc_string_bytes(b"owned-cell") as c_long;
+        dup(s);
+        let col_types = [SOA_COL_INT, SOA_COL_STR, SOA_COL_F64];
+        let inst = soa_alloc(2, &col_types);
+        assert!(!inst.is_null());
+        assert_eq!(rt_probe(inst as c_long), Some(RT_TYPE_SOA));
+        unsafe {
+            let col0 = *inst.add(1) as *mut c_long;
+            let col1 = *inst.add(2) as *mut c_long;
+            *col0.add(0) = 612_345;
+            *col0.add(1) = 999_999;
+            *col1.add(0) = s;
+            *col1.add(1) = 0;
+        }
+        dup(inst as c_long);
+        drop_val(inst as c_long);
+        // Second ref to inst still holds `s` alive (ref_cnt == 2).
+        let hdr = llm_rt_header(s);
+        assert!(!hdr.is_null());
+        unsafe {
+            assert_eq!((*hdr).ref_cnt.load(Ordering::Relaxed), 2);
+        }
+        drop_val(inst as c_long);
+        // After final inst drop, only our outer `s` ref remains (ref_cnt == 1).
+        unsafe {
+            assert_eq!((*hdr).ref_cnt.load(Ordering::Relaxed), 1);
+        }
+        drop_val(s);
     }
 }

@@ -27,15 +27,10 @@ _Alignas(16) static StaticLlmFile g_stderr_handle = {
 };
 static pthread_once_t g_stdio_once = PTHREAD_ONCE_INIT;
 
-void llm_rt_register_immortal(const void* ptr, unsigned int ty);
-
 static void init_stdio_handles(void) {
     g_stdin_handle.file.fp = stdin;
     g_stdout_handle.file.fp = stdout;
     g_stderr_handle.file.fp = stderr;
-    llm_rt_register_immortal(&g_stdin_handle.file, RT_TYPE_FILE);
-    llm_rt_register_immortal(&g_stdout_handle.file, RT_TYPE_FILE);
-    llm_rt_register_immortal(&g_stderr_handle.file, RT_TYPE_FILE);
 }
 
 long io_stdin(void) {

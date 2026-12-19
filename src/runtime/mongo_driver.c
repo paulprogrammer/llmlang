@@ -26,17 +26,25 @@ static long mongo_query_impl(long conn_val, const char* sql, const char* fields_
     char* saveptr = NULL;
     char* token = strtok_r(fields, ",", &saveptr);
     while (token && field_count < 32) {
+        char* colon = strchr(token, ':');
+        if (colon) *colon = '\0';
         field_names[field_count++] = token;
         token = strtok_r(NULL, ",", &saveptr);
     }
     
     // Let's create a single mock row
     long count = 1;
-    long* instance = malloc((field_count + 1) * sizeof(long));
-    instance[0] = count;
+    unsigned char col_types[32];
+    for (int c = 0; c < field_count; c++) {
+        col_types[c] = SOA_COL_STR;
+    }
+    long* instance = llm_soa_alloc(count, field_count, col_types);
+    if (!instance) {
+        free(fields);
+        return 0;
+    }
     
     for (int c = 0; c < field_count; c++) {
-        instance[c + 1] = (long)malloc(count * sizeof(long));
         long* col = (long*)instance[c + 1];
         if (strcmp(field_names[c], "id") == 0) {
             col[0] = (long)llm_rt_strdup("mock_id_123");

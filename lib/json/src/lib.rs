@@ -249,33 +249,64 @@ fn pack_text_as(t: FieldType, s: &str, out: &mut String) {
     }
 }
 
-fn pack_cell(t: FieldType, v: c_long, out: &mut String) {
+fn pack_cell(t: FieldType, actual_col_type: u8, v: c_long, out: &mut String) {
     let is_numeric_or_bool = matches!(
         t,
         FieldType::Int | FieldType::Money | FieldType::F64 | FieldType::Bool
     );
-    if is_numeric_or_bool && rt::db_param_kind(v as i64) == rt::DB_PARAM_TEXT {
+    if is_numeric_or_bool && actual_col_type == rt::SOA_COL_STR {
+        if v == 0 || rt::is_db_null(v as i64) {
+            out.push_str("null");
+            return;
+        }
         let s = rt::with_arg_cstr_bytes(v as i64, |b| String::from_utf8_lossy(b).into_owned())
             .unwrap_or_default();
         pack_text_as(t, &s, out);
         return;
     }
     match t {
-        FieldType::Int => out.push_str(&(v as i64).to_string()),
-        FieldType::Money => out.push_str(&money_format(v as i64)),
-        FieldType::F64 => {
-            let d = f64::from_bits(v as u64);
-            push_f64(out, d);
+        FieldType::Int => {
+            if rt::is_db_null(v as i64) {
+                out.push_str("null");
+            } else {
+                out.push_str(&(v as i64).to_string());
+            }
         }
-        FieldType::Bool => out.push_str(if v != 0 { "true" } else { "false" }),
+        FieldType::Money => {
+            if rt::is_db_null(v as i64) {
+                out.push_str("null");
+            } else {
+                out.push_str(&money_format(v as i64));
+            }
+        }
+        FieldType::F64 => {
+            if rt::is_db_null(v as i64) {
+                out.push_str("null");
+            } else {
+                let d = f64::from_bits(v as u64);
+                push_f64(out, d);
+            }
+        }
+        FieldType::Bool => {
+            if rt::is_db_null(v as i64) {
+                out.push_str("null");
+            } else {
+                out.push_str(if v != 0 { "true" } else { "false" });
+            }
+        }
         FieldType::Str => {
-            let kind = rt::db_param_kind(v as i64);
-            if kind == rt::DB_PARAM_NULL || v == 0 {
+            if v == 0 || rt::is_db_null(v as i64) {
                 out.push_str("null");
                 return;
             }
-            if kind == rt::DB_PARAM_INT {
+            if actual_col_type == rt::SOA_COL_INT {
                 push_json_str(out, &(v as i64).to_string());
+                return;
+            }
+            if actual_col_type == rt::SOA_COL_F64 {
+                let mut s = String::new();
+                push_f64(&mut s, f64::from_bits(v as u64));
+                push_json_str(out, &s);
                 return;
             }
             if rt::with_arg_bytes(v as i64, |bytes| {
@@ -288,18 +319,22 @@ fn pack_cell(t: FieldType, v: c_long, out: &mut String) {
             }
         }
         FieldType::Bytes => {
-            let kind = rt::db_param_kind(v as i64);
-            let encoded = if kind == rt::DB_PARAM_BYTES || kind == rt::DB_PARAM_TEXT {
-                rt::with_arg_bytes(v as i64, |slice| {
-                    let mut buf = vec![0u8; (slice.len() + 2) / 3 * 4];
-                    let written = llm_bytes::encode_b64_to(slice, false, &mut buf);
-                    let enc = std::str::from_utf8(&buf[..written]).unwrap_or("");
-                    push_json_str(out, enc);
-                })
-                .is_some()
-            } else {
-                false
-            };
+            if v == 0 || rt::is_db_null(v as i64) {
+                out.push_str("null");
+                return;
+            }
+            let encoded =
+                if actual_col_type == rt::SOA_COL_BYTES || actual_col_type == rt::SOA_COL_STR {
+                    rt::with_arg_bytes(v as i64, |slice| {
+                        let mut buf = vec![0u8; (slice.len() + 2) / 3 * 4];
+                        let written = llm_bytes::encode_b64_to(slice, false, &mut buf);
+                        let enc = std::str::from_utf8(&buf[..written]).unwrap_or("");
+                        push_json_str(out, enc);
+                    })
+                    .is_some()
+                } else {
+                    false
+                };
             if !encoded {
                 out.push_str("null");
             }
@@ -329,13 +364,14 @@ pub extern "C" fn llm_pack(instance: *mut c_long, fields_csv: *const c_char) -> 
             }
             push_json_str(&mut out, name);
             out.push_str(":[");
+            let actual_col_type = soa.col_type(i);
             // SAFETY: `i < fields.len()` is within the SoA instance's field count.
             let col = unsafe { soa.col(i) };
             for (j, &v) in col.iter().enumerate() {
                 if j > 0 {
                     out.push(',');
                 }
-                pack_cell(ty, v, &mut out);
+                pack_cell(ty, actual_col_type, v, &mut out);
             }
             out.push(']');
         }
@@ -467,10 +503,18 @@ pub extern "C" fn llm_unpack(json: *const c_char, fields_csv: *const c_char) -> 
             return 0;
         }
 
-        let Some(mut soa) = rt::SoaBuilder::new(fields.len(), count) else {
+        let col_types: Vec<u8> = fields
+            .iter()
+            .map(|&(_, ty)| match ty {
+                FieldType::F64 => rt::SOA_COL_F64,
+                FieldType::Str => rt::SOA_COL_STR,
+                FieldType::Bytes => rt::SOA_COL_BYTES,
+                _ => rt::SOA_COL_INT,
+            })
+            .collect();
+        let Some(mut soa) = rt::SoaBuilder::new(&col_types, count) else {
             return 0;
         };
-        let mut owned_vals: Vec<c_long> = Vec::new();
         let mut err_msg: Option<String> = None;
 
         'outer: for (i, &(name, ty)) in fields.iter().enumerate() {
@@ -479,11 +523,8 @@ pub extern "C" fn llm_unpack(json: *const c_char, fields_csv: *const c_char) -> 
             };
             for j in 0..count {
                 match unpack_cell(ty, name, arr.get(j)) {
-                    Ok((val, owned)) => {
+                    Ok((val, _owned)) => {
                         soa.set(i, j, val);
-                        if owned {
-                            owned_vals.push(val);
-                        }
                     }
                     Err(msg) => {
                         err_msg = Some(msg);
@@ -494,15 +535,12 @@ pub extern "C" fn llm_unpack(json: *const c_char, fields_csv: *const c_char) -> 
         }
 
         if let Some(msg) = err_msg {
-            for v in owned_vals {
-                rt::drop_value(v as i64);
-            }
-            // `soa` drops here and frees all allocated columns + instance header.
+            // `soa` drops here and frees all populated cells, columns, and prefix.
             rt::set_error(400, &msg);
             return 0;
         }
 
-        let instance = soa.finish(&owned_vals);
+        let instance = soa.finish();
         rt::clear_error();
         instance as i64
     }) as c_long

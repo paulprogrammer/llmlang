@@ -240,7 +240,7 @@ fn test_positive_soa_shape() {
     );
     codegen.gen_function("get_x", vec![], &body, false, None).unwrap();
     let ir = codegen.module.print_to_string().to_string();
-    assert!(ir.contains("call ptr @llm_alloc"));
+    assert!(ir.contains("call ptr @llm_soa_alloc"));
 }
 
 #[test]
@@ -301,7 +301,7 @@ fn test_positive_expansion() {
     let call_ast = parse_expr(call_input);
     codegen.gen_function("wrapper", vec![], &call_ast, false, None).unwrap();
     let ir = codegen.module.print_to_string().to_string();
-    assert!(ir.contains("call ptr @llm_alloc"));
+    assert!(ir.contains("call ptr @llm_soa_alloc"));
 }
 
 #[test]
@@ -1473,7 +1473,7 @@ fn test_scalars_skip_llm_dup_for_owned_params() {
 }
 
 #[test]
-fn test_soa_store_borrowed_cell_emits_dup_and_adopt() {
+fn test_soa_store_borrowed_cell_emits_dup_and_drop() {
     let input = r#"
 # Box name:str
 : copy_cells:int src:Box dst:Box
@@ -1485,7 +1485,8 @@ fn test_soa_store_borrowed_cell_emits_dup_and_adopt() {
     let ir = compile_ir_module(input);
     let fn_ir = extract_fn_ir(&ir, "copy_cells");
     let dup_count = fn_ir.matches("call i64 @llm_dup(").count();
-    let adopt_count = fn_ir.matches("call void @llm_soa_adopt(").count();
+    let drop_count = fn_ir.matches("call void @llm_drop(").count();
     assert_eq!(dup_count, 2, "expected 2 llm_dup calls for cell stores:\n{}", fn_ir);
-    assert_eq!(adopt_count, 2, "expected 2 llm_soa_adopt calls for cell stores:\n{}", fn_ir);
+    assert_eq!(drop_count, 2, "expected 2 llm_drop calls for overwritten cells:\n{}", fn_ir);
+    assert!(!fn_ir.contains("llm_soa_adopt"), "unexpected llm_soa_adopt:\n{}", fn_ir);
 }

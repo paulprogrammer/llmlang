@@ -1,5 +1,5 @@
 //! Core database dispatcher, driver registry, driver v2 NULL sentinel,
-//! parameter classification, `DbRows` SoA result builder, and service-binding
+//! typed parameter extraction, `DbRows` SoA result builder, and service-binding
 //! URL construction.
 
 use llm_rt_sys as rt;
@@ -10,10 +10,11 @@ extern crate llm_memory;
 use std::any::Any;
 use std::ffi::{c_char, c_int, c_long, c_void, CString};
 use std::fs;
+use std::marker::PhantomData;
 use std::mem::size_of;
 use std::path::Path;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex};
 
 const LLM_RT_MAGIC: u32 = 0x4C4C_4D52;
 const LLM_RT_IMMORTAL: u32 = 0xFFFF_FFFF;
@@ -67,91 +68,134 @@ pub enum DbParam {
 pub struct DbParams<'a>(DbParamsInner<'a>);
 
 enum DbParamsInner<'a> {
-    Soa(i64),
-    Slice(&'a [c_long]),
+    Absent,
+    Empty,
+    Soa { view: rt::SoaView, row: usize },
+    _Marker(PhantomData<&'a ()>),
 }
 
 impl<'a> DbParams<'a> {
-    pub fn from_soa(params_soa: i64) -> Self {
-        DbParams(DbParamsInner::Soa(params_soa))
+    pub fn empty() -> Self {
+        DbParams(DbParamsInner::Empty)
     }
 
-    pub fn from_slice(slice: &'a [c_long]) -> Self {
-        DbParams(DbParamsInner::Slice(slice))
+    pub fn from_soa(params_soa: i64) -> Self {
+        // SAFETY: `params_soa` is either 0 or a live `RT_TYPE_SOA` instance.
+        match unsafe { rt::SoaView::from_raw(params_soa) } {
+            Some(view) => DbParams(DbParamsInner::Soa { view, row: 0 }),
+            None => DbParams(DbParamsInner::Absent),
+        }
+    }
+
+    pub fn from_soa_row(view: rt::SoaView, row: usize) -> Self {
+        DbParams(DbParamsInner::Soa { view, row })
     }
 
     pub fn is_absent(&self) -> bool {
-        matches!(self.0, DbParamsInner::Soa(0))
+        matches!(self.0, DbParamsInner::Absent)
     }
 
     pub fn get(&self, i: usize) -> DbParam {
-        let v = match self.0 {
-            DbParamsInner::Soa(soa) => db_param(soa as c_long, i as c_int),
-            DbParamsInner::Slice(s) => s.get(i).copied().unwrap_or(0),
+        let DbParamsInner::Soa { view, row } = self.0 else {
+            return DbParam::Int(0);
         };
-        decode_param(v)
+        if i >= view.nfields() || row >= view.len() {
+            return DbParam::Int(0);
+        }
+        // SAFETY: `i < view.nfields()` and `row < view.len()`.
+        let v = unsafe { view.cell(i, row) };
+        if llm_db_is_null(v) != 0 {
+            return DbParam::Null;
+        }
+        match view.col_type(i) {
+            rt::SOA_COL_BYTES => {
+                if v == 0 {
+                    DbParam::Null
+                } else {
+                    rt::arg_bytes_vec(v as i64)
+                        .map(DbParam::Bytes)
+                        .unwrap_or(DbParam::Null)
+                }
+            }
+            rt::SOA_COL_STR => {
+                if v == 0 {
+                    DbParam::Null
+                } else {
+                    rt::with_arg_cstr_bytes(v as i64, |b| {
+                        String::from_utf8_lossy(b).into_owned()
+                    })
+                    .map(DbParam::Text)
+                    .unwrap_or(DbParam::Null)
+                }
+            }
+            _ => DbParam::Int(v as i64),
+        }
     }
 }
 
-fn decode_param(v: c_long) -> DbParam {
-    if llm_db_is_null(v) != 0 {
-        return DbParam::Null;
-    }
-    match rt::probe_value(v as i64) {
-        t if t == rt::RT_TYPE_BYTES as i32 => rt::arg_bytes_vec(v as i64)
-            .map(DbParam::Bytes)
-            .unwrap_or(DbParam::Int(v as i64)),
-        t if t == rt::RT_TYPE_STRING as i32 => {
-            rt::with_arg_cstr_bytes(v as i64, |b| String::from_utf8_lossy(b).into_owned())
-                .map(DbParam::Text)
-                .unwrap_or(DbParam::Int(v as i64))
-        }
-        t if t >= 0 => DbParam::Int(v as i64),
-        _ => {
-            if rt::is_static_str(v as i64) {
-                rt::with_arg_cstr_bytes(v as i64, |b| String::from_utf8_lossy(b).into_owned())
-                    .map(DbParam::Text)
-                    .unwrap_or(DbParam::Int(v as i64))
-            } else {
-                DbParam::Int(v as i64)
-            }
-        }
-    }
-}
+const CELL_NULL: u8 = 0;
+const CELL_INT: u8 = 1;
+const CELL_STR: u8 = 2;
+const CELL_BYTES: u8 = 3;
 
 /// Safe RAII builder for SoA query results (`[count, col_0, ...]`).
 /// Drops all owned cell values automatically if aborted before [`RowsBuilder::finish`].
 pub struct RowsBuilder {
+    declared_types: Vec<u8>,
     nfields: usize,
     count: usize,
     cells: Vec<c_long>,
+    cell_kinds: Vec<u8>,
     owned: Vec<c_long>,
 }
 
 impl RowsBuilder {
     pub fn new(nfields: usize) -> Self {
         RowsBuilder {
+            declared_types: vec![rt::SOA_COL_INT; nfields],
             nfields,
             count: 0,
             cells: Vec::new(),
+            cell_kinds: Vec::new(),
+            owned: Vec::new(),
+        }
+    }
+
+    pub fn new_typed(fields_csv: &str) -> Self {
+        let declared_types = parse_csv_col_types(fields_csv);
+        let nfields = declared_types.len();
+        RowsBuilder {
+            declared_types,
+            nfields,
+            count: 0,
+            cells: Vec::new(),
+            cell_kinds: Vec::new(),
             owned: Vec::new(),
         }
     }
 
     #[inline]
+    pub fn nfields(&self) -> usize {
+        self.nfields
+    }
+
+    #[inline]
     pub fn push_null(&mut self) {
         self.cells.push(llm_db_null());
+        self.cell_kinds.push(CELL_NULL);
     }
 
     #[inline]
     pub fn push_int(&mut self, v: i64) {
         self.cells.push(v as c_long);
+        self.cell_kinds.push(CELL_INT);
     }
 
     #[inline]
     pub fn push_text(&mut self, s: &str) {
         let v = rt::new_string(s) as c_long;
         self.cells.push(v);
+        self.cell_kinds.push(CELL_STR);
         if v != 0 {
             self.owned.push(v);
         }
@@ -162,6 +206,7 @@ impl RowsBuilder {
         let cut = b.iter().position(|&c| c == 0).unwrap_or(b.len());
         let v = rt::new_string_bytes(&b[..cut]) as c_long;
         self.cells.push(v);
+        self.cell_kinds.push(CELL_STR);
         if v != 0 {
             self.owned.push(v);
         }
@@ -171,6 +216,7 @@ impl RowsBuilder {
     pub fn push_bytes(&mut self, b: &[u8]) {
         let v = rt::new_bytes(b) as c_long;
         self.cells.push(v);
+        self.cell_kinds.push(CELL_BYTES);
         if v != 0 {
             self.owned.push(v);
         }
@@ -183,7 +229,49 @@ impl RowsBuilder {
     }
 
     pub fn finish(mut self) -> i64 {
-        let Some(mut soa) = rt::SoaBuilder::new(self.nfields, self.count) else {
+        let mut col_types = Vec::with_capacity(self.nfields);
+        for c in 0..self.nfields {
+            let mut has_int = false;
+            let mut has_str = false;
+            let mut has_bytes = false;
+            for r in 0..self.count {
+                match self.cell_kinds[r * self.nfields + c] {
+                    CELL_INT => has_int = true,
+                    CELL_STR => has_str = true,
+                    CELL_BYTES => has_bytes = true,
+                    _ => {}
+                }
+            }
+            if has_str || has_bytes {
+                if has_int {
+                    for r in 0..self.count {
+                        let idx = r * self.nfields + c;
+                        if self.cell_kinds[idx] == CELL_INT {
+                            let s = rt::new_string(&(self.cells[idx] as i64).to_string()) as c_long;
+                            self.cells[idx] = s;
+                            if s != 0 {
+                                self.owned.push(s);
+                            }
+                        }
+                    }
+                }
+                col_types.push(if has_bytes && !has_str && !has_int {
+                    rt::SOA_COL_BYTES
+                } else {
+                    rt::SOA_COL_STR
+                });
+            } else if has_int {
+                let ct = if self.declared_types[c] == rt::SOA_COL_F64 {
+                    rt::SOA_COL_F64
+                } else {
+                    rt::SOA_COL_INT
+                };
+                col_types.push(ct);
+            } else {
+                col_types.push(self.declared_types[c]);
+            }
+        }
+        let Some(mut soa) = rt::SoaBuilder::new(&col_types, self.count) else {
             return 0;
         };
         for r in 0..self.count {
@@ -191,7 +279,7 @@ impl RowsBuilder {
                 soa.set(c, r, self.cells[r * self.nfields + c]);
             }
         }
-        let inst = soa.finish(&self.owned);
+        let inst = soa.finish();
         self.owned.clear();
         inst as i64
     }
@@ -248,6 +336,21 @@ pub fn count_csv_fields(fields_csv: &str) -> usize {
         return 0;
     }
     fields_csv.as_bytes().iter().filter(|&&b| b == b',').count() + 1
+}
+
+pub fn parse_csv_col_types(fields_csv: &str) -> Vec<u8> {
+    if fields_csv.is_empty() {
+        return Vec::new();
+    }
+    fields_csv
+        .split(',')
+        .map(|part| match part.rsplit_once(':') {
+            Some((_, "f64")) => rt::SOA_COL_F64,
+            Some((_, "str")) => rt::SOA_COL_STR,
+            Some((_, "bytes")) => rt::SOA_COL_BYTES,
+            _ => rt::SOA_COL_INT,
+        })
+        .collect()
 }
 
 #[repr(C)]
@@ -319,10 +422,6 @@ static G_DRIVERS: AtomicPtr<DatabaseDriver> = AtomicPtr::new(std::ptr::null_mut(
 
 #[no_mangle]
 pub extern "C" fn llm_db_null() -> c_long {
-    static REG: Once = Once::new();
-    REG.call_once(|| {
-        rt::register_immortal(G_NULL.text.as_ptr() as *const c_void, rt::RT_TYPE_STRING);
-    });
     G_NULL.text.as_ptr() as c_long
 }
 
@@ -339,25 +438,6 @@ pub extern "C" fn db_null() -> i64 {
 #[no_mangle]
 pub extern "C" fn db_is_null(v: i64) -> i64 {
     llm_db_is_null(v as c_long) as i64
-}
-
-#[no_mangle]
-pub extern "C" fn db_param_kind(v: c_long) -> c_int {
-    if llm_db_is_null(v) != 0 {
-        return rt::DB_PARAM_NULL;
-    }
-    match rt::probe_value(v as i64) {
-        t if t == rt::RT_TYPE_BYTES as i32 => rt::DB_PARAM_BYTES,
-        t if t == rt::RT_TYPE_STRING as i32 => rt::DB_PARAM_TEXT,
-        t if t >= 0 => rt::DB_PARAM_INT,
-        _ => {
-            if rt::is_static_str(v as i64) {
-                rt::DB_PARAM_TEXT
-            } else {
-                rt::DB_PARAM_INT
-            }
-        }
-    }
 }
 
 #[no_mangle]
@@ -380,11 +460,6 @@ pub extern "C" fn llm_db_wrap(driver: *mut DatabaseDriver, raw_conn: c_long) -> 
         );
     }
     conn as c_long
-}
-
-#[no_mangle]
-pub extern "C" fn db_cell_is_string(v: c_long) -> c_int {
-    c_int::from(rt::is_type(v as i64, rt::RT_TYPE_STRING))
 }
 
 #[no_mangle]
@@ -413,10 +488,20 @@ pub extern "C" fn db_rows_init(r: *mut DbRows, nfields: c_int) {
     let bytes = cap.checked_mul(cols).and_then(|n| n.checked_mul(size_of::<c_long>()));
     // SAFETY: `r` points to valid caller-owned `DbRows` storage.
     unsafe {
-        let cells = match bytes {
+        let mut cells = match bytes {
             Some(n) => libc::malloc(n) as *mut c_long,
             None => std::ptr::null_mut(),
         };
+        let mut col_types = if !cells.is_null() {
+            libc::calloc(cols, 1) as *mut u8
+        } else {
+            std::ptr::null_mut()
+        };
+        if col_types.is_null() && !cells.is_null() {
+            libc::free(cells as *mut c_void);
+            cells = std::ptr::null_mut();
+            col_types = std::ptr::null_mut();
+        }
         (*r).nfields = nfields;
         (*r).count = 0;
         (*r).cap = if cells.is_null() { 0 } else { cap as c_long };
@@ -424,6 +509,7 @@ pub extern "C" fn db_rows_init(r: *mut DbRows, nfields: c_int) {
         (*r).owned_vals = std::ptr::null_mut();
         (*r).n_owned = 0;
         (*r).cap_owned = 0;
+        (*r).col_types = col_types;
     }
 }
 
@@ -510,8 +596,16 @@ pub extern "C" fn db_rows_add(r: *mut DbRows, row: *const c_long, owned: *const 
                 }
                 for c in 0..nf {
                     if *owned.add(c) != 0 {
-                        *r.owned_vals.add(r.n_owned as usize) = *row.add(c);
+                        let v = *row.add(c);
+                        *r.owned_vals.add(r.n_owned as usize) = v;
                         r.n_owned += 1;
+                        if !r.col_types.is_null() && llm_db_is_null(v) == 0 {
+                            if rt::is_type(v as i64, rt::RT_TYPE_BYTES) {
+                                *r.col_types.add(c) = rt::SOA_COL_BYTES;
+                            } else if *r.col_types.add(c) == rt::SOA_COL_INT {
+                                *r.col_types.add(c) = rt::SOA_COL_STR;
+                            }
+                        }
                     }
                 }
             }
@@ -529,12 +623,17 @@ pub extern "C" fn db_rows_finish(r: *mut DbRows) -> c_long {
     if r.is_null() {
         return 0;
     }
-    // SAFETY: `r` was initialized by `db_rows_init`; builds a `malloc`'d SoA instance and frees staging buffers.
+    // SAFETY: `r` was initialized by `db_rows_init`; builds a refcounted SoA instance and frees staging buffers.
     unsafe {
         let r = &mut *r;
         let nf = r.nfields.max(0) as usize;
         let count = if r.cells.is_null() && nf > 0 { 0 } else { r.count.max(0) as usize };
-        let Some(mut soa) = rt::SoaBuilder::new(nf, count) else {
+        let col_types = if !r.col_types.is_null() && nf > 0 {
+            std::slice::from_raw_parts(r.col_types, nf)
+        } else {
+            &[]
+        };
+        let Some(mut soa) = rt::SoaBuilder::new(col_types, count) else {
             db_rows_abort(r);
             return 0;
         };
@@ -547,17 +646,13 @@ pub extern "C" fn db_rows_finish(r: *mut DbRows) -> c_long {
         r.cells = std::ptr::null_mut();
         r.count = 0;
         r.cap = 0;
-        let adopted = if !r.owned_vals.is_null() && r.n_owned > 0 {
-            std::slice::from_raw_parts(r.owned_vals, r.n_owned as usize)
-        } else {
-            &[]
-        };
-        let instance = soa.finish(adopted);
         libc::free(r.owned_vals as *mut c_void);
         r.owned_vals = std::ptr::null_mut();
         r.n_owned = 0;
         r.cap_owned = 0;
-        instance as c_long
+        libc::free(r.col_types as *mut c_void);
+        r.col_types = std::ptr::null_mut();
+        soa.finish() as c_long
     }
 }
 
@@ -582,6 +677,8 @@ pub extern "C" fn db_rows_abort(r: *mut DbRows) {
         r.cells = std::ptr::null_mut();
         r.count = 0;
         r.cap = 0;
+        libc::free(r.col_types as *mut c_void);
+        r.col_types = std::ptr::null_mut();
     }
 }
 
@@ -999,14 +1096,10 @@ pub extern "C" fn db_insert(conn_ptr: i64, sql_ptr: i64, rows_soa: i64) -> i64 {
             let count = soa.len();
             if let Some(ref rc) = conn.rust_conn {
                 let rc = Arc::clone(rc);
-                let mut row_vals = vec![0 as c_long; nfields];
                 let mut done: i64 = 0;
                 for r in 0..count {
-                    for c in 0..nfields {
-                        // SAFETY: `c < nfields` and `r < count`.
-                        row_vals[c] = unsafe { soa.cell(c, r) };
-                    }
-                    if let Err(e) = rc.exec(&sql, &DbParams::from_slice(&row_vals)) {
+                    let row_params = DbParams::from_soa_row(soa, r);
+                    if let Err(e) = rc.exec(&sql, &row_params) {
                         conn.set_last_error(&e.msg);
                         let code = if e.code != 0 { e.code } else { 500 };
                         let msg = if e.msg.is_empty() { "failed" } else { &e.msg };
@@ -1021,17 +1114,29 @@ pub extern "C" fn db_insert(conn_ptr: i64, sql_ptr: i64, rows_soa: i64) -> i64 {
             let Some(exec_fn) = conn.driver().and_then(|d| d.exec) else {
                 return -1;
             };
-            let mut view = vec![0 as c_long; nfields + 1];
-            view[0] = 1;
-            let mut row_vals = vec![0 as c_long; nfields];
+            let col_types: Vec<u8> = (0..nfields).map(|c| soa.col_type(c)).collect();
             let mut done: i64 = 0;
             for r in 0..count {
+                let Some(mut row_soa) = rt::SoaBuilder::new(&col_types, 1) else {
+                    rt::set_error(500, "db insert: out of memory");
+                    return -1;
+                };
                 for c in 0..nfields {
                     // SAFETY: `c < nfields` and `r < count`.
-                    row_vals[c] = unsafe { soa.cell(c, r) };
-                    view[c + 1] = (&row_vals[c] as *const c_long) as c_long;
+                    let mut v = unsafe { soa.cell(c, r) };
+                    if (col_types[c] == rt::SOA_COL_STR || col_types[c] == rt::SOA_COL_BYTES)
+                        && v != 0
+                    {
+                        v = rt::dup_value(v as i64) as c_long;
+                    }
+                    row_soa.set(c, 0, v);
                 }
-                let n = exec_fn(conn.conn, sql_ptr as *const c_char, view.as_ptr() as c_long);
+                let n = exec_fn(
+                    conn.conn,
+                    sql_ptr as *const c_char,
+                    row_soa.as_raw() as c_long,
+                );
+                drop(row_soa);
                 if n < 0 {
                     record_c_error(conn);
                     let code = match rt::error_code() {

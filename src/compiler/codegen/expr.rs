@@ -1,5 +1,8 @@
 use crate::compiler::codegen::CodeGen;
-use crate::compiler::hir::{DropKind, HirBlock, HirRvalue, HirStmt, HirType, LocalId, RuntimeOp};
+use crate::compiler::hir::{
+    HirBlock, HirRvalue, HirStmt, HirType, LocalId, RuntimeOp, SOA_COL_BYTES, SOA_COL_F64,
+    SOA_COL_STR,
+};
 use crate::compiler::lexer::Token;
 use inkwell::types::{BasicMetadataTypeEnum, BasicTypeEnum};
 use inkwell::values::BasicValueEnum;
@@ -16,9 +19,9 @@ impl<'ctx> CodeGen<'ctx> {
                     let val = self.emit_hir_rvalue(rvalue, locals);
                     locals[id.0 as usize] = Some(val);
                 }
-                HirStmt::Drop { local, kind } => {
+                HirStmt::Drop { local } => {
                     if let Some(val) = locals[local.0 as usize] {
-                        self.emit_drop(val, *kind);
+                        self.emit_drop(val);
                     }
                 }
             }
@@ -168,9 +171,9 @@ impl<'ctx> CodeGen<'ctx> {
                 }
             }
             HirRvalue::RuntimeCall { op, args } => self.emit_runtime_call(*op, args, locals),
-            HirRvalue::SoaNew { field_count, count } => {
+            HirRvalue::SoaNew { col_types, count } => {
                 let cnt = self.as_int(self.local_val(locals, *count));
-                self.gen_soa_alloc(cnt, *field_count).1.into()
+                self.gen_soa_alloc(cnt, col_types).1.into()
             }
             HirRvalue::SoaLen { inst } => {
                 let ptr_int = self.as_int(self.local_val(locals, *inst));
@@ -208,9 +211,9 @@ impl<'ctx> CodeGen<'ctx> {
                 inst,
                 field_idx,
                 is_f64,
+                is_ptr,
                 index,
                 val,
-                adopt,
             } => {
                 let ptr_int = self.as_int(self.local_val(locals, *inst));
                 let struct_ptr = self
@@ -225,33 +228,26 @@ impl<'ctx> CodeGen<'ctx> {
                 let v = self.local_val(locals, *val);
                 let elem_ty: BasicTypeEnum = if *is_f64 { f64_ty.into() } else { i64_ty.into() };
                 let (col_ptr, _) = self.gen_soa_col_ptr(struct_ptr, *field_idx);
-                if *adopt {
-                    let adopt_fn = self.get_or_add_external_fn(
-                        "llm_soa_adopt",
-                        self.context
-                            .void_type()
-                            .fn_type(&[i64_ty.into(), i64_ty.into()], false),
-                    );
-                    self.builder
-                        .build_call(adopt_fn, &[ptr_int.into(), self.as_int(v).into()], "")
-                        .unwrap();
+                if *is_ptr {
+                    let old = self.gen_soa_elem_load(i64_ty.into(), col_ptr, idx);
+                    self.gen_soa_elem_store(elem_ty, col_ptr, idx, v);
+                    self.emit_drop(old);
+                } else {
+                    self.gen_soa_elem_store(elem_ty, col_ptr, idx, v);
                 }
-                self.gen_soa_elem_store(elem_ty, col_ptr, idx, v);
                 v
             }
             HirRvalue::SoaMap {
                 inst,
-                field_count,
+                col_types,
                 field_idx,
-                is_f64_col,
                 func_name,
                 ocl_kernel,
                 unwind_drops,
             } => self.emit_soa_map(
                 *inst,
-                *field_count,
+                col_types,
                 *field_idx,
-                *is_f64_col,
                 func_name.as_deref(),
                 ocl_kernel.as_deref(),
                 unwind_drops,
@@ -259,14 +255,12 @@ impl<'ctx> CodeGen<'ctx> {
             ),
             HirRvalue::SoaFilter {
                 inst,
-                field_count,
-                field_is_f64,
+                col_types,
                 pred_name,
                 unwind_drops,
             } => self.emit_soa_filter(
                 *inst,
-                *field_count,
-                field_is_f64,
+                col_types,
                 pred_name.as_deref(),
                 unwind_drops,
                 locals,
@@ -562,14 +556,16 @@ impl<'ctx> CodeGen<'ctx> {
     fn emit_soa_map(
         &self,
         inst: LocalId,
-        field_count: usize,
+        col_types: &[u8],
         field_idx: usize,
-        is_f64_col: bool,
         func_name: Option<&str>,
         ocl_kernel: Option<&str>,
-        unwind_drops: &[crate::compiler::hir::UnwindDrop],
+        unwind_drops: &[LocalId],
         locals: &[Option<BasicValueEnum<'ctx>>],
     ) -> BasicValueEnum<'ctx> {
+        let field_count = col_types.len();
+        let is_f64_col = col_types[field_idx - 1] == SOA_COL_F64;
+        let mapped_is_ptr = matches!(col_types[field_idx - 1], SOA_COL_STR | SOA_COL_BYTES);
         let i64_ty = self.context.i64_type();
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
         let inst_ptr_int = self.as_int(self.local_val(locals, inst));
@@ -579,7 +575,7 @@ impl<'ctx> CodeGen<'ctx> {
             .unwrap();
         let count_val = self.builder.build_load(i64_ty, inst_ptr, "count").unwrap();
         let count = self.as_int(count_val);
-        let (struct_ptr_raw, new_inst_ptr_int) = self.gen_soa_alloc(count, field_count);
+        let (struct_ptr_raw, new_inst_ptr_int) = self.gen_soa_alloc(count, col_types);
 
         let (col_ptr, col_ptr_int) = self.gen_soa_col_ptr(inst_ptr, field_idx as u64);
         let (new_col_ptr, new_col_ptr_int) =
@@ -653,9 +649,11 @@ impl<'ctx> CodeGen<'ctx> {
 
         self.builder.position_at_end(loop_body_bb);
         let old_val = self.gen_soa_elem_load(col_elem_ty, col_ptr, i);
+        let dup_fn =
+            self.get_or_add_external_fn("llm_dup", i64_ty.fn_type(&[i64_ty.into()], false));
         let res_val = if let Some(resolved) = func_name {
             let function = self.module.get_function(resolved).expect("E010");
-            let arg_val = match function.get_type().get_param_types().first() {
+            let coerced_arg = match function.get_type().get_param_types().first() {
                 Some(BasicMetadataTypeEnum::FloatType(_)) if !old_val.is_float_value() => self
                     .builder
                     .build_signed_int_to_float(
@@ -670,10 +668,16 @@ impl<'ctx> CodeGen<'ctx> {
                 }
                 _ => old_val,
             };
-            let extra = [(
-                new_inst_ptr_int.into(),
-                DropKind::Soa { field_count },
-            )];
+            let arg_val = if mapped_is_ptr {
+                let c = self
+                    .builder
+                    .build_call(dup_fn, &[coerced_arg.into()], "map_dup")
+                    .unwrap();
+                self.get_call_res(c)
+            } else {
+                coerced_arg
+            };
+            let extra = [new_inst_ptr_int.into()];
             let mut out = self.get_call_res(self.build_unwinding_call(
                 function,
                 &[arg_val],
@@ -696,6 +700,12 @@ impl<'ctx> CodeGen<'ctx> {
                 out = self.as_int(out).into();
             }
             out
+        } else if mapped_is_ptr {
+            let c = self
+                .builder
+                .build_call(dup_fn, &[old_val.into()], "map_copy_dup")
+                .unwrap();
+            self.get_call_res(c)
         } else {
             old_val
         };
@@ -735,7 +745,14 @@ impl<'ctx> CodeGen<'ctx> {
             for current_idx in 1..=field_count {
                 if current_idx != field_idx {
                     let (src_col, _) = self.gen_soa_col_ptr(inst_ptr, current_idx as u64);
-                    let val = self.gen_soa_elem_load(i64_ty.into(), src_col, ic);
+                    let mut val = self.gen_soa_elem_load(i64_ty.into(), src_col, ic);
+                    if matches!(col_types[current_idx - 1], SOA_COL_STR | SOA_COL_BYTES) {
+                        let c = self
+                            .builder
+                            .build_call(dup_fn, &[val.into()], "copy_dup")
+                            .unwrap();
+                        val = self.get_call_res(c);
+                    }
                     let (dst_col, _) = self.gen_soa_col_ptr(struct_ptr_raw, current_idx as u64);
                     self.gen_soa_elem_store(i64_ty.into(), dst_col, ic, val);
                 }
@@ -756,12 +773,12 @@ impl<'ctx> CodeGen<'ctx> {
     fn emit_soa_filter(
         &self,
         inst: LocalId,
-        field_count: usize,
-        field_is_f64: &[bool],
+        col_types: &[u8],
         pred_name: Option<&str>,
-        unwind_drops: &[crate::compiler::hir::UnwindDrop],
+        unwind_drops: &[LocalId],
         locals: &[Option<BasicValueEnum<'ctx>>],
     ) -> BasicValueEnum<'ctx> {
+        let field_is_f64: Vec<bool> = col_types.iter().map(|&t| t == SOA_COL_F64).collect();
         let i64_ty = self.context.i64_type();
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
         let inst_ptr_int = self.as_int(self.local_val(locals, inst));
@@ -806,8 +823,9 @@ impl<'ctx> CodeGen<'ctx> {
             .unwrap();
 
         self.builder.position_at_end(count_body_bb);
-        let row_vals = self.gen_soa_row_load(inst_ptr, field_is_f64, i);
-        let matched = self.gen_soa_predicate(pred_name, &row_vals, unwind_drops, locals, &[]);
+        let row_vals = self.gen_soa_row_load(inst_ptr, &field_is_f64, i);
+        let matched =
+            self.gen_soa_predicate(pred_name, col_types, &row_vals, unwind_drops, locals, &[]);
         let cur_matching = self.as_int(
             self.builder
                 .build_load(i64_ty, matching_count_ptr, "c")
@@ -840,7 +858,7 @@ impl<'ctx> CodeGen<'ctx> {
                 .unwrap(),
         );
         let (struct_ptr_raw, new_inst_ptr_int) =
-            self.gen_soa_alloc(final_matching_count, field_count);
+            self.gen_soa_alloc(final_matching_count, col_types);
 
         let copy_loop_bb = self
             .context
@@ -871,13 +889,10 @@ impl<'ctx> CodeGen<'ctx> {
             .unwrap();
 
         self.builder.position_at_end(copy_body_bb);
-        let row_vals2 = self.gen_soa_row_load(inst_ptr, field_is_f64, i2);
-        let extra = [(
-            new_inst_ptr_int.into(),
-            DropKind::Soa { field_count },
-        )];
+        let row_vals2 = self.gen_soa_row_load(inst_ptr, &field_is_f64, i2);
+        let extra = [new_inst_ptr_int.into()];
         let matched2 =
-            self.gen_soa_predicate(pred_name, &row_vals2, unwind_drops, locals, &extra);
+            self.gen_soa_predicate(pred_name, col_types, &row_vals2, unwind_drops, locals, &extra);
         let then_copy_bb = self.context.append_basic_block(parent_func, "then_copy");
         let end_copy_bb = self.context.append_basic_block(parent_func, "end_copy");
         self.builder
@@ -890,14 +905,25 @@ impl<'ctx> CodeGen<'ctx> {
                 .build_load(i64_ty, next_dst_idx_ptr, "d")
                 .unwrap(),
         );
-        for (idx, &is_f64) in field_is_f64.iter().enumerate() {
+        let dup_fn =
+            self.get_or_add_external_fn("llm_dup", i64_ty.fn_type(&[i64_ty.into()], false));
+        for (idx, &ct) in col_types.iter().enumerate() {
             let (dst_col, _) = self.gen_soa_col_ptr(struct_ptr_raw, (idx + 1) as u64);
-            let elem_ty: BasicTypeEnum = if is_f64 {
+            let elem_ty: BasicTypeEnum = if ct == SOA_COL_F64 {
                 self.context.f64_type().into()
             } else {
                 i64_ty.into()
             };
-            self.gen_soa_elem_store(elem_ty, dst_col, dst_idx, row_vals2[idx]);
+            let cell_val = if matches!(ct, SOA_COL_STR | SOA_COL_BYTES) {
+                let c = self
+                    .builder
+                    .build_call(dup_fn, &[row_vals2[idx].into()], "flt_dup")
+                    .unwrap();
+                self.get_call_res(c)
+            } else {
+                row_vals2[idx]
+            };
+            self.gen_soa_elem_store(elem_ty, dst_col, dst_idx, cell_val);
         }
         self.builder
             .build_store(

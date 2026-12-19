@@ -10,6 +10,7 @@
 #include <time.h>
 #include <setjmp.h>
 #include <stdatomic.h>
+#include <stddef.h>
 
 typedef struct llm_trap_frame {
     jmp_buf buf;
@@ -35,6 +36,7 @@ typedef enum {
     RT_TYPE_TLS_CTX = 7,
     RT_TYPE_CRYPTO_KEY = 8,
     RT_TYPE_BYTES = 9,
+    RT_TYPE_SOA = 10,
     // Types registered at runtime by components start here.
     RT_TYPE_FIRST_DYNAMIC = 64,
     RT_TYPE_MAX = 256
@@ -72,9 +74,25 @@ typedef struct {
 _Static_assert(sizeof(LlmRtHeader) == 12, "LlmRtHeader must stay 12 bytes (gen_string_constant)");
 _Static_assert(LLM_RT_PREFIX >= sizeof(LlmRtHeader) && LLM_RT_PREFIX % 16 == 0, "prefix must hold the header and keep 16-byte alignment");
 
-// Header type of a managed runtime value, or -1 for anything else (plain
-// integers, constants, foreign pointers). Reads memory safely, so an integer
-// above the pointer floor (a large amount) is never dereferenced.
+#define LLM_SOA_PREFIX 32
+enum {
+    SOA_COL_INT = 0,
+    SOA_COL_F64 = 1,
+    SOA_COL_STR = 2,
+    SOA_COL_BYTES = 3
+};
+typedef struct {
+    unsigned long long ptr_mask;
+    unsigned int field_count;
+    unsigned int flags;
+    unsigned int _pad;
+    LlmRtHeader header;
+} LlmSoaPrefix;
+_Static_assert(sizeof(LlmSoaPrefix) == LLM_SOA_PREFIX, "LlmSoaPrefix must be 32 bytes");
+_Static_assert(LLM_SOA_PREFIX - offsetof(LlmSoaPrefix, header) == sizeof(LlmRtHeader),
+               "LlmSoaPrefix.header must sit 12 bytes before payload");
+
+// Header type of a managed runtime value, or -1 for null / non-managed.
 int llm_rt_probe(long v);
 
 // Bytes (core-bytes): length-prefixed, binary-safe buffer. A Bytes value is a
@@ -280,12 +298,10 @@ long llm_dup(long s);
 long io_stdin(void);
 long io_stdout(void);
 long io_stderr(void);
-// Shape (SoA) instances hold adopted cell pointers tracked per-instance
-// via llm_soa_adopt_cells / llm_soa_adopt; llm_drop_soa releases them when
-// the instance is freed, even if overwritten via S. vals is copied; n may be 0.
-void llm_soa_adopt_cells(long* instance, const long* vals, long n);
-void llm_soa_adopt(long instance, long val);
-void llm_drop_soa(long* instance, long field_count);
+// Shape (SoA) instances carry LlmSoaPrefix (including LlmRtHeader with
+// RT_TYPE_SOA) and trailing column-type tags, so llm_dup / llm_drop manage
+// their lifetimes and release refcounted string/bytes cells automatically.
+long* llm_soa_alloc(long count, long field_count, const unsigned char* col_types);
 
 extern __thread long current_trace_id;
 extern __thread long current_span_id;

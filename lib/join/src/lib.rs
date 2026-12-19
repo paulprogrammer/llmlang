@@ -112,7 +112,6 @@ pub extern "C" fn llm_shape_join(
     plan_ptr: c_long,
 ) -> c_long {
     let (key_is_text, plan) = rt::with_arg_cstr_str(plan_ptr as i64, parse_plan).unwrap_or((false, Vec::new()));
-    let ncols = plan.len();
 
     // SAFETY: `left` and `right` are SoA shape instances (or 0/null).
     let left_soa = unsafe { rt::SoaView::from_raw(left as i64) };
@@ -173,10 +172,22 @@ pub extern "C" fn llm_shape_join(
         }
     }
 
-    let Some(mut out) = rt::SoaBuilder::new(ncols, pairs.len()) else {
+    let col_types: Vec<u8> = plan
+        .iter()
+        .map(|spec| {
+            let src = if spec.is_right { right_soa } else { left_soa };
+            if spec.is_ptr {
+                src.map(|s| s.col_type(spec.col))
+                    .filter(|&t| t == rt::SOA_COL_STR || t == rt::SOA_COL_BYTES)
+                    .unwrap_or(rt::SOA_COL_STR)
+            } else {
+                src.map(|s| s.col_type(spec.col)).unwrap_or(rt::SOA_COL_INT)
+            }
+        })
+        .collect();
+    let Some(mut out) = rt::SoaBuilder::new(&col_types, pairs.len()) else {
         return 0;
     };
-    let mut owned: Vec<c_long> = Vec::new();
     for (c, spec) in plan.iter().enumerate() {
         let Some(src) = (if spec.is_right { right_soa } else { left_soa }) else {
             continue;
@@ -188,12 +199,11 @@ pub extern "C" fn llm_shape_join(
             let mut v = src_col[row];
             if spec.is_ptr && v != 0 {
                 v = rt::dup_value(v as i64) as c_long;
-                owned.push(v);
             }
             out.set(c, i, v);
         }
     }
-    out.finish(&owned) as c_long
+    out.finish() as c_long
 }
 
 #[cfg(test)]

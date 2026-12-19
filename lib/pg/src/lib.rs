@@ -17,8 +17,8 @@
 use bytes::BytesMut;
 use fallible_iterator::FallibleIterator;
 use llm_db::{
-    count_csv_fields, register_rust_driver, with_rust_conn, wrap_rust_conn, DbConn, DbDriver,
-    DbError, DbParam, DbParams, RowsBuilder,
+    register_rust_driver, with_rust_conn, wrap_rust_conn, DbConn, DbDriver, DbError, DbParam,
+    DbParams, RowsBuilder,
 };
 use llm_rt_sys as rt;
 use llm_rt_sys::net::{TaskStream, TaskTcpStream, TaskUnixStream};
@@ -1297,9 +1297,9 @@ fn run_stmt(
 }
 
 fn build_soa(res: &StmtResult, fields_csv: &str) -> i64 {
-    let nfields = count_csv_fields(fields_csv);
     let ncols = res.col_oids.len();
-    let mut builder = RowsBuilder::new(nfields);
+    let mut builder = RowsBuilder::new_typed(fields_csv);
+    let nfields = builder.nfields();
     for row in &res.rows {
         for c in 0..nfields {
             if c >= ncols || c >= row.len() {
@@ -1344,7 +1344,7 @@ impl PgPoolHandle {
         let mut c = pool_acquire(pool)?;
         let res = run_stmt(&mut c, sql, params, collect_rows);
         if !c.wire.broken && (c.wire.tx_status == b'T' || c.wire.tx_status == b'E') {
-            let empty = DbParams::from_slice(&[]);
+            let empty = DbParams::empty();
             let _ = run_stmt(&mut c, "ROLLBACK", &empty, false);
             pool_release(c);
             return Err(DbError::new(
@@ -1419,7 +1419,7 @@ impl PgTxHandle {
                 .take()
                 .ok_or_else(|| DbError::new(409, format!("pg {}: transaction already finished", verb)))?
         };
-        let empty = DbParams::from_slice(&[]);
+        let empty = DbParams::empty();
         let res = run_stmt(
             &mut lease,
             if is_commit { "COMMIT" } else { "ROLLBACK" },
@@ -1448,7 +1448,7 @@ impl Drop for PgTxHandle {
         drop(st);
         if let Some(mut c) = lease {
             if open && !c.wire.broken {
-                let empty = DbParams::from_slice(&[]);
+                let empty = DbParams::empty();
                 let _ = run_stmt(&mut c, "ROLLBACK", &empty, false);
             }
             pool_release(c);
@@ -1530,7 +1530,7 @@ pub extern "C" fn pg_begin(db: i64) -> i64 {
                 return 0;
             }
         };
-        let empty = DbParams::from_slice(&[]);
+        let empty = DbParams::empty();
         if let Err(e) = run_stmt(&mut lease, "BEGIN", &empty, false) {
             rt::set_error(e.code, &e.msg);
             pool_release(lease);

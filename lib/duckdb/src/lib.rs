@@ -17,7 +17,7 @@
 //! `LIST`, ...) is returned as DuckDB's own text form via a `SELECT #1,
 //! CAST(#2 AS VARCHAR), ... FROM (<sql>)` wrapper when possible.
 
-use llm_db::{count_csv_fields, DbConn, DbDriver, DbError, DbParam, DbParams, RowsBuilder};
+use llm_db::{DbConn, DbDriver, DbError, DbParam, DbParams, RowsBuilder};
 use llm_rt_sys as rt;
 
 #[cfg(test)]
@@ -825,7 +825,8 @@ fn bind_params(st: &mut DuckStmt, params: &DbParams<'_>, fields: &[i32]) -> Resu
 }
 
 fn read_rows(res: &mut DuckResult, fields_csv: &str, max_rows: i64) -> Result<i64, DbError> {
-    let nfields = count_csv_fields(fields_csv);
+    let mut out = RowsBuilder::new_typed(fields_csv);
+    let nfields = out.nfields();
     let ncols = res.column_count();
     let mut types = vec![0 as c_int; ncols as usize];
     for c in 0..ncols {
@@ -844,7 +845,6 @@ fn read_rows(res: &mut DuckResult, fields_csv: &str, max_rows: i64) -> Result<i6
         }
     }
 
-    let mut out = RowsBuilder::new(nfields);
     let mut total: i64 = 0;
 
     while let Some(chunk) = res.fetch_chunk() {

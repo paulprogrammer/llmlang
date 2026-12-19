@@ -4,6 +4,20 @@ use std::collections::{HashMap, HashSet};
 
 pub mod lower;
 
+pub const SOA_COL_INT: u8 = 0;
+pub const SOA_COL_F64: u8 = 1;
+pub const SOA_COL_STR: u8 = 2;
+pub const SOA_COL_BYTES: u8 = 3;
+
+pub fn field_type_to_soa_col(ft: FieldType) -> u8 {
+    match ft {
+        FieldType::F64 => SOA_COL_F64,
+        FieldType::Str => SOA_COL_STR,
+        FieldType::Bytes => SOA_COL_BYTES,
+        FieldType::Int | FieldType::Money | FieldType::Bool => SOA_COL_INT,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LocalId(pub u32);
 
@@ -67,7 +81,7 @@ impl HirType {
     pub fn is_refcounted(&self) -> bool {
         matches!(
             self,
-            HirType::Str | HirType::Bytes | HirType::Handle | HirType::DynRef
+            HirType::Str | HirType::Bytes | HirType::Handle | HirType::Shape(_) | HirType::DynRef
         )
     }
 
@@ -76,20 +90,7 @@ impl HirType {
     }
 
     pub fn is_pointer_like(&self) -> bool {
-        self.is_refcounted() || self.is_shape()
-    }
-
-    pub fn drop_kind(&self, shape_field_counts: &HashMap<String, usize>) -> Option<DropKind> {
-        match self {
-            HirType::Str | HirType::Bytes | HirType::Handle | HirType::DynRef => {
-                Some(DropKind::RtValue)
-            }
-            HirType::Shape(s) => shape_field_counts
-                .get(s)
-                .copied()
-                .map(|field_count| DropKind::Soa { field_count }),
-            _ => None,
-        }
+        self.is_refcounted()
     }
 
     pub fn name(&self) -> &str {
@@ -135,18 +136,6 @@ pub enum Ownership {
     Borrowed,
     /// Owned reference or SoA instance that must be consumed or explicitly dropped.
     Owned,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DropKind {
-    RtValue,
-    Soa { field_count: usize },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UnwindDrop {
-    pub local: LocalId,
-    pub kind: DropKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,7 +215,6 @@ pub enum HirStmt {
     },
     Drop {
         local: LocalId,
-        kind: DropKind,
     },
 }
 
@@ -295,7 +283,7 @@ pub enum HirRvalue {
         args: Vec<LocalId>,
     },
     SoaNew {
-        field_count: usize,
+        col_types: Vec<u8>,
         count: LocalId,
     },
     SoaLen {
@@ -311,31 +299,29 @@ pub enum HirRvalue {
         inst: LocalId,
         field_idx: u64,
         is_f64: bool,
+        is_ptr: bool,
         index: LocalId,
         val: LocalId,
-        adopt: bool,
     },
     SoaMap {
         inst: LocalId,
-        field_count: usize,
+        col_types: Vec<u8>,
         field_idx: usize,
-        is_f64_col: bool,
         func_name: Option<String>,
         ocl_kernel: Option<String>,
-        unwind_drops: Vec<UnwindDrop>,
+        unwind_drops: Vec<LocalId>,
     },
     SoaFilter {
         inst: LocalId,
-        field_count: usize,
-        field_is_f64: Vec<bool>,
+        col_types: Vec<u8>,
         pred_name: Option<String>,
-        unwind_drops: Vec<UnwindDrop>,
+        unwind_drops: Vec<LocalId>,
     },
     Call {
         callee: String,
         args: Vec<LocalId>,
         is_ffi: bool,
-        unwind_drops: Vec<UnwindDrop>,
+        unwind_drops: Vec<LocalId>,
     },
     If {
         cond: LocalId,
@@ -344,7 +330,7 @@ pub enum HirRvalue {
     },
     Panic {
         msg: LocalId,
-        unwind_drops: Vec<UnwindDrop>,
+        unwind_drops: Vec<LocalId>,
     },
     Trap {
         captures: Vec<Capture>,
@@ -353,7 +339,7 @@ pub enum HirRvalue {
         fallback_num_locals: u32,
         fallback_block: HirBlock,
         result_is_f64: bool,
-        unwind_drops: Vec<UnwindDrop>,
+        unwind_drops: Vec<LocalId>,
     },
     ParallelFork {
         captures: Vec<Capture>,
@@ -364,7 +350,7 @@ pub enum HirRvalue {
     ParallelJoin {
         handle: LocalId,
         result_is_f64: bool,
-        unwind_drops: Vec<UnwindDrop>,
+        unwind_drops: Vec<LocalId>,
     },
 }
 

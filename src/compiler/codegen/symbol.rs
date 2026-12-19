@@ -341,7 +341,6 @@ impl<'ctx> CodeGen<'ctx> {
         final_name: &str,
     ) -> ModuleLowerEnv {
         let shapes = self.shapes.borrow().clone();
-        let shape_field_counts = shapes.iter().map(|(k, v)| (k.clone(), v.len())).collect();
         let mut param_types = self.import_param_decl.borrow().clone();
         param_types.extend(self.fn_param_decl.borrow().clone());
         let mut fn_returns = self.import_return_types.borrow().clone();
@@ -395,12 +394,10 @@ impl<'ctx> CodeGen<'ctx> {
             max_parallel_depth: self.max_parallel_depth,
             shapes,
             shape_types: self.shape_types.borrow().clone(),
-            shape_field_counts,
             functions,
             param_types,
             fn_returns,
             fn_final_names,
-            fn_returns_owned: self.fn_returns_owned.borrow().clone(),
             imports,
             ffi_modules: self.ffi_modules.borrow().clone(),
             db_helpers,
@@ -432,9 +429,6 @@ impl<'ctx> CodeGen<'ctx> {
         self.module.set_triple(&sel.triple);
         self.module
             .set_data_layout(&target_machine.get_target_data().get_data_layout());
-
-        // Register compiler string constants with the runtime value table.
-        self.emit_static_str_registration();
 
         // Unwind tables on every function: a panic unwinds through
         // generated frames to the nearest trap, running their cleanup
@@ -627,7 +621,6 @@ impl<'ctx> CodeGen<'ctx> {
         let env = ModuleLowerEnv::from_exprs(exprs, &opts);
 
         *self.imports.borrow_mut() = env.imports;
-        *self.fn_returns_owned.borrow_mut() = env.fn_returns_owned;
 
         let mod_name = self.get_module_name().to_string();
         let mut decls = self.fn_param_decl.borrow_mut();

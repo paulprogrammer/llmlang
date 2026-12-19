@@ -26,29 +26,30 @@ long bytes_from_hex(long s);
 long bytes_read_file(long path, long max_len);
 long bytes_write_file(long path, long b);
 
-typedef struct StaticStrNode {
-    struct StaticStrNode* next;
-    const long* ptrs;
-    size_t len;
-    size_t min_addr;
-    size_t max_addr;
-} StaticStrNode;
+typedef struct {
+    unsigned char pad[LLM_RT_PREFIX - sizeof(LlmRtHeader)];
+    LlmRtHeader hdr;
+    char data[256];
+} StaticTestStr;
 
-void llm_rt_register_static_strs(StaticStrNode* node);
-
-// Register C string literals the same way the compiler's static string table does.
+// Materialize C strings with an immortal LlmRtHeader prefix, mirroring
+// compiler-emitted string constants (gen_string_constant).
 static long reg_str(const char* s) {
-    static long ptrs[128];
-    static StaticStrNode nodes[128];
+    static _Alignas(16) StaticTestStr pool[128];
+    static const char* src[128];
     static size_t n = 0;
     for (size_t i = 0; i < n; i++) {
-        if (ptrs[i] == (long)s) return ptrs[i];
+        if (src[i] == s) return (long)pool[i].data;
     }
     if (n >= 128) abort();
-    ptrs[n] = (long)s;
-    nodes[n] = (StaticStrNode){NULL, &ptrs[n], 1, 0, 0};
-    llm_rt_register_static_strs(&nodes[n]);
-    return ptrs[n++];
+    size_t len = strlen(s);
+    if (len >= sizeof(pool[n].data)) abort();
+    pool[n].hdr.magic = LLM_RT_MAGIC;
+    pool[n].hdr.type = RT_TYPE_STRING;
+    atomic_store(&pool[n].hdr.ref_cnt, LLM_RT_IMMORTAL);
+    memcpy(pool[n].data, s, len + 1);
+    src[n] = s;
+    return (long)pool[n++].data;
 }
 
 // --- core-fd-handles ---------------------------------------------------------
@@ -89,11 +90,18 @@ static void test_io_handles_and_file_write(void) {
     llm_drop(err_h);
     CHECK(llm_rt_is_type(in_h, RT_TYPE_FILE), "immortal stdio survives close and drop");
 
-    // llm_drop / llm_dup on arbitrary integers must be no-ops, never dereferences.
-    llm_drop(1500);
-    llm_drop(65535);
-    CHECK(llm_dup(1500) == 1500, "dup on integer is identity");
-    CHECK(llm_rt_header(4096) == NULL, "integer has no header");
+    // llm_drop / llm_dup on null (0) are no-ops; immortal static strings carry their header.
+    llm_drop(0);
+    CHECK(llm_dup(0) == 0, "dup on null is 0");
+    CHECK(llm_rt_header(0) == NULL, "null has no header");
+    CHECK(llm_rt_probe(0) == -1, "probe on null is -1");
+    long lit = reg_str("immortal-literal");
+    CHECK(llm_rt_is_type(lit, RT_TYPE_STRING), "immortal literal has RT_TYPE_STRING");
+    CHECK(llm_dup(lit) == lit, "dup on immortal literal is identity");
+    llm_drop(lit);
+    LlmRtHeader* lit_hdr = llm_rt_header(lit);
+    CHECK(lit_hdr && atomic_load(&lit_hdr->ref_cnt) == LLM_RT_IMMORTAL,
+          "immortal literal keeps LLM_RT_IMMORTAL after drop");
 }
 
 static void test_managed_pointer_detection(void) {
@@ -168,15 +176,14 @@ static void test_bytes_binary_roundtrip(void) {
     long s = bytes_to_str(ok);
     CHECK_STR(s, "Net 30 terms", "text bytes to string");
 
-    // Arbitrary large integers and non-string runtime handles must not be dereferenced.
-    long bogus = 0x7fff12345678L;
-    CHECK(bytes_len(bogus) == 0, "large integer rejected by bytes_len");
-    CHECK(bytes_from_b64(bogus) == 0, "large integer rejected by bytes_from_b64");
-    CHECK(bytes_from_hex(bogus) == 0, "large integer rejected by bytes_from_hex");
-    CHECK(bytes_eq(bogus, (long)b) == 0, "large integer rejected by bytes_eq");
+    // Null (0) and non-string runtime handles are rejected safely.
+    CHECK(bytes_len(0) == 0, "null rejected by bytes_len");
+    CHECK(bytes_from_b64(0) == 0, "null rejected by bytes_from_b64");
+    CHECK(bytes_from_hex(0) == 0, "null rejected by bytes_from_hex");
+    CHECK(bytes_eq(0, (long)b) == 0, "null rejected by bytes_eq");
     const unsigned char* vp = NULL;
     size_t vl = 0;
-    CHECK(llm_bytes_view(bogus, &vp, &vl) == 0, "large integer rejected by llm_bytes_view");
+    CHECK(llm_bytes_view(0, &vp, &vl) == 0, "null rejected by llm_bytes_view");
     unsigned non_str_ty = llm_rt_register_type("test.non_bytes_probe", NULL);
     void* non_str = llm_rt_alloc(16, non_str_ty);
     CHECK(bytes_len((long)non_str) == 0, "non-string runtime handle rejected by bytes_len");
@@ -217,9 +224,9 @@ static long refs(long v) {
 }
 
 // A result set owns the cells its driver allocated, and only those: they
-// are dropped once with the instance, even after the program overwrote the
-// cell with S; integer cells (here an invoice total of 612345 cents, above
-// a typical pointer floor) are never dereferenced.
+// are released automatically when the refcounted SoA instance drops, or when
+// overwritten by S (load-old + store-new + llm_drop(old)); integer columns
+// (here 612345 and 99000000000L) are tagged SOA_COL_INT and never dereferenced.
 static void test_result_set_cell_ownership(void) {
     long vendor = (long)llm_rt_strdup("Acme Paper");
     long memo = (long)llm_rt_strdup("PO-7731");
@@ -234,12 +241,22 @@ static void test_result_set_cell_ownership(void) {
     unsigned char own2[3] = {1, 0, 1};
     db_rows_add(&r, row2, own2);
     long* inst = (long*)db_rows_finish(&r);
+    CHECK(llm_rt_is_type((long)inst, RT_TYPE_SOA), "db_rows_finish returns RT_TYPE_SOA");
     CHECK(inst[0] == 2 && ((long*)inst[2])[0] == 612345, "rows are columnar");
     CHECK(refs(vendor) == 2 && refs(memo) == 2, "finish takes no extra references");
-    ((long*)inst[3])[0] = (long)"overwritten by S"; // program replaced the memo cell
-    llm_drop_soa(inst, 3);
-    CHECK(refs(vendor) == 1 && refs(memo) == 1, "drop_soa released each adopted cell once (%ld, %ld)", refs(vendor),
-          refs(memo));
+
+    // Mirror S overwrite on a Str cell: load old, store new, drop old.
+    long old_memo = ((long*)inst[3])[0];
+    ((long*)inst[3])[0] = reg_str("overwritten by S");
+    llm_drop(old_memo);
+    CHECK(refs(memo) == 1, "overwriting cell drops old value immediately (%ld)", refs(memo));
+
+    // SoA instance itself is refcounted via llm_dup / llm_drop.
+    llm_dup((long)inst);
+    llm_drop((long)inst);
+    CHECK(refs(vendor) == 2, "dup keeps SoA instance and its cells alive (%ld)", refs(vendor));
+    llm_drop((long)inst);
+    CHECK(refs(vendor) == 1, "final llm_drop released remaining cells (%ld)", refs(vendor));
     CHECK(llm_db_is_null(llm_db_null()), "the NULL sentinel survives being dropped");
 
     // abort drops the marked cells and skips the integer ones.
@@ -252,13 +269,15 @@ static void test_result_set_cell_ownership(void) {
     db_rows_abort(&a);
     CHECK(refs(vendor) == 1, "abort released the text cell only");
 
-    // Shapes built by the program (N) adopt nothing: drop_soa frees columns only.
-    long* plain = calloc(2, sizeof(long));
-    plain[0] = 1;
-    plain[1] = (long)calloc(1, sizeof(long));
-    ((long*)plain[1])[0] = vendor;
-    llm_drop_soa(plain, 1);
-    CHECK(refs(vendor) == 1, "unadopted cells are untouched");
+    // Schema-driven drop on llm_soa_alloc: skips SOA_COL_INT, drops SOA_COL_STR.
+    unsigned char col_types[2] = {SOA_COL_INT, SOA_COL_STR};
+    long* plain = llm_soa_alloc(1, 2, col_types);
+    CHECK(plain != NULL && llm_rt_is_type((long)plain, RT_TYPE_SOA), "llm_soa_alloc has RT_TYPE_SOA");
+    ((long*)plain[1])[0] = 612345;
+    ((long*)plain[2])[0] = llm_dup(vendor);
+    CHECK(refs(vendor) == 2, "dup before storing into col 1");
+    llm_drop((long)plain);
+    CHECK(refs(vendor) == 1, "llm_drop(SoA) drops SOA_COL_STR and skips SOA_COL_INT");
     llm_drop(vendor);
     llm_drop(memo);
 }

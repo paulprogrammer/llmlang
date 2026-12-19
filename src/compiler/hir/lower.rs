@@ -3,8 +3,9 @@ use crate::compiler::analysis::{sql_params, VariableState};
 use crate::compiler::ast::{Expr, FieldType, Param, ParamType};
 use crate::compiler::error::CompileError;
 use crate::compiler::hir::{
-    Capture, DropKind, HirBlock, HirFunction, HirImport, HirModule, HirParam, HirRvalue, HirShape,
-    HirStmt, HirTemplateSig, HirType, LocalId, LowerOptions, Ownership, RuntimeOp, UnwindDrop,
+    field_type_to_soa_col, Capture, HirBlock, HirFunction, HirImport, HirModule, HirParam,
+    HirRvalue, HirShape, HirStmt, HirTemplateSig, HirType, LocalId, LowerOptions, Ownership,
+    RuntimeOp,
 };
 use crate::compiler::lexer::Token;
 use std::collections::{HashMap, HashSet};
@@ -43,12 +44,10 @@ pub struct ModuleLowerEnv {
     pub max_parallel_depth: usize,
     pub shapes: HashMap<String, Vec<String>>,
     pub shape_types: HashMap<String, Vec<FieldType>>,
-    pub shape_field_counts: HashMap<String, usize>,
     pub functions: HashMap<String, usize>,
     pub param_types: HashMap<String, Vec<ParamType>>,
     pub fn_returns: HashMap<String, ParamType>,
     pub fn_final_names: HashMap<String, String>,
-    pub fn_returns_owned: HashMap<String, bool>,
     pub imports: HashMap<String, String>,
     pub ffi_modules: HashSet<String>,
     pub db_helpers: HashSet<String>,
@@ -59,7 +58,6 @@ impl ModuleLowerEnv {
     pub fn from_exprs(exprs: &[Expr], opts: &LowerOptions) -> Self {
         let mut shapes = HashMap::new();
         let mut shape_types = HashMap::new();
-        let mut shape_field_counts = HashMap::new();
         let mut functions = HashMap::new();
         let mut param_types = opts.imported_params.clone();
         let mut fn_returns = opts.imported_returns.clone();
@@ -67,19 +65,11 @@ impl ModuleLowerEnv {
         let mut db_helpers = HashSet::new();
         let mut templates = HashMap::new();
         let mut fn_final_names = HashMap::new();
-        let mut fn_returns_owned = HashMap::new();
-
-        for (sym, ret_ty) in &opts.imported_returns {
-            fn_returns_owned.insert(sym.clone(), ret_ty.returns_ptr());
-        }
-
-        let mut shape_defs: Vec<(String, String, Vec<Param>, &Expr)> = Vec::new();
 
         for expr in exprs {
             let actual = unwrap_metadata(expr);
             match actual {
                 Expr::Shape(name, fields, _, types) => {
-                    shape_field_counts.insert(name.clone(), fields.len());
                     shapes.insert(name.clone(), fields.clone());
                     shape_types.insert(name.clone(), types.clone());
                 }
@@ -111,37 +101,10 @@ impl ModuleLowerEnv {
 
                     if params.iter().any(|p| p.expand) {
                         templates.insert(name.clone(), (params.clone(), (**body).clone()));
-                        templates.insert(final_name.clone(), (params.clone(), (**body).clone()));
-                    }
-
-                    let is_shape = matches!(ret_ty, ParamType::Shape(_));
-                    let init_owned = if is_shape { false } else { ret_ty.returns_ptr() };
-                    fn_returns_owned.insert(name.clone(), init_owned);
-                    fn_returns_owned.insert(final_name.clone(), init_owned);
-                    if is_shape {
-                        shape_defs.push((name.clone(), final_name, params.clone(), &**body));
+                        templates.insert(final_name, (params.clone(), (**body).clone()));
                     }
                 }
                 _ => {}
-            }
-        }
-
-        // Fixed-point check: a local Shape-returning function produces an owned
-        // instance iff its body returns a freshly allocated/returned owned
-        // instance rather than forwarding a borrowed Shape parameter.
-        loop {
-            let mut changed = false;
-            for (name, final_name, params, body) in &shape_defs {
-                let stack_owned: Vec<bool> = params.iter().map(|p| p.ty.callee_drops()).collect();
-                let new_val = shape_expr_is_owned(body, &stack_owned, &fn_returns_owned);
-                if fn_returns_owned.get(name).copied() != Some(new_val) {
-                    fn_returns_owned.insert(name.clone(), new_val);
-                    fn_returns_owned.insert(final_name.clone(), new_val);
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
             }
         }
 
@@ -152,12 +115,10 @@ impl ModuleLowerEnv {
             max_parallel_depth: opts.max_parallel_depth,
             shapes,
             shape_types,
-            shape_field_counts,
             functions,
             param_types,
             fn_returns,
             fn_final_names,
-            fn_returns_owned,
             imports,
             ffi_modules: opts.ffi_modules.clone(),
             db_helpers,
@@ -220,44 +181,6 @@ pub fn compute_final_name(module_name: &str, mangle_prefix: &str, name: &str, ex
         }
     } else {
         format!("{}{}", mangle_prefix, name)
-    }
-}
-
-fn shape_expr_is_owned(
-    expr: &Expr,
-    stack_owned: &[bool],
-    fn_returns_owned: &HashMap<String, bool>,
-) -> bool {
-    match expr {
-        Expr::New(_, _) | Expr::Unpack(_, _) | Expr::Join(_, _, _, _) | Expr::Map(_, _, _) | Expr::Filter(_, _) => {
-            true
-        }
-        Expr::Metadata(_, _, t)
-        | Expr::Seq(_, t)
-        | Expr::Move(t)
-        | Expr::Borrow(t)
-        | Expr::MutBorrow(t) => shape_expr_is_owned(t, stack_owned, fn_returns_owned),
-        Expr::Let(_, val, body) => {
-            let val_owned = shape_expr_is_owned(val, stack_owned, fn_returns_owned);
-            let mut next = stack_owned.to_vec();
-            next.push(val_owned);
-            shape_expr_is_owned(body, &next, fn_returns_owned)
-        }
-        Expr::Trap(t, f) | Expr::If(_, t, f) => {
-            shape_expr_is_owned(t, stack_owned, fn_returns_owned)
-                || shape_expr_is_owned(f, stack_owned, fn_returns_owned)
-        }
-        Expr::DeBruijn(idx) => stack_owned
-            .len()
-            .checked_sub(1 + *idx)
-            .and_then(|i| stack_owned.get(i))
-            .copied()
-            .unwrap_or(false),
-        Expr::Apply(f, _) => match &**f {
-            Expr::Identifier(name) => fn_returns_owned.get(name).copied().unwrap_or(false),
-            _ => false,
-        },
-        _ => false,
     }
 }
 
@@ -401,7 +324,7 @@ pub fn lower_single_function(
             Ownership::Scalar
         };
         if own == Ownership::Owned {
-            lowerer.push_live_owned(id, DropKind::RtValue);
+            lowerer.push_live_owned(id);
         }
         if p.expand {
             lowerer.expand_map.insert(p.name.clone(), lowerer.bindings.len());
@@ -437,8 +360,8 @@ pub fn lower_single_function(
     }
 
     if body_val.ty != HirType::Never {
-        // Functions returning Str/Bytes/Handle always return an owned reference.
-        if ret_ty.callee_drops() && !body_val.is_null_sentinel {
+        // Functions returning Str/Bytes/Handle/Shape always return an owned reference.
+        if ret_ty.returns_ptr() && !body_val.is_null_sentinel {
             body_val = lowerer.coerce_to_owned(body_val);
         }
         if body_val.own == Ownership::Owned {
@@ -458,7 +381,7 @@ pub fn lower_single_function(
     for (i, param) in hir_params.iter().enumerate() {
         if param.param_ty.callee_drops() && lowerer.bindings[i].state == VariableState::Available {
             if body_val.ty != HirType::Never {
-                lowerer.emit_drop(param.id, DropKind::RtValue);
+                lowerer.emit_drop(param.id);
             }
             lowerer.remove_live_owned(param.id);
         }
@@ -496,15 +419,6 @@ pub fn verify_single_expr(
     expr: &Expr,
     ctx: &mut crate::compiler::analysis::verify::VerificationContext,
 ) -> Result<(), String> {
-    let mut shape_field_counts = HashMap::new();
-    for (s, fields) in &ctx.shapes {
-        shape_field_counts.insert(s.clone(), fields.len());
-    }
-    let fn_returns_owned = ctx
-        .fn_returns
-        .iter()
-        .map(|(k, v)| (k.clone(), v.returns_ptr()))
-        .collect();
     let env = ModuleLowerEnv {
         module_name: "test".to_string(),
         mangle_prefix: String::new(),
@@ -512,12 +426,10 @@ pub fn verify_single_expr(
         max_parallel_depth: 64,
         shapes: ctx.shapes.clone(),
         shape_types: ctx.shape_types.clone(),
-        shape_field_counts,
         functions: ctx.functions.clone(),
         param_types: ctx.param_types.clone(),
         fn_returns: ctx.fn_returns.clone(),
         fn_final_names: HashMap::new(),
-        fn_returns_owned,
         imports: HashMap::new(),
         ffi_modules: HashSet::new(),
         db_helpers: ctx.db_helpers.clone(),
@@ -539,10 +451,10 @@ pub fn verify_single_expr(
                     .map(|s| HirType::Shape(s.clone()))
             })
             .unwrap_or(HirType::Int);
-        let own = if ty.is_refcounted() {
-            Ownership::Owned
-        } else if ty.is_shape() {
+        let own = if ty.is_shape() {
             Ownership::Borrowed
+        } else if ty.is_refcounted() {
+            Ownership::Owned
         } else {
             Ownership::Scalar
         };
@@ -568,7 +480,7 @@ struct FnLowerer<'a> {
     stmts: Vec<HirStmt>,
     bindings: Vec<Binding>,
     expand_map: HashMap<String, usize>,
-    live_owned: Vec<UnwindDrop>,
+    live_owned: Vec<LocalId>,
     parallel_depth: usize,
 }
 
@@ -597,41 +509,37 @@ impl<'a> FnLowerer<'a> {
         id
     }
 
-    fn emit_drop(&mut self, local: LocalId, kind: DropKind) {
-        self.stmts.push(HirStmt::Drop { local, kind });
+    fn emit_drop(&mut self, local: LocalId) {
+        self.stmts.push(HirStmt::Drop { local });
     }
 
-    fn push_live_owned(&mut self, local: LocalId, kind: DropKind) {
-        self.live_owned.push(UnwindDrop { local, kind });
+    fn push_live_owned(&mut self, local: LocalId) {
+        self.live_owned.push(local);
     }
 
     fn push_live_owned_if_needed(&mut self, val: &LoweredVal) {
-        if val.own == Ownership::Owned {
-            if let Some(kind) = val.ty.drop_kind(&self.env.shape_field_counts) {
-                self.live_owned.push(UnwindDrop { local: val.id, kind });
-            }
+        if val.own == Ownership::Owned && val.ty.is_refcounted() {
+            self.live_owned.push(val.id);
         }
     }
 
     fn remove_live_owned(&mut self, local: LocalId) {
-        if let Some(pos) = self.live_owned.iter().rposition(|d| d.local == local) {
+        if let Some(pos) = self.live_owned.iter().rposition(|&d| d == local) {
             self.live_owned.remove(pos);
         }
     }
 
     fn consume_or_drop_temp(&mut self, val: &LoweredVal) {
-        if val.own == Ownership::Owned {
-            if let Some(kind) = val.ty.drop_kind(&self.env.shape_field_counts) {
-                self.remove_live_owned(val.id);
-                self.emit_drop(val.id, kind);
-            }
+        if val.own == Ownership::Owned && val.ty.is_refcounted() {
+            self.remove_live_owned(val.id);
+            self.emit_drop(val.id);
         }
     }
 
     fn coerce_to_owned(&mut self, val: LoweredVal) -> LoweredVal {
         if val.own == Ownership::Borrowed && val.ty.is_refcounted() && !val.is_null_sentinel {
             let dup_id = self.emit_let(val.ty.clone(), HirRvalue::Dup(val.id));
-            self.push_live_owned(dup_id, DropKind::RtValue);
+            self.push_live_owned(dup_id);
             LoweredVal {
                 id: dup_id,
                 ty: val.ty,
@@ -1107,17 +1015,15 @@ impl<'a> FnLowerer<'a> {
                 });
                 let mut body = self.lower_expr(body_expr)?;
                 let binding = self.bindings.pop().unwrap();
-                if binding.own == Ownership::Owned && binding.state == VariableState::Available {
-                    if let Some(kind) = binding.ty.drop_kind(&self.env.shape_field_counts) {
-                        if body.ty == HirType::Never {
-                            self.remove_live_owned(binding.id);
-                        } else {
-                            if body.own == Ownership::Borrowed && body.ty.is_refcounted() {
-                                body = self.coerce_to_owned(body);
-                            }
-                            self.remove_live_owned(binding.id);
-                            self.emit_drop(binding.id, kind);
+                if binding.own == Ownership::Owned && binding.state == VariableState::Available && binding.ty.is_refcounted() {
+                    if body.ty == HirType::Never {
+                        self.remove_live_owned(binding.id);
+                    } else {
+                        if body.own == Ownership::Borrowed && body.ty.is_refcounted() {
+                            body = self.coerce_to_owned(body);
                         }
+                        self.remove_live_owned(binding.id);
+                        self.emit_drop(binding.id);
                     }
                 }
                 Ok(body)
@@ -1204,14 +1110,15 @@ impl<'a> FnLowerer<'a> {
                 Ok(res)
             }
             Expr::New(shape_name, count_expr) => {
-                let Some(&field_count) = self.env.shape_field_counts.get(shape_name) else {
+                let Some(types) = self.env.shape_types.get(shape_name) else {
                     return Err("E006".to_string());
                 };
+                let col_types: Vec<u8> = types.iter().copied().map(field_type_to_soa_col).collect();
                 let count = self.lower_expr(count_expr)?;
                 let id = self.emit_let(
                     HirType::Shape(shape_name.clone()),
                     HirRvalue::SoaNew {
-                        field_count,
+                        col_types,
                         count: count.id,
                     },
                 );
@@ -1324,9 +1231,9 @@ impl<'a> FnLowerer<'a> {
                     val.clone()
                 };
 
-                let is_text_or_bytes = matches!(ft, FieldType::Str | FieldType::Bytes);
-                let (final_stored, adopt) =
-                    if is_text_or_bytes && !val.is_null_sentinel && val.own != Ownership::Static {
+                let is_ptr = matches!(ft, FieldType::Str | FieldType::Bytes);
+                let (final_stored, transferred) =
+                    if is_ptr && !val.is_null_sentinel && val.own != Ownership::Static {
                         let owned = self.coerce_to_owned(stored_val);
                         if owned.own == Ownership::Owned {
                             self.remove_live_owned(owned.id);
@@ -1342,9 +1249,9 @@ impl<'a> FnLowerer<'a> {
                         inst: inst.id,
                         field_idx: (pos + 1) as u64,
                         is_f64: ft == FieldType::F64,
+                        is_ptr,
                         index: index.id,
                         val: final_stored.id,
-                        adopt,
                     },
                 );
                 self.consume_or_drop_temp(&index);
@@ -1352,14 +1259,14 @@ impl<'a> FnLowerer<'a> {
                 let mut res = LoweredVal {
                     id: final_stored.id,
                     ty: final_stored.ty,
-                    own: if adopt {
+                    own: if transferred {
                         Ownership::Borrowed
                     } else {
                         final_stored.own
                     },
                     is_null_sentinel: final_stored.is_null_sentinel,
                 };
-                if inst.own == Ownership::Owned && adopt && res.ty.is_refcounted() {
+                if inst.own == Ownership::Owned && transferred && res.ty.is_refcounted() {
                     res = self.coerce_to_owned(res);
                 }
                 self.consume_or_drop_temp(&inst);
@@ -1471,13 +1378,13 @@ impl<'a> FnLowerer<'a> {
                     return Err("E007".to_string());
                 };
                 let field_idx = pos + 1;
-                let is_f64_col = self
+                let col_types: Vec<u8> = self
                     .env
                     .shape_types
                     .get(shape_name)
-                    .and_then(|ts| ts.get(pos))
-                    .copied()
-                    == Some(FieldType::F64);
+                    .map(|ts| ts.iter().copied().map(field_type_to_soa_col).collect())
+                    .unwrap_or_else(|| vec![crate::compiler::hir::SOA_COL_INT; fields.len()]);
+                let is_f64_col = col_types[pos] == crate::compiler::hir::SOA_COL_F64;
 
                 let mut func_name = None;
                 let mut ocl_kernel = None;
@@ -1499,9 +1406,8 @@ impl<'a> FnLowerer<'a> {
                     inst.ty.clone(),
                     HirRvalue::SoaMap {
                         inst: inst.id,
-                        field_count: fields.len(),
+                        col_types,
                         field_idx,
-                        is_f64_col,
                         func_name,
                         ocl_kernel,
                         unwind_drops,
@@ -1523,12 +1429,12 @@ impl<'a> FnLowerer<'a> {
                     return Err("E006".to_string());
                 };
                 let fields = self.env.shapes.get(shape_name).ok_or_else(|| "E006".to_string())?;
-                let field_is_f64: Vec<bool> = self
+                let col_types: Vec<u8> = self
                     .env
                     .shape_types
                     .get(shape_name)
-                    .map(|ts| ts.iter().map(|t| *t == FieldType::F64).collect())
-                    .unwrap_or_else(|| vec![false; fields.len()]);
+                    .map(|ts| ts.iter().copied().map(field_type_to_soa_col).collect())
+                    .unwrap_or_else(|| vec![crate::compiler::hir::SOA_COL_INT; fields.len()]);
                 let pred_name = if let Expr::Identifier(name) = &**func_expr {
                     if !self.env.functions.contains_key(name) {
                         return Err("E010".to_string());
@@ -1543,8 +1449,7 @@ impl<'a> FnLowerer<'a> {
                     inst.ty.clone(),
                     HirRvalue::SoaFilter {
                         inst: inst.id,
-                        field_count: fields.len(),
-                        field_is_f64,
+                        col_types,
                         pred_name,
                         unwind_drops,
                     },
@@ -1610,12 +1515,8 @@ impl<'a> FnLowerer<'a> {
                                 Expr::String(get_sql(table, &out_fields, &fields_of(&args[3])))
                             }
                             ("get", 2, _, Expr::String(out)) => Expr::String(
-                                self.env
-                                    .shapes
-                                    .get(out)
-                                    .cloned()
-                                    .unwrap_or_default()
-                                    .join(","),
+                                typed_fields_csv(&self.env.shapes, &self.env.shape_types, out)
+                                    .unwrap_or_default(),
                             ),
                             _ => arg.clone(),
                         }
@@ -1638,8 +1539,12 @@ impl<'a> FnLowerer<'a> {
                         }
                     } else if is_db_query && i == 2 {
                         if let Expr::String(shape_name) = arg {
-                            if let Some(fields) = self.env.shapes.get(shape_name) {
-                                Expr::String(fields.join(","))
+                            if let Some(csv) = typed_fields_csv(
+                                &self.env.shapes,
+                                &self.env.shape_types,
+                                shape_name,
+                            ) {
+                                Expr::String(csv)
                             } else {
                                 arg.clone()
                             }
@@ -1799,17 +1704,18 @@ impl<'a> FnLowerer<'a> {
                     let drained: Vec<Binding> = self.bindings.drain(saved_bindings_len..).collect();
                     self.expand_map = saved_expand;
                     for b in drained {
-                        if b.own == Ownership::Owned && b.state == VariableState::Available {
-                            if let Some(kind) = b.ty.drop_kind(&self.env.shape_field_counts) {
-                                if res.ty == HirType::Never {
-                                    self.remove_live_owned(b.id);
-                                } else {
-                                    if res.own == Ownership::Borrowed && res.ty.is_refcounted() {
-                                        res = self.coerce_to_owned(res);
-                                    }
-                                    self.remove_live_owned(b.id);
-                                    self.emit_drop(b.id, kind);
+                        if b.own == Ownership::Owned
+                            && b.state == VariableState::Available
+                            && b.ty.is_refcounted()
+                        {
+                            if res.ty == HirType::Never {
+                                self.remove_live_owned(b.id);
+                            } else {
+                                if res.own == Ownership::Borrowed && res.ty.is_refcounted() {
+                                    res = self.coerce_to_owned(res);
                                 }
+                                self.remove_live_owned(b.id);
+                                self.emit_drop(b.id);
                             }
                         }
                     }
@@ -1857,21 +1763,14 @@ impl<'a> FnLowerer<'a> {
                     for val in &lowered_args {
                         self.consume_or_drop_temp(val);
                     }
-                    let returns_owned = self
-                        .env
-                        .fn_returns_owned
-                        .get(name)
-                        .or_else(|| self.env.fn_returns_owned.get(&resolved))
-                        .copied()
-                        .unwrap_or_else(|| ret_param_ty.returns_ptr());
                     let res = LoweredVal {
                         id: call_id,
-                        ty: ret_ty,
-                        own: if returns_owned {
+                        own: if ret_ty.is_refcounted() {
                             Ownership::Owned
                         } else {
                             Ownership::Scalar
                         },
+                        ty: ret_ty,
                         is_null_sentinel: false,
                     };
                     self.push_live_owned_if_needed(&res);
@@ -1879,17 +1778,8 @@ impl<'a> FnLowerer<'a> {
                 }
 
                 // User / llmlang function call
-                let callee_returns_owned = self
-                    .env
-                    .fn_returns_owned
-                    .get(&resolved)
-                    .or_else(|| self.env.fn_returns_owned.get(name))
-                    .copied()
-                    .unwrap_or_else(|| ret_param_ty.returns_ptr());
-
                 let mut arg_ids = Vec::with_capacity(lowered_args.len());
                 let mut drop_after: Vec<LoweredVal> = Vec::new();
-                let mut transferred_owned_shape_arg = false;
 
                 for (i, val) in lowered_args.into_iter().enumerate() {
                     let want = param_decls.as_ref().and_then(|v| v.get(i));
@@ -1900,23 +1790,6 @@ impl<'a> FnLowerer<'a> {
                                 self.remove_live_owned(owned.id);
                             }
                             arg_ids.push(owned.id);
-                            continue;
-                        }
-                        if matches!(want_ty, ParamType::Shape(_) | ParamType::AnyShape) {
-                            // If the callee forwards a borrowed Shape param (`!callee_returns_owned`)
-                            // and the caller passed a temporary Owned Shape matching `ret_ty`,
-                            // transfer that temporary ownership directly into the return value.
-                            if val.own == Ownership::Owned
-                                && !callee_returns_owned
-                                && !transferred_owned_shape_arg
-                                && val.ty == ret_ty
-                            {
-                                self.remove_live_owned(val.id);
-                                transferred_owned_shape_arg = true;
-                            } else if val.own == Ownership::Owned {
-                                drop_after.push(val.clone());
-                            }
-                            arg_ids.push(val.id);
                             continue;
                         }
                         let coerced = self.coerce_for_param(val.clone(), want_ty);
@@ -1945,10 +1818,8 @@ impl<'a> FnLowerer<'a> {
                 for val in &drop_after {
                     self.consume_or_drop_temp(val);
                 }
-                let res_own = if ret_ty.is_refcounted() || callee_returns_owned || transferred_owned_shape_arg {
+                let res_own = if ret_ty.is_refcounted() {
                     Ownership::Owned
-                } else if ret_ty.is_shape() {
-                    Ownership::Borrowed
                 } else {
                     Ownership::Scalar
                 };
@@ -2317,11 +2188,11 @@ impl<'a> FnLowerer<'a> {
         &mut self,
         then_val: LoweredVal,
         then_stmts: &mut Vec<HirStmt>,
-        then_live: &mut Vec<UnwindDrop>,
+        then_live: &mut Vec<LocalId>,
         else_val: LoweredVal,
         else_stmts: &mut Vec<HirStmt>,
-        else_live: &mut Vec<UnwindDrop>,
-    ) -> (HirBlock, HirBlock, HirType, Ownership, bool, Vec<UnwindDrop>) {
+        else_live: &mut Vec<LocalId>,
+    ) -> (HirBlock, HirBlock, HirType, Ownership, bool, Vec<LocalId>) {
         if then_val.ty == HirType::Never && else_val.ty == HirType::Never {
             return (
                 HirBlock {
@@ -2449,18 +2320,6 @@ impl<'a> FnLowerer<'a> {
             } else {
                 Ownership::Static
             }
-        } else if res_ty.is_shape() {
-            if then_val.own == Ownership::Owned {
-                remove_from(then_live, then_val.id);
-            }
-            if else_val.own == Ownership::Owned {
-                remove_from(else_live, else_val.id);
-            }
-            if t_eff_own == Ownership::Owned || e_eff_own == Ownership::Owned {
-                Ownership::Owned
-            } else {
-                Ownership::Borrowed
-            }
         } else {
             Ownership::Scalar
         };
@@ -2568,12 +2427,6 @@ fn unify_sub_fn_blocks(
         } else {
             Ownership::Static
         }
-    } else if res_ty.is_shape() {
-        if t_own == Ownership::Owned || f_own == Ownership::Owned {
-            Ownership::Owned
-        } else {
-            Ownership::Borrowed
-        }
     } else {
         Ownership::Scalar
     };
@@ -2611,8 +2464,8 @@ fn merge_types(a: &LoweredVal, b: &LoweredVal) -> (HirType, bool, bool, bool) {
     }
 }
 
-fn remove_from(list: &mut Vec<UnwindDrop>, local: LocalId) {
-    if let Some(pos) = list.iter().rposition(|d| d.local == local) {
+fn remove_from(list: &mut Vec<LocalId>, local: LocalId) {
+    if let Some(pos) = list.iter().rposition(|&d| d == local) {
         list.remove(pos);
     }
 }
@@ -2719,7 +2572,17 @@ mod tests {
         );
         let stmts = &m.functions[1].body.stmts;
         assert!(stmts.iter().any(|st| matches!(st, HirStmt::Let { rvalue: HirRvalue::Dup(_), .. })));
-        assert!(stmts.iter().any(|st| matches!(st, HirStmt::Drop { kind: DropKind::RtValue, .. })));
+        assert!(stmts.iter().any(|st| matches!(st, HirStmt::Drop { .. })));
+    }
+
+    #[test]
+    fn returning_borrowed_shape_param_emits_dup() {
+        let m = lower_src(
+            "# Row id:int name:str\n\
+             : passthrough:Row r:Row\n    $ r\n",
+        );
+        let stmts = &m.functions[0].body.stmts;
+        assert!(stmts.iter().any(|st| matches!(st, HirStmt::Let { rvalue: HirRvalue::Dup(_), .. })));
     }
 
     #[test]

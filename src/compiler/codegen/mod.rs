@@ -1,5 +1,5 @@
 use crate::compiler::ast::{Expr, Param, ParamType};
-use crate::compiler::hir::{DropKind, LowerOptions, UnwindDrop};
+use crate::compiler::hir::{LocalId, LowerOptions};
 use crate::Config;
 use inkwell::builder::Builder;
 use inkwell::context::Context;
@@ -67,8 +67,6 @@ pub struct CodeGen<'ctx> {
     pub imports: std::cell::RefCell<HashMap<String, String>>,
     /// Modules declared `@ffi` in their `.llmi` (C component libraries).
     pub ffi_modules: std::cell::RefCell<HashSet<String>>,
-    /// Functions whose caller treats the returned handle/instance as owned.
-    pub fn_returns_owned: std::cell::RefCell<HashMap<String, bool>>,
     /// Declared parameter types of this module's functions (under the
     /// plain, mangled and resolved names).
     pub fn_param_decl: std::cell::RefCell<HashMap<String, Vec<ParamType>>>,
@@ -112,14 +110,10 @@ impl<'ctx> CodeGen<'ctx> {
     /// `.llmi` signatures (`-> type`).
     pub fn register_imported_returns(&self, returns: &HashMap<String, (String, ParamType)>) {
         let mut r = self.import_return_types.borrow_mut();
-        let mut owned = self.fn_returns_owned.borrow_mut();
         for (symbol, (module, ty)) in returns {
             r.insert(symbol.clone(), ty.clone());
             let full = format!("{}_{}", module, symbol);
-            r.insert(full.clone(), ty.clone());
-            let is_owned = ty.returns_ptr();
-            owned.insert(symbol.clone(), is_owned);
-            owned.insert(full, is_owned);
+            r.insert(full, ty.clone());
         }
     }
 
@@ -274,7 +268,6 @@ impl<'ctx> CodeGen<'ctx> {
             exports: std::cell::RefCell::new(Vec::new()),
             imports: std::cell::RefCell::new(HashMap::new()),
             ffi_modules: std::cell::RefCell::new(HashSet::new()),
-            fn_returns_owned: std::cell::RefCell::new(HashMap::new()),
             fn_param_decl: std::cell::RefCell::new(HashMap::new()),
             fn_param_names: std::cell::RefCell::new(HashMap::new()),
             import_param_decl: std::cell::RefCell::new(HashMap::new()),
@@ -300,15 +293,15 @@ impl<'ctx> CodeGen<'ctx> {
         function: FunctionValue<'ctx>,
         args: &[BasicValueEnum<'ctx>],
         name: &str,
-        unwind_drops: &[UnwindDrop],
+        unwind_drops: &[LocalId],
         locals: &[Option<BasicValueEnum<'ctx>>],
-        extra: &[(BasicValueEnum<'ctx>, DropKind)],
+        extra: &[BasicValueEnum<'ctx>],
     ) -> inkwell::values::CallSiteValue<'ctx> {
-        let mut drops: Vec<(BasicValueEnum<'ctx>, DropKind)> =
+        let mut drops: Vec<BasicValueEnum<'ctx>> =
             Vec::with_capacity(unwind_drops.len() + extra.len());
         for d in unwind_drops {
-            if let Some(val) = locals.get(d.local.0 as usize).copied().flatten() {
-                drops.push((val, d.kind));
+            if let Some(val) = locals.get(d.0 as usize).copied().flatten() {
+                drops.push(val);
             }
         }
         drops.extend(extra.iter().copied());
@@ -332,7 +325,7 @@ impl<'ctx> CodeGen<'ctx> {
             .builder
             .build_landing_pad(lp_ty, personality, &[], true, "unwind")
             .unwrap();
-        for (val, kind) in drops {
+        for val in drops {
             let v = if val.is_pointer_value() {
                 self.builder
                     .build_ptr_to_int(
@@ -346,7 +339,7 @@ impl<'ctx> CodeGen<'ctx> {
                 val
             };
             if v.is_int_value() {
-                self.emit_drop(v, kind);
+                self.emit_drop(v);
             }
         }
         self.builder.build_resume(lp).unwrap();
@@ -455,9 +448,9 @@ impl<'ctx> CodeGen<'ctx> {
         let global = if let Some(g) = self.module.get_global(&global_name) {
             g
         } else {
-            let magic_val = self.context.i32_type().const_int(0, false);
+            let magic_val = self.context.i32_type().const_int(0x4C4C_4D52, false);
             let type_val = self.context.i32_type().const_int(1, false); // RT_TYPE_STRING = 1
-            let ref_cnt_val = self.context.i32_type().const_int(1, false);
+            let ref_cnt_val = self.context.i32_type().const_int(0xFFFF_FFFF, false); // LLM_RT_IMMORTAL
 
             let header_val = header_type.const_named_struct(&[
                 magic_val.into(),
@@ -471,6 +464,7 @@ impl<'ctx> CodeGen<'ctx> {
             let g = self.module.add_global(struct_type, None, &global_name);
             g.set_initializer(&global_val);
             g.set_constant(true);
+            g.set_alignment(4);
             g.set_linkage(inkwell::module::Linkage::LinkOnceODR);
             g
         };
@@ -487,140 +481,15 @@ impl<'ctx> CodeGen<'ctx> {
         ptr_int.into()
     }
 
-    /// Emits a module constructor registering every compiler string constant's
-    /// payload address with `llm_rt_register_static_strs`, so runtime value
-    /// classification (`db_param_kind`) identifies string literals without
-    /// memory probes or pointer-floor heuristics.
-    pub(crate) fn emit_static_str_registration(&self) {
-        if self.module.get_global("__llm_str_node").is_some() {
-            return;
-        }
-        let mut names: Vec<String> = self.string_constants.borrow().keys().cloned().collect();
-        if names.is_empty() {
-            return;
-        }
-        names.sort();
-
-        let i8_type = self.context.i8_type();
-        let i32_type = self.context.i32_type();
-        let i64_type = self.context.i64_type();
-        let ptr_type = self.context.ptr_type(inkwell::AddressSpace::default());
-        let header_off = i64_type.const_int(12, false);
-
-        let mut ptrs = Vec::with_capacity(names.len());
-        for name in &names {
-            if let Some(g) = self.module.get_global(name) {
-                let data_ptr = unsafe { g.as_pointer_value().const_gep(i8_type, &[header_off]) };
-                ptrs.push(data_ptr);
-            }
-        }
-        if ptrs.is_empty() {
-            return;
-        }
-
-        let arr_val = ptr_type.const_array(&ptrs);
-        let arr_global = self
-            .module
-            .add_global(arr_val.get_type(), None, "__llm_str_ptrs");
-        arr_global.set_initializer(&arr_val);
-        arr_global.set_constant(true);
-        arr_global.set_linkage(inkwell::module::Linkage::Private);
-
-        // Matches `StaticStrNode` in `lib/memory/src/lib.rs`:
-        // { next: *mut StaticStrNode, ptrs: *const c_long, len: usize, min_addr: usize, max_addr: usize }
-        let node_ty = self.context.struct_type(
-            &[
-                ptr_type.into(),
-                ptr_type.into(),
-                i64_type.into(),
-                i64_type.into(),
-                i64_type.into(),
-            ],
-            false,
-        );
-        let zero = i64_type.const_int(0, false);
-        let node_val = node_ty.const_named_struct(&[
-            ptr_type.const_null().into(),
-            arr_global.as_pointer_value().into(),
-            i64_type.const_int(ptrs.len() as u64, false).into(),
-            zero.into(),
-            zero.into(),
-        ]);
-        let node_global = self
-            .module
-            .add_global(node_ty, None, "__llm_str_node");
-        node_global.set_initializer(&node_val);
-        node_global.set_linkage(inkwell::module::Linkage::Private);
-
-        let reg_fn_ty = self.context.void_type().fn_type(&[ptr_type.into()], false);
-        let reg_fn = self.get_or_add_external_fn("llm_rt_register_static_strs", reg_fn_ty);
-
-        let ctor_ty = self.context.void_type().fn_type(&[], false);
-        let ctor_fn = self.module.add_function(
-            "__llm_register_strs",
-            ctor_ty,
-            Some(inkwell::module::Linkage::Internal),
-        );
-        let bb = self.context.append_basic_block(ctor_fn, "entry");
-        self.builder.position_at_end(bb);
-        self.builder
-            .build_call(reg_fn, &[node_global.as_pointer_value().into()], "")
-            .unwrap();
-        self.builder.build_return(None).unwrap();
-
-        let entry_ty = self.context.struct_type(
-            &[i32_type.into(), ptr_type.into(), ptr_type.into()],
-            false,
-        );
-        let entry = entry_ty.const_named_struct(&[
-            i32_type.const_int(102, false).into(),
-            ctor_fn.as_global_value().as_pointer_value().into(),
-            ptr_type.const_null().into(),
-        ]);
-        let ctors_arr = entry_ty.const_array(&[entry]);
-        let ctors_g = self
-            .module
-            .add_global(ctors_arr.get_type(), None, "llvm.global_ctors");
-        ctors_g.set_initializer(&ctors_arr);
-        ctors_g.set_linkage(inkwell::module::Linkage::Appending);
-    }
-
-    pub(crate) fn emit_drop(&self, val: BasicValueEnum<'ctx>, kind: DropKind) {
+    pub(crate) fn emit_drop(&self, val: BasicValueEnum<'ctx>) {
         if val.is_float_value() {
             return;
         }
-        match kind {
-            DropKind::RtValue => {
-                let fn_type = self
-                    .context
-                    .void_type()
-                    .fn_type(&[self.context.i64_type().into()], false);
-                let func = self.get_or_add_external_fn("llm_drop", fn_type);
-                self.builder.build_call(func, &[val.into()], "").unwrap();
-            }
-            DropKind::Soa { field_count } => {
-                let fn_type = self.context.void_type().fn_type(
-                    &[
-                        self.context.i64_type().into(),
-                        self.context.i64_type().into(),
-                    ],
-                    false,
-                );
-                let func = self.get_or_add_external_fn("llm_drop_soa", fn_type);
-                self.builder
-                    .build_call(
-                        func,
-                        &[
-                            val.into(),
-                            self.context
-                                .i64_type()
-                                .const_int(field_count as u64, false)
-                                .into(),
-                        ],
-                        "",
-                    )
-                    .unwrap();
-            }
-        }
+        let fn_type = self
+            .context
+            .void_type()
+            .fn_type(&[self.context.i64_type().into()], false);
+        let func = self.get_or_add_external_fn("llm_drop", fn_type);
+        self.builder.build_call(func, &[val.into()], "").unwrap();
     }
 }

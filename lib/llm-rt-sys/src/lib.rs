@@ -43,9 +43,10 @@ pub mod raw {
         pub owned_vals: *mut c_long,
         pub n_owned: c_long,
         pub cap_owned: c_long,
+        pub col_types: *mut u8,
     }
 
-    pub use llm_memory::DropFn;
+    pub use llm_memory::{DropFn, LlmSoaPrefix};
     pub use llm_tasks::raw::{LlmTaskTls, LlmWaitQueue, TaskFn, TaskPanicHookFn};
     pub use llm_tasks::HttpClientHookFn;
 
@@ -58,26 +59,23 @@ pub mod raw {
         pub fn llm_task_current() -> *mut c_void;
         pub fn llm_task_get_data(t: *mut c_void) -> *mut c_void;
         pub fn llm_task_set_data(t: *mut c_void, data: *mut c_void);
-        pub fn db_param_kind(v: c_long) -> c_int;
         pub fn llm_db_is_null(v: c_long) -> c_int;
     }
 }
 
-/// RT_TYPE_* constants from common.h.
+/// RT_TYPE_* and SoA constants from common.h / llm-memory.
 pub const RT_TYPE_STRING: c_uint = 1;
 pub const RT_TYPE_JSON: c_uint = 2;
 pub const RT_TYPE_SOCKET: c_uint = 3;
 pub const RT_TYPE_DB: c_uint = 4;
 pub const RT_TYPE_BYTES: c_uint = 9;
+pub const RT_TYPE_SOA: c_uint = llm_memory::RT_TYPE_SOA;
+pub use llm_memory::{
+    LlmSoaPrefix, LLM_SOA_PREFIX, SOA_COL_BYTES, SOA_COL_F64, SOA_COL_INT, SOA_COL_STR,
+};
 
 /// LLM_WAIT_* masks from common.h.
 pub use llm_tasks::{LLM_WAIT_READ, LLM_WAIT_WRITE};
-
-/// DB_PARAM_* constants from db.h.
-pub const DB_PARAM_INT: c_int = 0;
-pub const DB_PARAM_TEXT: c_int = 1;
-pub const DB_PARAM_BYTES: c_int = 2;
-pub const DB_PARAM_NULL: c_int = 3;
 
 #[inline]
 pub fn is_db_null(v: i64) -> bool {
@@ -90,18 +88,8 @@ pub fn rt_alloc(size: usize, ty: c_uint) -> *mut c_void {
 }
 
 #[inline]
-pub fn register_immortal(ptr: *const c_void, ty: c_uint) {
-    llm_memory::rt_register_immortal(ptr, ty);
-}
-
-#[inline]
-pub fn soa_adopt_cells(inst: *mut c_void, vals: &[c_long]) {
-    llm_memory::soa_adopt_slice(inst as usize, vals);
-}
-
-#[inline]
-pub fn soa_adopted_sorted(inst: *const c_long) -> Vec<c_long> {
-    llm_memory::soa_adopted_sorted(inst as usize)
+pub fn soa_alloc(count: usize, col_types: &[u8]) -> *mut c_long {
+    llm_memory::soa_alloc(count, col_types)
 }
 
 // ---------------------------------------------------------------- values
@@ -248,23 +236,8 @@ pub fn is_bytes(v: i64) -> bool {
 }
 
 #[inline]
-pub fn probe_value(v: i64) -> i32 {
-    llm_memory::rt_probe(v as c_long).map(|t| t as i32).unwrap_or(-1)
-}
-
-#[inline]
 pub fn probe_and_dup(v: i64) -> Option<(c_uint, bool)> {
     llm_memory::rt_probe_and_dup(v as c_long)
-}
-
-#[inline]
-pub fn is_static_str(v: i64) -> bool {
-    llm_memory::rt_is_static_str(v as c_long)
-}
-
-#[inline]
-pub fn db_param_kind(v: i64) -> i32 {
-    unsafe { raw::db_param_kind(v as c_long) as i32 }
 }
 
 /// RAII wrapper for an owned runtime value: calls `llm_drop` unless transferred
@@ -301,20 +274,30 @@ impl Drop for RtVal {
 pub struct SoaView {
     base: *const c_long,
     count: usize,
+    nfields: usize,
+    col_types: *const u8,
 }
 
 impl SoaView {
     /// # Safety
-    /// If non-zero, `inst` must point to a live SoA layout
-    /// `[count, col_0, ...]` for the duration of any column reads.
+    /// If non-zero, `inst` must point to a live `RT_TYPE_SOA` instance
+    /// allocated by `llm_soa_alloc` for the duration of any column reads.
     #[inline]
     pub unsafe fn from_raw(inst: i64) -> Option<Self> {
-        if inst == 0 {
+        if inst == 0 || !llm_memory::rt_is_type(inst as c_long, RT_TYPE_SOA) {
             return None;
         }
         let base = inst as *const c_long;
+        let prefix = (inst as usize - LLM_SOA_PREFIX) as *const LlmSoaPrefix;
+        let nfields = (*prefix).field_count as usize;
         let count = (*base).max(0) as usize;
-        Some(SoaView { base, count })
+        let col_types = (inst as usize + (1 + nfields) * std::mem::size_of::<c_long>()) as *const u8;
+        Some(SoaView {
+            base,
+            count,
+            nfields,
+            col_types,
+        })
     }
 
     #[inline]
@@ -327,11 +310,25 @@ impl SoaView {
         self.count == 0
     }
 
+    #[inline]
+    pub fn nfields(&self) -> usize {
+        self.nfields
+    }
+
+    #[inline]
+    pub fn col_type(&self, col: usize) -> u8 {
+        if col >= self.nfields {
+            return SOA_COL_INT;
+        }
+        // SAFETY: `self.col_types` has `self.nfields` trailing bytes.
+        unsafe { *self.col_types.add(col) }
+    }
+
     /// # Safety
     /// `col` must be within the SoA instance's field count.
     #[inline]
     pub unsafe fn col(&self, col: usize) -> &[c_long] {
-        if self.count == 0 {
+        if self.count == 0 || col >= self.nfields {
             return &[];
         }
         let p = *self.base.add(col + 1) as *const c_long;
@@ -346,6 +343,9 @@ impl SoaView {
     /// `col` must be within the SoA instance's field count and `row < self.len()`.
     #[inline]
     pub unsafe fn cell(&self, col: usize, row: usize) -> c_long {
+        if col >= self.nfields || row >= self.count {
+            return 0;
+        }
         let p = *self.base.add(col + 1) as *const c_long;
         if p.is_null() {
             0
@@ -355,57 +355,45 @@ impl SoaView {
     }
 }
 
-/// RAII builder for a Struct-of-Arrays instance (`[count, col_0, col_1, ...]`).
-/// Automatically frees all allocated columns and the header on drop unless
-/// finalized via [`SoaBuilder::finish`].
+/// RAII builder for a refcounted `RT_TYPE_SOA` instance.
+/// Automatically drops populated cells and frees all columns and prefix via
+/// `llm_drop` on drop unless finalized via [`SoaBuilder::finish`].
 pub struct SoaBuilder {
     instance: *mut c_long,
     nfields: usize,
     count: usize,
-    cols: Vec<*mut c_long>,
 }
 
 impl SoaBuilder {
-    pub fn new(nfields: usize, count: usize) -> Option<Self> {
-        // SAFETY: allocates header array `[count, col_0..col_{nfields-1}]` and zeroed columns.
-        unsafe {
-            let instance =
-                libc::malloc((nfields + 1) * std::mem::size_of::<c_long>()) as *mut c_long;
-            if instance.is_null() {
-                return None;
-            }
-            *instance = count as c_long;
-            let mut cols = Vec::with_capacity(nfields);
-            let alloc_rows = count.max(1);
-            for i in 0..nfields {
-                let col = libc::calloc(alloc_rows, std::mem::size_of::<c_long>()) as *mut c_long;
-                if col.is_null() {
-                    for c in cols {
-                        libc::free(c as *mut c_void);
-                    }
-                    libc::free(instance as *mut c_void);
-                    return None;
-                }
-                *instance.add(i + 1) = col as c_long;
-                cols.push(col);
-            }
-            Some(SoaBuilder { instance, nfields, count, cols })
+    pub fn new(col_types: &[u8], count: usize) -> Option<Self> {
+        let instance = soa_alloc(count, col_types);
+        if instance.is_null() {
+            return None;
         }
+        Some(SoaBuilder {
+            instance,
+            nfields: col_types.len(),
+            count,
+        })
     }
 
     #[inline]
     pub fn set(&mut self, col: usize, row: usize, val: c_long) {
         assert!(col < self.nfields && row < self.count);
-        // SAFETY: `col < nfields` and `row < count`, and `self.cols[col]` has `count` slots.
-        unsafe { *self.cols[col].add(row) = val };
+        // SAFETY: `self.instance` holds `1 + self.nfields` pointers and column `col` has `count` slots.
+        unsafe {
+            let col_ptr = *self.instance.add(col + 1) as *mut c_long;
+            *col_ptr.add(row) = val;
+        }
     }
 
-    pub fn finish(mut self, adopted: &[c_long]) -> *mut c_long {
+    #[inline]
+    pub fn as_raw(&self) -> *mut c_long {
+        self.instance
+    }
+
+    pub fn finish(mut self) -> *mut c_long {
         let inst = self.instance;
-        if !adopted.is_empty() {
-            soa_adopt_cells(inst as *mut c_void, adopted);
-        }
-        // Clear `instance` so `Drop` releases only `self.cols`'s Vec buffer, not the SoA allocation.
         self.instance = std::ptr::null_mut();
         inst
     }
@@ -413,17 +401,8 @@ impl SoaBuilder {
 
 impl Drop for SoaBuilder {
     fn drop(&mut self) {
-        if self.instance.is_null() {
-            return;
-        }
-        // SAFETY: each column and the instance header were allocated by `calloc`/`malloc`.
-        unsafe {
-            for &c in &self.cols {
-                if !c.is_null() {
-                    libc::free(c as *mut c_void);
-                }
-            }
-            libc::free(self.instance as *mut c_void);
+        if !self.instance.is_null() {
+            drop_value(self.instance as i64);
         }
     }
 }

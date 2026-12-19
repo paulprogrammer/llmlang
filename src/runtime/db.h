@@ -30,16 +30,6 @@ void db_register_driver(DatabaseDriver* driver);
 // sees ""). Parameters: integers, strings, Bytes (binary), llm_db_null().
 long llm_db_null(void);
 int llm_db_is_null(long v);
-int db_cell_is_string(long v);
-// Parameter classification. Values are untyped i64, and integers at or
-// above llm_ptr_floor (the RLIMIT_NOFILE hard limit, often 524288) are
-// indistinguishable from pointers by range alone: an invoice total of
-// 600000 cents would be dereferenced. db_param_kind reads the candidate
-// header with process_vm_readv, which fails with EFAULT on unmapped memory
-// instead of crashing, and classifies anything without a valid header as
-// an integer.
-enum { DB_PARAM_INT, DB_PARAM_TEXT, DB_PARAM_BYTES, DB_PARAM_NULL };
-int db_param_kind(long v);
 // Wraps a driver connection as an llmlang db handle (RT_TYPE_DB); dropping
 // the handle calls driver->close(raw). Used for pinned transactions.
 long llm_db_wrap(DatabaseDriver* driver, long raw);
@@ -49,11 +39,11 @@ long llm_db_wrap(DatabaseDriver* driver, long raw);
 // placeholder count, and programs must pass a shape with at least that many
 // fields.
 long db_param(long params_soa, int i);
-// Result builder: rows of nfields cells, turned into the SoA instance the
-// llmlang shape expects. abort drops every buffered cell.
-// owned[c] != 0 marks row[c] as a value the driver allocated (text, Bytes,
-// llm_db_null()); the finished instance adopts those and drops them when it
-// is dropped (llm_soa_adopt_cells). Integer cells must be marked 0. owned
+// Result builder: rows of nfields cells, turned into the refcounted SoA
+// instance the llmlang shape expects. abort drops every buffered cell.
+// owned[c] != 0 marks row[c] as a refcounted value (text, Bytes,
+// llm_db_null()); non-text owned cells are tracked in col_types and released
+// when the instance is dropped. Integer cells must be marked 0. owned
 // may be NULL when no cell in the row was allocated.
 typedef struct {
     int nfields;
@@ -61,6 +51,7 @@ typedef struct {
     long* cells; // row-major
     long* owned_vals;
     long n_owned, cap_owned;
+    unsigned char* col_types;
 } DbRows;
 void db_rows_init(DbRows* r, int nfields);
 void db_rows_add(DbRows* r, const long* row, const unsigned char* owned);

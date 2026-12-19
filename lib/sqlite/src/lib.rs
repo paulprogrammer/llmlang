@@ -41,14 +41,6 @@ fn strip_scheme(s: &str) -> &str {
     s.strip_prefix("sqlite://").unwrap_or(s)
 }
 
-fn count_fields(fields_csv: &str) -> usize {
-    fields_csv
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .take(32)
-        .count()
-}
-
 fn format_real(f: f64) -> String {
     if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e15 {
         format!("{:.1}", f)
@@ -78,13 +70,13 @@ impl DbConn for SqliteConn {
         let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(sql).map_err(map_rusqlite_err)?;
         let bound = collect_params(stmt.parameter_count(), params);
-        let field_count = count_fields(fields_csv);
         let ncols = stmt.column_count();
 
         let mut rows = stmt
             .query(params_from_iter(bound.iter()))
             .map_err(map_rusqlite_err)?;
-        let mut builder = RowsBuilder::new(field_count);
+        let mut builder = RowsBuilder::new_typed(fields_csv);
+        let field_count = builder.nfields();
         while let Some(row) = rows.next().map_err(map_rusqlite_err)? {
             for c in 0..field_count {
                 if c >= ncols {
@@ -173,8 +165,6 @@ mod tests {
         assert_eq!(map_sqlite_code(11), 500);
         assert_eq!(strip_scheme("sqlite://test.db"), "test.db");
         assert_eq!(strip_scheme(":memory:"), ":memory:");
-        assert_eq!(count_fields("id,name,amount"), 3);
-        assert_eq!(count_fields(""), 0);
         assert_eq!(format_real(19.99), "19.99");
         assert_eq!(format_real(3.0), "3.0");
     }
@@ -182,7 +172,7 @@ mod tests {
     #[test]
     fn in_memory_exec_and_constraint_error() {
         let conn = SQLITE_DRIVER.connect(":memory:").unwrap();
-        let empty = DbParams::from_slice(&[]);
+        let empty = DbParams::empty();
         assert!(conn
             .exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)", &empty)
             .is_ok());

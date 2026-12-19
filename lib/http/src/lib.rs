@@ -1663,11 +1663,11 @@ pub extern "C" fn http_set_limit(server_ptr: c_long, name_ptr: c_long, value: c_
 // ---------------------------------------------------------------------------
 
 fn retain_ctx_ptr(value: c_long) -> Option<rt::RtVal> {
-    if rt::probe_value(value as i64) >= 0 {
+    if value == 0 {
+        None
+    } else {
         rt::dup_value(value as i64);
         Some(rt::RtVal::from_raw(value as i64))
-    } else {
-        None
     }
 }
 
