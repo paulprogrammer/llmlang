@@ -2,6 +2,21 @@
 
 All notable changes to llmlang. Versions follow [SemVer](https://semver.org/) (see `RELEASE_GUIDE.md`); entries are grouped by kind, newest release first. Commit hashes point at the change itself.
 
+## [0.7.0] - 2026-12-20
+
+Minor release modularizing large compiler, MCP server, runtime, and component Rust modules for readability and unit-testability, adding positive and negative unit tests across all new submodules.
+
+### Changed
+- **Compiler & test suite modularization (Phase A).** Split HIR lowering (`src/compiler/hir/opencl.rs` and `src/compiler/hir/lower/{mod,env,expr,parallel}.rs`, `57b3fe4`), parser signature/router lowering (`src/compiler/parser/{signature,router}.rs`, `15fd154`), and codegen/test suites (`src/compiler/codegen/{loops,object,signature}.rs` and `tests/compiler/{common,core,types_shapes,ownership,soa_json,modules_ffi,parallel_trap}.rs`, `d59fd3d`).
+- **MCP server modularization (Phase B).** Split `src/bin/mcp_server.rs` into `src/bin/mcp_server/{main,transport,includes,index,patch,tools}.rs` while preserving `--no-default-features` zero-LLVM builds (`85e1a91`).
+- **Runtime & component crates modularization (Phase C).** Consolidated shared env/hex/percent-encoding helpers in `lib/llm-rt-sys/src/util.rs` and modularized `llm-rt-sys`, `llm-memory`, `llm-jose` (`83f2d39`), `lib/http` (`51f17cd`), `lib/db`, `lib/pg`, `lib/duckdb` (`663c6ac`), `lib/tasks` (`a426618`), and `lib/json`, `lib/store`, `lib/store_gcs` (`9ebfcba`) without altering C ABI FFI exports.
+
+### Fixed
+- **Non-Linux `wake_pipe` close-on-exec flag.** Fixed `libc::fcntl(wake_pipe[..], libc::FD_CLOEXEC)` calls in `lib/tasks/src/sys.rs` to pass `libc::F_SETFD, libc::FD_CLOEXEC`. (`a426618`)
+
+### Added
+- **Submodule positive and negative unit tests.** Added targeted unit tests covering HIR ownership/OpenCL rejection (`57b3fe4`), parser `.llmi` signatures and router template validation (`15fd154`), codegen signature filtering (`d59fd3d`), MCP stdio EOF flushing, ancestor `lib/` discovery, symbol indexing, and span splicing (`85e1a91`), and runtime/component framing, SQL rewriting, database bindings, task wait queues, money bounds, object store validation, and GCS URL signing errors (`83f2d39`–`9ebfcba`).
+
 ## [0.6.6] - 2026-12-20
 
 Patch release overhauling the `llm-mcp` stdio server for deterministic EOF flushing, automatic component `lib/` resolution, span-spliced `.llm` patching, compact definition snippets, and leading `//` doc comment attachment.
