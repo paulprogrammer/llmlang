@@ -56,10 +56,6 @@ fn unavailable(msg: impl Into<String>) -> Rejection {
     Rejection { code: 503, msg: msg.into() }
 }
 
-fn env_u64(name: &str, default: u64, max: u64) -> u64 {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default).min(max)
-}
-
 fn now_s() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
@@ -136,7 +132,7 @@ fn fetch_keyset(url: &str) -> Result<(JwkSet, u64), Rejection> {
 /// contain `kid`. No lock is held while fetching: the fetch parks the task,
 /// and a sibling task on the same carrier must still be able to read.
 fn keys_for(src: &KeySource, kid: &str) -> Result<Arc<JwkSet>, Rejection> {
-    let min_refresh_ms = env_u64("JOSE_JWKS_MIN_REFRESH_S", 30, 3600) * 1000;
+    let min_refresh_ms = rt::util::env_u64_max("JOSE_JWKS_MIN_REFRESH_S", 30, 3600) * 1000;
     let deadline = rt::monotonic_ms() + 15_000;
     loop {
         let now = rt::monotonic_ms();
@@ -296,7 +292,7 @@ fn num_claim(claims: &Map<String, Value>, name: &str) -> Result<Option<i64>, Rej
 }
 
 pub fn validate_claims(claims: &Map<String, Value>, issuer: &str, audience: &str) -> Result<(), Rejection> {
-    let skew = env_u64("JOSE_CLOCK_SKEW_S", 60, 300) as i64;
+    let skew = rt::util::env_u64_max("JOSE_CLOCK_SKEW_S", 60, 300) as i64;
     let now = now_s();
     match claims.get("iss").and_then(Value::as_str) {
         Some(iss) if iss == issuer => {}

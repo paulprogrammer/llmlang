@@ -8,17 +8,25 @@
 //! `llm_drop`, `llm_rt_header`, `llm_rt_is_type`, and `llm_rt_probe` operate
 //! directly via header loads and atomics without global lock tables.
 
+mod registry;
+mod soa;
+
+pub use registry::{llm_rt_register_type, llm_rt_set_builtin_drop, llm_rt_type_name, rt_register_type_bytes};
+pub use soa::{
+    llm_soa_alloc, soa_alloc, LlmSoaPrefix, LLM_SOA_PREFIX, SOA_COL_BYTES, SOA_COL_F64,
+    SOA_COL_INT, SOA_COL_STR,
+};
+
+use registry::{lookup_drop_fn, RT_TYPE_FIRST_DYNAMIC, RT_TYPE_MAX};
 use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr};
 use std::mem::{align_of, size_of};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
 
 pub type DropFn = extern "C" fn(obj: c_long);
 
 pub const LLM_RT_MAGIC: u32 = 0x4C4C_4D52;
 pub const LLM_RT_IMMORTAL: u32 = 0xFFFF_FFFF;
 pub const LLM_RT_PREFIX: usize = 16;
-pub const LLM_SOA_PREFIX: usize = 32;
 
 pub const RT_TYPE_RAW: u32 = 0;
 pub const RT_TYPE_STRING: u32 = 1;
@@ -31,16 +39,9 @@ pub const RT_TYPE_TLS_CTX: u32 = 7;
 pub const RT_TYPE_CRYPTO_KEY: u32 = 8;
 pub const RT_TYPE_BYTES: u32 = 9;
 pub const RT_TYPE_SOA: u32 = 10;
-const RT_TYPE_FIRST_DYNAMIC: usize = 64;
-const RT_TYPE_MAX: usize = 256;
-
-pub const SOA_COL_INT: u8 = 0;
-pub const SOA_COL_F64: u8 = 1;
-pub const SOA_COL_STR: u8 = 2;
-pub const SOA_COL_BYTES: u8 = 3;
 
 #[inline]
-unsafe fn cstr_bytes<'a>(p: *const c_char) -> Option<&'a [u8]> {
+pub(crate) unsafe fn cstr_bytes<'a>(p: *const c_char) -> Option<&'a [u8]> {
     if p.is_null() {
         None
     } else {
@@ -55,19 +56,8 @@ pub struct LlmRtHeader {
     pub ref_cnt: AtomicU32,
 }
 
-#[repr(C)]
-pub struct LlmSoaPrefix {
-    pub ptr_mask: u64,
-    pub field_count: u32,
-    pub flags: u32,
-    pub _pad: u32,
-    pub header: LlmRtHeader,
-}
-
 const _: () = {
     assert!(size_of::<LlmRtHeader>() == 12);
-    assert!(size_of::<LlmSoaPrefix>() == LLM_SOA_PREFIX);
-    assert!(LLM_SOA_PREFIX - std::mem::offset_of!(LlmSoaPrefix, header) == size_of::<LlmRtHeader>());
 };
 
 #[cfg(not(any(test, feature = "stubs")))]
@@ -75,129 +65,6 @@ extern "C" {
     fn llm_drop_json(s: c_long);
     fn llm_drop_socket(s: c_long);
     fn llm_drop_db(s: c_long);
-}
-
-// ------------------------------------------------------------ open type registry
-
-#[derive(Copy, Clone)]
-struct TypeEntry {
-    name: [u8; 64],
-    has_name: bool,
-    drop_fn: Option<DropFn>,
-}
-
-impl TypeEntry {
-    const fn empty() -> Self {
-        TypeEntry {
-            name: [0; 64],
-            has_name: false,
-            drop_fn: None,
-        }
-    }
-
-    fn set_name(&mut self, s: &[u8]) {
-        let n = s.len().min(self.name.len() - 1);
-        self.name[..n].copy_from_slice(&s[..n]);
-        self.name[n] = 0;
-        self.has_name = true;
-    }
-
-    fn name_bytes(&self) -> &[u8] {
-        let len = self
-            .name
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(self.name.len());
-        &self.name[..len]
-    }
-}
-
-struct TypeRegistry {
-    entries: [TypeEntry; RT_TYPE_MAX],
-    next_type: usize,
-}
-
-impl TypeRegistry {
-    const fn new() -> Self {
-        TypeRegistry {
-            entries: [TypeEntry::empty(); RT_TYPE_MAX],
-            next_type: RT_TYPE_FIRST_DYNAMIC,
-        }
-    }
-}
-
-static TYPES: Mutex<TypeRegistry> = Mutex::new(TypeRegistry::new());
-
-static BUILTIN_NAMES: [&CStr; 11] = [
-    c"raw",
-    c"string",
-    c"json",
-    c"socket",
-    c"db",
-    c"file",
-    c"tls_config",
-    c"tls_ctx",
-    c"crypto_key",
-    c"bytes",
-    c"soa",
-];
-
-#[no_mangle]
-pub extern "C" fn llm_rt_set_builtin_drop(ty: c_uint, name: *const c_char, drop_fn: Option<DropFn>) {
-    let t = ty as usize;
-    if t == 0 || t >= RT_TYPE_FIRST_DYNAMIC {
-        return;
-    }
-    let mut reg = TYPES.lock().unwrap_or_else(|e| e.into_inner());
-    if !reg.entries[t].has_name {
-        // SAFETY: `name` is null or a valid NUL-terminated C string.
-        if let Some(bytes) = unsafe { cstr_bytes(name) } {
-            reg.entries[t].set_name(bytes);
-        }
-    }
-    reg.entries[t].drop_fn = drop_fn;
-}
-
-pub fn rt_register_type_bytes(bytes: &[u8], drop_fn: Option<DropFn>) -> u32 {
-    let mut reg = TYPES.lock().unwrap_or_else(|e| e.into_inner());
-    for t in RT_TYPE_FIRST_DYNAMIC..reg.next_type {
-        if reg.entries[t].has_name && reg.entries[t].name_bytes() == bytes {
-            return t as u32;
-        }
-    }
-    if reg.next_type >= RT_TYPE_MAX {
-        eprintln!(
-            "llmlang runtime: type registry full, cannot register '{}'",
-            String::from_utf8_lossy(bytes)
-        );
-        std::process::abort();
-    }
-    let t = reg.next_type;
-    reg.next_type += 1;
-    reg.entries[t].set_name(bytes);
-    reg.entries[t].drop_fn = drop_fn;
-    t as u32
-}
-
-#[no_mangle]
-pub extern "C" fn llm_rt_register_type(name: *const c_char, drop_fn: Option<DropFn>) -> c_uint {
-    // SAFETY: `name` is null or a valid NUL-terminated C string.
-    let bytes = unsafe { cstr_bytes(name) }.unwrap_or(&[]);
-    rt_register_type_bytes(bytes, drop_fn) as c_uint
-}
-
-#[no_mangle]
-pub extern "C" fn llm_rt_type_name(ty: c_uint) -> *const c_char {
-    let t = ty as usize;
-    if t < BUILTIN_NAMES.len() {
-        return BUILTIN_NAMES[t].as_ptr();
-    }
-    let reg = TYPES.lock().unwrap_or_else(|e| e.into_inner());
-    if t < RT_TYPE_MAX && reg.entries[t].has_name {
-        // Entries are append-only in static storage and never overwritten.
-        return reg.entries[t].name.as_ptr() as *const c_char;
-    }
-    c"unknown".as_ptr()
 }
 
 // ------------------------------------------------------------ direct headers & allocation
@@ -330,106 +197,6 @@ pub extern "C" fn llm_rt_strdup(s: *const c_char) -> *mut c_char {
     alloc_string_bytes(bytes)
 }
 
-unsafe fn alloc_soa_inner(count: c_long, nfields: usize, col_types: *const u8) -> *mut c_long {
-    let nrows = count.max(0) as usize;
-    let Some(desc_bytes) = nfields
-        .checked_add(1)
-        .and_then(|n| n.checked_mul(size_of::<c_long>()))
-    else {
-        return std::ptr::null_mut();
-    };
-    let Some(total) = LLM_SOA_PREFIX
-        .checked_add(desc_bytes)
-        .and_then(|n| n.checked_add(nfields))
-    else {
-        return std::ptr::null_mut();
-    };
-    let base = libc::malloc(total) as *mut u8;
-    if base.is_null() {
-        return std::ptr::null_mut();
-    }
-
-    let mut ptr_mask: u64 = 0;
-    if !col_types.is_null() {
-        for c in 0..nfields.min(64) {
-            let ct = *col_types.add(c);
-            if ct == SOA_COL_STR || ct == SOA_COL_BYTES {
-                ptr_mask |= 1u64 << c;
-            }
-        }
-    }
-
-    let prefix = base as *mut LlmSoaPrefix;
-    std::ptr::write(
-        prefix,
-        LlmSoaPrefix {
-            ptr_mask,
-            field_count: nfields as u32,
-            flags: 0,
-            _pad: 0,
-            header: LlmRtHeader {
-                magic: LLM_RT_MAGIC,
-                ty: RT_TYPE_SOA,
-                ref_cnt: AtomicU32::new(1),
-            },
-        },
-    );
-
-    let payload = base.add(LLM_SOA_PREFIX) as *mut c_long;
-    *payload = nrows as c_long;
-    let col_types_dst = (payload as *mut u8).add(desc_bytes);
-    if !col_types.is_null() {
-        if nfields > 0 {
-            std::ptr::copy_nonoverlapping(col_types, col_types_dst, nfields);
-        }
-    } else if nfields > 0 {
-        std::ptr::write_bytes(col_types_dst, SOA_COL_INT, nfields);
-    }
-
-    let alloc_rows = nrows.max(1);
-    let Some(col_bytes) = alloc_rows.checked_mul(size_of::<c_long>()) else {
-        libc::free(base as *mut c_void);
-        return std::ptr::null_mut();
-    };
-    for c in 0..nfields {
-        let mut col: *mut c_void = std::ptr::null_mut();
-        if libc::posix_memalign(&mut col, 64, col_bytes) != 0 || col.is_null() {
-            for prev in 0..c {
-                libc::free(*payload.add(1 + prev) as *mut c_void);
-            }
-            libc::free(base as *mut c_void);
-            return std::ptr::null_mut();
-        }
-        std::ptr::write_bytes(col as *mut u8, 0, col_bytes);
-        *payload.add(1 + c) = col as c_long;
-    }
-
-    payload
-}
-
-pub fn soa_alloc(count: usize, col_types: &[u8]) -> *mut c_long {
-    // SAFETY: `col_types` is valid for `col_types.len()` bytes.
-    unsafe { alloc_soa_inner(count as c_long, col_types.len(), col_types.as_ptr()) }
-}
-
-#[no_mangle]
-pub extern "C" fn llm_soa_alloc(
-    count: c_long,
-    field_count: c_long,
-    col_types: *const u8,
-) -> *mut c_long {
-    if count < 0 || field_count < 0 {
-        return std::ptr::null_mut();
-    }
-    // SAFETY: caller guarantees `col_types` is null or readable for `field_count` bytes.
-    let ptr = unsafe { alloc_soa_inner(count, field_count as usize, col_types) };
-    if ptr.is_null() {
-        eprintln!("llmlang: out of memory allocating a shape instance");
-        std::process::abort();
-    }
-    ptr
-}
-
 // ------------------------------------------------------------ dup & drop
 
 pub fn dup(s: c_long) -> c_long {
@@ -447,39 +214,6 @@ pub fn dup(s: c_long) -> c_long {
 #[no_mangle]
 pub extern "C" fn llm_dup(s: c_long) -> c_long {
     dup(s)
-}
-
-fn lookup_drop_fn(ty: u32) -> Option<DropFn> {
-    let t = ty as usize;
-    if t >= RT_TYPE_MAX {
-        return None;
-    }
-    let reg = TYPES.lock().unwrap_or_else(|e| e.into_inner());
-    reg.entries[t].drop_fn
-}
-
-unsafe fn drop_soa_payload(addr: usize) {
-    let prefix = (addr - LLM_SOA_PREFIX) as *const LlmSoaPrefix;
-    let nfields = (*prefix).field_count as usize;
-    let base = addr as *const c_long;
-    let count = (*base).max(0) as usize;
-    let col_types = (addr + (1 + nfields) * size_of::<c_long>()) as *const u8;
-    for c in 0..nfields {
-        let col_ptr = *base.add(1 + c) as *mut c_long;
-        if !col_ptr.is_null() {
-            let ct = *col_types.add(c);
-            if ct == SOA_COL_STR || ct == SOA_COL_BYTES {
-                for r in 0..count {
-                    let cell = *col_ptr.add(r);
-                    if cell != 0 {
-                        drop_val(cell);
-                    }
-                }
-            }
-            libc::free(col_ptr as *mut c_void);
-        }
-    }
-    libc::free(prefix as *mut c_void);
 }
 
 pub fn drop_val(s: c_long) {
@@ -501,7 +235,7 @@ pub fn drop_val(s: c_long) {
 
     if ty == RT_TYPE_SOA {
         // SAFETY: `addr` is an `RT_TYPE_SOA` payload allocated by `llm_soa_alloc` with refcount 0.
-        unsafe { drop_soa_payload(addr) };
+        unsafe { soa::drop_soa_payload(addr) };
         return;
     }
 
@@ -593,7 +327,7 @@ fn with_arg_slice<R>(v: i64, allow_bytes: bool, f: impl FnOnce(&[u8]) -> R) -> O
         }
         RT_TYPE_STRING => {
             // SAFETY: `v` is a live NUL-terminated `RT_TYPE_STRING` pinned by `_guard`.
-            unsafe { std::ffi::CStr::from_ptr(v as *const c_char).to_bytes() }
+            unsafe { CStr::from_ptr(v as *const c_char).to_bytes() }
         }
         _ => return None,
     };
@@ -728,5 +462,20 @@ mod tests {
             assert_eq!((*hdr).ref_cnt.load(Ordering::Relaxed), 1);
         }
         drop_val(s);
+    }
+
+    #[test]
+    fn negative_zero_refcnt_and_bad_soa_alloc_rejected() {
+        let s = StaticTestStr {
+            header: LlmRtHeader {
+                magic: LLM_RT_MAGIC,
+                ty: RT_TYPE_STRING,
+                ref_cnt: AtomicU32::new(0),
+            },
+            bytes: *b"dead\0",
+        };
+        assert_eq!(rt_probe_and_dup(s.bytes.as_ptr() as c_long), None);
+        assert!(llm_soa_alloc(-1, 1, std::ptr::null()).is_null());
+        assert!(llm_soa_alloc(1, -1, std::ptr::null()).is_null());
     }
 }
