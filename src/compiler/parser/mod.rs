@@ -251,6 +251,18 @@ pub fn parse_signature(content: &str) -> Result<Signature, String> {
     Ok(Signature { funcs, shapes, ffi, params, returns })
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopLevelSpan {
+    pub kind: &'static str,
+    pub name: Option<String>,
+    pub exported: bool,
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub body_span: Option<(usize, usize, usize, usize)>,
+}
+
 pub struct Parser {
     lexer: Lexer,
     current_token: Token,
@@ -280,6 +292,14 @@ pub struct Parser {
     pub debug_router: bool,
     /// Function bodies being parsed; a `:` inside one is an error.
     body_depth: usize,
+    pub top_level_spans: Vec<TopLevelSpan>,
+    cur_start_byte: usize,
+    cur_end_byte: usize,
+    cur_start_line: usize,
+    cur_end_line: usize,
+    prev_end_byte: usize,
+    prev_end_line: usize,
+    last_define_body_span: Option<(usize, usize, usize, usize)>,
 }
 
 /// One parsed `.llmi` signature file.
@@ -297,6 +317,10 @@ impl Parser {
     pub fn new(mut lexer: Lexer, filename: String) -> Result<Self, CompileError> {
         lexer.filename = filename.clone();
         let current_token = lexer.next_token()?;
+        let cur_start_byte = lexer.token_start;
+        let cur_end_byte = lexer.token_end;
+        let cur_start_line = lexer.token_line;
+        let cur_end_line = lexer.line;
         Ok(Self {
             lexer,
             current_token,
@@ -314,6 +338,14 @@ impl Parser {
             imported_params: std::collections::HashMap::new(),
             imported_returns: std::collections::HashMap::new(),
             debug_router: false,
+            top_level_spans: Vec::new(),
+            cur_start_byte,
+            cur_end_byte,
+            cur_start_line,
+            cur_end_line,
+            prev_end_byte: 0,
+            prev_end_line: 1,
+            last_define_body_span: None,
         })
     }
 
@@ -420,7 +452,13 @@ impl Parser {
 
     fn consume(&mut self) -> Result<Token, CompileError> {
         let tok = self.current_token.clone();
+        self.prev_end_byte = self.cur_end_byte;
+        self.prev_end_line = self.cur_end_line;
         self.current_token = self.lexer.next_token()?;
+        self.cur_start_byte = self.lexer.token_start;
+        self.cur_end_byte = self.lexer.token_end;
+        self.cur_start_line = self.lexer.token_line;
+        self.cur_end_line = self.lexer.line;
         Ok(tok)
     }
 
@@ -553,10 +591,20 @@ impl Parser {
                     self.add_variable(p_name.clone());
                     params.push(Param { name: p_name, expand, ty });
                 }
+                let body_start_byte = self.cur_start_byte;
+                let body_start_line = self.cur_start_line;
                 self.body_depth += 1;
                 let body = self.parse_expr();
                 self.body_depth -= 1;
                 let body = body?;
+                if self.body_depth == 0 {
+                    self.last_define_body_span = Some((
+                        body_start_byte,
+                        self.prev_end_byte,
+                        body_start_line,
+                        self.prev_end_line,
+                    ));
+                }
                 self.pop_scope();
                 Expr::Define(name, params, Box::new(body), false, ret_ty)
             }
@@ -1126,8 +1174,48 @@ impl Parser {
 
     pub fn parse_module(&mut self) -> Result<Vec<Expr>, CompileError> {
         let mut expressions = Vec::new();
+        self.top_level_spans.clear();
         while self.current_token != Token::EOF {
+            let start_byte = self.cur_start_byte;
+            let start_line = self.cur_start_line;
+            self.last_define_body_span = None;
             let expr = self.parse_expr()?;
+            let end_byte = self.prev_end_byte;
+            let end_line = self.prev_end_line;
+            let (_, inner) = expr.metadata_chain();
+            let span = match inner {
+                Expr::Define(name, _, _, exported, _) => TopLevelSpan {
+                    kind: "function",
+                    name: Some(name.clone()),
+                    exported: *exported,
+                    start_byte,
+                    end_byte,
+                    start_line,
+                    end_line,
+                    body_span: self.last_define_body_span,
+                },
+                Expr::Shape(name, _, exported, _) => TopLevelSpan {
+                    kind: "shape",
+                    name: Some(name.clone()),
+                    exported: *exported,
+                    start_byte,
+                    end_byte,
+                    start_line,
+                    end_line,
+                    body_span: None,
+                },
+                _ => TopLevelSpan {
+                    kind: "other",
+                    name: None,
+                    exported: false,
+                    start_byte,
+                    end_byte,
+                    start_line,
+                    end_line,
+                    body_span: None,
+                },
+            };
+            self.top_level_spans.push(span);
             if !self.generated_funcs.is_empty() {
                 expressions.extend(self.generated_funcs.drain(..));
             }

@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 
 MCP, COMPILER = sys.argv[1], os.path.abspath(sys.argv[2])
 failures = []
@@ -37,8 +38,11 @@ class Server:
         self.proc.stdin.flush()
         return json.loads(self.proc.stdout.readline())
 
+    def call_tool(self, name, arguments):
+        return self.rpc("tools/call", {"name": name, "arguments": arguments})
+
     def run_tests(self, path):
-        return self.rpc("tools/call", {"name": "run_symbol_tests", "arguments": {"path": path}})
+        return self.call_tool("run_symbol_tests", {"path": path})
 
     def close(self):
         self.proc.stdin.close()
@@ -49,11 +53,36 @@ def report(resp):
     return json.loads(resp["result"]["content"][0]["text"])
 
 
+def text_result(resp):
+    return resp["result"]["content"][0]["text"]
+
+
 def check(cond, msg):
     print(("ok   " if cond else "FAIL ") + msg)
     if not cond:
         failures.append(msg)
 
+
+# #24: Immediate-EOF initialize stability (20x) and malformed JSON error (-32700).
+eof_ok = True
+init_msg = json.dumps({
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "eof", "version": "1"}},
+}) + "\n"
+for _ in range(20):
+    p = subprocess.run([MCP], input=init_msg, text=True, capture_output=True, timeout=10)
+    lines = [l for l in p.stdout.splitlines() if l.strip()]
+    if p.returncode != 0 or len(lines) != 1 or json.loads(lines[0]).get("id") != 1:
+        eof_ok = False
+        break
+check(eof_ok, "20x immediate-EOF initialize consistently flushes response and exits 0")
+
+bad_p = subprocess.run([MCP], input="{bad json\n", text=True, capture_output=True, timeout=10)
+bad_lines = [l for l in bad_p.stdout.splitlines() if l.strip()]
+check(bad_p.returncode == 0 and len(bad_lines) == 1 and json.loads(bad_lines[0]).get("error", {}).get("code") == -32700,
+      "malformed JSON returns -32700 Parse error")
 
 srv = Server({"LLMLANG": COMPILER})
 try:
@@ -75,6 +104,47 @@ try:
 
     resp = srv.run_tests("tests/harness/does_not_exist.llm")
     check("error" in resp and "does_not_exist" in json.dumps(resp), "missing file is an error naming it")
+
+    # #21: Component lib/ auto-resolution on real component-using file + diagnostics.
+    if os.path.exists("tests/integration/e2e/payables.llm"):
+        idx_resp = srv.call_tool("analyze_codebase", {"path": "tests/integration/e2e/payables.llm"})
+        check("Indexed" in text_result(idx_resp) and "Skipped" not in text_result(idx_resp),
+              "analyze_codebase auto-resolves lib/ imports for payables.llm")
+        diag_resp = srv.call_tool("get_diagnostics", {"path": "tests/integration/e2e/payables.llm"})
+        check(text_result(diag_resp) == "No errors found",
+              f"get_diagnostics succeeds on payables.llm ({text_result(diag_resp)})")
+
+    # #22, #23, #25: Doc comments, compact .llm get_definition, span-spliced patch_symbol & create.
+    with tempfile.TemporaryDirectory() as td:
+        sample = os.path.join(td, "mod.llm")
+        with open(sample, "w") as f:
+            f.write(
+                "// Keep top comment\n\n"
+                "// Doubles n.\n"
+                ": dbl:int n:int\n"
+                "    * $ n 2 // inline comment\n\n"
+                "// Adds two ints.\n"
+                ": add2:int a:int b:int\n"
+                "    + $ a $ b\n"
+            )
+        srv.call_tool("analyze_codebase", {"path": sample})
+        sym_text = text_result(srv.call_tool("search_symbols", {"query": "add2"}))
+        check("Adds two ints." in sym_text and ": add2:int" in sym_text,
+              "search_symbols returns signature and doc summary")
+        def_text = text_result(srv.call_tool("get_definition", {"name": "add2", "path": sample}))
+        check("Doc: Adds two ints." in def_text and "+ $ a $ b" in def_text and "BinaryOp" not in def_text,
+              "get_definition returns compact .llm source and doc")
+
+        patch_resp = srv.call_tool("patch_symbol", {
+            "symbol_name": "add2",
+            "path": sample,
+            "new_body_llm": "- $ a $ b",
+        })
+        check("Successfully patched" in text_result(patch_resp), "patch_symbol accepts new_body_llm")
+        with open(sample) as f:
+            updated = f.read()
+        check("// Keep top comment" in updated and "// inline comment" in updated and "- $ a $ b" in updated,
+              "span splicing preserves unrelated comments and functions")
 finally:
     srv.close()
 

@@ -27,14 +27,14 @@ Instead of generic text embeddings, `llm-mcp` generates **Structural Fingerprint
 
 | Tool | Description |
 | :--- | :--- |
-| `analyze_codebase` | Recursively parses all `.llm` files in a directory and builds the index. |
-| `search_symbols` | Returns all functions or shapes matching a name query. |
-| `get_definition` | Returns the **realized AST** and file location of a function or shape. |
-| `get_diagnostics` | Runs the compiler's frontend on a file and returns **E000–E028** diagnostic codes. |
+| `analyze_codebase` | Indexes all `.llm` files in a path (auto-resolving ancestor `lib/` components; accepts optional `include_paths`). |
+| `search_symbols` | Returns matching functions or shapes with locations, signatures, and leading `//` doc summaries. |
+| `get_definition` | Returns the compact `.llm` source snippet, line range, signature, fingerprint, and `//` doc comment of a symbol. |
+| `get_diagnostics` | Runs parsing and full semantic verification (`E000–E028`) with auto-resolved `lib/` and optional `include_paths`. |
 | `find_callers` | Returns a list of functions that call a specific symbol. |
-| `structural_search` | Finds all functions in the project that share the same AST structure as the target function. |
-| `patch_symbol` | Deterministically replaces a function body from a JSON AST representation and rewrites the `.llm` source file. |
-| `run_symbol_tests` | Discovers `M "test"` functions in a `.llm` file, executes each in an isolated sandboxed process (through the `llmlang` compiler), and returns structured JSON mapping failures to the target symbol's **AST fingerprint**. Accepts an optional `test_data_dir` injected as `TEST_DATA_DIR` (default `./tests/data`). |
+| `structural_search` | Finds all functions in the project whose AST body shares the same comment-invariant structural fingerprint. |
+| `patch_symbol` | Span-splices a single function or shape using `new_source`, `new_body_llm`, or legacy `new_body_ast` (or appends with `create: true`), pre-validating before writing and preserving unrelated symbols and comments. |
+| `run_symbol_tests` | Discovers `M "test"` functions in a `.llm` file, executes each in an isolated sandboxed process (through the `llmlang` compiler), and returns structured JSON mapping failures to the target symbol's **AST fingerprint**. Accepts optional `test_data_dir` and `include_paths`. |
 
 ## Running the Server
 
@@ -81,37 +81,31 @@ Use `search_symbols` to find the exact name of the function or shape you need to
 }
 ```
 
-### 3. Extract the AST
-Once you have the exact symbol name, extract its current AST using `get_definition`.
+### 3. Extract the Definition
+Once you have the exact symbol name, fetch its compact `.llm` source snippet and metadata using `get_definition`.
 ```json
 {
   "name": "get_definition",
   "arguments": { "name": "calculate_tax" }
 }
 ```
-*Note: Do not try to read the file with standard text tools. The AST returned here is what you need to mutate.*
+Leading `//` comment lines immediately above the symbol are attached as `Doc`, and line ranges, signature, calls, and fingerprint are included alongside `Source`.
 
 ### 4. Execute a Semantic Patch
-Build a new JSON representation of the AST body and pass it to `patch_symbol`.
+Edit or create symbols directly in compact `.llm` syntax (`new_body_llm` or `new_source`; legacy `new_body_ast` is still supported):
 ```json
 {
   "name": "patch_symbol",
   "arguments": {
-    "function_name": "calculate_tax",
+    "symbol_name": "calculate_tax",
     "path": "src/billing.llm",
-    "new_body_ast": {
-      "BinaryOp": [
-        "Mul",
-        { "Borrow": { "Identifier": "amount" } },
-        { "Float": 1.2 }
-      ]
-    }
+    "new_body_llm": "* $ amount 1.2"
   }
 }
 ```
-The server will automatically map the AST into valid `llmlang` prefix syntax and rewrite the target file deterministically.
+The server validates both syntax and semantics before writing, splices only the target span (preserving unrelated functions and comments), and re-indexes the file. To add a new function or shape to a file, pass `"create": true` with `"new_source"` and `"path"`.
 
-`path` is optional when the function name is unique across the indexed codebase. If the same name is defined in more than one file (common for `main`), the call is rejected with the list of candidate files and you must pass `path` to select one.
+`path` is optional when updating a symbol whose name is unique across the indexed codebase. If the same name is defined in more than one file (common for `main`), the call is rejected with the list of candidate files and you must pass `path` to select one. For non-standard library layouts outside ancestor `lib/` directories, pass `"include_paths": ["..."]` to `analyze_codebase`, `get_diagnostics`, `patch_symbol`, or `run_symbol_tests`.
 
 ### Advanced Strategies
 - **Refactoring:** Use `find_callers` to locate all dependencies of a symbol before modifying its signature.

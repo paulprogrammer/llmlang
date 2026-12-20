@@ -69,25 +69,47 @@ use crate::compiler::error::CompileError;
 
 pub struct Lexer {
     input: Vec<char>,
+    char_offsets: Vec<usize>,
     pos: usize,
     pub line: usize,
     pub filename: String,
+    pub token_start: usize,
+    pub token_end: usize,
+    pub token_line: usize,
 }
 
 impl Lexer {
     pub fn new(input: &str) -> Self {
+        let mut chars = Vec::with_capacity(input.len());
+        let mut char_offsets = Vec::with_capacity(input.len() + 1);
+        for (byte_idx, ch) in input.char_indices() {
+            chars.push(ch);
+            char_offsets.push(byte_idx);
+        }
+        char_offsets.push(input.len());
         Self {
-            input: input.chars().collect(),
+            input: chars,
+            char_offsets,
             pos: 0,
             line: 1,
             filename: String::new(),
+            token_start: 0,
+            token_end: 0,
+            token_line: 1,
         }
     }
 
-    pub fn next_token(&mut self) -> Result<Token, CompileError> {
-        self.skip_whitespace();
+    fn byte_offset(&self, pos: usize) -> usize {
+        self.char_offsets[pos]
+    }
 
+    pub fn next_token(&mut self) -> Result<Token, CompileError> {
+        self.skip_whitespace_and_comments();
+
+        self.token_line = self.line;
+        self.token_start = self.byte_offset(self.pos);
         if self.pos >= self.input.len() {
+            self.token_end = self.token_start;
             return Ok(Token::EOF);
         }
 
@@ -101,7 +123,7 @@ impl Lexer {
             '-' if self.pos < self.input.len() && self.input[self.pos].is_ascii_digit() => self.lex_number('-'),
             '-' => Token::Sub,
             '*' => Token::Mul,
-            '/' => self.lex_slash()?,
+            '/' => Token::Div,
             '>' => Token::Move,
             '$' => Token::Borrow,
             '~' => Token::MutBorrow,
@@ -131,6 +153,7 @@ impl Lexer {
             'a'..='z' | 'A'..='Z' | '_' => self.lex_identifier(ch),
             _ => return Err(CompileError::new(&format!("E001: Invalid char '{}' (0x{:x})", ch, ch as u32), &self.filename, self.line)),
         };
+        self.token_end = self.byte_offset(self.pos);
         Ok(tok)
     }
 
@@ -152,12 +175,26 @@ impl Lexer {
         }
     }
 
-    fn skip_whitespace(&mut self) {
-        while self.pos < self.input.len() && self.input[self.pos].is_whitespace() {
-            if self.input[self.pos] == '\n' {
-                self.line += 1;
+    fn skip_whitespace_and_comments(&mut self) {
+        while self.pos < self.input.len() {
+            let ch = self.input[self.pos];
+            if ch.is_whitespace() {
+                if ch == '\n' {
+                    self.line += 1;
+                }
+                self.pos += 1;
+            } else if ch == '/' && self.pos + 1 < self.input.len() && self.input[self.pos + 1] == '/' {
+                self.pos += 2;
+                while self.pos < self.input.len() && self.input[self.pos] != '\n' {
+                    self.pos += 1;
+                }
+                if self.pos < self.input.len() && self.input[self.pos] == '\n' {
+                    self.pos += 1;
+                    self.line += 1;
+                }
+            } else {
+                break;
             }
-            self.pos += 1;
         }
     }
 
@@ -326,18 +363,4 @@ impl Lexer {
         Err(CompileError::new("E000", &self.filename, start_line))
     }
 
-    fn lex_slash(&mut self) -> Result<Token, CompileError> {
-        if self.pos < self.input.len() && self.input[self.pos] == '/' {
-            while self.pos < self.input.len() && self.input[self.pos] != '\n' {
-                self.pos += 1;
-            }
-            if self.pos < self.input.len() && self.input[self.pos] == '\n' {
-                self.pos += 1;
-                self.line += 1;
-            }
-            self.next_token()
-        } else {
-            Ok(Token::Div)
-        }
-    }
 }
