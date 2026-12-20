@@ -1,0 +1,300 @@
+use crate::compiler::ast::{FieldType, ParamType};
+use std::collections::HashMap;
+use std::path::Path;
+
+pub trait SignatureResolver {
+    fn resolve(&self, module: &str, import_paths: &[String], filename: &str) -> Result<String, String>;
+}
+
+pub struct FsSignatureResolver;
+
+impl SignatureResolver for FsSignatureResolver {
+    fn resolve(&self, module: &str, import_paths: &[String], filename: &str) -> Result<String, String> {
+        if module == "io" {
+            return Ok("@ffi\n: stdin 0 -> handle\n: stdout 0 -> handle\n: stderr 0 -> handle\n".to_string());
+        }
+        if module == "http" {
+            return Ok("@ffi\n\
+: get 1 -> str url:str\n\
+: post 2 -> str url:str body:str\n\
+: serve 1 -> handle port:str\n\
+: https_serve 4 -> handle port:str cert:str key:str legacy:int\n\
+: accept 1 -> handle srv:handle\n\
+: respond 2 -> int req:handle data:str\n\
+: decode 1 -> str s:str\n\
+: get_header 2 -> str req:handle name:str\n\
+: serve_rt 2 -> int srv:handle dispatch:int\n\
+: set_limit 3 -> int srv:handle name:str value:int\n\
+: reply 4 -> int req:handle status:int headers:str body:str\n\
+: reply_bytes 4 -> int req:handle status:int headers:str body:bytes\n\
+: body 1 -> bytes req:handle\n\
+: read_body 2 -> bytes req:handle max:int\n\
+: body_error 1 -> int req:handle\n\
+: fetch 4 -> str method:str url:str headers:str body:str\n\
+: ctx_int 2 -> int req:handle key:str\n\
+: ctx_str 2 -> str req:handle key:str\n\
+: ctx_bytes 2 -> bytes req:handle key:str\n\
+: ctx_handle 2 -> handle req:handle key:str\n\
+: set_ctx_int 3 -> int req:handle key:str value:int\n\
+: set_ctx_str 3 -> int req:handle key:str value:str\n\
+: set_ctx_bytes 3 -> int req:handle key:str value:bytes\n\
+: set_ctx_handle 3 -> int req:handle key:str value:handle\n\
+: guard_reset 0 -> int\n\
+: guard_deny 1 -> int req:handle\n\
+: set_guard_deny 1 -> int fn_ptr:int\n".to_string());
+        }
+        if module == "db" {
+            return Ok("@ffi\n\
+: connect 2 -> handle driver:str conn:str\n\
+: connect_binding 2 -> handle driver:str binding:str\n\
+: query 4 -> any_shape db:handle sql:str shape:str params:any_shape\n\
+: exec 3 -> int db:handle sql:str params:any_shape\n\
+: insert 3 -> int db:handle table:str rows:any_shape\n\
+: get 4 -> any_shape db:handle table:str shape:str key:any_shape\n\
+: error 1 -> str db:handle\n\
+: null 0 -> str\n\
+: is_null 1 -> bool v:str\n".to_string());
+        }
+        if module == "json" {
+            return Ok("@ffi\n\
+: parse 1 -> handle s:str\n\
+: stringify 1 -> str h:handle\n\
+: get_int 2 -> int h:handle key:str\n\
+: get_float 2 -> f64 h:handle key:str\n\
+: get_str 2 -> str h:handle key:str\n\
+: get_obj 2 -> handle h:handle key:str\n\
+: get_arr 2 -> handle h:handle key:str\n\
+: arr_len 1 -> int h:handle\n\
+: arr_get 2 -> handle h:handle idx:int\n".to_string());
+        }
+        if module == "file" {
+            return Ok("@ffi\n: open 2 -> handle path:str mode:str\n: close 1 -> int h:handle\n".to_string());
+        }
+        if module == "crypto" {
+            return Ok("@ffi\n: sign 2 -> str data:str key:str\n: verify 3 -> int data:str sig:str key:str\n: encrypt 2 -> str data:str key:str\n: decrypt 2 -> str data:str key:str\n".to_string());
+        }
+        if module == "cms" {
+            return Ok("@ffi\n: unwrap 2 -> str data:str key:str\n".to_string());
+        }
+        if module == "num" {
+            return Ok("@ffi\n: int 1 -> int s:str\n: float 1 -> f64 s:str\n: money 1 -> money s:str\n: to_money 1 -> money x:f64\n: to_float 1 -> f64 m:money\n".to_string());
+        }
+        if module == "err" {
+            // Per-task last error set by components (see errors.c).
+            return Ok("@ffi\n: code 0 -> int\n: msg 0 -> str\n: clear 0 -> int\n: fail 2 -> int code:int msg:str\n".to_string());
+        }
+        if module == "bytes" {
+            // core-bytes. Return types determine ownership deterministically via returns_ptr().
+            return Ok("@ffi\n\
+: from_str 1 -> bytes s:str\n\
+: to_str 1 -> str b:bytes\n\
+: len 1 -> int b:bytes\n\
+: at 2 -> int b:bytes idx:int\n\
+: slice 3 -> bytes b:bytes off:int len:int\n\
+: concat 2 -> bytes a:bytes b:bytes\n\
+: eq 2 -> bool a:bytes b:bytes\n\
+: find 2 -> int hay:bytes needle:bytes\n\
+: rfind 2 -> int hay:bytes needle:bytes\n\
+: b64url 1 -> str b:bytes\n\
+: b64 1 -> str b:bytes\n\
+: from_b64url 1 -> bytes s:str\n\
+: from_b64 1 -> bytes s:str\n\
+: hex 1 -> str b:bytes\n\
+: from_hex 1 -> bytes s:str\n\
+: read_file 2 -> bytes path:str max_len:int\n\
+: write_file 2 -> int path:str b:bytes\n".to_string());
+        }
+
+        let sig_filename = format!("{}.llmi", module);
+        let mut found_path = None;
+
+        // 1. Try search paths specified via -I first. A component library
+        //    lives in its own directory: <path>/<module>/<module>.llmi.
+        for path_str in import_paths {
+            let p = Path::new(path_str).join(&sig_filename);
+            if p.exists() {
+                found_path = Some(p);
+                break;
+            }
+            let p = Path::new(path_str).join(module).join(&sig_filename);
+            if p.exists() {
+                found_path = Some(p);
+                break;
+            }
+        }
+
+        // 2. Try the directory of the file currently being compiled
+        if found_path.is_none() {
+            if let Some(parent) = Path::new(filename).parent() {
+                let p = parent.join(&sig_filename);
+                if p.exists() {
+                    found_path = Some(p);
+                }
+            }
+        }
+
+        // 3. Try the current working directory
+        if found_path.is_none() {
+            let p = Path::new(&sig_filename);
+            if p.exists() {
+                found_path = Some(p.to_path_buf());
+            }
+        }
+
+        if let Some(path) = found_path {
+            std::fs::read_to_string(path).map_err(|e| e.to_string())
+        } else {
+            Err("E017".to_string()) // Import module missing
+        }
+    }
+}
+
+/// One parsed `.llmi` signature file.
+pub struct Signature {
+    pub funcs: Vec<(String, usize)>,
+    pub shapes: Vec<(String, Vec<String>, Vec<FieldType>)>,
+    pub ffi: bool,
+    /// Declared parameter types per function.
+    pub params: HashMap<String, Vec<ParamType>>,
+    /// Declared return type per function (`-> type`).
+    pub returns: HashMap<String, ParamType>,
+}
+
+/// Parses `.llmi` text. Function lines are `: name arity -> ret_type [param:type ...]`;
+/// shape lines are `# Name field:type ...`; a `@ffi` line marks a C component module.
+pub fn parse_signature(content: &str) -> Result<Signature, String> {
+    let mut funcs = Vec::new();
+    let mut shapes = Vec::new();
+    let mut params = HashMap::new();
+    let mut returns = HashMap::new();
+    let mut ffi = false;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        if line == "@ffi" {
+            ffi = true;
+        } else if let Some(rest) = line.strip_prefix(':') {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() < 2 {
+                eprintln!("note: malformed interface entry ':{}'", rest);
+                return Err("E022".to_string());
+            }
+            let Ok(arity) = parts[1].parse::<usize>() else {
+                eprintln!("note: invalid arity in interface entry ':{}'", rest);
+                return Err("E022".to_string());
+            };
+            let mut ret_ty: Option<ParamType> = None;
+            let mut typed: Vec<&str> = Vec::new();
+            let mut k = 2;
+            while k < parts.len() {
+                let tok = parts[k];
+                if tok == "->" && k + 1 < parts.len() {
+                    let Some(rt) = ParamType::parse_builtin(parts[k + 1]) else {
+                        eprintln!("note: unknown return type '{}' in interface '{}'", parts[k + 1], parts[0]);
+                        return Err("E022".to_string());
+                    };
+                    ret_ty = Some(rt);
+                    k += 1;
+                } else if tok.contains(':') {
+                    typed.push(tok);
+                } else {
+                    eprintln!("note: unexpected token '{}' in interface '{}'", tok, parts[0]);
+                    return Err("E022".to_string());
+                }
+                k += 1;
+            }
+            let Some(rt) = ret_ty else {
+                eprintln!("note: interface function '{}' must declare a return type (-> type)", parts[0]);
+                return Err("E022".to_string());
+            };
+            if typed.len() != arity {
+                eprintln!(
+                    "note: interface function '{}' (arity {}) must declare param:type for every parameter",
+                    parts[0], arity
+                );
+                return Err("E022".to_string());
+            }
+            let mut param_types = Vec::with_capacity(arity);
+            for p in &typed {
+                let Some((pname, t)) = p.split_once(':') else {
+                    return Err("E022".to_string());
+                };
+                let Some(pt) = ParamType::parse_builtin(t) else {
+                    eprintln!("note: interface parameter '{}:{}' of '{}' has unknown type", pname, t, parts[0]);
+                    return Err("E022".to_string());
+                };
+                param_types.push(pt);
+            }
+            funcs.push((parts[0].to_string(), arity));
+            params.insert(parts[0].to_string(), param_types);
+            returns.insert(parts[0].to_string(), rt);
+        } else if line.starts_with('#') {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() < 2 {
+                eprintln!("note: malformed shape interface entry '{}'", line);
+                return Err("E022".to_string());
+            }
+            let name = parts[1].to_string();
+            let mut fields = Vec::new();
+            let mut types = Vec::new();
+            for p in &parts[2..] {
+                let Some((f, t)) = p.split_once(':') else {
+                    eprintln!("note: interface field '{}' on '{}' must declare a type (field:type)", p, name);
+                    return Err("E022".to_string());
+                };
+                let Some(ft) = FieldType::parse(t) else {
+                    eprintln!("note: interface field '{}:{}' on '{}' has unknown type", f, t, name);
+                    return Err("E022".to_string());
+                };
+                fields.push(f.to_string());
+                types.push(ft);
+            }
+            shapes.push((name, fields, types));
+        } else {
+            eprintln!("note: unexpected line in interface file: '{}'", line);
+            return Err("E022".to_string());
+        }
+    }
+    Ok(Signature { funcs, shapes, ffi, params, returns })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_llmi_with_ffi_shapes_and_comments() {
+        let sig = parse_signature(
+            "// comment\n@ffi\n# Item id:int raw:json\n: save 2 -> int h:handle row:Item\n",
+        )
+        .unwrap();
+        assert!(sig.ffi);
+        assert_eq!(sig.shapes.len(), 1);
+        assert_eq!(sig.shapes[0].0, "Item");
+        assert_eq!(sig.funcs, vec![("save".to_string(), 2)]);
+        assert_eq!(sig.returns["save"], ParamType::Kind(FieldType::Int));
+    }
+
+    #[test]
+    fn rejects_malformed_signatures() {
+        assert_eq!(parse_signature(": broken\n").err(), Some("E022".to_string()));
+        assert_eq!(parse_signature(": add nope -> int\n").err(), Some("E022".to_string()));
+        assert_eq!(parse_signature(": add 1 x:int\n").err(), Some("E022".to_string()));
+        assert_eq!(parse_signature(": add 2 -> int x:int\n").err(), Some("E022".to_string()));
+        assert_eq!(parse_signature("# Row x\n").err(), Some("E022".to_string()));
+        assert_eq!(parse_signature("# Row x:wat\n").err(), Some("E022".to_string()));
+        assert_eq!(parse_signature("stray token\n").err(), Some("E022".to_string()));
+    }
+
+    #[test]
+    fn resolves_builtin_modules_and_missing_module_e017() {
+        let r = FsSignatureResolver;
+        for m in ["io", "http", "db", "json", "file", "crypto", "cms", "num", "err", "bytes"] {
+            let sig = parse_signature(&r.resolve(m, &[], "test.llm").unwrap()).unwrap();
+            assert!(sig.ffi);
+        }
+        assert_eq!(r.resolve("no_such_mod_xyz", &[], "test.llm"), Err("E017".to_string()));
+    }
+}
