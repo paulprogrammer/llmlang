@@ -2,6 +2,19 @@
 
 All notable changes to llmlang. Versions follow [SemVer](https://semver.org/) (see `RELEASE_GUIDE.md`); entries are grouped by kind, newest release first. Commit hashes point at the change itself.
 
+## [0.6.4] - 2026-12-20
+
+Patch release replacing runtime pointer-vs-integer heuristics with mandatory static types, typed ownership HIR lowering, unified refcounted SoA headers with schema-driven drops, lock-free direct-header refcounting, and aligned documentation.
+
+### Changed
+- **Mandatory static types, typed `ctx_*`, and real I/O handles.** Required explicit types across shape fields, function parameters, return types, and `.llmi` signatures (`E022`/`E024`, retiring `W002`); split HTTP `ctx` into `ctx_{int,str,bytes,handle}` / `set_ctx_*` and added `reply_bytes`; exposed immortal `I io stdin`/`stdout`/`stderr` handles and rejected raw file descriptors `0`/`1`/`2` with `E024`. (`1cfadd0`)
+- **Typed ownership HIR lowering.** Added `src/compiler/hir/{mod,lower}.rs` to resolve types and ownership (`Scalar`, `Owned`, `Borrowed`) once and emit explicit `Dup`/`Drop` and unwind cleanup ops, removing AST-level ownership heuristics (`maybe_drop_val`, `is_owned_ptr`, etc.). (`1224df8`)
+- **Unified SoA headers and direct-header refcounting.** Replaced `llm_alloc`/`llm_drop_soa`/`ADOPTED`/`db_param_kind` with unified refcounted `RT_TYPE_SOA` headers (`LlmSoaPrefix` + trailing `SOA_COL_*` column-type tags for schema-driven drops), and replaced `LiveRegistry`/`G_STATIC_STRS`/`__llm_register_strs` with lock-free direct-header atomic refcounting and `LLM_RT_IMMORTAL` compiler static string headers. (`1714ab5`)
+- **Documentation & spec alignment.** Updated `LLM_SPEC.md`, `USER_GUIDE.md`, `README.md`, `DESIGN.md`, `DIAGNOSTICS.md`, `RT_SPEC.md`, `DB_CONNECTORS_GUIDE.md`, `COMPONENTS_GUIDE.md`, `SPEC-db-helpers.md`, `SPEC-guards.md`, `MCP_GUIDE.md`, and `COMPONENTS_CAPABILITY_MAP.md` to match current language, ownership, and runtime rules. (`a549b12`)
+
+### Fixed
+- **`store get_file` & `srv 3` HIR types.** Fixed `lib/store/store.llmi` `get_file` return type from `str` to `handle` (matching `store_get_file` returning a spool handle) and fixed `srv 3` lowering in `src/compiler/hir/lower.rs` from `Handle` to `Str` (matching `llm_http_server`). (`a549b12`)
+
 ## [0.6.3] - 2026-12-18
 
 Patch release fixing use-after-free bugs when non-owned or borrowed values flow into owned parameters or containers, making `http ctx` return an owned reference, and stripping DWARF debug info from prebuilt runtime archives.
