@@ -32,7 +32,7 @@ required-features = ["codegen"]
 
 [[bin]]
 name = "llm-mcp"
-path = "src/bin/mcp_server.rs"
+path = "src/bin/mcp_server/main.rs"
 
 [profile.release]
 opt-level = "z"      # Optimize for size
