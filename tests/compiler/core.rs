@@ -1,0 +1,366 @@
+use crate::common::*;
+use inkwell::context::Context;
+use llmlang::compiler::ast::Expr;
+use llmlang::compiler::codegen::CodeGen;
+use llmlang::compiler::lexer::{Lexer, Token};
+
+#[test]
+fn test_positive_math() {
+    let context = Context::create();
+    let input = "+ 1 2";
+    let ast = parse_expr(input);
+    let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
+    codegen.gen_function("main", vec![], &ast, false, None).unwrap();
+    let ir = codegen.module.print_to_string().to_string();
+    assert!(ir.contains("add i64 1, 2") || ir.contains("ret i64 3"));
+}
+
+#[test]
+fn test_positive_div() {
+    let context = Context::create();
+    let input = "/ 10 2";
+    let ast = parse_expr(input);
+    let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
+    codegen.gen_function("main", vec![], &ast, false, None).unwrap();
+    let ir = codegen.module.print_to_string().to_string();
+    assert!(ir.contains("sdiv i64 10, 2") || ir.contains("ret i64 5"));
+}
+
+#[test]
+fn test_positive_comparisons() {
+    let context = Context::create();
+    let input = "X : main:int x:int y:int < $ ^1 $ ^0";
+    let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
+    if let Expr::Define(name, params, body, exported, rt) = parse_module(input)[0].clone() {
+        codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
+    }
+    let ir = codegen.module.print_to_string().to_string();
+    assert!(ir.contains("icmp slt i64 %0, %1"));
+    assert!(ir.contains("zext i1") || ir.contains("zext i1 %lt to i64"));
+}
+
+#[test]
+fn test_positive_bitwise() {
+    let context = Context::create();
+    let input = "X : main:int x:int y:int | & $ ^1 $ ^0 xor $ ^1 $ ^0";
+    let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
+    if let Expr::Define(name, params, body, exported, rt) = parse_module(input)[0].clone() {
+        codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
+    }
+    let ir = codegen.module.print_to_string().to_string();
+    assert!(ir.contains("and i64 %0, %1"));
+    assert!(ir.contains("xor i64 %0, %1"));
+    assert!(ir.contains("or i64") || ir.contains("or i64 %and, %xor"));
+}
+
+#[test]
+fn test_positive_debruijn() {
+    let context = Context::create();
+    let input = "X : add_one:int x:int + ^0 1";
+    let ast = parse_expr(input);
+    let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
+    if let Expr::Define(name, params, body, exported, rt) = ast {
+        codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
+    }
+    let ir = codegen.module.print_to_string().to_string();
+    assert!(ir.contains("define i64 @add_one(i64 %0)"));
+}
+
+#[test]
+fn test_positive_let() {
+    let context = Context::create();
+    let input = "X : test:int x:int L y + ^0 1 > ^0";
+    let ast = parse_expr(input);
+    let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
+    if let Expr::Define(name, params, body, exported, rt) = ast {
+        codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
+    }
+    let ir = codegen.module.print_to_string().to_string();
+    assert!(ir.contains("add i64 %0, 1"));
+}
+
+#[test]
+fn test_positive_recursion() {
+    let context = Context::create();
+    let input = "X : fact:int n:int ? ^0 * $ ^0 @ fact - > ^0 1 > ^0";
+    let ast = parse_expr(input);
+    let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
+    if let Expr::Define(name, params, body, exported, rt) = ast {
+        codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
+    }
+    let ir = codegen.module.print_to_string().to_string();
+    assert!(ir.contains("call i64 @fact"));
+}
+
+#[test]
+fn test_positive_expansion() {
+    use llmlang::compiler::ast::FieldType;
+    let context = Context::create();
+    let input = "X : poly:int obj:Point` G $ ` obj x 0";
+    let ast = parse_expr(input);
+    let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
+    codegen.gen_shape("Point", &["x".to_string()], &[FieldType::Int], false);
+    if let Expr::Define(name, params, body, exported, rt) = ast {
+        codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
+    }
+    let call_input = "@ poly N Point 1";
+    let call_ast = parse_expr(call_input);
+    codegen.gen_function("wrapper", vec![], &call_ast, false, None).unwrap();
+    let ir = codegen.module.print_to_string().to_string();
+    assert!(ir.contains("call ptr @llm_soa_alloc"));
+}
+
+#[test]
+fn test_positive_multi_arity_parsing() {
+    let input = "@2 add2 1 2";
+    let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
+    let ast = parser.parse_expr().unwrap();
+    if let Expr::Apply(func, args) = ast {
+        if let Expr::Identifier(name) = *func {
+            assert_eq!(name, "add2");
+        } else {
+            panic!("Expected identifier");
+        }
+        assert_eq!(args.len(), 2);
+    } else {
+        panic!("Expected Apply");
+    }
+}
+
+#[test]
+fn test_positive_multi_arity_codegen() {
+    let context = Context::create();
+    let input = "X : add2:int x:int y:int + ^1 ^0\nX : main:int @2 add2 10 20";
+    let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
+    let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
+    let exprs = parser.parse_module().unwrap();
+    codegen.analyze_module_types(&exprs);
+    for expr in exprs {
+        if let Expr::Define(name, params, body, exported, rt) = expr {
+            codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
+        }
+    }
+    let ir = codegen.module.print_to_string().to_string();
+    assert!(ir.contains("define i64 @add2(i64 %0, i64 %1)"));
+    assert!(ir.contains("call i64 @add2(i64 10, i64 20)"));
+}
+
+#[test]
+fn test_positive_nested_multi_arity() {
+    let context = Context::create();
+    let input = "X : f:int x:int y:int z:int + ^2 * ^1 ^0\nX : main:int @3 f 1 2 3";
+    let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
+    let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
+    let exprs = parser.parse_module().unwrap();
+    codegen.analyze_module_types(&exprs);
+    for expr in exprs {
+        if let Expr::Define(name, params, body, exported, rt) = expr {
+            codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
+        }
+    }
+    let ir = codegen.module.print_to_string().to_string();
+    assert!(ir.contains("define i64 @f(i64 %0, i64 %1, i64 %2)"));
+    assert!(ir.contains("call i64 @f(i64 1, i64 2, i64 3)"));
+}
+
+#[test]
+fn test_positive_fingerprint() {
+    let input1 = "X : f1:int x:int + > ^0 1";
+    let input2 = "X : f2:int y:int + > ^0 1";
+    let input3 = "X : f3:int x:int * > ^0 2";
+    let ast1 = parse_expr(input1);
+    let ast2 = parse_expr(input2);
+    let ast3 = parse_expr(input3);
+    assert_eq!(ast1.structural_fingerprint(), ast2.structural_fingerprint());
+    assert_ne!(ast1.structural_fingerprint(), ast3.structural_fingerprint());
+}
+
+#[test]
+fn test_positive_fingerprint_arity() {
+    let ast1 = parse_expr(": f1:int x:int @ g ^0");
+    let ast2 = parse_expr(": f2:int x:int y:int @2 g ^1 ^0");
+    let fp1 = ast1.structural_fingerprint();
+    let fp2 = ast2.structural_fingerprint();
+    assert_ne!(fp1, fp2);
+    assert!(fp1.contains("@1"));
+    assert!(fp2.contains("@2"));
+}
+
+#[test]
+fn test_positive_string_literals() {
+    use llmlang::compiler::ast::{FieldType, ParamType};
+    let context = Context::create();
+    let ast = parse_expr("\"hello world\"");
+    let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
+    codegen.gen_function_typed("main", vec![], &ast, false, ParamType::Kind(FieldType::Str), None).unwrap();
+    let ir = codegen.module.print_to_string().to_string();
+    assert!(ir.contains("str_const"));
+}
+
+#[test]
+fn test_positive_string_ops() {
+    let context = Context::create();
+    let input = "X : main:str sc \"a\" \"b\"";
+    let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
+    if let Expr::Define(name, params, body, exported, rt) = parse_module(input)[0].clone() {
+        codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
+    }
+    let ir = codegen.module.print_to_string().to_string();
+    assert!(ir.contains("call i64 @llm_cat"));
+}
+
+#[test]
+fn test_positive_regex() {
+    let context = Context::create();
+    let input = "X : main:bool sr \"hello\" \"h.*o\"";
+    let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
+    if let Expr::Define(name, params, body, exported, rt) = parse_module(input)[0].clone() {
+        codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
+    }
+    let ir = codegen.module.print_to_string().to_string();
+    assert!(ir.contains("call i64 @llm_reg"));
+}
+
+#[test]
+fn test_positive_split_op() {
+    let context = Context::create();
+    let input = "X : main:str sp \"a,b,c\" \",\" 1";
+    let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
+    if let Expr::Define(name, params, body, exported, rt) = parse_module(input)[0].clone() {
+        codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
+    }
+    let ir = codegen.module.print_to_string().to_string();
+    assert!(ir.contains("call i64 @llm_split"));
+}
+
+#[test]
+fn test_positive_temporal() {
+    let context = Context::create();
+    let input = "X : main:int L t tn L y tg $ ^0 0 ts > ^0 1 1 0 0 0";
+    let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
+    if let Expr::Define(name, params, body, exported, rt) = parse_module(input)[0].clone() {
+        codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
+    }
+    let ir = codegen.module.print_to_string().to_string();
+    assert!(ir.contains("call i64 @llm_tai_now"));
+    assert!(ir.contains("call i64 @llm_tai_get"));
+    assert!(ir.contains("call i64 @llm_tai_set"));
+}
+
+#[test]
+fn test_positive_env() {
+    let context = Context::create();
+    let input = "X : main:str env \"HOME\"";
+    let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
+    if let Expr::Define(name, params, body, exported, rt) = parse_module(input)[0].clone() {
+        codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
+    }
+    let ir = codegen.module.print_to_string().to_string();
+    assert!(ir.contains("call i64 @llm_getenv"));
+}
+
+#[test]
+fn test_positive_money() {
+    let context = Context::create();
+    let input = "X : main:str x:money y:money %str %+ $ ^1 $ ^0";
+    let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
+    if let Expr::Define(name, params, body, exported, rt) = parse_module(input)[0].clone() {
+        codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
+    }
+    let ir = codegen.module.print_to_string().to_string();
+    assert!(ir.contains("call i64 @llm_money_format"));
+    assert!(ir.contains("add i64") || ir.contains("add i64 %0, %1"));
+}
+
+#[test]
+fn test_negative_literals_lex_as_numbers() {
+    let mut lexer = Lexer::new("-1 -2.5 - 5 3 -0");
+    assert_eq!(lexer.next_token().unwrap(), Token::Integer(-1));
+    assert_eq!(lexer.next_token().unwrap(), Token::Float(-2.5));
+    assert_eq!(lexer.next_token().unwrap(), Token::Sub);
+    assert_eq!(lexer.next_token().unwrap(), Token::Integer(5));
+    assert_eq!(lexer.next_token().unwrap(), Token::Integer(3));
+    assert_eq!(lexer.next_token().unwrap(), Token::Integer(0));
+}
+
+#[test]
+fn test_negative_literal_in_comparison_parses() {
+    assert_eq!(
+        module_error(": f:int n:int\n    ? = $ n -1\n        7\n        9\n\n: main:int\n    0\n"),
+        None
+    );
+}
+
+#[test]
+fn test_definition_inside_body_is_rejected() {
+    // `- 1` swallows the 7; the if then reads `: main` as its else branch.
+    assert_eq!(
+        module_error(": f:int n:int\n    ? = $ n - 1\n        7\n        9\n\n: main:int\n    0\n"),
+        Some("E001".to_string())
+    );
+    // So does a call that declares more arguments than are written.
+    assert_eq!(
+        module_error(": g:int a:int b:int c:int\n    + $ a $ b\n\n: f:int n:int\n    @3 g $ n 1\n\n: main:int\n    0\n"),
+        Some("E001".to_string())
+    );
+}
+
+#[test]
+fn test_multiline_raw_string_line_numbers() {
+    let input = ": main:int\n    L q \"\"\"\nSELECT 1\nFROM t\n\"\"\"\n    L bad:int 5\n    0\n";
+    let mut parser = new_parser(Lexer::new(input), "ml_line.llm".to_string());
+    let err = parser.parse_module().unwrap_err();
+    assert_eq!(err.code, "E022");
+    assert_eq!(err.line, 6, "expected error on line 6 after 4-line raw string, got {}", err.line);
+}
+
+#[test]
+fn test_analysis_dfe() {
+    let input = ": used:int x:int + $ x 1\n: unused:int y:int * $ y 2\n: main:int @ used 10";
+    let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
+    let mut exprs = parser.parse_module().unwrap();
+
+    use llmlang::compiler::analysis::prune_dead_code;
+    exprs = prune_dead_code(exprs);
+
+    // Check that 'unused' was removed
+    let names: Vec<String> = exprs
+        .iter()
+        .filter_map(|e| {
+            if let Expr::Define(n, _, _, _, _) = e {
+                Some(n.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    assert!(names.contains(&"used".to_string()));
+    assert!(names.contains(&"main".to_string()));
+    assert!(!names.contains(&"unused".to_string()));
+}
+
+#[test]
+fn test_analysis_dfe_map_filter() {
+    let input = "X # Data val:int\n: add_one:int x:int + $ x 1\n: keep_even:int x:int gt $ x 2\n: main:int L data N Data 10 L mapped map $ data \"val\" add_one L filtered flt $ mapped keep_even 0";
+    let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
+    let mut exprs = parser.parse_module().unwrap();
+
+    use llmlang::compiler::analysis::prune_dead_code;
+    exprs = prune_dead_code(exprs);
+
+    let names: Vec<String> = exprs
+        .iter()
+        .filter_map(|e| {
+            if let Expr::Define(n, _, _, _, _) = e {
+                Some(n.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    assert!(names.contains(&"add_one".to_string()), "add_one should be kept");
+    assert!(names.contains(&"keep_even".to_string()), "keep_even should be kept");
+    assert!(names.contains(&"main".to_string()));
+}

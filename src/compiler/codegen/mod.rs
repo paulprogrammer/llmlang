@@ -10,8 +10,11 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 pub mod expr;
+pub mod loops;
+pub mod object;
 pub mod parallel;
 pub mod shape;
+pub mod signature;
 pub mod soa;
 pub mod symbol;
 
