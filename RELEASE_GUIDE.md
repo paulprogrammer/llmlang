@@ -7,7 +7,7 @@
 - **MINOR** version for adding functionality in a backwards-compatible manner (e.g., new operators, new MCP tools).
 - **PATCH** version for backwards-compatible bug fixes.
 
-Current Version: **v0.6.4**
+Current Version: **v0.6.5**
 
 ## 2. Release Process
 
@@ -22,8 +22,8 @@ The release process is automated via GitHub Actions (`.github/workflows/release.
 Create and push an annotated (or GPG-signed) git tag following the `vX.Y.Z` format:
 
 ```bash
-git tag -s v0.6.4 -m "Release v0.6.4"
-git push origin v0.6.4
+git tag -s v0.6.5 -m "Release v0.6.5"
+git push origin v0.6.5
 ```
 
 ### Step 3: Automated Assets

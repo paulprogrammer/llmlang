@@ -2,6 +2,17 @@
 
 All notable changes to llmlang. Versions follow [SemVer](https://semver.org/) (see `RELEASE_GUIDE.md`); entries are grouped by kind, newest release first. Commit hashes point at the change itself.
 
+## [0.6.5] - 2026-12-20
+
+Patch release adding row-oriented JSON serialization (`jpo` / `jpa`), the `:json` raw-JSON field type, and raw multiline string literals (`"""..."""`).
+
+### Added
+- **Row-oriented JSON (`jpo` / `jpa`) and `:json` raw-JSON fields (#19).** Added `jpo inst idx` (`llm_pack_row`, returning a single row JSON object or `"null"` when empty/out-of-bounds), `jpa inst` (`llm_pack_rows`, returning a JSON array of objects or `"[]"`), `:json` typed shape/parameter fields spliced verbatim when valid JSON (degrading to `null` when `0`/unset/invalid), `ju` roundtrip preservation for `:json` values, literal `0` null sentinel support in `S` for refcounted fields, and removal of the 32-field cap in `lib/json`. (`d99a820`)
+- **Raw multiline string literals (`"""..."""`) (#20).** Added verbatim triple-double-quoted strings with no backslash escaping, single leading newline strip, up to two trailing `"` before closing `"""`, accurate line tracking, `E000` on unterminated literals, and full compile-time `:name` SQL rewriting (`E025`). (`d99a820`)
+
+### Changed
+- **Lexer-backed component scanner.** Updated `imported_modules` and `implied_components` in `src/components.rs` to tokenize via `Lexer` so raw multiline strings never trigger false imports or implied components. (`d99a820`)
+
 ## [0.6.4] - 2026-12-20
 
 Patch release replacing runtime pointer-vs-integer heuristics with mandatory static types, typed ownership HIR lowering, unified refcounted SoA headers with schema-driven drops, lock-free direct-header refcounting, and aligned documentation.
