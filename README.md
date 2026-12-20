@@ -14,7 +14,7 @@ It compiles directly to highly-optimized LLVM IR via its native Rust backend, ac
 
 ## Key Features
 
-- **Memory Safety via Affine Ownership & Panic Unwinding:** Deterministic resource management using move/consume semantics, compile-time auto-drop, typed shape fields, typed parameters (`int`, `money`, `f64`, `bool`, `str`, `bytes`, `handle`, or `<Shape>`), and declared/inferred return types. Panics unwind cleanly (`_Unwind_ForcedUnwind`), releasing all locals and temporaries across skipped frames with zero garbage collection overhead.
+- **Memory Safety via Affine Ownership & Panic Unwinding:** Deterministic resource management using move/consume semantics, compile-time auto-drop via a typed ownership HIR pass, mandatory static types (`int`, `money`, `f64`, `bool`, `str`, `bytes`, `handle`, or `<Shape>`) on shape fields, function parameters, and return types, and reference-counted SoA instances (`RT_TYPE_SOA`). Panics unwind cleanly (`_Unwind_ForcedUnwind`), releasing all locals and temporaries across skipped frames with zero garbage collection overhead.
 - **Rust-First Runtime & Opt-In Components:** Core runtime services (`tasks`, `http`, `memory`, `json` over `serde_json`, `db`, `bytes`, `join`, OTel) and opt-in components (`pg`, `fetch`, `sqlite`, `duckdb`, `jose`, `multipart`, `spool`, `store`, `store_gcs`) compile into a single Rust staticlib (`lib/llm-components`), paired with minimal C/assembly platform shims (`src/runtime/ctx_*.S`, `io.c`, etc.). Programs link only what they import (`pg` and `fetch` are pure Rust over OpenSSL 3 — no `libpq` or `libcurl`).
 - **SIMD-Ready Data Layout & Portable CPU Baselines:** Struct-of-Arrays (SoA) 64-byte-aligned columnar memory layout built for LLVM auto-vectorization:
   - **Portable Defaults:** `x86_64` builds default to `x86-64-v3` (AVX2/FMA/BMI2, avoiding AVX-512 SIGILL on servers without AVX-512) and `aarch64`/`riscv64` default to `generic`, with `--cpu native` and `--target <triple>` available on demand.
@@ -22,7 +22,7 @@ It compiles directly to highly-optimized LLVM IR via its native Rust backend, ac
 - **Nonblocking Web & Networking Stack:**
   - **Coroutine Task Runtime:** Each accepted HTTP/HTTPS connection runs on its own stackful coroutine task over a per-carrier `epoll`/`kqueue` reactor with keep-alive, header/body/idle deadlines, connection caps, panic containment (500 without crashing), and graceful `SIGTERM` drain.
   - **Strict HTTP/1.1 & TLS:** RFC 9112 HTTP parser in Rust, `mbedtls` server TLS (`https_serve`), `ureq` + OpenSSL 3 outbound HTTP (`fetch`), and FIPS-capable ES256/RS256 JWT/JWKS verification (`jose`).
-  - **Declarative Routing & Guards:** `rt` routers support dynamic `:param` segments and opt-in request tracing (`--debug-router`); `M "guard"` / `M "deny"` middleware enforces auth/policy checks with RFC 9457 `application/problem+json` denials and request/connection `ctx` (`conn.*`).
+  - **Declarative Routing & Guards:** `rt` routers support dynamic `:param` segments and opt-in request tracing (`--debug-router`); `M "guard"` / `M "deny"` middleware enforces auth/policy checks with RFC 9457 `application/problem+json` denials and typed request/connection `ctx_*` (`conn.*`).
 - **Pluggable Database Stack & Kubernetes Service Bindings:**
   - **Opt-In Drivers:** Pure-Rust async PostgreSQL (`pg` with verify-full TLS, connection pooling, and pinned transactions), SQLite (`sqlite`), and DuckDB analytics (`duckdb`), plus Kubernetes Service Bindings (`connect_binding`).
   - **Ergonomic Data Operations:** Named SQL parameters (`:name`), row helpers (`db insert`, `db get`), and in-memory inner hash joins (`jn`), with raw SQL always available as the escape hatch.
@@ -49,12 +49,11 @@ I http reply
 : h_404:int req:handle
     @4 reply > req 404 "Content-Type: text/plain" "Not Found"
 
-: main
+: main:int
     rt "8080" 2
         "GET" "/hello" h_hello
         "GET" "/users/:id" h_user
         h_404
-    0
 ```
 
 ### Auto-Instrumented Telemetry
@@ -70,7 +69,7 @@ M "otel" "process_order" : process_order:int x:int
     L result @1 handle_request $ x
     + > result 10
 
-: main
+: main:int
     @1 process_order 5
 ```
 
@@ -85,7 +84,7 @@ Precision math types (`money`) and automatic Struct-of-Arrays (SoA) layout mappi
 : double_price:money p:money
     %* $ p %2.00
 
-: main
+: main:int
     // Allocate an SoA buffer for 3 products
     L p N Product 3
     . S $ p id 0 1
@@ -108,7 +107,7 @@ Precision math types (`money`) and automatic Struct-of-Arrays (SoA) layout mappi
 - **[Row Helpers & Joins](./SPEC-db-helpers.md):** `db insert`, `db get`, and `jn` in-memory hash join specification.
 - **[Panic Unwinding](./SPEC-panic-unwinding.md):** Forced unwinding and cleanup semantics for `!` panics and `^` traps.
 - **[MCP Server Guide](./MCP_GUIDE.md):** Using the `llm-mcp` binary for structural codebase traversal and semantic patching.
-- **[Diagnostics](./DIAGNOSTICS.md):** Complete reference of error and warning codes (`E000`–`E028`, `W001`–`W002`).
+- **[Diagnostics](./DIAGNOSTICS.md):** Complete reference of compiler diagnostic codes (`E000`–`E028`).
 - **[Changelog](./CHANGELOG.md):** Release notes and history.
 - **[Release Guide](./RELEASE_GUIDE.md):** Versioning strategy and automated release process.
 - **[License](./LICENSE):** GPLv3 with the `llmlang` Runtime Exception (Free to use, unrestricted output).

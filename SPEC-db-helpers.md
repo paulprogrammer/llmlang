@@ -8,7 +8,7 @@ Three patterns recur in the service code under `tests/integration`:
 
 1. **Insert a row from a shape.** The column list is typed twice, once in the shape and once in the SQL, and the placeholders must line up with the shape's field order:
    ```llm
-   # BillIn number vendor cents note
+   # BillIn number:str vendor:int cents:int note:str
    L n @3 exec $ db "INSERT INTO invoices (number, vendor_id, amount_cents, note) VALUES (?, ?, ?, ?)" $ p
    ```
    Adding a field to the shape without touching the SQL silently binds the wrong values. Inserting several rows needs a hand-written recursive loop, because `db exec` binds row 0 only.
@@ -21,7 +21,7 @@ Three patterns recur in the service code under `tests/integration`:
 
 ```llm
 I db insert
-# InvoiceIn number:str vendor_id:int amount_cents:int note:str
+# BillIn number:str vendor_id:int amount_cents:int note:str
 L n @3 insert $ db "invoices" $ rows
 ```
 
@@ -34,21 +34,21 @@ L n @3 insert $ db "invoices" $ rows
 
 ```llm
 I db get
-# ByVendor vendor_id
-# InvoiceRow number:str amount_cents:int approved:bool
-L rows @4 get $ db "invoices" "InvoiceRow" $ key
+# ByVendor vendor_id:int
+# BillRow number:str amount_cents:int approved:bool
+L rows @4 get $ db "invoices" "BillRow" $ key
 ```
 
-* Selects the fields of `InvoiceRow` (as column names) from `invoices` where every field of the key instance's shape equals its value: `SELECT number, amount_cents, approved FROM invoices WHERE vendor_id = ?1`.
+* Selects the fields of `BillRow` (as column names) from `invoices` where every field of the key instance's shape equals its value: `SELECT number, amount_cents, approved FROM invoices WHERE vendor_id = ?1`.
 * Several key fields are ANDed. Results come back as rows of the named shape, exactly like `db query` (typed fields, `jp`, `G` all apply).
 * No ordering, ranges, `OR`, `IN`, aggregates or joins: those are SQL (section 2.5).
 
 ### 2.3 `jn`: in-memory equi-join
 
 ```llm
-# LineIn sku qty
-# PriceRow sku unit_cents
-# Priced sku qty unit_cents
+# OrderLine sku:str qty:int
+# PriceRow sku:str unit_cents:int
+# Priced sku:str qty:int unit_cents:int
 L priced jn $ lines $ prices "sku" "Priced"
 ```
 
@@ -83,7 +83,7 @@ L priced jn $ lines $ prices "sku" "Priced"
 
 **E027** (compile time):
 * `insert`/`get`: the table is not a string literal, or not a plain identifier (`invoices`, `ap.invoices`).
-* `insert`/`get`: the row or key value's shape cannot be determined. Bind it from `N`, `ju`, `db query`, `db get`, `jn`, a function returning one of them, or a shape-typed parameter (`: archive db rows:Payment`, LLM_SPEC.md 3e). Unlike `:name` parameters there is no fallback across shapes: `insert` writes every field, so the shape must be exact. An untyped parameter has no known shape.
+* `insert`/`get`: the row or key value's shape cannot be determined. Bind it from `N`, `ju`, `db query`, `db get`, `jn`, a function returning one of them, or a shape-typed parameter (`: archive:int db:handle rows:Payment`, LLM_SPEC.md §3e). Unlike `:name` parameters there is no fallback across shapes: `insert` writes every field, so the shape must be exact. An untyped parameter fails with E022, and a non-shape parameter (such as `int`) fails with E027.
 * `get`: the result shape does not exist.
 * `jn`: either input's shape is unknown; the key field is missing on one side; `Out` does not exist; a field of `Out` exists on neither side.
 
@@ -113,7 +113,7 @@ LLM_SUITES=pg tests/integration/run_integration.sh
 |---|---|
 | `src/compiler/analysis/db_helpers.rs` | SQL generation for `insert`/`get`, identifier checks, `jn` field mapping. |
 | `src/compiler/lexer`, `parser`, `ast` | `jn` token and `Expr::Join`. |
-| `src/compiler/analysis/verify.rs`, `codegen/expr.rs`, `codegen/shape.rs`, `analysis/mod.rs` | Shape inference, E027, code generation. |
+| `src/compiler/hir/lower.rs`, `analysis/verify.rs`, `codegen/expr.rs`, `codegen/shape.rs`, `analysis/mod.rs` | Shape inference, HIR lowering, E027, code generation. |
 | `src/compiler/parser/mod.rs` | `db insert`/`db get` signatures; E028 for one name from two modules. |
 | `lib/db/src/` *(originally `src/runtime/db.c`)* | `db_insert` (per-row execution through a one-row view), `db_get`. |
 | `lib/join/src/` *(originally `src/runtime/join.c`)* | `llm_shape_join` (hash join; `llm_join` was taken by the thread pool). |
@@ -126,7 +126,7 @@ LLM_SUITES=pg tests/integration/run_integration.sh
 
 * SQLite language test: purchase-order receiving. Batch insert lines, fetch by key, join received quantities (a JSON payload) against ordered lines (DB rows), a duplicate-key failure mid-batch reporting the first failing row.
 * Postgres integration: batch insert inside `pg begin` rolls back entirely on a CHECK violation; `get` by a two-field key; `jn` with `"a=b"` keys and text keys; typed output through `jp`.
-* Negative compile tests for each E027 condition and the E018 collision.
+* Negative compile tests for each E027 condition and the E028 collision.
 * valgrind on the join output's shared text cells (inputs dropped before and after the output).
 
 ## 7. Boundaries
@@ -156,4 +156,4 @@ All 11 assumptions below were reviewed and accepted:
 8. **Table names** may be `name` or `schema.name`, letters, digits and `_` only; quoted identifiers are not supported (use SQL).
 9. **Column names are not quoted** in the generated SQL, so they follow the database's case rules (Postgres folds to lower case). Shapes use lower-case field names.
 10. **`get` shares its name with `http get`.** Importing both in one module is E028; the alternative was a different name (`fetch_by`, `lookup`). Kept `get` as the request named it.
-11. **Rows passed as a function parameter have no shape** unless the parameter is typed. Resolved on main (2026-12-16) by typed parameters: `: save db rows:Payment` gives the parameter its shape, so `insert`, `get` and `jn` accept it (tests/lang/typed_params_test.llm). An untyped parameter is still E027.
+11. **Rows passed as a function parameter have no shape** unless the parameter is typed. Resolved via mandatory typed parameters (`: save:int db:handle rows:Payment` gives the parameter its shape, `tests/lang/typed_params_test.llm`). Missing parameter types fail with E022; non-shape parameters (e.g. `int`) fail with E027.

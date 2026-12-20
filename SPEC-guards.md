@@ -7,7 +7,7 @@ Status: Shipped in v0.6.0. Assumptions in section 9 have been reviewed and incor
 Every authenticated handler repeats the same preamble. From `tests/integration/e2e/payables.llm` before this change:
 
 ```llm
-: h_submit req
+: h_submit:int req:handle
     L who @1 identity $ req
     ? = $ who 0
         @1 deny > req
@@ -63,16 +63,16 @@ M "guard" "role:approver"
 `M "guard"` is desugared after parsing, so declaration order does not matter and every caller (the router, a test, another function) gets the guarded behavior. For
 
 ```llm
-M "guard" "a" M "guard" "b:x" : h req id
+M "guard" "a" M "guard" "b:x" : h:int req:handle id:str
     BODY
 ```
 
 the compiler emits
 
 ```llm
-: h__guarded req id
+: h__guarded:int req:handle id:str
     BODY
-: h req id
+: h:int req:handle id:str
     ? . @0 guard_reset @1 a $ req
         ? . @0 guard_reset @2 b $ req "x"
             @2 h__guarded > req $ id
@@ -143,7 +143,7 @@ LLM_SUITES=e2e_payables tests/integration/run_integration.sh
 | `src/compiler/codegen/expr.rs` | `sl` drops an owned operand. |
 | `lib/http/src/` *(originally `src/runtime/http_server.c`)* | Context map on `HttpRequest`, connection metadata on `HttpConn`, RFC 9457 `guard_deny`, `set_guard_deny`, and the context builtins. |
 | `src/runtime/errors.c` | `err_fail`. |
-| `lib/memory/src/` *(originally `src/runtime/memory.c`)* | Exact managed-object registry used to decide what to reference-count. |
+| `lib/memory/src/` *(originally `src/runtime/memory.c`)* | Direct-header atomic refcounting (`LlmRtHeader`, `LLM_RT_IMMORTAL`) and schema-driven SoA drops (`RT_TYPE_SOA`). |
 | `tests/integration/guards/expense_api.llm`, `tests/integration/test_guards.py` | Business-case server and tests (14). |
 | `tests/lang/leak/len_of_temporary.llm` | Regression for a leak found while building this: `sl` did not free a fresh string (`sl hdr $ req "x"` in every guard). |
 | `tests/lang/negative/guard_*.llm` | E026 cases. |

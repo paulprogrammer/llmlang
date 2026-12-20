@@ -5,11 +5,11 @@ This document maps the token-efficient diagnostic codes emitted by the compiler 
 ## Errors (E)
 - **E000**: Unexpected EOF during parsing.
 - **E001**: Unexpected token encountered. Also reported for a function definition (`:`) inside another function's body: an operator or call in the previous function took more operands than were written, so its body ran on into the next definition (often `- 1` written for `-1`).
-- **E002**: Expected identifier after definition marker (`:` or `#`).
+- **E002**: Expected identifier after definition marker (`:` or `#`). Commonly triggered when an identifier starts with a reserved single-letter uppercase token (`N`, `G`, `S`, `M`, `X`, `L`, `I`, such as `InvoiceRow` or `Node`) or uses a reserved lowercase keyword (`map`, `flt`, `str`, `rt`, etc.).
 - **E003**: De Bruijn index out of bounds.
 - **E004**: Variable already moved; cannot access.
 - **E005**: Cannot move variable; already moved.
-- **E006**: Unknown shape name, including a shape-typed parameter or return type whose shape does not exist (`: f r:Reciept`, `: f:Reciept`).
+- **E006**: Unknown shape name, including a shape-typed parameter or return type whose shape does not exist (`: f:int r:Reciept`, `: f:Reciept`).
 - **E007**: Field not found in shape.
 - **E008**: Unsupported binary operation.
 - **E009**: Branch stack state mismatch (linear typing violation).
@@ -22,10 +22,10 @@ This document maps the token-efficient diagnostic codes emitted by the compiler 
 - **E016**: Cannot move a borrowed variable.
 - **E017**: Could not read or locate module signature.
 - **E018**: Imported symbol not found in module signature.
-- **E019**: `M "test"` metadata must target a function definition (`:`), or an implied/imported component was not found in the `-I` search paths (`llmlang components`).
-- **E020**: Ambiguous field: the instance's shape is unknown and the field sits at different positions in different shapes. Bind the value from `N`, `ju`, `db query`, or a function that returns one of them.
+- **E019**: `M "test"` metadata must target a function definition (`:`) taking no parameters, or an implied/imported component was not found in the `-I` search paths (`llmlang components`).
+- **E020**: *(Retired / historical)* Previously emitted for ambiguous `G`/`S` field offsets on untyped values; with mandatory static types, `G`/`S` on a non-shape value now fails with `E024` (or `E006` for `map`/`flt`).
 - **E021**: Bad or unsupported `--target` triple or `--cpu` selection, or its backend is not built in.
-- **E022**: Type annotation error: a missing or unknown type on a function return type (`: main` or `: f:decimal`), parameter (`x` or `rate:float`), shape field (`x` or `cents:decimal`), `.llmi` entry, or a `name:type` annotation outside declarations (`L total:int 5`).
+- **E022**: Type annotation error: a missing or unknown type on a function return type (`: main` or `: f:decimal`), parameter (`x` or `rate:float`), shape field (`x` or `cents:decimal`), `.llmi` entry, or a `name:type` annotation outside declarations (`L total:int 5`). Also reported when a function body begins with a bare variable (`: id:int x:int x`), because the parameter loop interprets it as an untyped parameter — prefix with `$` or `>` (`: id:int x:int $ x`).
 - **E023**: A shape declares the same field twice.
 - **E024**: Type mismatch on a shape field, parameter, return type, or builtin operand: storing an incompatible kind with `S` (text into `money`, a number into `str`, a float into `int`/`money`), passing an incompatible argument (including `f64` to `money`, or non-zero `int`/`str`/`f64`/`Shape` to `handle`), raw fd `0`/`1`/`2` passed to `(`/`)`, returning a value incompatible with `: fn:ret_type`, or misusing a typed value (arithmetic on `str`, `sc`/`ss`/`sf` on numbers, `str` on text, `f64` in `%+`/`%-`/`%*`/`%/`/`% str`, or `G`/`S` on a non-shape value).
 - **E025**: Named query parameter error: `:name` is not a field of the params shape, the SQL mixes `:name` with `?`, or the params value's shape is unknown and the named fields sit at different positions in the shapes that have them.
@@ -34,4 +34,4 @@ This document maps the token-efficient diagnostic codes emitted by the compiler 
 - **E028**: The same name imported from two modules (`I http get` and `I db get`); keep one and use the other module's longer form.
 
 ## Warnings (W)
-- **W001**: Variable leaked; defined but never consumed (linear typing violation).
+- *(No warnings are currently emitted; `W001` unconsumed bindings are auto-dropped cleanly and `W002` untyped declarations are now `E022` hard errors.)*

@@ -46,7 +46,7 @@ Components return a failure value (`0` for handles and strings, `-1` or `0` for 
 I err code
 I err msg
 
-: deny req
+: deny:int req:handle
     L c @0 code
     L m @0 msg
     @4 reply > req $ c "Content-Type: text/plain" $ m
@@ -233,6 +233,6 @@ Cells follow the driver v2 conventions. Types other than integers, text and BLOB
 These apply to all llmlang code, and most often surface when using components.
 
 - **Reserved initial letters.** `N`, `G`, `S`, `M`, `X`, `L` and `I` are single-character tokens, so an identifier starting with one of them (`InvoiceRow`, `MongoResult`, `SubmitIn`) fails with E002. Choose names that start with another letter.
-- **Parameters bind by shape field order for `?`, or by name for `:name`.** A params shape `# BlobIn sku image` binds `sku` to the first `?` placeholder. Prefer named parameters (`:sku`, `:image`) in literal SQL so field order cannot silently drift (checked at compile time with E025).
-- **Query result cells live as long as the result set.** `G` returns the cell itself, owned by the result set. Read it any number of times, but copy it (`sc "" G ...`) before returning it from the function that holds the rows.
-- **Unknown shapes are an error.** When `G` or `S` cannot tell a value's shape and the field sits at different positions in different shapes, compilation fails with E020. Values from `N`, `ju`, `db query`, `db get`, `jn`, typed parameters (`b:Bill`), and functions with declared/inferred return types all preserve their shape.
+- **Parameters bind by shape field order for `?`, or by name for `:name`.** A params shape `# BlobIn sku:str image:bytes` binds `sku` to the first `?` placeholder. Prefer named parameters (`:sku`, `:image`) in literal SQL so field order cannot silently drift (checked at compile time with E025).
+- **Query result cells live with their result set (`S` drops replaced cells immediately).** `G` borrows the cell without copying it; returning a `G` cell past its owner's scope automatically duplicates it (`llm_dup`), while overwriting a `str`/`bytes` cell with `S` immediately drops the old cell — do not hold a borrowed `G` reference across an overwriting `S` on the same slot.
+- **Shapes and types are mandatory and checked.** Missing or unknown types fail with `E022`, type mismatches (including `G`/`S` on a non-shape value) fail with `E024`, and `map`/`flt` on a non-shape fail with `E006`. Values from `N`, `ju`, `db query`, `db get`, `jn`, shape-typed parameters (`b:Bill`), and typed function returns all preserve their shape.

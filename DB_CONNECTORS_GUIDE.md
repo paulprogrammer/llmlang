@@ -39,11 +39,11 @@ I db is_null
 
 2. **Result Sets Own Their Cells**:
    - The text, `Bytes`, and `NULL` cells a `query` or `get` returns belong to the result set and are freed with it when its binding leaves scope.
-   - `G` reads a cell without copying it. Read it as often as needed and pass it to functions freely (a function that drops its parameter receives its own reference), but copy it (`sc "" G ...`) before returning it past the result set's scope.
+   - `G` reads a cell without copying it. Read it as often as needed and pass it to functions freely; returning a `G` cell past its result set's scope (from a function or `L` block) automatically duplicates it (`llm_dup`). Avoid keeping a borrowed `G` binding across an overwriting `S` on the same slot (which immediately drops the replaced cell).
 
-3. **Exact Value Tracking (No Garbage Collector)**:
-   - Strings, `Bytes`, and result sets returned by queries or errors are tracked in the Rust runtime's sharded reference-counted registry (`lib/memory`), while compiler string literals are registered at startup via `@llvm.global_ctors`.
-   - Drivers classify parameters (integers, static literals, heap strings, `Bytes`, `NULL` sentinels) directly against the registry without guessing or dereferencing raw integers.
+3. **Exact Value Tracking & Schema-Driven SoA (No Garbage Collector)**:
+   - Every heap string, `Bytes`, SoA result set (`RT_TYPE_SOA`), and connection handle carries an `LlmRtHeader` directly before its payload for lock-free atomic reference counting (`lib/memory`); compiler string literals, `I io` handles, and `I db null` carry `LLM_RT_IMMORTAL` headers.
+   - SoA instances carry trailing column-type tags (`SOA_COL_INT`/`F64`/`STR`/`BYTES`), so drivers classify integer, numeric, text, `Bytes`, and `NULL` parameters directly from the schema without side tables or pointer-floor guessing.
 
 ---
 
@@ -53,13 +53,13 @@ Before performing database operations, declare target shapes representing record
 
 ```llm
 // Output schema representing database rows
-X # User id name age
+X # User id:int name:str age:int
 
 // Query parameters shape for positional bindings
-X # QueryParams min_age
+X # QueryParams min_age:int
 
 // Dummy parameter shape (required if an operation takes no parameters)
-X # DummyParams val
+X # DummyParams val:int
 ```
 
 ---
@@ -120,12 +120,12 @@ X # DummyParams val
 ### B2. Named Parameters (`:name`)
 `?` binds params fields by position. In a literal SQL string, `:name` binds the params field of that name instead; a name may repeat and the order is free:
 ```llm
-# BillFilter min_cents vendor
+# BillFilter min_cents:money vendor:str
 L rows @4 query $ db "SELECT number FROM bills WHERE vendor = :vendor AND cents >= :min_cents OR payee = :vendor" "BillRow" $ f
 ```
 * The compiler rewrites `:name` to `?N` (N = the field's position) and checks every name against the params shape: a typo, or mixing `:name` with `?` in one statement, fails with **E025**.
 * Fields the SQL never names are fine (sent as NULL where the driver needs a value).
-* Inside a helper, a params parameter has no known shape. `:name` still resolves when every shape holding those fields puts them at the same positions; otherwise E025 lists the shapes. Keep request and row shapes in one field order, or build the params with `N` in the function that runs the query.
+* In a helper function, type the params parameter with its shape (`: find:BillRow db:handle f:BillFilter`) so `:name` resolves directly against that shape; when a value has `any_shape`, `:name` resolves only if every shape holding those fields puts them at the same positions (else E025).
 * Not placeholders: `::` casts, `[1:2]` slices, anything in quotes, comments or dollar quotes. Non-literal SQL (built with `sc` or read from config) is not rewritten; use `?` there.
 * Drivers: SQLite takes `?N` natively, pg sends `$N`, DuckDB renumbers densely before preparing.
 
@@ -181,7 +181,7 @@ Drivers follow one set of conventions (SQLite, PostgreSQL and DuckDB implement t
 | `BLOB` / `bytea` | Bytes |
 | `NULL` | The NULL sentinel: test with `@1 is_null $ v`; it also reads as `""` |
 
-Parameters may be integers, strings, Bytes (bound as binary) or `@0 null`. Integers of any size bind as integers, including values above the runtime's pointer floor.
+Parameters may be integers, strings, Bytes (bound as binary) or `@0 null`. Trailing SoA column-type tags distinguish integers from text/`Bytes` deterministically, so integers of any 64-bit value bind safely as integers.
 
 ```llm
 I db null
@@ -256,7 +256,7 @@ X # User id:int name:str age:int
 X # QueryParams min_age:int
 X # DummyParams val:int
 
-: main
+: main:int
     // 1. Establish connection (auto-dropped on scope exit)
     L conn @2 connect "sqlite" "sqlite://app.db"
 

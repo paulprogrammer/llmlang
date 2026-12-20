@@ -19,8 +19,8 @@
 * **Rust-style Borrowing:**
   * Explicit markers for read-only borrowing (`$`) and mutable borrowing (`~`).
   * No global mutable language state; all state transitions are explicit in the AST.
-* **Typed Ownership:** Shape fields, function parameters, and return types carry explicit types (`int`, `money`, `f64`, `bool`, `str`, `bytes`, `handle`, or `<Shape>`). `str`, `bytes`, and `handle` parameters are owned by the callee; scalars are plain values; shapes are borrowed.
-* **Exact Value Tracking:** Heap-allocated strings, `Bytes`, shapes, JSON handles, and component objects are managed via atomic reference counting in a sharded Rust registry (`lib/memory`), while compiler string literals are registered at startup via `@llvm.global_ctors` — eliminating raw pointer probing and pointer-floor guessing.
+* **Typed Ownership HIR:** An explicit lowering pass (`AST -> Typed Ownership HIR -> LLVM IR`) resolves every value's type and ownership (`Scalar`, `Owned`, `Borrowed`), inserting exact `Dup`/`Drop` and unwind cleanup ops. Shape fields, function parameters, and return types carry mandatory static types (`int`, `money`, `f64`, `bool`, `str`, `bytes`, `handle`, or `<Shape>`). `str`, `bytes`, and `handle` parameters are owned by the callee; scalars are plain values; shapes are borrowed (`RT_TYPE_SOA` reference-counted; returning a shape parameter yields an owned reference).
+* **Direct-Header Reference Counting:** Every heap-allocated string, `Bytes`, SoA shape (`RT_TYPE_SOA` with a 32-byte `LlmSoaPrefix` and trailing column-type tags for schema-driven drops), JSON handle, and component object carries an `LlmRtHeader` 12 bytes before its payload for lock-free atomic reference counting (`lib/memory`). Compiler string constants, `I io stdin`/`stdout`/`stderr`, and `I db null` carry `LLM_RT_IMMORTAL` headers directly — zero side tables, zero startup string registration, and zero pointer-floor guessing.
 
 ## 4. Module & Scope Structure
 * **LLM Interface Files (`.llmi`):** The compiler generates high-density interface files containing only signatures (shapes with mandatory field types, function arities, `@ffi` markers, mandatory parameter types `name:type`, and return types `-> type`). Both the compiler and consuming LLMs use `.llmi` files for cross-module type checking and ABI matching without reading implementation bodies.
@@ -33,10 +33,10 @@
 * **ASCII Symbols for Core Logic:** Base operators use single-character ASCII tokens (e.g., `+`, `>`, `$`, `@`, `?`, `.`).
 * **Sequence Operator (`.`):** Implements `. expr1 expr2`, evaluating expressions sequentially within a single-expression body.
 * **String Operations:** Length (`sl`), concatenation (`sc`), substring (`ss`), find (`sf`), regex match (`sr`), literal-delimiter split (`sp`), and stringify (`str` for `int` and `f64`).
-* **System I/O:** Explicit handle-based primitives for reading (`(`) and writing (`)`), with file descriptors tracked as managed handles.
+* **System I/O:** Explicit handle-based primitives for reading (`(`) and writing (`)`), using `I io stdin`/`stdout`/`stderr` immortal `RT_TYPE_FILE` handles or opened file/HTTP handles (raw fds `0`/`1`/`2` are rejected with E024).
 * **Business & Data Primitives:** Typed JSON serialize (`jp`) and validating deserialize (`ju`), columnar iterators (`map`, `flt`), in-memory inner hash join (`jn`), exact 4-decimal fixed-point `money` arithmetic (`%+`, `%-`, `%*`, `%/`, `% str`), and true IEEE 754 `f64` FFI with explicit `I num to_money`/`to_float` conversions.
 * **Error Handling & Panic Unwinding:** Explicit panic (`!`) with forced Itanium unwinding (`_Unwind_ForcedUnwind`) into scoped traps (`^`) or task roots, releasing every owned local and temporary along the way, plus per-task HTTP-style error codes (`I err code`/`msg`/`clear`/`fail`).
-* **HTTP Routing & Guards:** `rt` expands at parse time into a per-request coroutine dispatcher with dynamic `:param` extraction and opt-in `--debug-router` tracing. `M "guard"` / `M "deny"` attach composable auth/policy checks with RFC 9457 `application/problem+json` denials and request/connection `ctx` (`conn.*`).
+* **HTTP Routing & Guards:** `rt` expands at parse time into a per-request coroutine dispatcher with dynamic `:param` extraction and opt-in `--debug-router` tracing. `M "guard"` / `M "deny"` attach composable auth/policy checks with RFC 9457 `application/problem+json` denials and typed request/connection `ctx_*` (`conn.*`).
 * **Compiler Configuration:** Tunable auto-parallelism, target triples (`--target`), CPU baselines (`--cpu`, defaulting to `x86-64-v3` on `x86_64` and `generic` elsewhere), sanitizers (`--sanitize`), and JSON config files (`-c`).
 * **Environment & Temporal Logic:** Environment access (`env`), plus TAI64 atomic time and calendar primitives (`tn`, `tns`, `tg`, `ts`, `tz`) based on `libtai`.
 
@@ -45,7 +45,7 @@
 * **Compiler Backend:** LLVM 22 via the `inkwell` crate, with modular target features (`target-x86`, `target-aarch64` by default; `target-riscv` opt-in).
 * **Rust-First Runtime (`lib/llm-components`) + Minimal C/Assembly Shims (`src/runtime/`):**
   * **Core Rust Crates** (linked into every binary via one unified staticlib):
-    * `lib/memory`: sharded managed-object registry, atomic refcounting, open runtime type registry (`llm_drop`), and literal registration.
+    * `lib/memory`: lock-free direct-header atomic refcounting (`LlmRtHeader`, `LlmSoaPrefix` schema-driven SoA drops, `LLM_RT_IMMORTAL` static/stdio/NULL headers) and open component type registry (`llm_drop`).
     * `lib/tasks`: stackful coroutine scheduler with per-carrier `epoll`/`kqueue` reactors, guarded stacks, blocking offload pool, panic containment, and OTel MPSC telemetry queue + per-task trace context.
     * `lib/http`: nonblocking HTTP/1.1 server with strict RFC 9112 parsing, keep-alive, timeouts, backpressure, request context, and RFC 9457 `guard_deny`.
     * `lib/json`: `serde_json`-backed parser/serializer with typed `jp`/`ju` and true `f64` extraction.
@@ -57,7 +57,7 @@
 * **Computational Power:** Turing Complete.
 
 ## 8. Observability & Telemetry
-* **Metadata Nodes (`M`):** The `M tag value target` syntax attaches key-value metadata to any expression. The compiler strips metadata during LLVM IR generation (zero runtime cost) unless the tag triggers a compiler pass (e.g., `M "otel" "span_name" : func`).
+* **Metadata Nodes (`M`):** The `M tag value target` syntax attaches key-value metadata to any expression. The compiler strips metadata during LLVM IR generation (zero runtime cost) unless the tag triggers a compiler pass (e.g., `M "otel" "span_name" : func:int ...`).
 * **Auto-Instrumentation:** When a function definition is tagged with `M "otel" "name"`, the compiler automatically wraps the body with:
   1. `llm_otel_enter_span()` — pushes trace context onto a thread-local stack.
   2. `llm_get_time_ns()` — records start/end timestamps.

@@ -2027,10 +2027,10 @@ impl<'a> FnLowerer<'a> {
                 let ov = self.lower_expr(op)?;
                 let av = self.lower_expr(arg)?;
                 match &**op {
-                    Expr::Integer(0) | Expr::Integer(3) => {
+                    Expr::Integer(0) => {
                         self.emit_runtime_owned(RuntimeOp::HttpServer, vec![ov, av], HirType::Handle)
                     }
-                    Expr::Integer(1) | Expr::Integer(2) => {
+                    Expr::Integer(1) | Expr::Integer(2) | Expr::Integer(3) => {
                         self.emit_runtime_owned(RuntimeOp::HttpServer, vec![ov, av], HirType::Str)
                     }
                     _ => self.emit_runtime_scalar(RuntimeOp::HttpServer, vec![ov, av], HirType::Int),

@@ -30,7 +30,7 @@ Instead of generic text embeddings, `llm-mcp` generates **Structural Fingerprint
 | `analyze_codebase` | Recursively parses all `.llm` files in a directory and builds the index. |
 | `search_symbols` | Returns all functions or shapes matching a name query. |
 | `get_definition` | Returns the **realized AST** and file location of a function or shape. |
-| `get_diagnostics` | Runs the compiler's frontend on a file and returns **E00x/W00x** diagnostic codes. |
+| `get_diagnostics` | Runs the compiler's frontend on a file and returns **E000–E028** diagnostic codes. |
 | `find_callers` | Returns a list of functions that call a specific symbol. |
 | `structural_search` | Finds all functions in the project that share the same AST structure as the target function. |
 | `patch_symbol` | Deterministically replaces a function body from a JSON AST representation and rewrites the `.llm` source file. |

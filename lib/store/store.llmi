@@ -5,7 +5,7 @@
 : put_bytes 4 -> int st:handle key:str data:bytes content_type:str
 : get_bytes 3 -> bytes st:handle key:str max:int
 : get_range 4 -> bytes st:handle key:str offset:int len:int
-: get_file 2 -> str st:handle key:str
+: get_file 2 -> handle st:handle key:str
 : stat 2 -> str st:handle key:str
 : list 3 -> str st:handle prefix:str token:str
 : delete 2 -> int st:handle key:str

@@ -17,7 +17,7 @@
 
 ```bash
 # 1. Create source
-echo ": main + 40 2" > test.llm
+echo ": main:int + 40 2" > test.llm
 
 # 2. Build to binary
 ./llm-clang test.llm -o test_bin
@@ -81,16 +81,19 @@ You can also use a JSON file for configuration. Flags provided on the CLI will o
 
 `llmlang` uses a high-precision temporal model inspired by D.J. Bernstein's `libtai`. It distinguishes between **TAI64 labels** (atomic time) and **Calendar Time**.
 
-*   **Atomic Now (`tn`):** Returns the current TAI64 label as an `i64`.
+*   **Atomic Now (`tn`) & Arithmetic (`tn+`, `tn-`):** `tn` returns the current TAI64 label as an `i64`; `tn+ t secs` and `tn- t1 t2` add or subtract seconds (note the space after `+`/`-`); `tns` returns nanoseconds; `tz` returns the local timezone name.
 *   **Get Component (`tg T i`):** Decomposes a label into human-readable parts (0=Y, 1=M, 2=D, 3=H, 4=m, 5=S).
 *   **Set Label (`ts Y M D H m S`):** Composes a TAI64 label from calendar parts.
 
 Example:
 ```llm
-: main
+I io stdout
+
+: main:int
     L now tn
     L year tg $ now 0
-    ) 1 sc "Current Year: " str > year
+    . ) @0 stdout sc "Current Year: " sc str > year "\n"
+    0
 ```
 
 ## 4. Cross-Module Imports (`.llmi`)
@@ -102,7 +105,7 @@ When you compile a module with an output path, `llmlang` automatically generates
 
 1.  **Define Library (`math.llm`):**
     ```llm
-    X : add x y + $ x $ y
+    X : add:int x:int y:int + $ x $ y
     ```
 2.  **Compile Library:**
     ```bash
@@ -112,7 +115,7 @@ When you compile a module with an output path, `llmlang` automatically generates
 3.  **Import in Client (`main.llm`):**
     ```llm
     I math add
-    : main @2 add 10 20
+    : main:int @2 add 10 20
     ```
 4.  **Link and Run:**
     ```bash
@@ -122,10 +125,10 @@ When you compile a module with an output path, `llmlang` automatically generates
 
 `llm-clang` handles linking multiple `.llm` and `.o` files automatically.
 
-Typed parameters and typed shape fields are written into the `.llmi` file (`: bill_total 2 b:Bill n:int`, `# Bill number:str cents:money`), so the client's calls are checked against them (E024) and strings are handed over the way the library expects. Untyped parameters carry their ownership too: `ref:_` when the library function releases the argument, `ref:&` when it only borrows it, and `owned` marks a returned string the caller must release (`: wire_ref 1 owned ref:&`). Rebuild a library's `.llmi` after upgrading `llmlang`; an interface without these markers makes clients leak or free values the library still uses.
+Mandatory parameter types, return types, and typed shape fields are written into the `.llmi` file (`: bill_total 2 -> money b:Bill n:int`, `# Bill number:str cents:money`, `: wire_ref 1 -> str ref:str`), so clients check calls against them (E024), handle `f64`/`i64` ABIs accurately, and transfer ownership deterministically according to declared types.
 
 ### Typed Parameters and Return Types
-Parameters and return values may declare their type with any shape-field type (`int`, `money`, `f64`, `bool`, `str`, `bytes`), `handle` (managed runtime/component handles such as database connections, HTTP requests, JSON handles, stores, or spools), or a shape name:
+Every function return type, parameter, and shape field must declare its type (`int`, `money`, `f64`, `bool`, `str`, `bytes`, `handle` for managed runtime/component handles such as `I io stdout`, database connections, HTTP requests, JSON handles, stores, or spools, or `<Shape>`):
 ```llm
 # Bill number:str cents:money days_late:int
 
@@ -135,10 +138,9 @@ Parameters and return values may declare their type with any shape-field type (`
         / * G $ b cents $ i 15 1000
         0
 ```
-* **Ownership:** the type settles ownership directly — `str`, `bytes`, and `handle` belong to the callee (and are auto-dropped on return/unwind unless moved), numbers (`int`, `money`, `f64`, `bool`) are plain values, and shape instances are borrowed.
-* **Return types:** `: name:ret_type params...` declares a checked return type (E024 on body mismatch, E006 on unknown shape). When omitted, return types are inferred to a fixpoint from the function body and propagated into `.llmi` files (`-> type`), so function results are known at subsequent call sites.
-* **Shape parameters** carry their shape, so field typos are caught (E007) and `jn`, `insert` and `get` work on them.
-* **Untyped parameters** emit `W002` warnings during compilation (soft migration path before typed parameters become required for 1.0).
+* **Mandatory declarations:** Missing or unknown types fail at compile time with `E022` (unknown shapes fail with `E006`, body/call mismatches fail with `E024`). `L` bindings infer their type from their value expression and must not carry `:type` (`L x:int 5` is `E022`).
+* **Ownership:** the declared type settles ownership directly — `str`, `bytes`, and `handle` parameters belong to the callee (and are auto-dropped on return/unwind unless moved), numbers (`int`, `money`, `f64`, `bool`) are plain values, and shape instances are borrowed. Returning a borrowed shape parameter (or a `G` cell past its owner's scope) automatically emits `llm_dup` and yields an owned reference.
+* **Shape parameters** carry their shape, so field typos are caught (`E007`) and `jn`, `insert`, and `get` work on them.
 
 ### Money and Floating-Point Conversions
 `money` and `f64` are **separate, non-interchangeable types** in `llmlang`:
@@ -158,6 +160,7 @@ Passing an `f64` to a `money` parameter, storing an `f64` in a `money` field, or
 1. **Prefer exact decimal ingestion when available.** Use `%12.50` literals, `I num money` for decimal strings, or typed `ju` (`# Line amount:money`) for JSON payloads so amounts never pass through binary floating-point.
 2. **Use `I json get_float` + `I num to_money` when integrating with float APIs** (FX feeds, telemetry, scientific/ML scores, or untyped JSON numbers):
    ```llm
+   I io stdout
    I json parse
    I json get_float
    I num money
@@ -168,14 +171,14 @@ Passing an `f64` to a `money` parameter, storing an `f64` in a `money` field, or
    : eur_to_usd:money eur:money fx:f64
        @1 to_money * @1 to_float $ eur $ fx
 
-   : main
+   : main:int
        L quote @1 parse "{\"eur_usd\":1.0825}"
        L fx @2 get_float $ quote "eur_usd"
        L invoice @1 money "1000.00"
        L usd @2 eur_to_usd $ invoice $ fx
        ? = @0 code 0
-           . ) 1 sc "USD " sc %str $ usd "\n"
-           0
+           . ) @0 stdout sc "USD " sc %str $ usd "\n"
+             0
            1
    ```
 3. **Accumulate totals in `money`, not `f64`.** Convert to `f64` only for non-decimal math (FX multiplication, ratios, compound interest) and round back to `money` once via `num to_money`. `f64` represents integers exactly up to ±2⁵³ (~$900 billion at 4 decimals before sub-cent rounding); always check `I err code` after `num to_money` on untrusted float inputs.
@@ -188,65 +191,74 @@ For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://
 
 | Operation | Syntax | Description |
 | :--- | :--- | :--- |
-| **Define** | `: name[:ret] p1:type ... body` | Define a function with optional return and parameter types (`int`, `money`, `f64`, `bool`, `str`, `bytes`, `handle`, `<Shape>`). |
+| **Define** | `: name:ret p1:type ... body` | Define a function with mandatory return and parameter types (`int`, `money`, `f64`, `bool`, `str`, `bytes`, `handle`, `<Shape>`). |
 | **Export** | `X ...` | Mark a definition for external consumption. |
-| **Apply** | `@<n> func args` | Call a function with `<n>` arguments (defaults to 1). |
-| **Branch** | `? cond t f` | Conditional branch (phi-merge). |
-| **Move** | `> ^index` | Consume a variable (Linear Ownership). |
-| **Borrow** | `$ ^index` | Read a variable without consuming. |
+| **Apply** | `@<n> func args` | Call a function with `<n>` arguments (`@` defaults to 1); call imports by bare name. |
+| **Branch** | `? cond t f` | Conditional branch (`t` if `cond` is non-zero, else `f`). |
+| **Move** | `> x` / `> ^idx` | Consume a variable (Affine Ownership). |
+| **Borrow** | `$ x` / `$ ^idx` | Read a variable without consuming. |
 | **De Bruijn** | `^0`, `^1` | Reference variables by scope depth. |
-| **Shape** | `# Name f1 f2:money ...` | Define a Struct of Arrays memory layout; fields may be typed. |
-| **New** | `N Name count` | Allocate a new SoA instance. |
+| **Shape** | `# Name f1:type1 f2:type2 ...` | Define a Struct of Arrays memory layout; every field must be typed. |
+| **New** | `N Name count` | Allocate a new refcounted SoA instance (`RT_TYPE_SOA`). |
 | **Get** | `G instance f idx`| Load value from SoA column. |
-| **Set** | `S instance f idx v`| Store value to SoA column. |
-| **Let** | `L name val body` | Create a local binding. |
-| **Import** | `I mod symbol` | Import external symbol. |
-| **Compare** | `=`, `lt`, `gt` | Compare two values (returns 0 or 1). `<` can also be used for `lt`. |
+| **Set** | `S instance f idx v`| Store value to SoA column (drops any replaced `str`/`bytes` cell). |
+| **Let** | `L name val body` | Create a local binding (type inferred from `val`; do not write `:type`). |
+| **Import** | `I mod symbol` | Import external symbol (resolved via built-in modules or `<mod>.llmi`). |
+| **Compare** | `=`, `lt`, `gt` | Compare values (`1`/`0`). `<` aliases `lt`. `=` compares numbers or pointer identity (use `sr` or `I bytes eq` for string content). |
 | **Bitwise** | `&`, `\|`, `xor` | Bitwise AND, OR, XOR. |
-| **String** | `"text"` | String literal. |
-| **Len** | `sl str` | Get string length. |
+| **String** | `"text"` | String literal (escapes: `\n`, `\t`, `\r`, `\\`, `\"`). |
+| **Len** | `sl str\|inst` | Byte length of `str`, or row count of `<Shape>` (use `I bytes len` for `bytes`). |
 | **Concat** | `sc s1 s2` | Concatenate two strings. |
 | **Sub** | `ss s start len` | Extract substring. |
 | **Loc** | `sf s pat` | Find index of pattern in string. |
 | **Regex** | `sr s regex` | Match string against regex. |
-| **System** | `( h`, `) h s` | Read/Write to/from file handles. |
+| **FileOpen** | `fo path mode` | Open a file `handle` (same as `I file open`). |
+| **System** | `( h`, `) h s` | Read/Write using a `handle` (`I io stdin`/`stdout`/`stderr`, `fo`, HTTP handles; raw fds fail with E024). |
 | **Stringify**| `str int\|f64` | Convert integer or `f64` to string. |
 | **Split** | `sp s d idx` | Field `idx` of `s` split on the literal delimiter `d`; empty fields are skipped. |
-| **JSON** | `jp inst`, `ju json "Shape"` | Serialize to/Deserialize from JSON (validated when fields are typed). |
-| **Map** | `map inst "f" func` | Map function over SoA column. |
-| **Filter** | `flt inst func` | Filter SoA instance by predicate. |
+| **JSON** | `jp inst`, `ju json "Shape"` | Serialize to / validating deserialize from JSON. |
+| **Map** | `map inst "f" func` | Map 1-arg function over SoA column `"f"`. |
+| **Filter** | `flt inst func` | Filter SoA instance by predicate taking all shape fields in declared order. |
 | **Join** | `jn l r "key" "Out"` | In-memory inner equi-join of two SoA instances (`"lkey=rkey"` for differing names). |
-| **Money** | `%+`, `%-`, `%*`, `%/` | Exact 4-decimal fixed-point math (rejects raw `f64`). |
-| **MoneyStr**| `%str money` | Format `money` value to string (`"-0.5000"`). |
-| **Panic** | `! message` | Unwind to nearest trap (or abort task/process) with error message. |
+| **Money** | `%12.50`, `%+`, `%-`, `%*`, `%/` | 4-decimal fixed-point literals and math (`%` is money, not modulo; rejects raw `f64`). |
+| **MoneyStr**| `%str money` / `% str money` | Format `money` value to string (`"-0.5000"`). |
+| **Panic** | `! message` | Unwind to nearest trap (or abort task/process) with error message (`!` is NOT logical negation). |
 | **Trap**  | `^ try fall` | Catch panic and run fallback (when not a De Bruijn index). |
-| **Time**  | `tn`, `tg`, `ts` | TAI64 and Calendar primitives. |
+| **Time**  | `tn`, `tn+`, `tn-`, `tg`, `ts` | TAI64 (`tn`, `tn+ t s`, `tn- a b`) and Calendar primitives. |
 | **TimeNano**| `tns` | High-resolution monotonic time (nanoseconds). |
 | **TimeZone**| `tz` | Get local timezone name. |
 | **Env** | `env key` | Access system environment variables. |
 | **HTTP Client**| `http method url body` | Make an HTTP request (links `fetch`). |
-| **HTTP Server**| `srv op arg`, `hdr req name` | Low-level HTTP server operations and request header lookup. |
+| **HTTP Server**| `srv op arg`, `hdr req name` | Low-level HTTP server (`0` listen, `1` method, `2` path, `3` body, `4` close) and header lookup. |
 | **HTTP Router**| `rt port N [m p h]... fb` | Concurrent coroutine HTTP router with `:param` paths (enable trace logging with `--debug-router`). |
 | **Metadata** | `M tag val target` | Attach metadata (`"test"`, `"otel"`, `"guard"`, `"deny"`, etc.) to a definition. |
 | **OtelEmit** | `oe type a1 a2 a3` | Push telemetry payload to async MPSC queue. |
 | **Sequence** | `. e1 e2` | Evaluate e1 then e2, returning e2. |
 
+**Important Syntax Rules:**
+* **Reserved initial uppercase letters:** `N`, `G`, `S`, `M`, `X`, `L`, `I` are single-char tokens — identifiers (shapes, fields, functions, params, locals) must not start with them (`E002`).
+* **Reserved lowercase keywords:** `map flt http srv rt hdr env fo jp ju jn oe sl sc ss sf sr sp tn tns tz tg ts str gt lt xor` cannot be used as identifiers.
+* **Function bodies cannot start with a bare variable:** write `: id:int x:int $ x` or `> x`, never `: id:int x:int x` (the latter fails with `E022`).
+* **Negative numbers:** write `-1` / `-2.5` with no space; `- 5 3` (with a space) is subtraction. Booleans are `1` and `0` (`true`/`false` are not keywords).
+
 ## 6. Business Logic Example
 
 ```llm
+I io stdout
+
 # Bill id:int amount:money
 
 : process_tax:money amt:money
     %* $ amt %1.15  // 15% Tax
 
-: main
+: main:int
     L b N Bill 1
     . S $ b id 0 101
     . S $ b amount 0 %1000.00
     L taxed map > b "amount" process_tax
     L total G $ taxed amount 0
     L msg sc "Total with Tax: " %str > total
-    . ) 1 > msg
+    . ) @0 stdout sc > msg "\n"
     0
 ```
 
@@ -276,10 +288,10 @@ metadata operator — no new keywords. Tagged functions are isolated into a test
 execution tree and stripped from the production compilation target.
 
 ```llm
-: add a b
+: add:int a:int b:int
     + $ a $ b
 
-M "test" "addition works" : test_add_ok
+M "test" "addition works" : test_add_ok:int
     ? = @2 add 2 3 5
         0
         ! "math broken"
@@ -313,7 +325,7 @@ The harness's own validation suite lives at `tests/harness/run_harness_tests.sh`
 
 ## 8. Understanding Diagnostics
 
-If the compiler outputs a code like `E005` or `W001`, refer to [DIAGNOSTICS.md](./DIAGNOSTICS.md) for the human-readable mapping. These codes are optimized to save LLM tokens.
+If the compiler outputs a code like `E005` or `E024`, refer to [DIAGNOSTICS.md](./DIAGNOSTICS.md) for the human-readable mapping. These codes are optimized to save LLM tokens.
 
 ## 9. OpenTelemetry Auto-Instrumentation
 
@@ -322,7 +334,7 @@ If the compiler outputs a code like `E005` or `W001`, refer to [DIAGNOSTICS.md](
 ### Auto-Instrumented Function
 
 ```llm
-M "otel" "handle_request" : handle_request req
+M "otel" "handle_request" : handle_request:int req:int
     + $ req 1
 ```
 

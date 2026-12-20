@@ -5,7 +5,7 @@
 * **Form:** `rt port num_routes [method path handler]... fallback`
 * **Arity:** Variadic, determined by `num_routes` (`N`). Total arguments = `3 + 3 * N`.
 * **Arguments:**
-  * `port` : Port expression (e.g. `"8080"`, `8080`, or a variable).
+  * `port` : Port string expression (e.g. `"8080"` or `env "PORT"` — must evaluate to `str`, not an integer literal).
   * `num_routes` : Compile-time integer literal specifying the number of routes.
   * `method` : Route HTTP method string literal (e.g. `"GET"`, `"POST"`).
   * `path` : Route path pattern string literal (e.g. `"/api"` or `"/users/:id"`). Segments beginning with `:` match `[^/]+` and are extracted in order as extra `str` arguments to `handler`.
@@ -16,7 +16,7 @@
 The parser expands `rt` at parse time into a generated per-request dispatcher function (`_rt_dispatch_N`) paired with the nonblocking coroutine server loop (`I http serve_rt`).
 
 ### 2.1 Generated Dispatcher (`_rt_dispatch_N`)
-* **Signature:** `: _rt_dispatch_N req`
+* **Signature:** `: _rt_dispatch_N:int req:handle`
 * **Request Parsing:**
   * `L raw_path srv 2 $ req` : Extracts the raw request target (path + optional `?query`).
   * `L path sp $ raw_path "?" 0` : Strips any query string for route matching.
@@ -53,10 +53,9 @@ I http reply
 : h_404:int req:handle
     @4 reply > req 404 "Content-Type: text/plain" "404 Not Found"
 
-: main
+: main:int
     rt "8082" 2
         "GET" "/home" h_home
         "GET" "/users/:id" h_user
         h_404
-    0
 ```

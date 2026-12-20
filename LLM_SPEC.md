@@ -4,70 +4,77 @@
 ## 1. Syntax & Grammar
 * **Form:** Prefix-arity AST.
 * **Tokens:** Single-char ASCII and short keywords.
-* **Comments:** `//` (Line comment).
+* **Comments:** `//` (Line comment only; no `/* */`).
 * **Operators:** 
-  * `+`, `-`, `*`, `/` : Binary Math. 
-  * `>` : Move (Consume). `> ^idx`
-  * `$` : Borrow (Read). `$ ^idx`
-  * `~` : MutBorrow. `~ ^idx`
-  * `=` , `<`, `gt`, `lt` : Binary Comparison (`<` or `lt` for less-than, `gt` for greater-than).
+  * `+`, `-`, `*`, `/` : Binary Math.
+  * `@` / `@N` : Apply (Function call). `@0 fn`, `@ fn a` or `@1 fn a` (`@` defaults to arity 1), `@N fn a1 ... aN`. Call imported symbols by bare symbol name (`I db connect` → `@2 connect ...`, never `@2 db connect`).
+  * `>` : Move (Consume). `> x` or `> ^idx`
+  * `$` : Borrow (Read). `$ x` or `$ ^idx`
+  * `~` : MutBorrow (currently lowers as borrow). `~ x` or `~ ^idx`
+  * `=` , `<`, `gt`, `lt` : Binary Comparison returning `bool` (`1`/`0`; `<` or `lt` for less-than, `gt` for greater-than). `=` compares numbers or pointer identity (`= $ x 0` for null checks; for string content equality use `sr $ s "^exact$"` or `I bytes eq` via `from_str`). No `!=`/`<=`/`>=` operators (invert via `= ... 0`); no `true`/`false` literals (use `1`/`0`; `?` branches on non-zero).
   * `&`, `|`, `xor` : Bitwise operations.
-  * `:` : Define. `: name:ret_type args body`. Every function definition must declare its return type and every parameter type: `: late_fee:money b:Bill days:int memo:str` (see 3e).
+  * `:` : Define. `: name:ret_type args body`. Every function definition must declare its return type and every parameter type: `: late_fee:money b:Bill days:int memo:str` (see §3e).
   * `#` : Shape (SoA). `# Name f1:type1 f2:type2 ...`; every shape field must declare its type (`# Bill vendor:str cents:money`, §3a).
-  * `?` : Branch. `? cond t f`
+  * `?` : Branch. `? cond t f` (branches on non-zero).
   * `` ` `` : Expand (Template). `` ` name ``
   * `N` : New (SoA). `N Shape count`
   * `G` : Get (SoA). `G inst field idx`
   * `S` : Set (SoA). `S inst field idx val`
   * `X` : Export. `X ...`
-  * `L` : Let (Local). `L name val body`
-  * `I` : Import. `I mod symbol` (Resolves arity/shape via `.llmi`).
+  * `L` : Let (Local). `L name val body` (infers its type from `val`; MUST NOT carry `:type` — `L x:int 5` is E022).
+  * `I` : Import. `I mod symbol` (Resolves arity/shape/types via built-in modules §3f or `<mod>.llmi`).
   * `^` : De Bruijn or Trap. `^0`, `^1` refer to De Bruijn variables, while a standalone `^` acts as a Trap: `^ try fallback`.
-  * `sl` : Len (String/Collection length). `sl string`
+  * `sl` : Len. `sl str` (byte length) or `sl inst` (row count on `<Shape>`; for `bytes`, use `I bytes len`).
   * `sc` : Cat (String concatenation). `sc s1 s2`
   * `ss` : Sub (Substring). `ss s start len`
   * `sf` : Loc (String location/find). `sf s pat`
   * `sr` : Reg (Regex match). `sr s regex`
-  * `(` : Read. `( handle` (takes a `handle`: `I io stdin`, `I file open`, or HTTP server; raw fds `0`/`1`/`2` are rejected with E024).
-  * `)` : Write. `) handle string` (takes a `handle`: `I io stdout`, `I io stderr`, `I file open`, or HTTP request, plus a `str`).
+  * `fo` : File Open. `fo path mode` -> `handle` (same as `I file open`).
+  * `(` : Read. `( handle` (takes a `handle`: `I io stdin`, `fo`, `I file open`, or HTTP server; raw fds `0`/`1`/`2` are rejected with E024).
+  * `)` : Write. `) handle string` (takes a `handle`: `I io stdout`, `I io stderr`, `fo`, `I file open`, or HTTP request, plus a `str`).
   * `str` : Stringify. `str int|f64` -> string.
   * `sp` : Split. `sp str delim idx` returns field `idx` (from 0) of `str` split on `delim`, matched as a literal string. Empty fields are skipped (`sp "/orders/7" "/" 0` is `"orders"`; `sp "a,,b" "," 1` is `"b"`); an index past the last field gives `""`.
   * `jp` : Pack (Serialize). `jp inst` -> JSON string.
   * `ju` : Unpack (Deserialize). `ju json "Shape"` -> inst. Validated against each field's declared type (§3b).
-  * `map` : Map (Iterator). `map inst "field" func` -> new inst.
-  * `flt` : Filter (Iterator). `flt inst func` -> new inst.
+  * `map` : Map (Iterator). `map inst "field" func` -> new inst (`func` takes 1 arg of that column's type and returns the same type; untouched columns are copied/duped).
+  * `flt` : Filter (Iterator). `flt inst func` -> new inst (`func` takes ALL fields of the shape in declared order and returns non-zero to keep the row).
   * `jn` : Join (In-memory inner hash join). `jn left right "key" "Out"` (or `"lkey=rkey"`) -> new `Out` inst (§3d).
-  * `%` : Money. `%+`, `%-`, `%*`, `%/` (Fixed-point, 4 decimals; rejects `f64`, convert explicitly via `I num to_money` / `to_float`).
-  * `% str` : Money to String. `% str money` -> `"X.XXXX"` (or `"-X.XXXX"`).
-  * `!` : Panic. `! message` (Unwinds to nearest trap or aborts task/process).
-  * `tn` : Time Now. Returns TAI64 label (`i64`).
+  * `%` : Money. Literals `%12.50`, `%5` (scaled by 10000, 4 fixed decimals) and ops `%+`, `%-`, `%*`, `%/` (`%` is money, NOT modulo; rejects `f64`, convert explicitly via `I num to_money` / `to_float`).
+  * `% str` / `%str` : Money to String. `% str money` -> `"X.XXXX"` (or `"-X.XXXX"`).
+  * `!` : Panic (NOT logical NOT). `! message` (Unwinds to nearest trap or aborts task/process).
+  * `tn` / `tn+` / `tn-` : Time Now & arithmetic. `tn` returns TAI64 label (`i64`); `tn+ t secs` and `tn- t1 t2` add/subtract seconds (space after `+`/`-`).
   * `tns` : Time Nano. Returns TAI64 nanoseconds (`i64`).
   * `tz` : TimeZone. Returns local timezone name (string).
   * `tg` : Time Get. `tg T index` (0=Y, 1=M, 2=D, 3=H, 4=m, 5=S).
   * `ts` : Time Set. `ts Y M D H m S` -> TAI64 label.
   * `env` : Environment. `env key` (Returns string).
   * `http` : HTTP client. `http method url body` (Returns response payload).
-  * `srv` : HTTP server. `srv op_code arg` (Manage HTTP socket connection).
+  * `srv` : HTTP server. `srv op arg` (`0`=listen on `str` port -> `handle`, `1`=req method -> `str`, `2`=req path -> `str`, `3`=req body -> `str`, `4`=close server -> `int`).
   * `hdr` : HTTP header lookup. `hdr req name` (Returns header value string).
   * `rt` : HTTP router. `rt port N [method path handler]... fallback` (Expands to coroutine dispatcher `_rt_dispatch_N`; pass `--debug-router` or `LLM_DEBUG_ROUTER=1` to enable request trace prints).
   * `M` : Metadata. `M tag value target` (Attaches key-value metadata to a definition). Tags: `"test"`, `"otel"`, `"guard"`, `"deny"` (§3c); others are kept as annotations.
   * `oe` : OtelEmit. `oe type arg1 arg2 arg3` (Push telemetry payload to async MPSC queue).
   * `.` : Sequence. `. expr1 expr2` (Returns expr2).
-  * `"` : String Literal. `"text"`
+  * `"` : String Literal. `"text"` (escapes: `\n`, `\t`, `\r`, `\\`, `\"`).
   * `-1` : Negative literal (no space after `-`; also `-2.5`). `- 5 3` (with a space) is subtraction.
+* **Critical Lexical & Grammar Rules:**
+  * **Reserved initial uppercase letters:** `N`, `G`, `S`, `M`, `X`, `L`, `I` are single-char tokens — NO shape, field, function, param, or local may start with these letters (`InvoiceRow`, `LineIn`, `Node`, `State` → E002).
+  * **Reserved lowercase keywords:** `map flt http srv rt hdr env fo jp ju jn oe sl sc ss sf sr sp tn tns tz tg ts str gt lt xor` cannot be used as identifiers.
+  * **Function body start:** A function body CANNOT begin with a bare variable identifier (`: id:int x:int x` fails with E022 because the parameter parser reads `x` as an untyped parameter). Always prefix variable references with `$` (borrow) or `>` (move), or use `^0`.
+  * **Bare names in expressions:** Inside an expression, a bare local/param borrows (same as `$`); a bare function name evaluates to a function pointer (`int`) for callbacks (`set_guard_deny`, `serve_rt`).
 
 ## 2. Memory & Ownership (AFFINE_TYPING)
 1. **Rule:** Bindings can be consumed at most ONCE. Unconsumed bindings are auto-dropped at end of scope.
 2. **Move (`>`):** Transfer ownership.
 3. **Borrow (`$`):** Read-only access.
 4. **MutBorrow (`~`):** Mutable access.
-5. **Calling user functions:** ownership of parameters is determined strictly by declared types (3e): `str`, `bytes`, and `handle` parameters are owned by the callee and dropped on return; `int`, `money`, `f64`, and `bool` are plain values; shapes are borrowed (the caller keeps and frees them). `$ x` keeps `x` with the caller (the callee gets its own reference); `> x` transfers ownership; a `G` cell stays owned by its instance.
-6. **Returning an instance parameter:** a function that fills an instance it was given and returns it (`: fill:Row rows:Row i:int n:int` ending in `$ rows`) returns the caller's own instance. The caller keeps ownership; the result is not a second owner and is not released separately.
-7. **Storing in a shape (`S`):** the instance owns the strings and buffers (`str` and `bytes` fields) stored in it and releases them when it is dropped. A fresh or moved value (`sc ...`, `> x`) is handed over; a borrowed one (`$ x`, a `G` cell) gets a reference of its own, so the cell stays valid after `x` is gone. A value replaced by a later `S` lives until the instance is dropped (a binding read from the cell may still use it). Numeric-typed fields (`int`, `money`, `f64`, `bool`) store plain values.
+5. **Calling user functions:** ownership of parameters is determined strictly by declared types (§3e): `str`, `bytes`, and `handle` parameters are owned by the callee and dropped on return; `int`, `money`, `f64`, and `bool` are plain values; shapes are borrowed (the caller keeps and frees them). `$ x` keeps `x` with the caller (the callee gets its own reference); `> x` transfers ownership; a `G` cell stays owned by its instance (unless returned past its owner's scope, which auto-dups it).
+6. **Returning an instance parameter:** shapes are reference-counted (`RT_TYPE_SOA`). A function that modifies an instance it was given and returns it (`: fill:Row rows:Row i:int n:int` ending in `$ rows`) duplicates the handle (`llm_dup`) and returns a new independent owned reference to the caller.
+7. **Storing in a shape (`S`):** the instance owns the strings and buffers (`str` and `bytes` fields) stored in it and releases them when dropped. A fresh or moved value (`sc ...`, `> x`) is handed over; a borrowed one (`$ x`, a `G` cell) gets a reference of its own. Overwriting a `str`/`bytes` cell via `S` stores the new value and **immediately drops the replaced cell** (`llm_drop`) — do not keep a borrowed `G` reference across an overwriting `S` on the same slot. Returning a `G` cell past its owner's scope (from a function or `L` block) automatically emits `llm_dup`. Numeric fields (`int`, `money`, `f64`, `bool`) store plain values.
 
 ## 3. Data Layout (SoA)
-* **Principle:** Struct of Arrays for SIMD-readiness.
-* **Metadata:** Index 0 = Count. Index 1..n = Column Pointers.
+* **Principle:** Struct of Arrays for SIMD-readiness, backed by unified `RT_TYPE_SOA` reference-counted headers (`LlmSoaPrefix` = 32 bytes ending in the 12-byte `LlmRtHeader` immediately before payload; direct lock-free atomic refcounting with no side tables or global registries; compiler static strings, stdio handles, and `db null` carry `LLM_RT_IMMORTAL` headers).
+* **Layout:** Payload index 0 = Count; payload index `1..n` = Column Pointers (64-byte aligned); followed by `n` trailing column-type tag bytes (`SOA_COL_INT`/`F64`/`STR`/`BYTES`) driving deterministic schema-based drops, `jp`, `jn`, and `db` parameter binding.
 
 ## 3a. Typed Shape Fields
 * **Syntax:** `field:type` (mandatory on every field, no spaces). Types: `int`, `money` (fixed-point, 4 decimals), `f64`, `bool`, `str`, `bytes`.
@@ -86,7 +93,7 @@
 * **Batch:** `db exec` binds row 0 of its params instance; one statement per row.
 
 ## 3c. Route Guards and Request Context
-* **Guard:** `M "guard" "name" : h req ...` runs `name req` before `h`; `M "guard" "name:arg"` runs `name req "arg"`. Stack several (`M "guard" "a" M "guard" "b" : h ...`); they run in order and the first denial wins. A guarded function is guarded for every caller, not only the router.
+* **Guard:** `M "guard" "name" : h:int req:handle ...` runs `name req` before `h`; `M "guard" "name:arg"` runs `name req "arg"`. Stack several (`M "guard" "a" M "guard" "b" : h ...`); they run in order and the first denial wins. A guarded function is guarded for every caller, not only the router.
 * **Guard function:** borrows `req`, never replies, returns nonzero to allow and 0 to deny. To deny with a status, set the error first: `@2 fail 403 "requires approver"` (`I err fail`, returns 0) or let a component set it (`jose verify_iap` → 401). No error → `403 forbidden`. Each guard starts with a clear error.
 * **Denial response:** default `guard_deny` replies with RFC 9457 `application/problem+json` (`type`, `title`, `status`, `detail`, `instance`). Override per handler with `M "deny" "fn"` (`fn` takes `req` and replies), or process-wide with `@1 set_guard_deny fn` (`I http set_guard_deny`; `0` resets).
 * **Context:** typed accessors `@3 set_ctx_{int,str,bytes,handle} $ req "key" value` (`I http set_ctx_*`, returns 1; the request keeps its own reference for owned types) and `@2 ctx_{int,str,bytes,handle} $ req "key"` (`I http ctx_*`, returns owned value or 0 when unset). Typical guard tail: `@3 set_ctx_str $ req "email" $ email` (allows and records). Read-only connection details are exposed lazily under the reserved `conn.` prefix (`"conn.peer_ip"`, `"conn.peer_port"`, `"conn.local_port"`, `"conn.protocol"`, `"conn.scheme"`, `"conn.tls"`); `set_ctx_*` rejects `"conn."` keys.
@@ -112,6 +119,22 @@
 * **Interfaces:** `.llmi` function lines require `-> ret_type` and `name:type` per parameter: `: late_fee 2 -> money b:Bill i:int`, `: get_float 2 -> f64 h:handle key:str`, `: wire_ref 1 -> str ref:str`. Importers check calls, result types/shapes, and match LLVM `f64`/`i64` ABI directly from them.
 * Example: `: post:money ref:str cents:money` then `@2 post "PAY-1001" 12.50` fails with E024 (use `@1 to_money 12.50`).
 
+## 3f. Built-in Modules (`I mod sym`)
+Import symbols by module and name (`I mod sym`), then call them by bare symbol name (`@N sym ...`). Optional components under `lib/<name>/` are listed in `COMPONENTS_GUIDE.md`.
+
+| Module | Signatures (`: sym arity -> ret params...`) |
+| :--- | :--- |
+| `io` | `stdin 0 -> handle`, `stdout 0 -> handle`, `stderr 0 -> handle` |
+| `err` | `code 0 -> int`, `msg 0 -> str`, `clear 0 -> int`, `fail 2 -> int code:int msg:str` |
+| `num` | `int 1 -> int s:str`, `float 1 -> f64 s:str`, `money 1 -> money s:str`, `to_money 1 -> money x:f64`, `to_float 1 -> f64 m:money` |
+| `file` | `open 2 -> handle path:str mode:str`, `close 1 -> int h:handle` |
+| `http` | `get 1 -> str url:str`, `post 2 -> str url:str body:str`, `serve 1 -> handle port:str`, `https_serve 4 -> handle port:str cert:str key:str legacy:int`, `accept 1 -> handle srv:handle`, `respond 2 -> int req:handle data:str`, `decode 1 -> str s:str`, `get_header 2 -> str req:handle name:str`, `serve_rt 2 -> int srv:handle dispatch:int`, `set_limit 3 -> int srv:handle name:str value:int`, `reply 4 -> int req:handle status:int headers:str body:str`, `reply_bytes 4 -> int req:handle status:int headers:str body:bytes`, `body 1 -> bytes req:handle`, `read_body 2 -> bytes req:handle max:int`, `body_error 1 -> int req:handle`, `fetch 4 -> str method:str url:str headers:str body:str`, `ctx_int 2 -> int req:handle key:str`, `ctx_str 2 -> str req:handle key:str`, `ctx_bytes 2 -> bytes req:handle key:str`, `ctx_handle 2 -> handle req:handle key:str`, `set_ctx_int 3 -> int req:handle key:str value:int`, `set_ctx_str 3 -> int req:handle key:str value:str`, `set_ctx_bytes 3 -> int req:handle key:str value:bytes`, `set_ctx_handle 3 -> int req:handle key:str value:handle`, `guard_reset 0 -> int`, `guard_deny 1 -> int req:handle`, `set_guard_deny 1 -> int fn_ptr:int` |
+| `db` | `connect 2 -> handle driver:str conn:str`, `connect_binding 2 -> handle driver:str binding:str`, `query 4 -> any_shape db:handle sql:str shape:str params:any_shape`, `exec 3 -> int db:handle sql:str params:any_shape`, `insert 3 -> int db:handle table:str rows:any_shape`, `get 4 -> any_shape db:handle table:str shape:str key:any_shape`, `error 1 -> str db:handle`, `null 0 -> str`, `is_null 1 -> bool v:str` |
+| `json` | `parse 1 -> handle s:str`, `stringify 1 -> str h:handle`, `get_int 2 -> int h:handle key:str`, `get_float 2 -> f64 h:handle key:str`, `get_str 2 -> str h:handle key:str`, `get_obj 2 -> handle h:handle key:str`, `get_arr 2 -> handle h:handle key:str`, `arr_len 1 -> int h:handle`, `arr_get 2 -> handle h:handle idx:int` |
+| `bytes` | `from_str 1 -> bytes s:str`, `to_str 1 -> str b:bytes`, `len 1 -> int b:bytes`, `at 2 -> int b:bytes idx:int`, `slice 3 -> bytes b:bytes off:int len:int`, `concat 2 -> bytes a:bytes b:bytes`, `eq 2 -> bool a:bytes b:bytes`, `find 2 -> int hay:bytes needle:bytes`, `rfind 2 -> int hay:bytes needle:bytes`, `b64url 1 -> str b:bytes`, `b64 1 -> str b:bytes`, `from_b64url 1 -> bytes s:str`, `from_b64 1 -> bytes s:str`, `hex 1 -> str b:bytes`, `from_hex 1 -> bytes s:str`, `read_file 2 -> bytes path:str max_len:int`, `write_file 2 -> int path:str b:bytes` |
+| `crypto` | `sign 2 -> str data:str key:str`, `verify 3 -> int data:str sig:str key:str`, `encrypt 2 -> str data:str key:str`, `decrypt 2 -> str data:str key:str` |
+| `cms` | `unwrap 2 -> str data:str key:str` |
+
 ## 4. Examples (Dense)
 - Add: `+ 10 20`
 - Let: `L x 10 + $ x 5`
@@ -119,7 +142,11 @@
 - Factorial (Recursion): `: fact:int n:int ? $ n * $ n @ fact - > n 1 > n`
 - JSON Roundtrip: `: trip:User L u N User 1 . S $ u id 0 1 L j jp $ u ju > j "User"`
 - Env Access: `: config:str env "API_KEY"`
-- Sequence: `I io stdout\n: seq:int . ) @0 stdout "Part 1\n" ) @0 stdout "Part 2\n"`
+- Sequence:
+  ```llm
+  I io stdout
+  : seq:int . ) @0 stdout "Part 1\n" ) @0 stdout "Part 2\n"
+  ```
 
 ## 5. Memory Safety (Affine Logic)
 1.  **Consume-Once:** A variable is either **Moved** (`>`) once or **Dropped** (Auto-Drop).
@@ -131,7 +158,7 @@
 Always prefer columnar access. Instead of an array of objects, use a single instance of a large Shape:
 *   `# Point x:int y:int`
 *   `L p N Point 1000` -> Allocates 2 contiguous arrays of 1000 `i64`s.
-*   `map p "x" func` -> Maps `func` over all `x` values with cache-friendly stride.
+*   `map $ p "x" func` -> Maps `func` over all `x` values with cache-friendly stride.
 
 ## 7. Error Handling
 *   **Fatal:** Use `! "msg"` for unrecoverable errors.
@@ -139,9 +166,8 @@ Always prefer columnar access. Instead of an array of objects, use a single inst
 *   **Panics unwind:** a panic runs back to the nearest trap (or the task's root, which ends the task), and every frame on the way releases what it owns: bound values, values passed in, and temporaries of the expression being evaluated (an earlier argument, the left side of `sc`, a `map` or `flt` result under construction). In an HTTP handler the server answers 500 and nothing the request touched leaks. A panic with no trap on the main thread prints its message and exits 1 without unwinding. C components release through cleanup handlers compiled with `-fexceptions`; Rust components never call back into llmlang code, so no Rust frame is ever unwound.
 *   **Result Pattern:** Return `0` (null) for soft failures (common in `ju` JSON unpack).
 *   **Last Error:** Runtime and component calls that fail set a per-task error. `I err code` (HTTP-style: 400, 401, 404, 409, 413, 503...), `I err msg`, `I err clear`.
-*   **Numeric Parsing & Money/Float Conversions:** `I num ...`: `int` (strict decimal → `int`), `float` (strict finite decimal/scientific → `f64`), `money` (exact ≤4-decimal string → `money`, no binary float error), `to_money` (`f64` → `money`, `llround(x * 10000.0)` half away from zero, rejects NaN/Inf/overflow), `to_float` (`money` → `f64`). Bad input returns `0`/`0.0` with error 400; success clears the error (`? @0 code` right after). `I json get_float` returns a true `f64`; convert to `money` explicitly with `num to_money`.
-*   **Bytes:** `I bytes ...`: `from_str to_str len at slice concat eq find rfind b64url b64 from_b64url from_b64 hex from_hex read_file write_file`. `find`/`rfind hay needle` return an offset or -1 and work on binary data; `sf` stops at the first NUL.
-*   **Identifiers:** must not start with `N G S M X L I` (single-letter tokens): `InvoiceRow` fails with E002.
+*   **Numeric Parsing & Money/Float Conversions:** `I num ...`: see §3f. Bad input returns `0`/`0.0` with error 400; success clears the error (`? @0 code` right after). `I json get_float` returns a true `f64`; convert to `money` explicitly with `I num to_money`.
+*   **Bytes:** `I bytes ...`: see §3f. `find`/`rfind hay needle` return an offset or -1 and work on binary data; `sf` stops at the first NUL.
 
 ## 8. Canonical Patterns
 **Recursive Loop:**
@@ -161,7 +187,7 @@ Always prefer columnar access. Instead of an array of objects, use a single inst
 
 **Auto-Instrumented Function:**
 ```llm
-M "otel" "process_order" : process_order req
+M "otel" "process_order" : process_order:int req:int
     // Compiler auto-wraps with span entry/exit and timing
     + $ req 1
 ```
