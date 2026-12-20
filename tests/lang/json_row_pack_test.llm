@@ -1,0 +1,141 @@
+// Exercise jpo (single row JSON object), jpa (all rows JSON array), and :json fields
+I bytes from_str
+I bytes eq
+I db connect
+I db exec
+I db query
+I json parse
+I json get_str
+I json get_int
+I json get_obj
+I json get_arr
+I json arr_len
+
+# TagItem code:str
+# TicketRow id:str title:str count:int active:bool price:money fx:f64 raw:bytes meta:json tags:json unset_json:json
+# EmptyRow id:int
+# JsonWrap id:str meta:json
+# ParamDummy v:int
+# ParamAuthor author:str
+# DbItemRow id:str title:str count:int
+
+: main:int
+    L tags N TagItem 2
+    . S $ tags code 0 "bug"
+    . S $ tags code 1 "p1"
+    L tags_json jpa $ tags
+    . ? @2 eq @1 from_str $ tags_json @1 from_str "[{\"code\":\"bug\"},{\"code\":\"p1\"}]"
+        0
+        ! sc "bad jpa tags: " $ tags_json
+
+    L rows N TicketRow 2
+    . S $ rows id 0 "t-1"
+    . S $ rows title 0 "Fix \"quote\"\nline"
+    . S $ rows count 0 7
+    . S $ rows active 0 1
+    . S $ rows price 0 %12.50
+    . S $ rows fx 0 1.5
+    . S $ rows raw 0 @1 from_str "hi"
+    . S $ rows meta 0 "{\"ok\":true}"
+    . S $ rows tags 0 $ tags_json
+    . S $ rows unset_json 0 0
+
+    . S $ rows id 1 "t-2"
+    . S $ rows title 1 "Second"
+    . S $ rows count 1 0
+    . S $ rows active 1 0
+    . S $ rows price 1 %0.00
+    . S $ rows fx 1 2.0
+    . S $ rows meta 1 "{invalid json"
+    . S $ rows tags 1 "[]"
+
+    // Row 0 -> JSON object (quotes/newlines escaped, :json spliced verbatim, 0 -> null)
+    L r0 jpo $ rows 0
+    L h0 @1 parse $ r0
+    . ? = $ h0 0
+        ! sc "parse failed on jpo row 0: " $ r0
+        0
+    . ? = sl @2 get_str $ h0 "id" 3
+        0
+        ! "bad jpo id"
+    . ? sr @2 get_str $ h0 "title" "\"quote\"\nline"
+        0
+        ! "bad jpo title escaping"
+    . ? = sf $ r0 "\"meta\":{\"ok\":true}" -1
+        ! sc "bad nested :json object: " $ r0
+        0
+    . ? = @1 arr_len @2 get_arr $ h0 "tags" 2
+        0
+        ! "bad nested :json array length"
+    . ? sr $ r0 "\"unset_json\":null"
+        0
+        ! sc "expected null for 0 :json field: " $ r0
+
+    // Invalid JSON in row 1 :json field degrades to null; out-of-bounds -> "null"
+    L r1 jpo $ rows 1
+    . ? sr $ r1 "\"meta\":null"
+        0
+        ! sc "expected null for invalid :json: " $ r1
+    L oob1 jpo $ rows 5
+    . ? sr $ oob1 "^null$"
+        0
+        ! sc "expected null for oob+: " $ oob1
+    L oob2 jpo $ rows -1
+    . ? sr $ oob2 "^null$"
+        0
+        ! sc "expected null for oob-: " $ oob2
+
+    // jpa -> JSON array of all rows
+    L all jpa $ rows
+    L ha @1 parse $ all
+    . ? = @1 arr_len $ ha 2
+        0
+        ! sc "expected 2 items in jpa: " $ all
+
+    // Empty shape -> "null" for jpo, "[]" for jpa
+    L empty N EmptyRow 0
+    L e_obj jpo $ empty 0
+    L e_arr jpa $ empty
+    . ? sr $ e_obj "^null$"
+        0
+        ! sc "expected empty jpo null: " $ e_obj
+    . ? sr $ e_arr "^\\[\\]$"
+        0
+        ! sc "expected empty jpa []: " $ e_arr
+
+    // jp / ju roundtrip with :json field
+    L w N JsonWrap 1
+    . S $ w id 0 "w1"
+    . S $ w meta 0 "{\"a\":[1,2]}"
+    L packed jp > w
+    L unpacked ju > packed "JsonWrap"
+    L repacked jpo > unpacked 0
+    . ? @2 eq @1 from_str $ repacked @1 from_str "{\"id\":\"w1\",\"meta\":{\"a\":[1,2]}}"
+        0
+        ! sc "jp/ju :json roundtrip mismatch: " $ repacked
+
+    // SQLite query with raw multiline string -> jpa
+    L db @2 connect "sqlite" ":memory:"
+    L dummy N ParamDummy 1
+    . S $ dummy v 0 0
+    . @3 exec $ db """
+        CREATE TABLE "Items" (
+            "id" TEXT NOT NULL,
+            "title" TEXT NOT NULL,
+            "count" INTEGER NOT NULL,
+            "author" TEXT NOT NULL
+        )
+    """ $ dummy
+    . @3 exec $ db """INSERT INTO "Items" VALUES ('a1', 'Hello', 3, 'ada'), ('a2', 'World', 9, 'ada')""" $ dummy
+    L p N ParamAuthor 1
+    . S $ p author 0 "ada"
+    L qrows @4 query $ db """
+        SELECT "id", "title", "count"
+        FROM "Items"
+        WHERE "author" = :author
+        ORDER BY "id" ASC
+    """ "DbItemRow" $ p
+    L db_json jpa > qrows
+    ? @2 eq @1 from_str $ db_json @1 from_str "[{\"id\":\"a1\",\"title\":\"Hello\",\"count\":3},{\"id\":\"a2\",\"title\":\"World\",\"count\":9}]"
+        0
+        ! sc "db query + jpa mismatch: " $ db_json

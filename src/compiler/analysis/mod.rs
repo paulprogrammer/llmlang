@@ -28,7 +28,8 @@ impl Expr {
             Expr::Set(_, _, _, _) | Expr::Write(_, _) | Expr::Read(_) | Expr::TimeNow | Expr::TimeNano | Expr::Env(_) | Expr::Panic(_) | Expr::Trap(_, _) | Expr::HttpClient(_, _, _) | Expr::HttpServer(_, _) | Expr::HttpHeader(_, _) | Expr::FileOpen(_, _) => false,
             Expr::TimeGet(t, i) => t.is_pure() && i.is_pure(),
             Expr::TimeSet(y, m, d, h, mn, s) => y.is_pure() && m.is_pure() && d.is_pure() && h.is_pure() && mn.is_pure() && s.is_pure(),
-            Expr::Pack(e) => e.is_pure(),
+            Expr::Pack(e) | Expr::PackRows(e) => e.is_pure(),
+            Expr::PackRow(e, i) => e.is_pure() && i.is_pure(),
             Expr::Join(_, _, _, _) => false,
             Expr::Metadata(_, _, t) => t.is_pure(),
             Expr::OtelEmit(_, _, _, _) => false,
@@ -72,7 +73,8 @@ impl Expr {
             Expr::TimeNow | Expr::TimeNano | Expr::Env(_) => 5,
             Expr::TimeGet(t, i) => 5 + t.complexity() + i.complexity(),
             Expr::TimeSet(y, m, d, h, mn, s) => 10 + y.complexity() + m.complexity() + d.complexity() + h.complexity() + mn.complexity() + s.complexity(),
-            Expr::Pack(e) => 10 + e.complexity(),
+            Expr::Pack(e) | Expr::PackRows(e) => 10 + e.complexity(),
+            Expr::PackRow(e, i) => 10 + e.complexity() + i.complexity(),
             Expr::Metadata(tag, val, t) => tag.complexity() + val.complexity() + t.complexity(),
             Expr::OtelEmit(t, a1, a2, a3) => 10 + t.complexity() + a1.complexity() + a2.complexity() + a3.complexity(),
             Expr::Unpack(e, _) => 10 + e.complexity(),
@@ -118,8 +120,12 @@ impl Expr {
                     arg.collect_calls(calls);
                 }
             }
-            Expr::Move(expr) | Expr::Borrow(expr) | Expr::MutBorrow(expr) | Expr::Len(expr) | Expr::Str(expr) | Expr::Read(expr) | Expr::Env(expr) | Expr::Pack(expr) | Expr::MoneyStr(expr) | Expr::Panic(expr) => {
+            Expr::Move(expr) | Expr::Borrow(expr) | Expr::MutBorrow(expr) | Expr::Len(expr) | Expr::Str(expr) | Expr::Read(expr) | Expr::Env(expr) | Expr::Pack(expr) | Expr::PackRows(expr) | Expr::MoneyStr(expr) | Expr::Panic(expr) => {
                 expr.collect_calls(calls);
+            }
+            Expr::PackRow(e, i) => {
+                e.collect_calls(calls);
+                i.collect_calls(calls);
             }
             Expr::Metadata(tag, val, t) => {
                 tag.collect_calls(calls);
@@ -229,6 +235,8 @@ impl Expr {
             Expr::Import(..) => s.push_str("I"),
             Expr::Seq(e1, e2) => { s.push_str("."); e1.collect_fingerprint(s); e2.collect_fingerprint(s); }
             Expr::Pack(e) => { s.push_str("jp"); e.collect_fingerprint(s); }
+            Expr::PackRow(e, i) => { s.push_str("jpo"); e.collect_fingerprint(s); i.collect_fingerprint(s); }
+            Expr::PackRows(e) => { s.push_str("jpa"); e.collect_fingerprint(s); }
             Expr::OtelEmit(t, a1, a2, a3) => { s.push_str("oe"); t.collect_fingerprint(s); a1.collect_fingerprint(s); a2.collect_fingerprint(s); a3.collect_fingerprint(s); }
             Expr::Unpack(e, shape) => { s.push_str("ju"); s.push_str(shape); e.collect_fingerprint(s); }
             Expr::Join(l, r, key, out) => { s.push_str("jn"); s.push_str(key); s.push_str(out); l.collect_fingerprint(s); r.collect_fingerprint(s); }

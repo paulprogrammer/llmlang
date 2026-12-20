@@ -16,8 +16,8 @@ const NUMERIC: [FieldType; 4] = [
     FieldType::F64,
     FieldType::Bool,
 ];
-const TEXTUAL: [FieldType; 2] = [FieldType::Str, FieldType::Bytes];
-const NOT_MONEY: [FieldType; 3] = [FieldType::Str, FieldType::Bytes, FieldType::F64];
+const TEXTUAL: [FieldType; 3] = [FieldType::Str, FieldType::Bytes, FieldType::Json];
+const NOT_MONEY: [FieldType; 4] = [FieldType::Str, FieldType::Bytes, FieldType::F64, FieldType::Json];
 
 #[derive(Debug, Clone)]
 pub struct LoweredVal {
@@ -596,6 +596,19 @@ impl<'a> FnLowerer<'a> {
         Ok(())
     }
 
+    fn shape_fields_csv(&self, inst: &LoweredVal, op_name: &str) -> Result<String, String> {
+        let HirType::Shape(ref shape_name) = inst.ty else {
+            eprintln!("note: {} requires a value with a declared shape type", op_name);
+            return Err("E006".to_string());
+        };
+        if shape_name.is_empty() {
+            eprintln!("note: {} requires a value with a declared shape type", op_name);
+            return Err("E006".to_string());
+        }
+        typed_fields_csv(&self.env.shapes, &self.env.shape_types, shape_name)
+            .ok_or_else(|| "E006".to_string())
+    }
+
     /// Lightweight shape peek before lowering `Apply` arguments so DB helper SQL
     /// generation (`insert`, `get`) and SQL parameter rewriting (`query`, `exec`)
     /// can validate `E027`/`E025` and rewrite literal strings while preserving
@@ -1168,7 +1181,7 @@ impl<'a> FnLowerer<'a> {
                 let mut res = LoweredVal {
                     id: loaded_id,
                     ty: ret_ty,
-                    own: if matches!(ft, FieldType::Str | FieldType::Bytes) {
+                    own: if matches!(ft, FieldType::Str | FieldType::Bytes | FieldType::Json) {
                         Ownership::Borrowed
                     } else {
                         Ownership::Scalar
@@ -1206,16 +1219,19 @@ impl<'a> FnLowerer<'a> {
                     .and_then(|ts| ts.get(pos))
                     .copied()
                     .unwrap_or(FieldType::Int);
-                if let Some(ParamType::Kind(given)) = val.ty.to_param_type() {
-                    if !ft.accepts(given) {
-                        eprintln!(
-                            "note: field '{}' of shape '{}' is {}; the value stored is {}",
-                            field_name,
-                            shape_name,
-                            ft.name(),
-                            given.name()
-                        );
-                        return Err("E024".to_string());
+                let is_ptr = matches!(ft, FieldType::Str | FieldType::Bytes | FieldType::Json);
+                if !(val.is_null_sentinel && is_ptr) {
+                    if let Some(ParamType::Kind(given)) = val.ty.to_param_type() {
+                        if !ft.accepts(given) {
+                            eprintln!(
+                                "note: field '{}' of shape '{}' is {}; the value stored is {}",
+                                field_name,
+                                shape_name,
+                                ft.name(),
+                                given.name()
+                            );
+                            return Err("E024".to_string());
+                        }
                     }
                 }
 
@@ -1231,7 +1247,6 @@ impl<'a> FnLowerer<'a> {
                     val.clone()
                 };
 
-                let is_ptr = matches!(ft, FieldType::Str | FieldType::Bytes);
                 let (final_stored, transferred) =
                     if is_ptr && !val.is_null_sentinel && val.own != Ownership::Static {
                         let owned = self.coerce_to_owned(stored_val);
@@ -1274,16 +1289,60 @@ impl<'a> FnLowerer<'a> {
             }
             Expr::Pack(e) => {
                 let inst = self.lower_expr(e)?;
-                let HirType::Shape(ref shape_name) = inst.ty else {
-                    return Err("E006".to_string());
-                };
-                let csv = typed_fields_csv(&self.env.shapes, &self.env.shape_types, shape_name)
-                    .ok_or_else(|| "E006".to_string())?;
+                let csv = self.shape_fields_csv(&inst, "jp")?;
                 let csv_id = self.emit_let(HirType::Str, HirRvalue::StrConst(csv));
                 let res_id = self.emit_let(
                     HirType::Str,
                     HirRvalue::RuntimeCall {
                         op: RuntimeOp::JsonPack,
+                        args: vec![inst.id, csv_id],
+                    },
+                );
+                self.consume_or_drop_temp(&inst);
+                let res = LoweredVal {
+                    id: res_id,
+                    ty: HirType::Str,
+                    own: Ownership::Owned,
+                    is_null_sentinel: false,
+                };
+                self.push_live_owned_if_needed(&res);
+                Ok(res)
+            }
+            Expr::PackRow(e, idx_expr) => {
+                let inst = self.lower_expr(e)?;
+                let idx = self.lower_expr(idx_expr)?;
+                let csv = self.shape_fields_csv(&inst, "jpo")?;
+                if idx.ty != HirType::Never && !HirType::Int.accepts(&idx.ty) {
+                    eprintln!("note: jpo index must be int, got {}", idx.ty.name());
+                    return Err("E024".to_string());
+                }
+                let csv_id = self.emit_let(HirType::Str, HirRvalue::StrConst(csv));
+                let res_id = self.emit_let(
+                    HirType::Str,
+                    HirRvalue::RuntimeCall {
+                        op: RuntimeOp::JsonPackRow,
+                        args: vec![inst.id, csv_id, idx.id],
+                    },
+                );
+                self.consume_or_drop_temp(&idx);
+                self.consume_or_drop_temp(&inst);
+                let res = LoweredVal {
+                    id: res_id,
+                    ty: HirType::Str,
+                    own: Ownership::Owned,
+                    is_null_sentinel: false,
+                };
+                self.push_live_owned_if_needed(&res);
+                Ok(res)
+            }
+            Expr::PackRows(e) => {
+                let inst = self.lower_expr(e)?;
+                let csv = self.shape_fields_csv(&inst, "jpa")?;
+                let csv_id = self.emit_let(HirType::Str, HirRvalue::StrConst(csv));
+                let res_id = self.emit_let(
+                    HirType::Str,
+                    HirRvalue::RuntimeCall {
+                        op: RuntimeOp::JsonPackRows,
                         args: vec![inst.id, csv_id],
                     },
                 );
@@ -2459,6 +2518,9 @@ fn merge_types(a: &LoweredVal, b: &LoweredVal) -> (HirType, bool, bool, bool) {
         (HirType::F64, HirType::Int | HirType::Money | HirType::Bool)
         | (HirType::Int | HirType::Money | HirType::Bool, HirType::F64) => {
             (HirType::F64, false, false, false)
+        }
+        (HirType::Json, HirType::Str) | (HirType::Str, HirType::Json) => {
+            (HirType::Str, false, false, false)
         }
         _ => (a.ty.clone(), a.is_null_sentinel, a.is_null_sentinel, false),
     }

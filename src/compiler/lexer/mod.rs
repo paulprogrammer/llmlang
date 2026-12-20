@@ -38,6 +38,8 @@ pub enum Token {
     Str,       // str
     Split,     // sp
     Pack(usize), // jp (Pack/Unpack)
+    PackRow,     // jpo inst idx (row-oriented single JSON object)
+    PackRows,    // jpa inst (row-oriented JSON array of objects)
     Join, // jn left right "key" "Out"
     Map,       // map
     Filter,    // flt
@@ -124,7 +126,7 @@ impl Lexer {
             'L' => Token::Let,
             'I' => Token::Import,
             '^' => self.lex_trap_or_debruijn(),
-            '"' => self.lex_string(),
+            '"' => self.lex_string()?,
             '0'..='9' => self.lex_number(ch),
             'a'..='z' | 'A'..='Z' | '_' => self.lex_identifier(ch),
             _ => return Err(CompileError::new(&format!("E001: Invalid char '{}' (0x{:x})", ch, ch as u32), &self.filename, self.line)),
@@ -200,6 +202,8 @@ impl Lexer {
             "env" => Token::Env,
             "fo" => Token::FileOpen,
             "jp" => Token::Pack(1),
+            "jpo" => Token::PackRow,
+            "jpa" => Token::PackRows,
             "ju" => Token::Pack(2),
             "jn" => Token::Join,
             "oe" => Token::OtelEmit(4),
@@ -235,7 +239,14 @@ impl Lexer {
         }
     }
 
-    fn lex_string(&mut self) -> Token {
+    fn lex_string(&mut self) -> Result<Token, CompileError> {
+        if self.pos + 1 < self.input.len()
+            && self.input[self.pos] == '"'
+            && self.input[self.pos + 1] == '"'
+        {
+            self.pos += 2;
+            return self.lex_raw_multiline_string();
+        }
         let mut s = String::new();
         while self.pos < self.input.len() && self.input[self.pos] != '"' {
             if self.input[self.pos] == '\\' {
@@ -247,19 +258,72 @@ impl Lexer {
                         'r' => s.push('\r'),
                         '\\' => s.push('\\'),
                         '"' => s.push('"'),
-                        _ => s.push(self.input[self.pos]),
+                        c => {
+                            if c == '\n' {
+                                self.line += 1;
+                            }
+                            s.push(c);
+                        }
                     }
                     self.pos += 1;
                 }
             } else {
-                s.push(self.input[self.pos]);
+                let ch = self.input[self.pos];
+                if ch == '\n' {
+                    self.line += 1;
+                }
+                s.push(ch);
                 self.pos += 1;
             }
         }
         if self.pos < self.input.len() {
             self.pos += 1; // consume "
         }
-        Token::String(s)
+        Ok(Token::String(s))
+    }
+
+    fn lex_raw_multiline_string(&mut self) -> Result<Token, CompileError> {
+        let start_line = self.line;
+        if self.pos < self.input.len() && self.input[self.pos] == '\r' {
+            if self.pos + 1 < self.input.len() && self.input[self.pos + 1] == '\n' {
+                self.pos += 2;
+                self.line += 1;
+            }
+        } else if self.pos < self.input.len() && self.input[self.pos] == '\n' {
+            self.pos += 1;
+            self.line += 1;
+        }
+        let mut s = String::new();
+        while self.pos < self.input.len() {
+            if self.pos + 2 < self.input.len()
+                && self.input[self.pos] == '"'
+                && self.input[self.pos + 1] == '"'
+                && self.input[self.pos + 2] == '"'
+            {
+                let mut extra = 0;
+                while extra < 2
+                    && self.pos + 3 < self.input.len()
+                    && self.input[self.pos + 3] == '"'
+                {
+                    s.push('"');
+                    self.pos += 1;
+                    extra += 1;
+                }
+                self.pos += 3;
+                return Ok(Token::String(s));
+            }
+            let ch = self.input[self.pos];
+            if ch == '\n' {
+                self.line += 1;
+            }
+            s.push(ch);
+            self.pos += 1;
+        }
+        eprintln!(
+            "note: unterminated raw multiline string literal (started at line {})",
+            start_line
+        );
+        Err(CompileError::new("E000", &self.filename, start_line))
     }
 
     fn lex_slash(&mut self) -> Result<Token, CompileError> {

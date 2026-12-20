@@ -346,7 +346,7 @@ pub fn parse_csv_col_types(fields_csv: &str) -> Vec<u8> {
         .split(',')
         .map(|part| match part.rsplit_once(':') {
             Some((_, "f64")) => rt::SOA_COL_F64,
-            Some((_, "str")) => rt::SOA_COL_STR,
+            Some((_, "str")) | Some((_, "json")) => rt::SOA_COL_STR,
             Some((_, "bytes")) => rt::SOA_COL_BYTES,
             _ => rt::SOA_COL_INT,
         })

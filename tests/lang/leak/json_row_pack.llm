@@ -1,0 +1,43 @@
+// Exercise jpo, jpa, and :json field refcounting & cleanup under Valgrind/ASan
+I bytes from_str
+
+# ChildRow code:str val:int
+# ParentDto id:str raw:bytes meta:json items:json
+
+: build_parent:ParentDto i:int
+    L ch N ChildRow 2
+    . S $ ch code 0 sc "c-" str $ i
+    . S $ ch val 0 $ i
+    . S $ ch code 1 "tail"
+    . S $ ch val 1 + $ i 1
+    L nested_obj jpo $ ch 0
+    L nested_arr jpa > ch
+    L p N ParentDto 2
+    . S $ p id 0 sc "p-" str $ i
+    . S $ p raw 0 @1 from_str "ok"
+    // Overwrite a :json cell to verify old heap string drops immediately
+    . S $ p meta 0 sc "{\"step\":" sc str $ i "}"
+    . S $ p meta 0 > nested_obj
+    . S $ p items 0 > nested_arr
+    . S $ p id 1 "second"
+    . S $ p meta 1 0
+    . S $ p items 1 "[]"
+    > p
+
+: round:int i:int hits:int
+    ? lt $ i 40
+        L p @1 build_parent $ i
+        L obj jpo $ p 0
+        L arr jpa > p
+        // Unconsumed jp/jpo/jpa temporaries must auto-drop cleanly
+        . L dummy jpa N ParentDto 0
+          0
+        L ok1 ? gt sl > obj 10 1 0
+        L ok2 ? gt sl > arr 20 1 0
+        @2 round + $ i 1 + $ hits + $ ok1 $ ok2
+        $ hits
+
+: main:int
+    ? = @2 round 0 0 80
+        0
+        1

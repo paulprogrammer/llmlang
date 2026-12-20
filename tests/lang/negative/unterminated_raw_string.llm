@@ -1,0 +1,5 @@
+// expect: E000
+: main:int
+    L s """
+    unterminated raw string
+    0

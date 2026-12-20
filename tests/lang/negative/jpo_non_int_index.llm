@@ -1,0 +1,8 @@
+// expect: E024
+# Row id:int
+
+: main:int
+    L r N Row 1
+    . S $ r id 0 1
+    . jpo $ r "0"
+    0

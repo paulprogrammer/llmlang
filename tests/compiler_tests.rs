@@ -1490,3 +1490,65 @@ fn test_soa_store_borrowed_cell_emits_dup_and_drop() {
     assert_eq!(drop_count, 2, "expected 2 llm_drop calls for overwritten cells:\n{}", fn_ir);
     assert!(!fn_ir.contains("llm_soa_adopt"), "unexpected llm_soa_adopt:\n{}", fn_ir);
 }
+
+#[test]
+fn test_multiline_raw_string_line_numbers() {
+    let input = ": main:int\n    L q \"\"\"\nSELECT 1\nFROM t\n\"\"\"\n    L bad:int 5\n    0\n";
+    let mut parser = new_parser(Lexer::new(input), "ml_line.llm".to_string());
+    let err = parser.parse_module().unwrap_err();
+    assert_eq!(err.code, "E022");
+    assert_eq!(err.line, 6, "expected error on line 6 after 4-line raw string, got {}", err.line);
+}
+
+#[test]
+fn test_json_field_llmi_roundtrip() {
+    let lib_src = "\
+X # Envelope id:str payload:json
+X : wrap_meta:json raw:json
+    $ raw
+";
+    let tmp = std::env::temp_dir().join(format!("llm_json_llmi_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let lib_llmi = tmp.join("envlib.llmi");
+
+    let mut lib_parser = new_parser(Lexer::new(lib_src), "envlib.llm".to_string());
+    let lib_exprs = lib_parser.parse_module().unwrap();
+    llmlang::compiler::analysis::verify::verify_module(&lib_exprs, "envlib.llm").unwrap();
+
+    let ctx = Context::create();
+    let cg = CodeGen::new(&ctx, "envlib.llm", llmlang::Config::default());
+    for e in &lib_exprs {
+        if let Expr::Shape(n, f, ex, t) = e {
+            cg.gen_shape(n, f, t, *ex);
+        }
+    }
+    cg.analyze_module_types(&lib_exprs);
+    for e in lib_exprs {
+        if let Expr::Define(n, p, b, ex, rt) = e {
+            cg.gen_function_typed(&n, p, &b, ex, rt, None).unwrap();
+        }
+    }
+    let sig = cg.emit_signature_file();
+    assert!(sig.contains("# Envelope id:str payload:json"), "missing :json field in .llmi:\n{}", sig);
+    assert!(sig.contains(": wrap_meta 1 -> json raw:json"), "missing :json fn sig in .llmi:\n{}", sig);
+    std::fs::write(&lib_llmi, &sig).unwrap();
+
+    let client_src = "\
+I envlib Envelope
+I envlib wrap_meta
+: main:int
+    L e N envlib_Envelope 1
+    . S $ e id 0 \"1\"
+    . S $ e payload 0 @1 wrap_meta \"{\\\"k\\\":1}\"
+    L out jpo > e 0
+    sl > out
+";
+    let mut client_parser = new_parser(Lexer::new(client_src), "client.llm".to_string());
+    client_parser.import_paths.push(tmp.to_string_lossy().into_owned());
+    let client_exprs = client_parser.parse_module().unwrap();
+    let imp_p: std::collections::HashMap<_, _> = client_parser.imported_params.iter().map(|(s, (_, t))| (s.clone(), t.clone())).collect();
+    let imp_r: std::collections::HashMap<_, _> = client_parser.imported_returns.iter().map(|(s, (_, t))| (s.clone(), t.clone())).collect();
+    llmlang::compiler::analysis::verify::verify_module_with(&client_exprs, "client.llm", &imp_p, &imp_r).unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -12,7 +12,7 @@ pub const SOA_COL_BYTES: u8 = 3;
 pub fn field_type_to_soa_col(ft: FieldType) -> u8 {
     match ft {
         FieldType::F64 => SOA_COL_F64,
-        FieldType::Str => SOA_COL_STR,
+        FieldType::Str | FieldType::Json => SOA_COL_STR,
         FieldType::Bytes => SOA_COL_BYTES,
         FieldType::Int | FieldType::Money | FieldType::Bool => SOA_COL_INT,
     }
@@ -30,6 +30,7 @@ pub enum HirType {
     Bool,
     Str,
     Bytes,
+    Json,
     Handle,
     Shape(String),
     FnRef(String),
@@ -47,6 +48,7 @@ impl HirType {
             FieldType::Bool => HirType::Bool,
             FieldType::Str => HirType::Str,
             FieldType::Bytes => HirType::Bytes,
+            FieldType::Json => HirType::Json,
         }
     }
 
@@ -67,6 +69,7 @@ impl HirType {
             HirType::Bool => Some(ParamType::Kind(FieldType::Bool)),
             HirType::Str => Some(ParamType::Kind(FieldType::Str)),
             HirType::Bytes => Some(ParamType::Kind(FieldType::Bytes)),
+            HirType::Json => Some(ParamType::Kind(FieldType::Json)),
             HirType::Handle => Some(ParamType::Handle),
             HirType::Shape(s) if s.is_empty() => Some(ParamType::AnyShape),
             HirType::Shape(s) => Some(ParamType::Shape(s.clone())),
@@ -81,7 +84,7 @@ impl HirType {
     pub fn is_refcounted(&self) -> bool {
         matches!(
             self,
-            HirType::Str | HirType::Bytes | HirType::Handle | HirType::Shape(_) | HirType::DynRef
+            HirType::Str | HirType::Bytes | HirType::Json | HirType::Handle | HirType::Shape(_) | HirType::DynRef
         )
     }
 
@@ -101,6 +104,7 @@ impl HirType {
             HirType::Bool => "bool",
             HirType::Str => "str",
             HirType::Bytes => "bytes",
+            HirType::Json => "json",
             HirType::Handle => "handle",
             HirType::Shape(s) if s.is_empty() => "any_shape",
             HirType::Shape(s) => s,
@@ -114,7 +118,8 @@ impl HirType {
         match (self, given) {
             (HirType::Shape(w), HirType::Shape(g)) => w.is_empty() || w == g,
             (HirType::Handle, HirType::Handle) => true,
-            (HirType::Str | HirType::Handle, HirType::DynRef) => true,
+            (HirType::Str, HirType::Json) | (HirType::Json, HirType::Str) => true,
+            (HirType::Str | HirType::Json | HirType::Handle, HirType::DynRef) => true,
             (HirType::Money, HirType::Int) | (HirType::Int, HirType::Money) => true,
             (HirType::Bool, HirType::Int) | (HirType::Int, HirType::Bool) => true,
             // Function references (FFI callbacks / router dispatchers) pass as i64 `int`.
@@ -244,6 +249,8 @@ pub enum RuntimeOp {
     OtelEmit,
     AsyncHttp,
     JsonPack,
+    JsonPackRow,
+    JsonPackRows,
     JsonUnpack,
     ShapeJoin,
 }

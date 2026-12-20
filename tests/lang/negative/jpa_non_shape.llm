@@ -1,0 +1,4 @@
+// expect: E006
+: main:int
+    . jpa 42
+    0

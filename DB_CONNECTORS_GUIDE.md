@@ -129,8 +129,10 @@ L rows @4 query $ db "SELECT number FROM bills WHERE vendor = :vendor AND cents 
 * Not placeholders: `::` casts, `[1:2]` slices, anything in quotes, comments or dollar quotes. Non-literal SQL (built with `sc` or read from config) is not rewritten; use `?` there.
 * Drivers: SQLite takes `?N` natively, pg sends `$N`, DuckDB renumbers densely before preparing.
 
-### B3. Typed Rows and JSON
-Typed row shapes (`# BillRow number:str cents:money approved:bool`) make `jp` write JSON strings, exact decimals and booleans, and `ju` validate input (400 naming the field). See LLM_SPEC.md §3b. A typed numeric field that receives text from the driver (pg `numeric`, a `CAST(... AS VARCHAR)`) is parsed by `jp` for its declared type.
+### B3. Typed Rows, Row JSON (`jpo`/`jpa`), and Raw Multiline SQL (`"""..."""`)
+Typed row shapes (`# BillRow number:str cents:money approved:bool meta:json`) drive:
+* **`jp` / `jpo` / `jpa` / `ju`**: `jp` serializes columnar JSON (`{"number":[...],...}`), `jpo $ rows 0` serializes a single row object (`{"number":...}`), and `jpa $ rows` serializes a JSON array of objects (`[{...},...]`, `"[]"` if empty). `:json` fields splice valid JSON strings verbatim (or `null` when `0`/unset/invalid JSON), enabling nested DTOs from `jpo`/`jpa` without SQL `json_build_object(...)`. `ju` validates JSON inputs (400 naming the field). See LLM_SPEC.md §3b. A typed numeric field receiving text from the driver (pg `numeric`, `CAST(... AS VARCHAR)`) is parsed according to its declared type.
+* **Raw multiline SQL (`"""..."""`)**: Write multi-line SQL queries with unescaped quoted identifiers (`"Ticket"."id"`) verbatim inside triple double-quotes (`"""..."""`). Because it produces a compile-time constant string, `:name` named-parameter rewriting and `E025` checking work directly inside `"""..."""` blocks.
 
 ### B4. Row Helpers (`insert`, `get`) and `jn`
 For the two most repetitive statements the compiler writes the SQL from the shape:

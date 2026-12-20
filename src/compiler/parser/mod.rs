@@ -828,6 +828,16 @@ impl Parser {
                     }
                 }
             }
+            Token::PackRow => {
+                self.consume()?;
+                let inst = self.parse_expr()?;
+                let idx = self.parse_expr()?;
+                Expr::PackRow(Box::new(inst), Box::new(idx))
+            }
+            Token::PackRows => {
+                self.consume()?;
+                Expr::PackRows(Box::new(self.parse_expr()?))
+            }
             Token::OtelEmit(_) => {
                 self.consume()?;
                 let t = self.parse_expr()?;

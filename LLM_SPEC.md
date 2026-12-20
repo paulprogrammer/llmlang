@@ -34,7 +34,9 @@
   * `)` : Write. `) handle string` (takes a `handle`: `I io stdout`, `I io stderr`, `fo`, `I file open`, or HTTP request, plus a `str`).
   * `str` : Stringify. `str int|f64` -> string.
   * `sp` : Split. `sp str delim idx` returns field `idx` (from 0) of `str` split on `delim`, matched as a literal string. Empty fields are skipped (`sp "/orders/7" "/" 0` is `"orders"`; `sp "a,,b" "," 1` is `"b"`); an index past the last field gives `""`.
-  * `jp` : Pack (Serialize). `jp inst` -> JSON string.
+  * `jp` : Pack (Columnar SoA JSON). `jp inst` -> JSON string (`{"col":[...]}`).
+  * `jpo` : Pack Object (Row-oriented single row). `jpo inst idx` -> JSON object string (`{"col":val,...}`, or `"null"` if empty/out-of-bounds).
+  * `jpa` : Pack Array (Row-oriented all rows). `jpa inst` -> JSON array of objects (`[{...},...]` or `"[]"` if empty).
   * `ju` : Unpack (Deserialize). `ju json "Shape"` -> inst. Validated against each field's declared type (§3b).
   * `map` : Map (Iterator). `map inst "field" func` -> new inst (`func` takes 1 arg of that column's type and returns the same type; untouched columns are copied/duped).
   * `flt` : Filter (Iterator). `flt inst func` -> new inst (`func` takes ALL fields of the shape in declared order and returns non-zero to keep the row).
@@ -56,10 +58,11 @@
   * `oe` : OtelEmit. `oe type arg1 arg2 arg3` (Push telemetry payload to async MPSC queue).
   * `.` : Sequence. `. expr1 expr2` (Returns expr2).
   * `"` : String Literal. `"text"` (escapes: `\n`, `\t`, `\r`, `\\`, `\"`).
+  * `"""` : Raw Multiline String Literal. `"""..."""` passes quotes (`"Ticket"`), newlines, and backslashes verbatim with no escape processing (strips a single leading newline immediately after opening `"""`, and allows up to two trailing `"` before closing `"""`, e.g. `"""SELECT "id""""`). Emits a compile-time constant string (`E000` if unterminated).
   * `-1` : Negative literal (no space after `-`; also `-2.5`). `- 5 3` (with a space) is subtraction.
 * **Critical Lexical & Grammar Rules:**
   * **Reserved initial uppercase letters:** `N`, `G`, `S`, `M`, `X`, `L`, `I` are single-char tokens — NO shape, field, function, param, or local may start with these letters (`InvoiceRow`, `LineIn`, `Node`, `State` → E002).
-  * **Reserved lowercase keywords:** `map flt http srv rt hdr env fo jp ju jn oe sl sc ss sf sr sp tn tns tz tg ts str gt lt xor` cannot be used as identifiers.
+  * **Reserved lowercase keywords:** `map flt http srv rt hdr env fo jp jpo jpa ju jn oe sl sc ss sf sr sp tn tns tz tg ts str gt lt xor` cannot be used as identifiers.
   * **Function body start:** A function body CANNOT begin with a bare variable identifier (`: id:int x:int x` fails with E022 because the parameter parser reads `x` as an untyped parameter). Always prefix variable references with `$` (borrow) or `>` (move), or use `^0`.
   * **Bare names in expressions:** Inside an expression, a bare local/param borrows (same as `$`); a bare function name evaluates to a function pointer (`int`) for callbacks (`set_guard_deny`, `serve_rt`).
 
@@ -77,19 +80,19 @@
 * **Layout:** Payload index 0 = Count; payload index `1..n` = Column Pointers (64-byte aligned); followed by `n` trailing column-type tag bytes (`SOA_COL_INT`/`F64`/`STR`/`BYTES`) driving deterministic schema-based drops, `jp`, `jn`, and `db` parameter binding.
 
 ## 3a. Typed Shape Fields
-* **Syntax:** `field:type` (mandatory on every field, no spaces). Types: `int`, `money` (fixed-point, 4 decimals), `f64`, `bool`, `str`, `bytes`.
+* **Syntax:** `field:type` (mandatory on every field, no spaces). Types: `int`, `money` (fixed-point, 4 decimals), `f64`, `bool`, `str`, `bytes`, `json` (raw JSON text stored as a string column and spliced verbatim in `jp`/`jpo`/`jpa`, or `null` when `0`/unset/invalid JSON).
 * **Layout:** unchanged. Every column is still 64 bits; the type is checked at compile time.
-* **Checked (E024):** `S` of a value whose kind is known and incompatible; arithmetic on `str`/`bytes`; `sc`, `ss`, `sp`, `sf`, `sr` on numbers; `str`/`% str` on text; `)`/`(`/ `!` on incompatible operands. Kinds come from literals, operators (`sc`→str, `+`→int, `%+`→money, `=`→bool), typed fields read with `G`, parameters, declared function returns, and `L` bindings of those.
-* **Compatible kinds:** `int` with `money` and `bool`. `f64` only with `f64`; `str`, `bytes`, and `handle` are distinct (literal `0` is accepted as null sentinel for pointer parameters).
+* **Checked (E024):** `S` of a value whose kind is known and incompatible; arithmetic on `str`/`bytes`/`json`; `sc`, `ss`, `sp`, `sf`, `sr` on numbers; `str`/`% str` on text/`json`; `)`/`(`/ `!` on incompatible operands. Kinds come from literals, operators (`sc`→str, `+`→int, `%+`→money, `=`→bool), typed fields read with `G`, parameters, declared function returns, and `L` bindings of those.
+* **Compatible kinds:** `int` with `money` and `bool`. `str` with `json` (so `jpo`/`jpa`/strings store into `:json` and `G` of `:json` can be passed to `sc`/`reply`/etc.). `f64` only with `f64`; `bytes` and `handle` are distinct (literal `0` is accepted as null sentinel for pointer parameters and refcounted `str`/`bytes`/`json` fields).
 * **Errors:** missing or unknown type or annotation outside a shape E022; duplicate field E023.
 * **Interfaces:** `.llmi` shape lines take the same mandatory syntax: `# Row id:int label:str`.
 * Example: `# Bill number:str cents:money qty:int` then `S $ b cents 0 "12.50"` fails with E024.
 
 ## 3b. Typed JSON and Named Parameters
-* **`jp` on shape fields:** `str` → JSON string (0 → null), `money` → exact decimal number (`612345` → `61.2345`, at least 2 places), `int` → exact integer, `bool` → true/false, `f64` → number, `bytes` → base64 string. Layout stays columnar: `{"field":[v0,v1,...]}`.
-* **`ju` on shape fields** validates: a value of the wrong JSON type returns 0 with error 400 naming the field (`ju: field 'cents' must be money, got a string`). `money` accepts a number or a decimal string (`"1250.00"`, at most 4 places); `bytes` accepts base64 or base64url; null reads as 0 for every type.
+* **`jp` (columnar), `jpo` (single row object), `jpa` (array of row objects) on shape fields:** `str` → JSON string (0 → null), `json` → raw JSON text spliced verbatim (`0`/unset/invalid JSON → `null`), `money` → exact decimal number (`612345` → `61.2345`, at least 2 places), `int` → exact integer, `bool` → true/false, `f64` → number, `bytes` → base64 string. `jp` outputs `{"field":[v0,v1,...]}`; `jpo inst idx` outputs `{"field":v_idx,...}` (`"null"` if empty/out-of-bounds); `jpa inst` outputs `[{...},...]` (`"[]"` if empty).
+* **`ju` on shape fields** validates: a value of the wrong JSON type returns 0 with error 400 naming the field (`ju: field 'cents' must be money, got a string`). `money` accepts a number or a decimal string (`"1250.00"`, at most 4 places); `bytes` accepts base64 or base64url; `json` accepts any JSON value and preserves it as serialized JSON text; null reads as 0 for every type.
 * **f64 fields** store IEEE bits: `G` yields a float, `S` of an integer converts it.
-* **Named parameters:** in a literal SQL string passed to `db query`/`db exec`, `:name` binds the params field `name` (repeatable, any order). Checked at compile time (E025). Details: DB_CONNECTORS_GUIDE.md §5 B2.
+* **Named parameters:** in a literal SQL string (`"..."` or raw `"""..."""`) passed to `db query`/`db exec`, `:name` binds the params field `name` (repeatable, any order). Checked at compile time (E025). Details: DB_CONNECTORS_GUIDE.md §5 B2.
 * **Batch:** `db exec` binds row 0 of its params instance; one statement per row.
 
 ## 3c. Route Guards and Request Context
@@ -109,8 +112,8 @@
 * **Errors:** E027, E028 (see DIAGNOSTICS.md). Full design: SPEC-db-helpers.md.
 
 ## 3e. Typed Parameters, Return Types, and `handle`
-* **Syntax:** `name:type` is mandatory on every function definition's return type and every parameter, no spaces: `: late_fee:money b:Bill days:int memo:str` or `: archive:int db:handle b:Bill`. Types are the field types (`int`, `money`, `f64`, `bool`, `str`, `bytes`), `handle` (managed component/runtime handles including `I io stdin`/`stdout`/`stderr`), or a shape name. A backtick follows the type: `n:int\``.
-* **Ownership:** decided by the type, never by inference (section 2, rule 5). `str`, `bytes`, and `handle` are owned/dropped by the callee; `int`/`money`/`f64`/`bool` are plain values; shapes are borrowed. Missing types fail with E022.
+* **Syntax:** `name:type` is mandatory on every function definition's return type and every parameter, no spaces: `: late_fee:money b:Bill days:int memo:str` or `: archive:int db:handle b:Bill`. Types are the field types (`int`, `money`, `f64`, `bool`, `str`, `bytes`, `json`), `handle` (managed component/runtime handles including `I io stdin`/`stdout`/`stderr`), or a shape name. A backtick follows the type: `n:int\``.
+* **Ownership:** decided by the type, never by inference (section 2, rule 5). `str`, `bytes`, `json`, and `handle` are owned/dropped by the callee; `int`/`money`/`f64`/`bool` are plain values; shapes are borrowed. Missing types fail with E022.
 * **Return types:** `: fn:type` is checked against the body (E024 on mismatch, E006 on unknown shape; literal `0` is allowed as null sentinel for pointer return types).
 * **f64 FFI:** functions taking or returning `f64` (including `I json get_float`, `I num float`, `I num to_money`, `I num to_float`) use true IEEE 754 `double` ABI rather than `i64`.
 * **Shape parameters** are borrowed and carry their shape inside the body: `G`/`S` fields are checked (E007), and `jn`, `insert` and `get` accept them.

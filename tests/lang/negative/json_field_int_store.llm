@@ -1,0 +1,7 @@
+// expect: E024
+# Ticket meta:json
+
+: main:int
+    L t N Ticket 1
+    . S $ t meta 0 123
+    0

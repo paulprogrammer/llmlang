@@ -128,7 +128,7 @@ When you compile a module with an output path, `llmlang` automatically generates
 Mandatory parameter types, return types, and typed shape fields are written into the `.llmi` file (`: bill_total 2 -> money b:Bill n:int`, `# Bill number:str cents:money`, `: wire_ref 1 -> str ref:str`), so clients check calls against them (E024), handle `f64`/`i64` ABIs accurately, and transfer ownership deterministically according to declared types.
 
 ### Typed Parameters and Return Types
-Every function return type, parameter, and shape field must declare its type (`int`, `money`, `f64`, `bool`, `str`, `bytes`, `handle` for managed runtime/component handles such as `I io stdout`, database connections, HTTP requests, JSON handles, stores, or spools, or `<Shape>`):
+Every function return type, parameter, and shape field must declare its type (`int`, `money`, `f64`, `bool`, `str`, `bytes`, `json`, `handle` for managed runtime/component handles such as `I io stdout`, database connections, HTTP requests, JSON handles, stores, or spools, or `<Shape>`):
 ```llm
 # Bill number:str cents:money days_late:int
 
@@ -191,7 +191,7 @@ For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://
 
 | Operation | Syntax | Description |
 | :--- | :--- | :--- |
-| **Define** | `: name:ret p1:type ... body` | Define a function with mandatory return and parameter types (`int`, `money`, `f64`, `bool`, `str`, `bytes`, `handle`, `<Shape>`). |
+| **Define** | `: name:ret p1:type ... body` | Define a function with mandatory return and parameter types (`int`, `money`, `f64`, `bool`, `str`, `bytes`, `json`, `handle`, `<Shape>`). |
 | **Export** | `X ...` | Mark a definition for external consumption. |
 | **Apply** | `@<n> func args` | Call a function with `<n>` arguments (`@` defaults to 1); call imports by bare name. |
 | **Branch** | `? cond t f` | Conditional branch (`t` if `cond` is non-zero, else `f`). |
@@ -206,7 +206,7 @@ For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://
 | **Import** | `I mod symbol` | Import external symbol (resolved via built-in modules or `<mod>.llmi`). |
 | **Compare** | `=`, `lt`, `gt` | Compare values (`1`/`0`). `<` aliases `lt`. `=` compares numbers or pointer identity (use `sr` or `I bytes eq` for string content). |
 | **Bitwise** | `&`, `\|`, `xor` | Bitwise AND, OR, XOR. |
-| **String** | `"text"` | String literal (escapes: `\n`, `\t`, `\r`, `\\`, `\"`). |
+| **String** | `"text"` / `"""..."""` | Escaped single-line string (`\n`, `\t`, `\r`, `\\`, `\"`) or raw multiline string (no backslash escaping; strips one leading newline). |
 | **Len** | `sl str\|inst` | Byte length of `str`, or row count of `<Shape>` (use `I bytes len` for `bytes`). |
 | **Concat** | `sc s1 s2` | Concatenate two strings. |
 | **Sub** | `ss s start len` | Extract substring. |
@@ -216,7 +216,7 @@ For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://
 | **System** | `( h`, `) h s` | Read/Write using a `handle` (`I io stdin`/`stdout`/`stderr`, `fo`, HTTP handles; raw fds fail with E024). |
 | **Stringify**| `str int\|f64` | Convert integer or `f64` to string. |
 | **Split** | `sp s d idx` | Field `idx` of `s` split on the literal delimiter `d`; empty fields are skipped. |
-| **JSON** | `jp inst`, `ju json "Shape"` | Serialize to / validating deserialize from JSON. |
+| **JSON** | `jp inst`, `jpo inst idx`, `jpa inst`, `ju json "Shape"` | Columnar SoA JSON (`jp`), row object (`jpo`), row array (`jpa`), and validating JSON unpack (`ju`). |
 | **Map** | `map inst "f" func` | Map 1-arg function over SoA column `"f"`. |
 | **Filter** | `flt inst func` | Filter SoA instance by predicate taking all shape fields in declared order. |
 | **Join** | `jn l r "key" "Out"` | In-memory inner equi-join of two SoA instances (`"lkey=rkey"` for differing names). |
@@ -237,7 +237,7 @@ For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://
 
 **Important Syntax Rules:**
 * **Reserved initial uppercase letters:** `N`, `G`, `S`, `M`, `X`, `L`, `I` are single-char tokens — identifiers (shapes, fields, functions, params, locals) must not start with them (`E002`).
-* **Reserved lowercase keywords:** `map flt http srv rt hdr env fo jp ju jn oe sl sc ss sf sr sp tn tns tz tg ts str gt lt xor` cannot be used as identifiers.
+* **Reserved lowercase keywords:** `map flt http srv rt hdr env fo jp jpo jpa ju jn oe sl sc ss sf sr sp tn tns tz tg ts str gt lt xor` cannot be used as identifiers.
 * **Function bodies cannot start with a bare variable:** write `: id:int x:int $ x` or `> x`, never `: id:int x:int x` (the latter fails with `E022`).
 * **Negative numbers:** write `-1` / `-2.5` with no space; `- 5 3` (with a space) is subtraction. Booleans are `1` and `0` (`true`/`false` are not keywords).
 

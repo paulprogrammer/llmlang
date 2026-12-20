@@ -3,9 +3,9 @@
 This document maps the token-efficient diagnostic codes emitted by the compiler to human-readable explanations.
 
 ## Errors (E)
-- **E000**: Unexpected EOF during parsing.
+- **E000**: Unexpected EOF during parsing, or unterminated raw multiline string literal (`"""..."""`).
 - **E001**: Unexpected token encountered. Also reported for a function definition (`:`) inside another function's body: an operator or call in the previous function took more operands than were written, so its body ran on into the next definition (often `- 1` written for `-1`).
-- **E002**: Expected identifier after definition marker (`:` or `#`). Commonly triggered when an identifier starts with a reserved single-letter uppercase token (`N`, `G`, `S`, `M`, `X`, `L`, `I`, such as `InvoiceRow` or `Node`) or uses a reserved lowercase keyword (`map`, `flt`, `str`, `rt`, etc.).
+- **E002**: Expected identifier after definition marker (`:` or `#`). Commonly triggered when an identifier starts with a reserved single-letter uppercase token (`N`, `G`, `S`, `M`, `X`, `L`, `I`, such as `InvoiceRow` or `Node`) or uses a reserved lowercase keyword (`map`, `flt`, `jpo`, `jpa`, `str`, `rt`, etc.).
 - **E003**: De Bruijn index out of bounds.
 - **E004**: Variable already moved; cannot access.
 - **E005**: Cannot move variable; already moved.

@@ -1,0 +1,59 @@
+// Exercise raw multiline string literals ("""...""")
+I bytes from_str
+I bytes eq
+I db connect
+I db exec
+I db query
+
+# QueryOut id:str label:str
+# DummyParam x:int
+# KeyParam key:str
+
+: main:int
+    // 1. Single leading newline after opening """ is stripped
+    L s1 """
+line1
+line2"""
+    . ? @2 eq @1 from_str > s1 @1 from_str "line1\nline2"
+        0
+        ! "leading newline strip failed"
+
+    // 2. Unescaped quotes and verbatim backslashes (no \n or \" processing)
+    L s2 """SELECT "id", 'x\n\t\"' AS v"""
+    . ? @2 eq @1 from_str > s2 @1 from_str "SELECT \"id\", 'x\\n\\t\\\"' AS v"
+        0
+        ! "verbatim backslash/quote failed"
+
+    // 3. Trailing quote characters immediately before closing """
+    L s3 """SELECT "id""""
+    . ? @2 eq @1 from_str > s3 @1 from_str "SELECT \"id\""
+        0
+        ! "trailing single quote before closing \"\"\" failed"
+
+    // 4. Empty raw multiline string
+    L s4 """"""
+    . ? = sl > s4 0
+        0
+        ! "empty raw multiline string failed"
+
+    // 5. Multiline SQL with quoted identifiers + :name rewriting in SQLite
+    L db @2 connect "sqlite" ":memory:"
+    L dummy N DummyParam 1
+    . S $ dummy x 0 0
+    . @3 exec $ db """
+        CREATE TABLE "Ticket" (
+            "ticketId" TEXT PRIMARY KEY,
+            "displayLabel" TEXT NOT NULL
+        )
+    """ $ dummy
+    . @3 exec $ db """INSERT INTO "Ticket" ("ticketId", "displayLabel") VALUES ('T-9', 'Urgent')""" $ dummy
+    L p N KeyParam 1
+    . S $ p key 0 "T-9"
+    L rows @4 query $ db """
+        SELECT "ticketId" AS "id", "displayLabel" AS "label"
+        FROM "Ticket"
+        WHERE "ticketId" = :key
+    """ "QueryOut" $ p
+    ? @2 eq @1 from_str G > rows label 0 @1 from_str "Urgent"
+        0
+        ! "multiline SQL query failed"

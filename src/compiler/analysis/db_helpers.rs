@@ -65,7 +65,7 @@ impl JoinPlan {
 }
 
 fn is_text_or_bytes(ty: FieldType) -> bool {
-    matches!(ty, FieldType::Str | FieldType::Bytes)
+    matches!(ty, FieldType::Str | FieldType::Bytes | FieldType::Json)
 }
 
 /// Plans `jn left right "key" "Out"` (or `"lkey=rkey"`).

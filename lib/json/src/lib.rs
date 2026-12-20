@@ -80,8 +80,6 @@ fn with_json<R>(handle: i64, f: impl FnOnce(i64, &Value) -> R) -> Option<R> {
 
 // ------------------------------------------------------------ field schema
 
-const MAX_FIELDS: usize = 32;
-
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum FieldType {
     Int,
@@ -90,6 +88,7 @@ enum FieldType {
     Bool,
     Str,
     Bytes,
+    Json,
 }
 
 impl FieldType {
@@ -101,6 +100,7 @@ impl FieldType {
             "bool" => Some(FieldType::Bool),
             "str" => Some(FieldType::Str),
             "bytes" => Some(FieldType::Bytes),
+            "json" => Some(FieldType::Json),
             _ => None,
         }
     }
@@ -113,6 +113,7 @@ impl FieldType {
             FieldType::Bool => "bool",
             FieldType::Str => "str",
             FieldType::Bytes => "bytes",
+            FieldType::Json => "json",
         }
     }
 }
@@ -122,9 +123,6 @@ fn parse_fields(csv: &str) -> Vec<(&str, FieldType)> {
     for tok in csv.split(',') {
         if tok.is_empty() {
             continue;
-        }
-        if out.len() >= MAX_FIELDS {
-            break;
         }
         if let Some((n, t)) = tok.split_once(':') {
             if let Some(ty) = FieldType::from_tag(t) {
@@ -339,7 +337,69 @@ fn pack_cell(t: FieldType, actual_col_type: u8, v: c_long, out: &mut String) {
                 out.push_str("null");
             }
         }
+        FieldType::Json => {
+            if v == 0 || rt::is_db_null(v as i64) {
+                out.push_str("null");
+                return;
+            }
+            let ok = rt::with_arg_bytes(v as i64, |bytes| {
+                let cut = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                let s = String::from_utf8_lossy(&bytes[..cut]);
+                let trimmed = s.trim();
+                if !trimmed.is_empty() && serde_json::from_str::<Value>(trimmed).is_ok() {
+                    out.push_str(trimmed);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if !ok {
+                out.push_str("null");
+            }
+        }
     }
+}
+
+struct PreparedCol<'a> {
+    key_prefix: String,
+    ty: FieldType,
+    actual_col_type: u8,
+    col: &'a [c_long],
+}
+
+fn prepare_cols<'a>(fields: &[(&str, FieldType)], soa: &'a rt::SoaView) -> Vec<PreparedCol<'a>> {
+    let n = fields.len().min(soa.nfields());
+    fields[..n]
+        .iter()
+        .enumerate()
+        .map(|(i, &(name, ty))| {
+            let mut key_prefix = String::with_capacity(name.len() + 3);
+            push_json_str(&mut key_prefix, name);
+            key_prefix.push(':');
+            // SAFETY: `i < n <= soa.nfields()`.
+            let col = unsafe { soa.col(i) };
+            PreparedCol {
+                key_prefix,
+                ty,
+                actual_col_type: soa.col_type(i),
+                col,
+            }
+        })
+        .collect()
+}
+
+fn pack_row_into(cols: &[PreparedCol<'_>], row: usize, out: &mut String) {
+    out.push('{');
+    for (i, c) in cols.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&c.key_prefix);
+        let v = c.col.get(row).copied().unwrap_or(0);
+        pack_cell(c.ty, c.actual_col_type, v, out);
+    }
+    out.push('}');
 }
 
 #[no_mangle]
@@ -355,17 +415,18 @@ pub extern "C" fn llm_pack(instance: *mut c_long, fields_csv: *const c_char) -> 
         let count = soa.len();
         let csv = rt::arg_cstr_string(fields_csv as i64).unwrap_or_default();
         let fields = parse_fields(&csv);
+        let n = fields.len().min(soa.nfields());
 
-        let mut out = String::with_capacity(64 + fields.len() * count * 8);
+        let mut out = String::with_capacity(64 + n * count * 8);
         out.push('{');
-        for (i, &(name, ty)) in fields.iter().enumerate() {
+        for (i, &(name, ty)) in fields[..n].iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
             push_json_str(&mut out, name);
             out.push_str(":[");
             let actual_col_type = soa.col_type(i);
-            // SAFETY: `i < fields.len()` is within the SoA instance's field count.
+            // SAFETY: `i < n <= soa.nfields()`.
             let col = unsafe { soa.col(i) };
             for (j, &v) in col.iter().enumerate() {
                 if j > 0 {
@@ -376,6 +437,62 @@ pub extern "C" fn llm_pack(instance: *mut c_long, fields_csv: *const c_char) -> 
             out.push(']');
         }
         out.push('}');
+        rt::new_string(&out)
+    }) as c_long
+}
+
+#[no_mangle]
+pub extern "C" fn llm_pack_row(
+    instance: *mut c_long,
+    fields_csv: *const c_char,
+    index: c_long,
+) -> c_long {
+    rt::guard("llm_pack_row", 0, || {
+        if instance.is_null() || fields_csv.is_null() {
+            return rt::new_string("null");
+        }
+        // SAFETY: `instance` is a valid `RT_TYPE_SOA` handle checked by `SoaView::from_raw`.
+        let Some(soa) = (unsafe { rt::SoaView::from_raw(instance as i64) }) else {
+            return rt::new_string("null");
+        };
+        if index < 0 || (index as usize) >= soa.len() {
+            return rt::new_string("null");
+        }
+        let csv = rt::arg_cstr_string(fields_csv as i64).unwrap_or_default();
+        let fields = parse_fields(&csv);
+        let cols = prepare_cols(&fields, &soa);
+        let mut out = String::with_capacity(64 + cols.len() * 16);
+        pack_row_into(&cols, index as usize, &mut out);
+        rt::new_string(&out)
+    }) as c_long
+}
+
+#[no_mangle]
+pub extern "C" fn llm_pack_rows(instance: *mut c_long, fields_csv: *const c_char) -> c_long {
+    rt::guard("llm_pack_rows", 0, || {
+        if instance.is_null() || fields_csv.is_null() {
+            return rt::new_string("[]");
+        }
+        // SAFETY: `instance` is a valid `RT_TYPE_SOA` handle checked by `SoaView::from_raw`.
+        let Some(soa) = (unsafe { rt::SoaView::from_raw(instance as i64) }) else {
+            return rt::new_string("[]");
+        };
+        let count = soa.len();
+        if count == 0 {
+            return rt::new_string("[]");
+        }
+        let csv = rt::arg_cstr_string(fields_csv as i64).unwrap_or_default();
+        let fields = parse_fields(&csv);
+        let cols = prepare_cols(&fields, &soa);
+        let mut out = String::with_capacity(64 + cols.len() * count * 16);
+        out.push('[');
+        for row in 0..count {
+            if row > 0 {
+                out.push(',');
+            }
+            pack_row_into(&cols, row, &mut out);
+        }
+        out.push(']');
         rt::new_string(&out)
     }) as c_long
 }
@@ -468,6 +585,11 @@ fn unpack_cell(
                 return Err(format!("ju: field '{}' must be base64 bytes", field));
             }
         }
+        FieldType::Json => {
+            let s = serde_json::to_string(item)
+                .map_err(|e| format!("ju: field '{}' json error: {}", field, e))?;
+            return Ok((rt::new_string(&s) as c_long, true));
+        }
     }
     Err(format!(
         "ju: field '{}' must be {}, got {}",
@@ -507,7 +629,7 @@ pub extern "C" fn llm_unpack(json: *const c_char, fields_csv: *const c_char) -> 
             .iter()
             .map(|&(_, ty)| match ty {
                 FieldType::F64 => rt::SOA_COL_F64,
-                FieldType::Str => rt::SOA_COL_STR,
+                FieldType::Str | FieldType::Json => rt::SOA_COL_STR,
                 FieldType::Bytes => rt::SOA_COL_BYTES,
                 _ => rt::SOA_COL_INT,
             })
@@ -716,7 +838,7 @@ mod tests {
 
     #[test]
     fn parse_fields_typed() {
-        let f = parse_fields("vendor:str,cents:money,qty:int,ok:bool,fx:f64,raw:bytes,ignored");
+        let f = parse_fields("vendor:str,cents:money,qty:int,ok:bool,fx:f64,raw:bytes,meta:json,ignored");
         assert_eq!(
             f,
             vec![
@@ -726,8 +848,84 @@ mod tests {
                 ("ok", FieldType::Bool),
                 ("fx", FieldType::F64),
                 ("raw", FieldType::Bytes),
+                ("meta", FieldType::Json),
             ]
         );
+    }
+
+    #[test]
+    fn pack_row_and_rows_with_json_fields() {
+        let col_types = [
+            rt::SOA_COL_STR,
+            rt::SOA_COL_INT,
+            rt::SOA_COL_INT,
+            rt::SOA_COL_INT,
+            rt::SOA_COL_F64,
+            rt::SOA_COL_BYTES,
+            rt::SOA_COL_STR,
+        ];
+        let csv = "id:str,qty:int,active:bool,cents:money,fx:f64,raw:bytes,meta:json";
+        let mut soa = rt::SoaBuilder::new(&col_types, 2).unwrap();
+        soa.set(0, 0, rt::new_string("t\"1") as c_long);
+        soa.set(1, 0, 7);
+        soa.set(2, 0, 1);
+        soa.set(3, 0, 125_000);
+        soa.set(4, 0, 1.5f64.to_bits() as c_long);
+        soa.set(5, 0, rt::new_bytes(&[1, 2]) as c_long);
+        soa.set(6, 0, rt::new_string("{\"ok\":true,\"items\":[1,2]}") as c_long);
+        soa.set(0, 1, rt::new_string("t2") as c_long);
+        soa.set(1, 1, 0);
+        soa.set(2, 1, 0);
+        soa.set(3, 1, -50);
+        soa.set(4, 1, 2.0f64.to_bits() as c_long);
+        soa.set(6, 1, rt::new_string("{not json") as c_long);
+
+        let inst = soa.finish();
+        let csv_p = rt::new_string(csv);
+        let r0 = llm_pack_row(inst, csv_p as *const c_char, 0);
+        let r_oob = llm_pack_row(inst, csv_p as *const c_char, 5);
+        let all = llm_pack_rows(inst, csv_p as *const c_char);
+
+        let s0 = rt::arg_cstr_string(r0 as i64).unwrap();
+        let s_oob = rt::arg_cstr_string(r_oob as i64).unwrap();
+        let s_all = rt::arg_cstr_string(all as i64).unwrap();
+        assert_eq!(
+            s0,
+            "{\"id\":\"t\\\"1\",\"qty\":7,\"active\":true,\"cents\":12.50,\"fx\":1.5,\"raw\":\"AQI=\",\"meta\":{\"ok\":true,\"items\":[1,2]}}"
+        );
+        assert_eq!(s_oob, "null");
+        assert_eq!(
+            s_all,
+            format!(
+                "[{},{{\"id\":\"t2\",\"qty\":0,\"active\":false,\"cents\":-0.005,\"fx\":2,\"raw\":null,\"meta\":null}}]",
+                s0
+            )
+        );
+        rt::drop_value(r0 as i64);
+        rt::drop_value(r_oob as i64);
+        rt::drop_value(all as i64);
+
+        let empty = rt::SoaBuilder::new(&[rt::SOA_COL_INT], 0).unwrap().finish();
+        let empty_csv = rt::new_string("id:int");
+        let e_row = llm_pack_row(empty, empty_csv as *const c_char, 0);
+        let e_rows = llm_pack_rows(empty, empty_csv as *const c_char);
+        assert_eq!(rt::arg_cstr_string(e_row as i64).unwrap(), "null");
+        assert_eq!(rt::arg_cstr_string(e_rows as i64).unwrap(), "[]");
+        rt::drop_value(e_row as i64);
+        rt::drop_value(e_rows as i64);
+        rt::drop_value(empty_csv);
+        rt::drop_value(empty as i64);
+
+        // `unpack_cell` preserves nested JSON as serialized JSON string for `:json` fields.
+        let nested_val = serde_json::json!({"k": 1});
+        let (cell_ptr, owned) = unpack_cell(FieldType::Json, "meta", Some(&nested_val)).unwrap();
+        assert!(owned);
+        let mut s_out = String::new();
+        pack_cell(FieldType::Json, rt::SOA_COL_STR, cell_ptr, &mut s_out);
+        assert_eq!(s_out, "{\"k\":1}");
+        rt::drop_value(cell_ptr as i64);
+        rt::drop_value(csv_p);
+        rt::drop_value(inst as i64);
     }
 
     #[test]

@@ -184,16 +184,34 @@ pub fn parse_manifest(text: &str, dir: &Path) -> Result<Manifest, String> {
     })
 }
 
+fn tokenize_source(source: &str) -> Vec<crate::compiler::lexer::Token> {
+    use crate::compiler::lexer::{Lexer, Token};
+    let mut lex = Lexer::new(source);
+    let mut toks = Vec::new();
+    while let Ok(tok) = lex.next_token() {
+        if matches!(tok, Token::EOF) {
+            break;
+        }
+        toks.push(tok);
+    }
+    toks
+}
+
 /// Module names imported by an llmlang source (`I <module> <symbol>`).
 pub fn imported_modules(source: &str) -> Vec<String> {
+    use crate::compiler::lexer::Token;
+    let toks = tokenize_source(source);
     let mut out = Vec::new();
-    for raw in source.lines() {
-        let line = raw.split("//").next().unwrap_or("");
-        let toks: Vec<&str> = line.split_whitespace().collect();
-        for w in toks.windows(2) {
-            if w[0] == "I" && w[1].chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                if !out.contains(&w[1].to_string()) {
-                    out.push(w[1].to_string());
+    for i in 0..toks.len() {
+        if matches!(toks[i], Token::Import) {
+            let module = match toks.get(i + 1) {
+                Some(Token::Identifier(m)) => Some(m.as_str()),
+                Some(Token::HttpClient) => Some("http"),
+                _ => None,
+            };
+            if let Some(m) = module {
+                if !out.iter().any(|x| x == m) {
+                    out.push(m.to_string());
                 }
             }
         }
@@ -215,35 +233,40 @@ pub fn imported_modules(source: &str) -> Vec<String> {
 /// seen here: such programs import `I sqlite enabled`, or `db connect` fails
 /// with 501 naming the import.
 pub fn implied_components(source: &str) -> Vec<String> {
+    use crate::compiler::lexer::Token;
+    let toks = tokenize_source(source);
     let mut out: Vec<String> = Vec::new();
     let add = |n: &str, out: &mut Vec<String>| {
         if !out.iter().any(|x| x == n) {
             out.push(n.to_string());
         }
     };
-    for raw in source.lines() {
-        if raw.contains("\"sqlite\"") {
-            add("sqlite", &mut out);
-        }
-        let line = raw.split("//").next().unwrap_or("");
-        let toks: Vec<&str> = line.split_whitespace().collect();
-        for (i, t) in toks.iter().enumerate() {
-            // `oe` exports spans over HTTP; `http method url body` is the
-            // outbound request expression (`I http ...` names the module).
-            if *t == "oe" || (*t == "http" && (i == 0 || toks[i - 1] != "I")) {
+    for (i, t) in toks.iter().enumerate() {
+        match t {
+            Token::String(s) if s == "sqlite" => add("sqlite", &mut out),
+            Token::OtelEmit(_) => add("fetch", &mut out),
+            // `http method url body` vs `I http ...`
+            Token::HttpClient if i == 0 || !matches!(toks[i - 1], Token::Import) => {
                 add("fetch", &mut out);
             }
-            if *t != "I" || i + 1 >= toks.len() {
-                continue;
+            Token::Import => {
+                let module = match toks.get(i + 1) {
+                    Some(Token::Identifier(m)) => m.as_str(),
+                    Some(Token::HttpClient) => "http",
+                    _ => "",
+                };
+                let symbol = match toks.get(i + 2) {
+                    Some(Token::Identifier(s)) => s.as_str(),
+                    _ => "",
+                };
+                match (module, symbol) {
+                    ("http", "get" | "post" | "fetch") | ("otel", _) => add("fetch", &mut out),
+                    ("http", "https_serve") => add("tls", &mut out),
+                    ("cms", _) => add("crypto", &mut out),
+                    _ => {}
+                }
             }
-            let module = toks[i + 1];
-            let symbol = toks.get(i + 2).copied().unwrap_or("");
-            match (module, symbol) {
-                ("http", "get" | "post" | "fetch") | ("otel", _) => add("fetch", &mut out),
-                ("http", "https_serve") => add("tls", &mut out),
-                ("cms", _) => add("crypto", &mut out),
-                _ => {}
-            }
+            _ => {}
         }
     }
     out
@@ -412,6 +435,10 @@ mod tests {
     fn finds_imports_ignoring_comments() {
         let src = "// I fake mod\nI jose verify_iap\nI store put_file\n: main\n    L x @1 verify_iap \"t\" // I nope x\n";
         assert_eq!(imported_modules(src), vec!["jose", "store"]);
+        let raw_str = "L q \"\"\"\n  I fake mod\n  http\n  oe\n\"\"\"\n";
+        assert!(imported_modules(raw_str).is_empty());
+        assert!(implied_components(raw_str).is_empty());
+        assert_eq!(implied_components("L d @2 connect \"\"\"sqlite\"\"\" \":memory:\"\n"), vec!["sqlite"]);
     }
 
     #[test]

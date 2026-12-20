@@ -535,6 +535,8 @@ impl<'ctx> CodeGen<'ctx> {
                     RuntimeOp::HttpServer => ("llm_http_server", 2),
                     RuntimeOp::HttpHeader => ("llm_http_get_header", 2),
                     RuntimeOp::JsonPack => ("llm_pack", 2),
+                    RuntimeOp::JsonPackRow => ("llm_pack_row", 3),
+                    RuntimeOp::JsonPackRows => ("llm_pack_rows", 2),
                     RuntimeOp::JsonUnpack => ("llm_unpack", 2),
                     RuntimeOp::ShapeJoin => ("llm_shape_join", 5),
                     RuntimeOp::FloatToStr | RuntimeOp::AsyncHttp | RuntimeOp::OtelEmit => unreachable!(),

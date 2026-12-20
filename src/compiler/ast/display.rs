@@ -127,6 +127,8 @@ impl<'a> fmt::Display for PrettyExpr<'a> {
             Expr::Env(k) => write!(f, "env {}", PrettyExpr::new(k, self.depth)),
             Expr::Seq(l, r) => write!(f, ". {}\n{}{}", PrettyExpr::new(l, self.depth), ind, PrettyExpr::new(r, self.depth)),
             Expr::Pack(expr) => write!(f, "jp {}", PrettyExpr::new(expr, self.depth)),
+            Expr::PackRow(inst, idx) => write!(f, "jpo {} {}", PrettyExpr::new(inst, self.depth), PrettyExpr::new(idx, self.depth)),
+            Expr::PackRows(inst) => write!(f, "jpa {}", PrettyExpr::new(inst, self.depth)),
             Expr::Metadata(tag, val, t) => write!(f, "M {} {} {}", PrettyExpr::new(tag, self.depth), PrettyExpr::new(val, self.depth), PrettyExpr::new(t, self.depth)),
             Expr::OtelEmit(t, a1, a2, a3) => write!(f, "oe {} {} {} {}", PrettyExpr::new(t, self.depth), PrettyExpr::new(a1, self.depth), PrettyExpr::new(a2, self.depth), PrettyExpr::new(a3, self.depth)),
             Expr::Unpack(expr, shape) => write!(f, "ju {} \"{}\"", PrettyExpr::new(expr, self.depth), shape),
@@ -274,6 +276,11 @@ mod tests {
         assert_roundtrip("I io stdin\n( @0 stdin");
         assert_roundtrip("env \"HOME\"");
         assert_roundtrip("jp 1");
+        assert_roundtrip("jpo 1 0");
+        assert_roundtrip("jpa 1");
+        assert_roundtrip("# Ticket id:str meta:json\nL t N Ticket 1\n. S $ t meta 0 \"{}\"\njpa > t");
+        assert_roundtrip("\"\"\"\n  SELECT \"id\", \"name\"\n  FROM \"Ticket\"\n\"\"\"");
+        assert_roundtrip("\"\"\"back\\slash and \"quotes\"\"\"\"");
         assert_roundtrip("tns");
         assert_roundtrip("tz");
         assert_roundtrip("tg tn 0");

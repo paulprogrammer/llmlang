@@ -60,7 +60,7 @@ impl ParamType {
     pub fn callee_drops(&self) -> bool {
         matches!(
             self,
-            ParamType::Kind(FieldType::Str) | ParamType::Kind(FieldType::Bytes) | ParamType::Handle
+            ParamType::Kind(FieldType::Str | FieldType::Bytes | FieldType::Json) | ParamType::Handle
         )
     }
 
@@ -69,8 +69,7 @@ impl ParamType {
     pub fn returns_ptr(&self) -> bool {
         matches!(
             self,
-            ParamType::Kind(FieldType::Str)
-                | ParamType::Kind(FieldType::Bytes)
+            ParamType::Kind(FieldType::Str | FieldType::Bytes | FieldType::Json)
                 | ParamType::Handle
                 | ParamType::Shape(_)
                 | ParamType::AnyShape
@@ -124,10 +123,11 @@ pub enum FieldType {
     Bool,
     Str,
     Bytes,
+    Json,
 }
 
 impl FieldType {
-    pub const NAMES: &'static str = "int, money, f64, bool, str, bytes";
+    pub const NAMES: &'static str = "int, money, f64, bool, str, bytes, json";
 
     pub fn parse(name: &str) -> Option<FieldType> {
         match name {
@@ -137,6 +137,7 @@ impl FieldType {
             "bool" => Some(FieldType::Bool),
             "str" => Some(FieldType::Str),
             "bytes" => Some(FieldType::Bytes),
+            "json" => Some(FieldType::Json),
             _ => None,
         }
     }
@@ -149,18 +150,20 @@ impl FieldType {
             FieldType::Bool => "bool",
             FieldType::Str => "str",
             FieldType::Bytes => "bytes",
+            FieldType::Json => "json",
         }
     }
 
     /// Whether a value of kind `value` may be stored in a field of this
     /// type. Integers fit int, money (raw fixed-point units) and bool;
-    /// comparison results (bool) fit int and bool.
+    /// comparison results (bool) fit int and bool; str and json interchange.
     pub fn accepts(self, value: FieldType) -> bool {
         use FieldType::*;
         match (self, value) {
             (a, b) if a == b => true,
             (Money, Int) | (Int, Money) => true,
             (Bool, Int) | (Int, Bool) => true,
+            (Str, Json) | (Json, Str) => true,
             _ => false,
         }
     }
@@ -227,6 +230,8 @@ pub enum Expr {
     Env(Box<Expr>),                         // env key
     Seq(Box<Expr>, Box<Expr>),              // . expr1 expr2
     Pack(Box<Expr>),                        // jp expr (Serialize / JSON pack)
+    PackRow(Box<Expr>, Box<Expr>),          // jpo inst idx (Row-oriented single JSON object)
+    PackRows(Box<Expr>),                    // jpa inst (Row-oriented JSON array of objects)
     Unpack(Box<Expr>, String),              // ju expr "Shape" (Deserialize / JSON unpack)
     Join(Box<Expr>, Box<Expr>, String, String), // jn left right "key" "Out" (inner equi-join)
     Metadata(Box<Expr>, Box<Expr>, Box<Expr>), // M tag value target
