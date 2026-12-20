@@ -3,6 +3,7 @@ use crate::compiler::lexer::Token;
 use std::collections::{HashMap, HashSet};
 
 pub mod lower;
+pub mod opencl;
 
 pub const SOA_COL_INT: u8 = 0;
 pub const SOA_COL_F64: u8 = 1;

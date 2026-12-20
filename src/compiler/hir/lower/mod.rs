@@ -1,0 +1,792 @@
+pub mod env;
+mod expr;
+mod parallel;
+
+pub use env::{
+    check_param_shapes, compute_final_name, typed_fields_csv, unwrap_metadata, ModuleLowerEnv,
+};
+pub use super::opencl::translate_to_opencl;
+
+use crate::compiler::analysis::VariableState;
+use crate::compiler::ast::{Expr, FieldType, Param, ParamType};
+use crate::compiler::error::CompileError;
+use crate::compiler::hir::{
+    HirBlock, HirFunction, HirImport, HirModule, HirParam, HirRvalue, HirShape, HirStmt,
+    HirTemplateSig, HirType, LocalId, LowerOptions, Ownership, RuntimeOp,
+};
+use std::collections::{HashMap, HashSet};
+
+pub(super) const NUMERIC: [FieldType; 4] = [
+    FieldType::Int,
+    FieldType::Money,
+    FieldType::F64,
+    FieldType::Bool,
+];
+pub(super) const TEXTUAL: [FieldType; 3] = [FieldType::Str, FieldType::Bytes, FieldType::Json];
+pub(super) const NOT_MONEY: [FieldType; 4] =
+    [FieldType::Str, FieldType::Bytes, FieldType::F64, FieldType::Json];
+
+#[derive(Debug, Clone)]
+pub struct LoweredVal {
+    pub id: LocalId,
+    pub ty: HirType,
+    pub own: Ownership,
+    pub is_null_sentinel: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct Binding {
+    pub id: LocalId,
+    pub ty: HirType,
+    pub own: Ownership,
+    pub state: VariableState,
+}
+
+/// Lowers an entire verified module into HIR.
+pub fn lower_module(exprs: &[Expr], opts: &LowerOptions) -> Result<HirModule, CompileError> {
+    let env = ModuleLowerEnv::from_exprs(exprs, opts);
+    let mut shapes = Vec::new();
+    let mut imports = Vec::new();
+    let mut functions = Vec::new();
+    let mut exported_templates = Vec::new();
+
+    for expr in exprs {
+        if opts.strip_tests {
+            if let meta @ Expr::Metadata(..) = expr {
+                if meta.metadata_chain().0.iter().any(|(t, _)| *t == "test") {
+                    continue;
+                }
+            }
+        }
+        let otel_span = expr.otel_span();
+        let actual = unwrap_metadata(expr);
+        match actual {
+            Expr::Shape(name, fields, exported, types) => {
+                shapes.push(HirShape {
+                    name: name.clone(),
+                    fields: fields.clone(),
+                    types: types.clone(),
+                    exported: *exported,
+                });
+            }
+            Expr::Import(module, symbol, arity) => {
+                let mangled_name = if module == "main" || module == "test" {
+                    symbol.clone()
+                } else {
+                    format!("{}_{}", module, symbol)
+                };
+                let param_types = opts
+                    .imported_params
+                    .get(symbol)
+                    .cloned()
+                    .unwrap_or_else(|| vec![ParamType::Kind(FieldType::Int); *arity]);
+                let return_type = opts
+                    .imported_returns
+                    .get(symbol)
+                    .cloned()
+                    .unwrap_or(ParamType::Kind(FieldType::Int));
+                imports.push(HirImport {
+                    module: module.clone(),
+                    symbol: symbol.clone(),
+                    mangled_name,
+                    param_types,
+                    return_type,
+                });
+            }
+            Expr::Define(name, params, body, exported, ret_ty) => {
+                check_param_shapes(name, params, ret_ty, &env.shapes)
+                    .map_err(|code| CompileError::new(&code, &opts.filename, 1))?;
+                if params.iter().any(|p| p.expand) {
+                    if *exported {
+                        exported_templates.push(HirTemplateSig {
+                            name: name.clone(),
+                            params: params
+                                .iter()
+                                .map(|p| (p.name.clone(), p.ty.clone()))
+                                .collect(),
+                            return_type: ret_ty.clone(),
+                        });
+                    }
+                    continue;
+                }
+                let hir_fn =
+                    lower_single_function(name, params, body, *exported, ret_ty, otel_span, &env)
+                        .map_err(|code| CompileError::new(&code, &opts.filename, 1))?;
+                functions.push(hir_fn);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(HirModule {
+        shapes,
+        imports,
+        functions,
+        exported_templates,
+    })
+}
+
+pub fn lower_single_function(
+    name: &str,
+    params: &[Param],
+    body: &Expr,
+    exported: bool,
+    ret_ty: &ParamType,
+    otel_span: Option<String>,
+    env: &ModuleLowerEnv,
+) -> Result<HirFunction, String> {
+    check_param_shapes(name, params, ret_ty, &env.shapes)?;
+    let final_name = compute_final_name(&env.module_name, &env.mangle_prefix, name, exported);
+    let hir_return_type = HirType::from_param_type(ret_ty);
+
+    let mut lowerer = FnLowerer::new(env);
+    let mut hir_params = Vec::with_capacity(params.len());
+
+    for p in params {
+        let id = lowerer.alloc_local();
+        let ty = HirType::from_param_type(&p.ty);
+        let own = if p.ty.callee_drops() {
+            Ownership::Owned
+        } else if matches!(p.ty, ParamType::Shape(_) | ParamType::AnyShape) {
+            Ownership::Borrowed
+        } else {
+            Ownership::Scalar
+        };
+        if own == Ownership::Owned {
+            lowerer.push_live_owned(id);
+        }
+        if p.expand {
+            lowerer.expand_map.insert(p.name.clone(), lowerer.bindings.len());
+        }
+        lowerer.bindings.push(Binding {
+            id,
+            ty: ty.clone(),
+            own,
+            state: VariableState::Available,
+        });
+        hir_params.push(HirParam {
+            id,
+            name: p.name.clone(),
+            ty,
+            param_ty: p.ty.clone(),
+        });
+    }
+
+    let mut body_val = lowerer.lower_expr(body)?;
+
+    // Check declared return type compatibility (E024)
+    if body_val.ty != HirType::Never
+        && !(body_val.is_null_sentinel && hir_return_type.is_pointer_like())
+        && !hir_return_type.accepts(&body_val.ty)
+    {
+        eprintln!(
+            "note: function '{}' declares return type {}; its body produces {}",
+            name,
+            ret_ty.name(),
+            body_val.ty.name()
+        );
+        return Err("E024".to_string());
+    }
+
+    if body_val.ty != HirType::Never {
+        // Functions returning Str/Bytes/Handle/Shape always return an owned reference.
+        if ret_ty.returns_ptr() && !body_val.is_null_sentinel {
+            body_val = lowerer.coerce_to_owned(body_val);
+        }
+        if body_val.own == Ownership::Owned {
+            lowerer.remove_live_owned(body_val.id);
+        }
+        if ret_ty.is_f64() && !body_val.ty.is_f64() {
+            let conv = lowerer.emit_let(HirType::F64, HirRvalue::IntToFloat(body_val.id));
+            body_val = LoweredVal {
+                id: conv,
+                ty: HirType::F64,
+                own: Ownership::Scalar,
+                is_null_sentinel: false,
+            };
+        }
+    }
+
+    for (i, param) in hir_params.iter().enumerate() {
+        if param.param_ty.callee_drops() && lowerer.bindings[i].state == VariableState::Available {
+            if body_val.ty != HirType::Never {
+                lowerer.emit_drop(param.id);
+            }
+            lowerer.remove_live_owned(param.id);
+        }
+    }
+
+    if body_val.ty != HirType::Never {
+        debug_assert!(
+            lowerer.live_owned.is_empty(),
+            "leaked live_owned at exit of {}: {:?}",
+            name,
+            lowerer.live_owned
+        );
+    }
+
+    Ok(HirFunction {
+        name: name.to_string(),
+        final_name,
+        exported,
+        is_main: name == "main",
+        params: hir_params,
+        return_type: ret_ty.clone(),
+        hir_return_type,
+        otel_span,
+        num_locals: lowerer.next_local,
+        body: HirBlock {
+            stmts: lowerer.stmts,
+            result: body_val.id,
+            result_ty: body_val.ty,
+        },
+    })
+}
+
+/// Standalone expression verification facade for unit tests in `compiler_tests.rs`.
+pub fn verify_single_expr(
+    expr: &Expr,
+    ctx: &mut crate::compiler::analysis::verify::VerificationContext,
+) -> Result<(), String> {
+    let env = ModuleLowerEnv {
+        module_name: "test".to_string(),
+        mangle_prefix: String::new(),
+        parallel_threshold: 50,
+        max_parallel_depth: 64,
+        shapes: ctx.shapes.clone(),
+        shape_types: ctx.shape_types.clone(),
+        functions: ctx.functions.clone(),
+        param_types: ctx.param_types.clone(),
+        fn_returns: ctx.fn_returns.clone(),
+        fn_final_names: HashMap::new(),
+        imports: HashMap::new(),
+        ffi_modules: HashSet::new(),
+        db_helpers: ctx.db_helpers.clone(),
+        templates: HashMap::new(),
+    };
+    let mut lowerer = FnLowerer::new(&env);
+    lowerer.expand_map = ctx.expand_map.clone();
+    for (i, state) in ctx.stack.iter().enumerate() {
+        let id = lowerer.alloc_local();
+        let ty = ctx
+            .stack_types
+            .get(i)
+            .and_then(|t| t.as_ref())
+            .map(HirType::from_param_type)
+            .or_else(|| {
+                ctx.stack_shapes
+                    .get(i)
+                    .and_then(|s| s.as_ref())
+                    .map(|s| HirType::Shape(s.clone()))
+            })
+            .unwrap_or(HirType::Int);
+        let own = if ty.is_shape() {
+            Ownership::Borrowed
+        } else if ty.is_refcounted() {
+            Ownership::Owned
+        } else {
+            Ownership::Scalar
+        };
+        lowerer.bindings.push(Binding {
+            id,
+            ty,
+            own,
+            state: *state,
+        });
+    }
+    lowerer.lower_expr(expr)?;
+    for (i, b) in lowerer.bindings.iter().enumerate() {
+        if i < ctx.stack.len() {
+            ctx.stack[i] = b.state;
+        }
+    }
+    Ok(())
+}
+
+pub(super) struct FnLowerer<'a> {
+    pub(super) env: &'a ModuleLowerEnv,
+    pub(super) next_local: u32,
+    pub(super) stmts: Vec<HirStmt>,
+    pub(super) bindings: Vec<Binding>,
+    pub(super) expand_map: HashMap<String, usize>,
+    pub(super) live_owned: Vec<LocalId>,
+    pub(super) parallel_depth: usize,
+}
+
+impl<'a> FnLowerer<'a> {
+    pub(super) fn new(env: &'a ModuleLowerEnv) -> Self {
+        Self {
+            env,
+            next_local: 0,
+            stmts: Vec::new(),
+            bindings: Vec::new(),
+            expand_map: HashMap::new(),
+            live_owned: Vec::new(),
+            parallel_depth: 0,
+        }
+    }
+
+    pub(super) fn alloc_local(&mut self) -> LocalId {
+        let id = LocalId(self.next_local);
+        self.next_local += 1;
+        id
+    }
+
+    pub(super) fn emit_let(&mut self, ty: HirType, rvalue: HirRvalue) -> LocalId {
+        let id = self.alloc_local();
+        self.stmts.push(HirStmt::Let { id, ty, rvalue });
+        id
+    }
+
+    pub(super) fn emit_drop(&mut self, local: LocalId) {
+        self.stmts.push(HirStmt::Drop { local });
+    }
+
+    pub(super) fn push_live_owned(&mut self, local: LocalId) {
+        self.live_owned.push(local);
+    }
+
+    pub(super) fn push_live_owned_if_needed(&mut self, val: &LoweredVal) {
+        if val.own == Ownership::Owned && val.ty.is_refcounted() {
+            self.live_owned.push(val.id);
+        }
+    }
+
+    pub(super) fn remove_live_owned(&mut self, local: LocalId) {
+        if let Some(pos) = self.live_owned.iter().rposition(|&d| d == local) {
+            self.live_owned.remove(pos);
+        }
+    }
+
+    pub(super) fn consume_or_drop_temp(&mut self, val: &LoweredVal) {
+        if val.own == Ownership::Owned && val.ty.is_refcounted() {
+            self.remove_live_owned(val.id);
+            self.emit_drop(val.id);
+        }
+    }
+
+    pub(super) fn coerce_to_owned(&mut self, val: LoweredVal) -> LoweredVal {
+        if val.own == Ownership::Borrowed && val.ty.is_refcounted() && !val.is_null_sentinel {
+            let dup_id = self.emit_let(val.ty.clone(), HirRvalue::Dup(val.id));
+            self.push_live_owned(dup_id);
+            LoweredVal {
+                id: dup_id,
+                ty: val.ty,
+                own: Ownership::Owned,
+                is_null_sentinel: false,
+            }
+        } else {
+            val
+        }
+    }
+
+    pub(super) fn coerce_to_f64(&mut self, val: LoweredVal) -> LocalId {
+        if val.ty.is_f64() {
+            val.id
+        } else {
+            self.emit_let(HirType::F64, HirRvalue::IntToFloat(val.id))
+        }
+    }
+
+    pub(super) fn coerce_for_param(&mut self, val: LoweredVal, want: &ParamType) -> LoweredVal {
+        if want.is_f64() && !val.ty.is_f64() {
+            let id = self.emit_let(HirType::F64, HirRvalue::IntToFloat(val.id));
+            LoweredVal {
+                id,
+                ty: HirType::F64,
+                own: Ownership::Scalar,
+                is_null_sentinel: false,
+            }
+        } else if !want.is_f64() && val.ty.is_f64() {
+            let id = self.emit_let(HirType::Int, HirRvalue::ToInt(val.id));
+            LoweredVal {
+                id,
+                ty: HirType::Int,
+                own: Ownership::Scalar,
+                is_null_sentinel: false,
+            }
+        } else {
+            val
+        }
+    }
+
+    pub(super) fn expect_not(
+        &self,
+        val: &LoweredVal,
+        bad: &[FieldType],
+        what: &str,
+        ast_expr: &Expr,
+    ) -> Result<(), String> {
+        if let Some(ParamType::Kind(k)) = val.ty.to_param_type() {
+            if bad.contains(&k) {
+                eprintln!(
+                    "note: {} given a {} value ({})",
+                    what,
+                    k.name(),
+                    crate::compiler::ast::display::PrettyExpr::new(ast_expr, 0)
+                );
+                return Err("E024".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit_runtime_owned(
+        &mut self,
+        op: RuntimeOp,
+        args: Vec<LoweredVal>,
+        ret_ty: HirType,
+    ) -> Result<LoweredVal, String> {
+        let arg_ids: Vec<LocalId> = args.iter().map(|v| v.id).collect();
+        let res_id = self.emit_let(
+            ret_ty.clone(),
+            HirRvalue::RuntimeCall { op, args: arg_ids },
+        );
+        for v in &args {
+            self.consume_or_drop_temp(v);
+        }
+        let res = LoweredVal {
+            id: res_id,
+            ty: ret_ty,
+            own: Ownership::Owned,
+            is_null_sentinel: false,
+        };
+        self.push_live_owned_if_needed(&res);
+        Ok(res)
+    }
+
+    pub(super) fn emit_runtime_scalar(
+        &mut self,
+        op: RuntimeOp,
+        args: Vec<LoweredVal>,
+        ret_ty: HirType,
+    ) -> Result<LoweredVal, String> {
+        let arg_ids: Vec<LocalId> = args.iter().map(|v| v.id).collect();
+        let res_id = self.emit_let(
+            ret_ty.clone(),
+            HirRvalue::RuntimeCall { op, args: arg_ids },
+        );
+        for v in &args {
+            self.consume_or_drop_temp(v);
+        }
+        Ok(LoweredVal {
+            id: res_id,
+            ty: ret_ty,
+            own: Ownership::Scalar,
+            is_null_sentinel: false,
+        })
+    }
+
+    pub(super) fn unify_if_branches(
+        &mut self,
+        then_val: LoweredVal,
+        then_stmts: &mut Vec<HirStmt>,
+        then_live: &mut Vec<LocalId>,
+        else_val: LoweredVal,
+        else_stmts: &mut Vec<HirStmt>,
+        else_live: &mut Vec<LocalId>,
+    ) -> (HirBlock, HirBlock, HirType, Ownership, bool, Vec<LocalId>) {
+        if then_val.ty == HirType::Never && else_val.ty == HirType::Never {
+            return (
+                HirBlock {
+                    stmts: std::mem::take(then_stmts),
+                    result: then_val.id,
+                    result_ty: HirType::Never,
+                },
+                HirBlock {
+                    stmts: std::mem::take(else_stmts),
+                    result: else_val.id,
+                    result_ty: HirType::Never,
+                },
+                HirType::Never,
+                Ownership::Scalar,
+                false,
+                std::mem::take(then_live),
+            );
+        }
+        if then_val.ty == HirType::Never {
+            if else_val.own == Ownership::Owned {
+                remove_from(else_live, else_val.id);
+            }
+            return (
+                HirBlock {
+                    stmts: std::mem::take(then_stmts),
+                    result: then_val.id,
+                    result_ty: HirType::Never,
+                },
+                HirBlock {
+                    stmts: std::mem::take(else_stmts),
+                    result: else_val.id,
+                    result_ty: else_val.ty.clone(),
+                },
+                else_val.ty,
+                else_val.own,
+                else_val.is_null_sentinel,
+                std::mem::take(else_live),
+            );
+        }
+        if else_val.ty == HirType::Never {
+            if then_val.own == Ownership::Owned {
+                remove_from(then_live, then_val.id);
+            }
+            return (
+                HirBlock {
+                    stmts: std::mem::take(then_stmts),
+                    result: then_val.id,
+                    result_ty: then_val.ty.clone(),
+                },
+                HirBlock {
+                    stmts: std::mem::take(else_stmts),
+                    result: else_val.id,
+                    result_ty: HirType::Never,
+                },
+                then_val.ty,
+                then_val.own,
+                then_val.is_null_sentinel,
+                std::mem::take(then_live),
+            );
+        }
+
+        let (res_ty, res_null, then_is_null_for_ptr, else_is_null_for_ptr) =
+            merge_types(&then_val, &else_val);
+
+        let mut t_res = then_val.id;
+        let mut e_res = else_val.id;
+
+        if res_ty.is_f64() {
+            if !then_val.ty.is_f64() {
+                t_res = self.alloc_local();
+                then_stmts.push(HirStmt::Let {
+                    id: t_res,
+                    ty: HirType::F64,
+                    rvalue: HirRvalue::IntToFloat(then_val.id),
+                });
+            }
+            if !else_val.ty.is_f64() {
+                e_res = self.alloc_local();
+                else_stmts.push(HirStmt::Let {
+                    id: e_res,
+                    ty: HirType::F64,
+                    rvalue: HirRvalue::IntToFloat(else_val.id),
+                });
+            }
+        }
+
+        let t_eff_own = if then_is_null_for_ptr {
+            Ownership::Static
+        } else {
+            then_val.own
+        };
+        let e_eff_own = if else_is_null_for_ptr {
+            Ownership::Static
+        } else {
+            else_val.own
+        };
+
+        let res_own = if res_ty.is_refcounted() {
+            if t_eff_own == Ownership::Owned || e_eff_own == Ownership::Owned {
+                if t_eff_own == Ownership::Borrowed {
+                    let dup = self.alloc_local();
+                    then_stmts.push(HirStmt::Let {
+                        id: dup,
+                        ty: res_ty.clone(),
+                        rvalue: HirRvalue::Dup(t_res),
+                    });
+                    t_res = dup;
+                } else if then_val.own == Ownership::Owned {
+                    remove_from(then_live, then_val.id);
+                }
+                if e_eff_own == Ownership::Borrowed {
+                    let dup = self.alloc_local();
+                    else_stmts.push(HirStmt::Let {
+                        id: dup,
+                        ty: res_ty.clone(),
+                        rvalue: HirRvalue::Dup(e_res),
+                    });
+                    e_res = dup;
+                } else if else_val.own == Ownership::Owned {
+                    remove_from(else_live, else_val.id);
+                }
+                Ownership::Owned
+            } else if t_eff_own == Ownership::Borrowed || e_eff_own == Ownership::Borrowed {
+                Ownership::Borrowed
+            } else {
+                Ownership::Static
+            }
+        } else {
+            Ownership::Scalar
+        };
+
+        (
+            HirBlock {
+                stmts: std::mem::take(then_stmts),
+                result: t_res,
+                result_ty: res_ty.clone(),
+            },
+            HirBlock {
+                stmts: std::mem::take(else_stmts),
+                result: e_res,
+                result_ty: res_ty.clone(),
+            },
+            res_ty,
+            res_own,
+            res_null,
+            std::mem::take(then_live),
+        )
+    }
+}
+
+pub(super) fn merge_types(a: &LoweredVal, b: &LoweredVal) -> (HirType, bool, bool, bool) {
+    if a.ty == b.ty {
+        return (
+            a.ty.clone(),
+            a.is_null_sentinel && b.is_null_sentinel,
+            a.is_null_sentinel,
+            b.is_null_sentinel,
+        );
+    }
+    if a.ty.is_pointer_like() && b.is_null_sentinel {
+        return (a.ty.clone(), false, a.is_null_sentinel, true);
+    }
+    if b.ty.is_pointer_like() && a.is_null_sentinel {
+        return (b.ty.clone(), false, true, b.is_null_sentinel);
+    }
+    match (&a.ty, &b.ty) {
+        (HirType::Money, HirType::Int) | (HirType::Int, HirType::Money) => {
+            (HirType::Money, false, false, false)
+        }
+        (HirType::Bool, HirType::Int) | (HirType::Int, HirType::Bool) => {
+            (HirType::Int, false, false, false)
+        }
+        (HirType::F64, HirType::Int | HirType::Money | HirType::Bool)
+        | (HirType::Int | HirType::Money | HirType::Bool, HirType::F64) => {
+            (HirType::F64, false, false, false)
+        }
+        (HirType::Json, HirType::Str) | (HirType::Str, HirType::Json) => {
+            (HirType::Str, false, false, false)
+        }
+        _ => (a.ty.clone(), a.is_null_sentinel, a.is_null_sentinel, false),
+    }
+}
+
+fn remove_from(list: &mut Vec<LocalId>, local: LocalId) {
+    if let Some(pos) = list.iter().rposition(|&d| d == local) {
+        list.remove(pos);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::lexer::Lexer;
+    use crate::compiler::parser::Parser;
+
+    fn try_lower_src(src: &str) -> Result<HirModule, CompileError> {
+        let mut parser = Parser::new(Lexer::new(src), "unit.llm".to_string())?;
+        let exprs = parser.parse_module()?;
+        lower_module(&exprs, &LowerOptions::default())
+    }
+
+    fn lower_src(src: &str) -> HirModule {
+        try_lower_src(src).unwrap()
+    }
+
+    #[test]
+    fn explicit_dup_and_drop_for_borrowed_arg_to_owned_param() {
+        let m = lower_src(
+            ": take_str:int s:str\n    sl $ s\n\
+             : caller:int\n    L s sc \"a\" \"b\"\n    @1 take_str $ s\n",
+        );
+        let stmts = &m.functions[1].body.stmts;
+        assert!(stmts.iter().any(|st| matches!(st, HirStmt::Let { rvalue: HirRvalue::Dup(_), .. })));
+        assert!(stmts.iter().any(|st| matches!(st, HirStmt::Drop { .. })));
+    }
+
+    #[test]
+    fn returning_borrowed_shape_param_emits_dup() {
+        let m = lower_src(
+            "# Row id:int name:str\n\
+             : passthrough:Row r:Row\n    $ r\n",
+        );
+        let stmts = &m.functions[0].body.stmts;
+        assert!(stmts.iter().any(|st| matches!(st, HirStmt::Let { rvalue: HirRvalue::Dup(_), .. })));
+    }
+
+    #[test]
+    fn static_string_and_scalars_skip_dup_and_drop() {
+        let m = lower_src(
+            ": take_str:int s:str\n    0\n\
+             : take_int:int n:int\n    $ n\n\
+             : caller:int n:int\n    . @1 take_str \"lit\"\n    . @1 take_str 0\n    @1 take_int $ n\n",
+        );
+        let stmts = &m.functions[2].body.stmts;
+        assert!(!stmts.iter().any(|st| matches!(st, HirStmt::Let { rvalue: HirRvalue::Dup(_), .. })));
+        assert!(!stmts.iter().any(|st| matches!(st, HirStmt::Drop { .. })));
+    }
+
+    #[test]
+    fn unwind_drops_track_live_owned_temporaries() {
+        let m = lower_src(
+            ": may_fail:int n:int\n    ? lt $ n 0 ! \"neg\" $ n\n\
+             : caller:int n:int\n    L tmp sc \"id-\" str $ n\n    + @1 may_fail $ n sl $ tmp\n",
+        );
+        let caller = &m.functions[1];
+        let unwinds: Vec<_> = caller
+            .body
+            .stmts
+            .iter()
+            .filter_map(|st| match st {
+                HirStmt::Let {
+                    rvalue: HirRvalue::Call { callee, unwind_drops, .. },
+                    ..
+                } if callee.ends_with("may_fail") => Some(unwind_drops),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(unwinds.len(), 1);
+        assert_eq!(unwinds[0].len(), 1);
+    }
+
+    #[test]
+    fn if_reconciles_owned_and_borrowed_branches() {
+        let m = lower_src(
+            ": pick:str flag:int s:str\n    ? $ flag sc $ s \"!\" $ s\n",
+        );
+        let stmts = &m.functions[0].body.stmts;
+        // Borrowed branch must Dup so both branches yield Owned Str.
+        let has_dup_in_else = stmts.iter().any(|st| match st {
+            HirStmt::Let {
+                rvalue: HirRvalue::If { else_block, .. },
+                ..
+            } => else_block
+                .stmts
+                .iter()
+                .any(|bst| matches!(bst, HirStmt::Let { rvalue: HirRvalue::Dup(_), .. })),
+            _ => false,
+        });
+        assert!(has_dup_in_else);
+    }
+
+    #[test]
+    fn negative_ownership_and_type_errors() {
+        // Use after move (E004)
+        let uaf = try_lower_src(": sink:int s:str\n    0\n: bad:int s:str\n    . @1 sink > s sl $ s\n").unwrap_err();
+        assert!(uaf.code.contains("E004"), "{:?}", uaf);
+
+        // Double move (E005)
+        let dbl = try_lower_src(": sink:int s:str\n    0\n: bad:int s:str\n    . @1 sink > s @1 sink > s\n").unwrap_err();
+        assert!(dbl.code.contains("E005"), "{:?}", dbl);
+
+        // Unbalanced moves across If branches (E009)
+        let if_err = try_lower_src(": sink:int s:str\n    0\n: bad:int f:int s:str\n    ? $ f @1 sink > s 0\n").unwrap_err();
+        assert!(if_err.code.contains("E009"), "{:?}", if_err);
+
+        // Declared return type mismatch (E024)
+        let ret_err = try_lower_src(": bad:int\n    \"hello\"\n").unwrap_err();
+        assert!(ret_err.code.contains("E024"), "{:?}", ret_err);
+
+        // Raw 0 handle rejected in io read (E024)
+        let io_err = try_lower_src(": bad:str\n    ( 0\n").unwrap_err();
+        assert!(io_err.code.contains("E024"), "{:?}", io_err);
+    }
+}

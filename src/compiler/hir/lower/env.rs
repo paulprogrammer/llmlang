@@ -1,0 +1,262 @@
+use crate::compiler::ast::{Expr, FieldType, Param, ParamType};
+use crate::compiler::hir::LowerOptions;
+use std::collections::{HashMap, HashSet};
+
+/// Module-wide type and signature environment built from AST definitions and `.llmi` imports.
+#[derive(Debug, Clone)]
+pub struct ModuleLowerEnv {
+    pub module_name: String,
+    pub mangle_prefix: String,
+    pub parallel_threshold: usize,
+    pub max_parallel_depth: usize,
+    pub shapes: HashMap<String, Vec<String>>,
+    pub shape_types: HashMap<String, Vec<FieldType>>,
+    pub functions: HashMap<String, usize>,
+    pub param_types: HashMap<String, Vec<ParamType>>,
+    pub fn_returns: HashMap<String, ParamType>,
+    pub fn_final_names: HashMap<String, String>,
+    pub imports: HashMap<String, String>,
+    pub ffi_modules: HashSet<String>,
+    pub db_helpers: HashSet<String>,
+    pub templates: HashMap<String, (Vec<Param>, Expr)>,
+}
+
+impl ModuleLowerEnv {
+    pub fn from_exprs(exprs: &[Expr], opts: &LowerOptions) -> Self {
+        let mut shapes = HashMap::new();
+        let mut shape_types = HashMap::new();
+        let mut functions = HashMap::new();
+        let mut param_types = opts.imported_params.clone();
+        let mut fn_returns = opts.imported_returns.clone();
+        let mut imports = HashMap::new();
+        let mut db_helpers = HashSet::new();
+        let mut templates = HashMap::new();
+        let mut fn_final_names = HashMap::new();
+
+        for expr in exprs {
+            let actual = unwrap_metadata(expr);
+            match actual {
+                Expr::Shape(name, fields, _, types) => {
+                    shapes.insert(name.clone(), fields.clone());
+                    shape_types.insert(name.clone(), types.clone());
+                }
+                Expr::Import(module, symbol, arity) => {
+                    imports.insert(symbol.clone(), module.clone());
+                    functions.insert(symbol.clone(), *arity);
+                    if module == "db" && (symbol == "insert" || symbol == "get") {
+                        db_helpers.insert(symbol.clone());
+                    }
+                    let mangled = if module == "main" || module == "test" {
+                        symbol.clone()
+                    } else {
+                        format!("{}_{}", module, symbol)
+                    };
+                    fn_final_names.insert(symbol.clone(), mangled);
+                }
+                Expr::Define(name, params, body, exported, ret_ty) => {
+                    functions.insert(name.clone(), params.len());
+                    param_types.insert(name.clone(), params.iter().map(|p| p.ty.clone()).collect());
+                    fn_returns.insert(name.clone(), ret_ty.clone());
+
+                    let final_name = compute_final_name(
+                        &opts.module_name,
+                        &opts.mangle_prefix,
+                        name,
+                        *exported,
+                    );
+                    fn_final_names.insert(name.clone(), final_name.clone());
+
+                    if params.iter().any(|p| p.expand) {
+                        templates.insert(name.clone(), (params.clone(), (**body).clone()));
+                        templates.insert(final_name, (params.clone(), (**body).clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Self {
+            module_name: opts.module_name.clone(),
+            mangle_prefix: opts.mangle_prefix.clone(),
+            parallel_threshold: opts.parallel_threshold,
+            max_parallel_depth: opts.max_parallel_depth,
+            shapes,
+            shape_types,
+            functions,
+            param_types,
+            fn_returns,
+            fn_final_names,
+            imports,
+            ffi_modules: opts.ffi_modules.clone(),
+            db_helpers,
+            templates,
+        }
+    }
+
+    pub fn resolve_func_name(&self, name: &str) -> String {
+        if let Some(module) = self.imports.get(name) {
+            if module == "main" || module == "test" {
+                name.to_string()
+            } else {
+                format!("{}_{}", module, name)
+            }
+        } else if let Some(final_name) = self.fn_final_names.get(name) {
+            final_name.clone()
+        } else if name == "main" {
+            name.to_string()
+        } else {
+            format!("{}{}", self.mangle_prefix, name)
+        }
+    }
+
+    pub fn lookup_param_types(&self, name: &str, final_name: &str) -> Option<&[ParamType]> {
+        self.param_types
+            .get(name)
+            .or_else(|| self.param_types.get(final_name))
+            .map(Vec::as_slice)
+    }
+
+    pub fn lookup_return_type(&self, name: &str, final_name: &str) -> Option<&ParamType> {
+        self.fn_returns
+            .get(name)
+            .or_else(|| self.fn_returns.get(final_name))
+    }
+
+    pub fn is_ffi(&self, name: &str) -> bool {
+        self.imports
+            .get(name)
+            .is_some_and(|m| self.ffi_modules.contains(m))
+    }
+}
+
+pub fn unwrap_metadata(expr: &Expr) -> &Expr {
+    let mut cur = expr;
+    while let Expr::Metadata(_, _, t) = cur {
+        cur = t;
+    }
+    cur
+}
+
+pub fn compute_final_name(module_name: &str, mangle_prefix: &str, name: &str, exported: bool) -> String {
+    if name == "main" {
+        name.to_string()
+    } else if exported {
+        if module_name == "main" || module_name == "test" {
+            name.to_string()
+        } else {
+            format!("{}_{}", module_name, name)
+        }
+    } else {
+        format!("{}{}", mangle_prefix, name)
+    }
+}
+
+pub fn check_param_shapes(
+    fn_name: &str,
+    params: &[Param],
+    ret_ty: &ParamType,
+    shapes: &HashMap<String, Vec<String>>,
+) -> Result<(), String> {
+    for p in params {
+        if let Some(shape) = p.shape() {
+            if !shapes.contains_key(shape) {
+                eprintln!(
+                    "note: parameter '{}:{}' of '{}': no shape named '{}'",
+                    p.name, shape, fn_name, shape
+                );
+                return Err("E006".to_string());
+            }
+        }
+    }
+    if let ParamType::Shape(shape) = ret_ty {
+        if !shapes.contains_key(shape) {
+            eprintln!(
+                "note: return type '{}:{}': no shape named '{}'",
+                fn_name, shape, shape
+            );
+            return Err("E006".to_string());
+        }
+    }
+    Ok(())
+}
+
+pub fn typed_fields_csv(
+    shapes: &HashMap<String, Vec<String>>,
+    shape_types: &HashMap<String, Vec<FieldType>>,
+    shape: &str,
+) -> Option<String> {
+    let fields = shapes.get(shape)?;
+    let types = shape_types.get(shape)?;
+    Some(
+        fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| format!("{}:{}", f, types[i].name()))
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn final_name_mangling_handles_main_exported_and_private() {
+        assert_eq!(compute_final_name("billing", "billing_internal_", "main", false), "main");
+        assert_eq!(compute_final_name("main", "main_internal_", "helper", true), "helper");
+        assert_eq!(compute_final_name("billing", "billing_internal_", "charge", true), "billing_charge");
+        assert_eq!(compute_final_name("billing", "billing_internal_", "helper", false), "billing_internal_helper");
+    }
+
+    #[test]
+    fn check_param_shapes_validates_params_and_return_type() {
+        let mut shapes = HashMap::new();
+        shapes.insert("Invoice".to_string(), vec!["id".to_string()]);
+        let good = vec![Param {
+            name: "inv".to_string(),
+            expand: false,
+            ty: ParamType::Shape("Invoice".to_string()),
+        }];
+        assert!(check_param_shapes("ok", &good, &ParamType::Shape("Invoice".to_string()), &shapes).is_ok());
+
+        let bad_param = vec![Param {
+            name: "x".to_string(),
+            expand: false,
+            ty: ParamType::Shape("Missing".to_string()),
+        }];
+        assert_eq!(
+            check_param_shapes("bad", &bad_param, &ParamType::Kind(FieldType::Int), &shapes),
+            Err("E006".to_string())
+        );
+        assert_eq!(
+            check_param_shapes("bad_ret", &[], &ParamType::Shape("Missing".to_string()), &shapes),
+            Err("E006".to_string())
+        );
+    }
+
+    #[test]
+    fn typed_fields_csv_and_ffi_lookup_behave_as_expected() {
+        let exprs = vec![
+            Expr::Shape(
+                "Row".to_string(),
+                vec!["id".to_string(), "raw".to_string()],
+                false,
+                vec![FieldType::Int, FieldType::Json],
+            ),
+            Expr::Import("json".to_string(), "pack".to_string(), 2),
+        ];
+        let mut opts = LowerOptions::default();
+        opts.ffi_modules.insert("json".to_string());
+        let env = ModuleLowerEnv::from_exprs(&exprs, &opts);
+
+        assert_eq!(
+            typed_fields_csv(&env.shapes, &env.shape_types, "Row").as_deref(),
+            Some("id:int,raw:json")
+        );
+        assert!(typed_fields_csv(&env.shapes, &env.shape_types, "Nope").is_none());
+        assert_eq!(env.resolve_func_name("pack"), "json_pack");
+        assert!(env.is_ffi("pack"));
+        assert!(!env.is_ffi("local_fn"));
+    }
+}

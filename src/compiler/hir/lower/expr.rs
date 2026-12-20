@@ -1,0 +1,1637 @@
+use super::{
+    env::typed_fields_csv,
+    parallel::unify_sub_fn_blocks,
+    translate_to_opencl, Binding, FnLowerer, LoweredVal, NOT_MONEY, NUMERIC, TEXTUAL,
+};
+use crate::compiler::analysis::db_helpers::{get_sql, insert_sql, join_plan, valid_table};
+use crate::compiler::analysis::{sql_params, VariableState};
+use crate::compiler::ast::{Expr, FieldType, ParamType};
+use crate::compiler::hir::{
+    field_type_to_soa_col, HirRvalue, HirType, LocalId, Ownership, RuntimeOp,
+};
+use crate::compiler::lexer::Token;
+
+impl<'a> FnLowerer<'a> {
+    pub(super) fn shape_fields_csv(&self, inst: &LoweredVal, op_name: &str) -> Result<String, String> {
+        let HirType::Shape(ref shape_name) = inst.ty else {
+            eprintln!("note: {} requires a value with a declared shape type", op_name);
+            return Err("E006".to_string());
+        };
+        if shape_name.is_empty() {
+            eprintln!("note: {} requires a value with a declared shape type", op_name);
+            return Err("E006".to_string());
+        }
+        typed_fields_csv(&self.env.shapes, &self.env.shape_types, shape_name)
+            .ok_or_else(|| "E006".to_string())
+    }
+
+    /// Lightweight shape peek before lowering `Apply` arguments so DB helper SQL
+    /// generation (`insert`, `get`) and SQL parameter rewriting (`query`, `exec`)
+    /// can validate `E027`/`E025` and rewrite literal strings while preserving
+    /// left-to-right operand evaluation.
+    pub(super) fn peek_ast_shape(&self, expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::New(name, _) | Expr::Unpack(_, name) | Expr::Join(_, _, _, name) => {
+                Some(name.clone())
+            }
+            Expr::Map(e, _, _)
+            | Expr::Filter(e, _)
+            | Expr::Move(e)
+            | Expr::Borrow(e)
+            | Expr::MutBorrow(e) => self.peek_ast_shape(e),
+            Expr::Metadata(_, _, t) | Expr::Seq(_, t) => self.peek_ast_shape(t),
+            Expr::Expand(name) => self
+                .expand_map
+                .get(name)
+                .and_then(|&idx| self.bindings.get(idx))
+                .and_then(|b| match &b.ty {
+                    HirType::Shape(s) if !s.is_empty() => Some(s.clone()),
+                    _ => None,
+                }),
+            Expr::DeBruijn(idx) => self
+                .bindings
+                .len()
+                .checked_sub(1 + *idx)
+                .and_then(|i| self.bindings.get(i))
+                .and_then(|b| match &b.ty {
+                    HirType::Shape(s) if !s.is_empty() => Some(s.clone()),
+                    _ => None,
+                }),
+            Expr::Apply(f, args) => match (&**f, args.get(2)) {
+                (Expr::Identifier(name), Some(Expr::String(shape)))
+                    if name == "query" || (name == "get" && args.len() == 4) =>
+                {
+                    Some(shape.clone())
+                }
+                (Expr::Identifier(name), _) => match self.env.fn_returns.get(name) {
+                    Some(ParamType::Shape(s)) => Some(s.clone()),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub(super) fn verify_db_helper(&self, name: &str, args: &[Expr]) -> Result<(), String> {
+        let fail = |msg: String| -> Result<(), String> {
+            eprintln!("note: {}", msg);
+            Err("E027".to_string())
+        };
+        match args.get(1) {
+            Some(Expr::String(t)) if valid_table(t) => {}
+            Some(Expr::String(t)) => {
+                return fail(format!(
+                    "db {}: '{}' is not a table name (letters, digits and _, optionally schema.table); use db query/exec for anything else",
+                    name, t
+                ))
+            }
+            _ => {
+                return fail(format!(
+                    "db {} takes the table as a string literal; for a computed table use db query/exec",
+                    name
+                ))
+            }
+        }
+        let (value, what) = if name == "insert" {
+            (args.get(2), "rows")
+        } else {
+            (args.get(3), "key")
+        };
+        let shape = value.and_then(|v| self.peek_ast_shape(v));
+        match shape.as_ref().and_then(|s| self.env.shapes.get(s)) {
+            Some(fields) if !fields.is_empty() => {}
+            _ => {
+                return fail(format!(
+                    "db {}: cannot tell the shape of the {}; bind it from N, ju, db query, db get, jn or a function returning one",
+                    name, what
+                ))
+            }
+        }
+        if name == "get" {
+            match args.get(2) {
+                Some(Expr::String(s)) if self.env.shapes.contains_key(s) => {}
+                Some(Expr::String(s)) => return fail(format!("db get: result shape '{}' is not declared", s)),
+                _ => return fail("db get takes the result shape as a string literal".to_string()),
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn lower_expr(&mut self, expr: &Expr) -> Result<LoweredVal, String> {
+        match expr {
+            Expr::Integer(i) => {
+                let id = self.emit_let(HirType::Int, HirRvalue::IntConst(*i));
+                Ok(LoweredVal {
+                    id,
+                    ty: HirType::Int,
+                    own: Ownership::Scalar,
+                    is_null_sentinel: *i == 0,
+                })
+            }
+            Expr::Float(f) => {
+                let id = self.emit_let(HirType::F64, HirRvalue::FloatConst(*f));
+                Ok(LoweredVal {
+                    id,
+                    ty: HirType::F64,
+                    own: Ownership::Scalar,
+                    is_null_sentinel: false,
+                })
+            }
+            Expr::String(s) => {
+                let id = self.emit_let(HirType::Str, HirRvalue::StrConst(s.clone()));
+                Ok(LoweredVal {
+                    id,
+                    ty: HirType::Str,
+                    own: Ownership::Static,
+                    is_null_sentinel: false,
+                })
+            }
+            Expr::Identifier(name) => {
+                if !self.env.functions.contains_key(name) {
+                    return Err(format!("E013: Unknown identifier {}", name));
+                }
+                let resolved = self.env.resolve_func_name(name);
+                let ty = HirType::FnRef(name.clone());
+                let id = self.emit_let(ty.clone(), HirRvalue::FnRef(resolved));
+                Ok(LoweredVal {
+                    id,
+                    ty,
+                    own: Ownership::Scalar,
+                    is_null_sentinel: false,
+                })
+            }
+            Expr::DeBruijn(index) => self.lower_debruijn(*index),
+            Expr::Expand(name) => self.lower_expand(name),
+            Expr::Move(inner) => self.lower_move(inner),
+            Expr::Borrow(inner) | Expr::MutBorrow(inner) => self.lower_expr(inner),
+            Expr::BinaryOp(op, left, right) => self.lower_binary_op(op, left, right),
+            Expr::Let(_name, val_expr, body_expr) => self.lower_let(val_expr, body_expr),
+            Expr::Seq(e1, e2) => self.lower_seq(e1, e2),
+            Expr::If(cond_expr, then_expr, else_expr) => {
+                self.lower_if(cond_expr, then_expr, else_expr)
+            }
+            Expr::New(shape_name, count_expr) => self.lower_soa_new(shape_name, count_expr),
+            Expr::Get(inst_expr, field_name, index_expr) => {
+                self.lower_soa_get(inst_expr, field_name, index_expr)
+            }
+            Expr::Set(inst_expr, field_name, index_expr, val_expr) => {
+                self.lower_soa_set(inst_expr, field_name, index_expr, val_expr)
+            }
+            Expr::Pack(e) => self.lower_json_pack(e),
+            Expr::PackRow(e, idx_expr) => self.lower_json_pack_row(e, idx_expr),
+            Expr::PackRows(e) => self.lower_json_pack_rows(e),
+            Expr::Unpack(e, shape_name) => self.lower_json_unpack(e, shape_name),
+            Expr::Join(left, right, key, out) => self.lower_join(left, right, key, out),
+            Expr::Map(inst_expr, field_name, func_expr) => {
+                self.lower_soa_map(inst_expr, field_name, func_expr)
+            }
+            Expr::Filter(inst_expr, func_expr) => self.lower_soa_filter(inst_expr, func_expr),
+            Expr::Apply(func_expr, args) => self.lower_apply(func_expr, args),
+            Expr::Len(e) => {
+                let s = self.lower_expr(e)?;
+                let res_id = if s.ty.is_shape() {
+                    self.emit_let(HirType::Int, HirRvalue::SoaLen { inst: s.id })
+                } else {
+                    self.emit_let(
+                        HirType::Int,
+                        HirRvalue::RuntimeCall {
+                            op: RuntimeOp::StrLen,
+                            args: vec![s.id],
+                        },
+                    )
+                };
+                self.consume_or_drop_temp(&s);
+                Ok(LoweredVal {
+                    id: res_id,
+                    ty: HirType::Int,
+                    own: Ownership::Scalar,
+                    is_null_sentinel: false,
+                })
+            }
+            Expr::Cat(l, r) => {
+                let lv = self.lower_expr(l)?;
+                self.expect_not(&lv, &NUMERIC, "sc (string concatenation)", l)?;
+                let rv = self.lower_expr(r)?;
+                self.expect_not(&rv, &NUMERIC, "sc (string concatenation)", r)?;
+                self.emit_runtime_owned(RuntimeOp::StrCat, vec![lv, rv], HirType::Str)
+            }
+            Expr::Sub(s, b, l) => {
+                let sv = self.lower_expr(s)?;
+                self.expect_not(&sv, &NUMERIC, "ss/sp (substring)", s)?;
+                let bv = self.lower_expr(b)?;
+                let lv = self.lower_expr(l)?;
+                self.emit_runtime_owned(RuntimeOp::StrSub, vec![sv, bv, lv], HirType::Str)
+            }
+            Expr::Split(s, d, i) => {
+                let sv = self.lower_expr(s)?;
+                self.expect_not(&sv, &NUMERIC, "ss/sp (substring)", s)?;
+                let dv = self.lower_expr(d)?;
+                let iv = self.lower_expr(i)?;
+                self.emit_runtime_owned(RuntimeOp::StrSplit, vec![sv, dv, iv], HirType::Str)
+            }
+            Expr::Loc(s, p) => {
+                let sv = self.lower_expr(s)?;
+                self.expect_not(&sv, &NUMERIC, "a string search", s)?;
+                let pv = self.lower_expr(p)?;
+                self.expect_not(&pv, &NUMERIC, "a string search", p)?;
+                self.emit_runtime_scalar(RuntimeOp::StrLoc, vec![sv, pv], HirType::Int)
+            }
+            Expr::Reg(s, r) => {
+                let sv = self.lower_expr(s)?;
+                self.expect_not(&sv, &NUMERIC, "a string search", s)?;
+                let rv = self.lower_expr(r)?;
+                self.expect_not(&rv, &NUMERIC, "a string search", r)?;
+                self.emit_runtime_scalar(RuntimeOp::StrReg, vec![sv, rv], HirType::Bool)
+            }
+            Expr::Read(h) => self.lower_io_read(h),
+            Expr::Write(h, s) => self.lower_io_write(h, s),
+            Expr::Str(e) => {
+                let v = self.lower_expr(e)?;
+                self.expect_not(&v, &TEXTUAL, "str (number to text)", e)?;
+                let op = if v.ty.is_f64() {
+                    RuntimeOp::FloatToStr
+                } else {
+                    RuntimeOp::IntToStr
+                };
+                self.emit_runtime_owned(op, vec![v], HirType::Str)
+            }
+            Expr::MoneyOp(op, left, right) => self.lower_money_op(op, left, right),
+            Expr::MoneyStr(e) => {
+                let v = self.lower_expr(e)?;
+                self.expect_not(&v, &NOT_MONEY, "% str (money to text)", e)?;
+                self.emit_runtime_owned(RuntimeOp::MoneyToStr, vec![v], HirType::Str)
+            }
+            Expr::TimeNow => self.emit_runtime_scalar(RuntimeOp::TimeNow, vec![], HirType::Int),
+            Expr::TimeNano => self.emit_runtime_scalar(RuntimeOp::TimeNano, vec![], HirType::Int),
+            Expr::TimeZone => self.emit_runtime_owned(RuntimeOp::TimeZone, vec![], HirType::Str),
+            Expr::TimeGet(t, i) => {
+                let tv = self.lower_expr(t)?;
+                let iv = self.lower_expr(i)?;
+                self.emit_runtime_scalar(RuntimeOp::TimeGet, vec![tv, iv], HirType::Int)
+            }
+            Expr::TimeSet(y, m, d, h, mn, s) => {
+                let vals = vec![
+                    self.lower_expr(y)?,
+                    self.lower_expr(m)?,
+                    self.lower_expr(d)?,
+                    self.lower_expr(h)?,
+                    self.lower_expr(mn)?,
+                    self.lower_expr(s)?,
+                ];
+                self.emit_runtime_scalar(RuntimeOp::TimeSet, vals, HirType::Int)
+            }
+            Expr::TimeOp(op, left, right) => self.lower_time_op(op, left, right),
+            Expr::Env(k) => {
+                let kv = self.lower_expr(k)?;
+                self.emit_runtime_owned(RuntimeOp::EnvGet, vec![kv], HirType::Str)
+            }
+            Expr::HttpClient(method, url, body) => {
+                let vals = vec![
+                    self.lower_expr(method)?,
+                    self.lower_expr(url)?,
+                    self.lower_expr(body)?,
+                ];
+                self.emit_runtime_owned(RuntimeOp::HttpClient, vals, HirType::Str)
+            }
+            Expr::HttpServer(op, arg) => {
+                let ov = self.lower_expr(op)?;
+                let av = self.lower_expr(arg)?;
+                match &**op {
+                    Expr::Integer(0) => {
+                        self.emit_runtime_owned(RuntimeOp::HttpServer, vec![ov, av], HirType::Handle)
+                    }
+                    Expr::Integer(1) | Expr::Integer(2) | Expr::Integer(3) => {
+                        self.emit_runtime_owned(RuntimeOp::HttpServer, vec![ov, av], HirType::Str)
+                    }
+                    _ => self.emit_runtime_scalar(RuntimeOp::HttpServer, vec![ov, av], HirType::Int),
+                }
+            }
+            Expr::HttpHeader(req, name) => {
+                let rv = self.lower_expr(req)?;
+                let nv = self.lower_expr(name)?;
+                self.emit_runtime_owned(RuntimeOp::HttpHeader, vec![rv, nv], HirType::Str)
+            }
+            Expr::FileOpen(path, mode) => {
+                let pv = self.lower_expr(path)?;
+                let mv = self.lower_expr(mode)?;
+                self.emit_runtime_owned(RuntimeOp::FileOpen, vec![pv, mv], HirType::Handle)
+            }
+            Expr::OtelEmit(t, a1, a2, a3) => {
+                let vals = vec![
+                    self.lower_expr(t)?,
+                    self.lower_expr(a1)?,
+                    self.lower_expr(a2)?,
+                    self.lower_expr(a3)?,
+                ];
+                self.emit_runtime_scalar(RuntimeOp::OtelEmit, vals, HirType::Int)
+            }
+            Expr::Panic(e) => {
+                let msg = self.lower_expr(e)?;
+                if msg.ty != HirType::Never && !HirType::Str.accepts(&msg.ty) {
+                    eprintln!(
+                        "note: ! expects str message, got {} ({})",
+                        msg.ty.name(),
+                        crate::compiler::ast::display::PrettyExpr::new(e, 0)
+                    );
+                    return Err("E024".to_string());
+                }
+                let unwind_drops = self.live_owned.clone();
+                let id = self.emit_let(
+                    HirType::Never,
+                    HirRvalue::Panic {
+                        msg: msg.id,
+                        unwind_drops,
+                    },
+                );
+                Ok(LoweredVal {
+                    id,
+                    ty: HirType::Never,
+                    own: Ownership::Scalar,
+                    is_null_sentinel: false,
+                })
+            }
+            Expr::Trap(try_expr, fallback_expr) => {
+                let (captures, meta) = self.prepare_captures();
+                let (mut try_num_locals, mut try_block, try_val) =
+                    self.lower_sub_fn(try_expr, &captures, &meta, self.parallel_depth)?;
+                let (mut fallback_num_locals, mut fallback_block, fallback_val) =
+                    self.lower_sub_fn(fallback_expr, &captures, &meta, self.parallel_depth)?;
+
+                let (res_ty, res_own, res_null) = unify_sub_fn_blocks(
+                    &try_val,
+                    &mut try_block,
+                    &mut try_num_locals,
+                    &fallback_val,
+                    &mut fallback_block,
+                    &mut fallback_num_locals,
+                );
+
+                let unwind_drops = self.live_owned.clone();
+                let id = self.emit_let(
+                    res_ty.clone(),
+                    HirRvalue::Trap {
+                        captures,
+                        try_num_locals,
+                        try_block,
+                        fallback_num_locals,
+                        fallback_block,
+                        result_is_f64: res_ty.is_f64(),
+                        unwind_drops,
+                    },
+                );
+                let res = LoweredVal {
+                    id,
+                    ty: res_ty,
+                    own: res_own,
+                    is_null_sentinel: res_null,
+                };
+                self.push_live_owned_if_needed(&res);
+                Ok(res)
+            }
+            Expr::Metadata(tag, val, t) => {
+                let tv = self.lower_expr(tag)?;
+                self.consume_or_drop_temp(&tv);
+                let vv = self.lower_expr(val)?;
+                self.consume_or_drop_temp(&vv);
+                self.lower_expr(t)
+            }
+            Expr::Shape(..) | Expr::Import(..) => {
+                let id = self.emit_let(HirType::Int, HirRvalue::IntConst(0));
+                Ok(LoweredVal {
+                    id,
+                    ty: HirType::Int,
+                    own: Ownership::Scalar,
+                    is_null_sentinel: false,
+                })
+            }
+            Expr::Define(_, _, body, _, _) => self.lower_expr(body),
+        }
+    }
+
+    fn lower_debruijn(&self, index: usize) -> Result<LoweredVal, String> {
+        if index >= self.bindings.len() {
+            return Err("E003".to_string());
+        }
+        let actual = self.bindings.len() - 1 - index;
+        let b = &self.bindings[actual];
+        if b.state == VariableState::Moved {
+            return Err("E004".to_string());
+        }
+        let own = if b.own == Ownership::Owned {
+            Ownership::Borrowed
+        } else {
+            b.own
+        };
+        Ok(LoweredVal {
+            id: b.id,
+            ty: b.ty.clone(),
+            own,
+            is_null_sentinel: false,
+        })
+    }
+
+    fn lower_expand(&self, name: &str) -> Result<LoweredVal, String> {
+        let Some(&idx) = self.expand_map.get(name) else {
+            return Err(format!("E013: Unknown identifier {}", name));
+        };
+        if idx >= self.bindings.len() {
+            return Err("E003".to_string());
+        }
+        let b = &self.bindings[idx];
+        if b.state == VariableState::Moved {
+            return Err("E004".to_string());
+        }
+        let own = if b.own == Ownership::Owned {
+            Ownership::Borrowed
+        } else {
+            b.own
+        };
+        Ok(LoweredVal {
+            id: b.id,
+            ty: b.ty.clone(),
+            own,
+            is_null_sentinel: false,
+        })
+    }
+
+    fn lower_move(&mut self, inner: &Expr) -> Result<LoweredVal, String> {
+        match inner {
+            Expr::DeBruijn(index) => {
+                if *index >= self.bindings.len() {
+                    return Err("E003".to_string());
+                }
+                let actual = self.bindings.len() - 1 - *index;
+                let b = &mut self.bindings[actual];
+                if b.state == VariableState::Moved {
+                    return Err("E005".to_string());
+                }
+                if b.state == VariableState::Borrowed {
+                    return Err("E016".to_string());
+                }
+                b.state = VariableState::Moved;
+                Ok(LoweredVal {
+                    id: b.id,
+                    ty: b.ty.clone(),
+                    own: b.own,
+                    is_null_sentinel: false,
+                })
+            }
+            Expr::Expand(name) => {
+                let Some(&idx) = self.expand_map.get(name) else {
+                    return Err(format!("E013: Unknown identifier {}", name));
+                };
+                if idx >= self.bindings.len() {
+                    return Err("E003".to_string());
+                }
+                let b = &mut self.bindings[idx];
+                if b.state == VariableState::Moved {
+                    return Err("E005".to_string());
+                }
+                if b.state == VariableState::Borrowed {
+                    return Err("E016".to_string());
+                }
+                b.state = VariableState::Moved;
+                Ok(LoweredVal {
+                    id: b.id,
+                    ty: b.ty.clone(),
+                    own: b.own,
+                    is_null_sentinel: false,
+                })
+            }
+            _ => self.lower_expr(inner),
+        }
+    }
+
+    fn lower_binary_op(&mut self, op: &Token, left: &Expr, right: &Expr) -> Result<LoweredVal, String> {
+        match op {
+            Token::Add
+            | Token::Sub
+            | Token::Mul
+            | Token::Div
+            | Token::BitAnd
+            | Token::BitOr
+            | Token::BitXor
+            | Token::Eq
+            | Token::Lt
+            | Token::Gt => {}
+            _ => return Err("E008".to_string()),
+        }
+
+        let lhs = if self.parallel_depth < self.env.max_parallel_depth
+            && left.is_pure()
+            && left.complexity() > self.env.parallel_threshold
+        {
+            let (handle, ty, own, is_null) = self.lower_parallel_fork(left)?;
+            let joined = self.emit_let(
+                ty.clone(),
+                HirRvalue::ParallelJoin {
+                    handle,
+                    result_is_f64: ty.is_f64(),
+                    unwind_drops: self.live_owned.clone(),
+                },
+            );
+            let v = LoweredVal {
+                id: joined,
+                ty,
+                own,
+                is_null_sentinel: is_null,
+            };
+            self.push_live_owned_if_needed(&v);
+            v
+        } else {
+            self.lower_expr(left)?
+        };
+        let rhs = self.lower_expr(right)?;
+
+        if matches!(
+            op,
+            Token::Add
+                | Token::Sub
+                | Token::Mul
+                | Token::Div
+                | Token::BitAnd
+                | Token::BitOr
+                | Token::BitXor
+        ) {
+            self.expect_not(&lhs, &TEXTUAL, "arithmetic", left)?;
+            self.expect_not(&rhs, &TEXTUAL, "arithmetic", right)?;
+        }
+
+        let res_ty = match op {
+            Token::Eq | Token::Lt | Token::Gt => HirType::Bool,
+            _ if lhs.ty.is_f64() || rhs.ty.is_f64() => HirType::F64,
+            _ if matches!(lhs.ty, HirType::Money) || matches!(rhs.ty, HirType::Money) => {
+                HirType::Money
+            }
+            _ => HirType::Int,
+        };
+
+        let res_id = if lhs.ty.is_f64() || rhs.ty.is_f64() {
+            let lf = self.coerce_to_f64(lhs.clone());
+            let rf = self.coerce_to_f64(rhs.clone());
+            self.emit_let(res_ty.clone(), HirRvalue::FloatBinOp { op: op.clone(), lhs: lf, rhs: rf })
+        } else {
+            self.emit_let(
+                res_ty.clone(),
+                HirRvalue::IntBinOp {
+                    op: op.clone(),
+                    lhs: lhs.id,
+                    rhs: rhs.id,
+                },
+            )
+        };
+
+        self.consume_or_drop_temp(&lhs);
+        self.consume_or_drop_temp(&rhs);
+
+        Ok(LoweredVal {
+            id: res_id,
+            ty: res_ty,
+            own: Ownership::Scalar,
+            is_null_sentinel: false,
+        })
+    }
+
+    fn lower_let(&mut self, val_expr: &Expr, body_expr: &Expr) -> Result<LoweredVal, String> {
+        let val = self.lower_expr(val_expr)?;
+        self.bindings.push(Binding {
+            id: val.id,
+            ty: val.ty.clone(),
+            own: val.own,
+            state: VariableState::Available,
+        });
+        let mut body = self.lower_expr(body_expr)?;
+        let binding = self.bindings.pop().unwrap();
+        if binding.own == Ownership::Owned
+            && binding.state == VariableState::Available
+            && binding.ty.is_refcounted()
+        {
+            if body.ty == HirType::Never {
+                self.remove_live_owned(binding.id);
+            } else {
+                if body.own == Ownership::Borrowed && body.ty.is_refcounted() {
+                    body = self.coerce_to_owned(body);
+                }
+                self.remove_live_owned(binding.id);
+                self.emit_drop(binding.id);
+            }
+        }
+        Ok(body)
+    }
+
+    fn lower_seq(&mut self, e1: &Expr, e2: &Expr) -> Result<LoweredVal, String> {
+        if let Expr::HttpClient(method, url, body) = e1 {
+            let m_val = self.lower_expr(method)?;
+            let u_val = self.lower_expr(url)?;
+            let b_val = self.lower_expr(body)?;
+            self.emit_let(
+                HirType::Int,
+                HirRvalue::RuntimeCall {
+                    op: RuntimeOp::AsyncHttp,
+                    args: vec![m_val.id, u_val.id, b_val.id],
+                },
+            );
+            self.consume_or_drop_temp(&m_val);
+            self.consume_or_drop_temp(&u_val);
+            self.consume_or_drop_temp(&b_val);
+            return self.lower_expr(e2);
+        }
+        let v1 = self.lower_expr(e1)?;
+        self.consume_or_drop_temp(&v1);
+        self.lower_expr(e2)
+    }
+
+    fn lower_if(&mut self, cond_expr: &Expr, then_expr: &Expr, else_expr: &Expr) -> Result<LoweredVal, String> {
+        let cond = self.lower_expr(cond_expr)?;
+        self.consume_or_drop_temp(&cond);
+
+        let saved_states: Vec<VariableState> = self.bindings.iter().map(|b| b.state).collect();
+        let saved_live = self.live_owned.clone();
+        let outer_stmts = std::mem::take(&mut self.stmts);
+
+        // Then branch
+        let then_val = self.lower_expr(then_expr)?;
+        let then_states: Vec<VariableState> = self.bindings.iter().map(|b| b.state).collect();
+        let mut then_live = self.live_owned.clone();
+        let mut then_stmts = std::mem::take(&mut self.stmts);
+
+        // Restore before else branch
+        for (b, st) in self.bindings.iter_mut().zip(saved_states.iter()) {
+            b.state = *st;
+        }
+        self.live_owned = saved_live;
+
+        // Else branch
+        let else_val = self.lower_expr(else_expr)?;
+        let else_states: Vec<VariableState> = self.bindings.iter().map(|b| b.state).collect();
+        let mut else_live = self.live_owned.clone();
+        let mut else_stmts = std::mem::take(&mut self.stmts);
+
+        self.stmts = outer_stmts;
+
+        if then_states != else_states {
+            return Err("E009".to_string());
+        }
+
+        let (then_block, else_block, res_ty, res_own, res_null, post_live) =
+            self.unify_if_branches(
+                then_val,
+                &mut then_stmts,
+                &mut then_live,
+                else_val,
+                &mut else_stmts,
+                &mut else_live,
+            );
+
+        let res_id = self.emit_let(
+            res_ty.clone(),
+            HirRvalue::If {
+                cond: cond.id,
+                then_block,
+                else_block,
+            },
+        );
+        self.live_owned = post_live;
+        let res = LoweredVal {
+            id: res_id,
+            ty: res_ty,
+            own: res_own,
+            is_null_sentinel: res_null,
+        };
+        self.push_live_owned_if_needed(&res);
+        Ok(res)
+    }
+
+    fn lower_soa_new(&mut self, shape_name: &str, count_expr: &Expr) -> Result<LoweredVal, String> {
+        let Some(types) = self.env.shape_types.get(shape_name) else {
+            return Err("E006".to_string());
+        };
+        let col_types: Vec<u8> = types.iter().copied().map(field_type_to_soa_col).collect();
+        let count = self.lower_expr(count_expr)?;
+        let id = self.emit_let(
+            HirType::Shape(shape_name.to_string()),
+            HirRvalue::SoaNew {
+                col_types,
+                count: count.id,
+            },
+        );
+        self.consume_or_drop_temp(&count);
+        let res = LoweredVal {
+            id,
+            ty: HirType::Shape(shape_name.to_string()),
+            own: Ownership::Owned,
+            is_null_sentinel: false,
+        };
+        self.push_live_owned_if_needed(&res);
+        Ok(res)
+    }
+
+    fn lower_soa_get(&mut self, inst_expr: &Expr, field_name: &str, index_expr: &Expr) -> Result<LoweredVal, String> {
+        let inst = self.lower_expr(inst_expr)?;
+        let index = self.lower_expr(index_expr)?;
+        let HirType::Shape(ref shape_name) = inst.ty else {
+            eprintln!(
+                "note: G on '{}' requires a value with a declared shape type",
+                field_name
+            );
+            return Err("E024".to_string());
+        };
+        let fields = self.env.shapes.get(shape_name).ok_or_else(|| "E006".to_string())?;
+        let Some(pos) = fields.iter().position(|f| f == field_name) else {
+            eprintln!("note: shape '{}' has no field '{}'", shape_name, field_name);
+            return Err("E007".to_string());
+        };
+        let ft = self
+            .env
+            .shape_types
+            .get(shape_name)
+            .and_then(|ts| ts.get(pos))
+            .copied()
+            .unwrap_or(FieldType::Int);
+        let ret_ty = HirType::from_field_type(ft);
+        let loaded_id = self.emit_let(
+            ret_ty.clone(),
+            HirRvalue::SoaGet {
+                inst: inst.id,
+                field_idx: (pos + 1) as u64,
+                is_f64: ft == FieldType::F64,
+                index: index.id,
+            },
+        );
+        self.consume_or_drop_temp(&index);
+        let mut res = LoweredVal {
+            id: loaded_id,
+            ty: ret_ty,
+            own: if matches!(ft, FieldType::Str | FieldType::Bytes | FieldType::Json) {
+                Ownership::Borrowed
+            } else {
+                Ownership::Scalar
+            },
+            is_null_sentinel: false,
+        };
+        if inst.own == Ownership::Owned && res.ty.is_refcounted() {
+            // Preserve loaded string/bytes before dropping the temporary instance.
+            res = self.coerce_to_owned(res);
+        }
+        self.consume_or_drop_temp(&inst);
+        Ok(res)
+    }
+
+    fn lower_soa_set(
+        &mut self,
+        inst_expr: &Expr,
+        field_name: &str,
+        index_expr: &Expr,
+        val_expr: &Expr,
+    ) -> Result<LoweredVal, String> {
+        let inst = self.lower_expr(inst_expr)?;
+        let index = self.lower_expr(index_expr)?;
+        let val = self.lower_expr(val_expr)?;
+
+        let HirType::Shape(ref shape_name) = inst.ty else {
+            eprintln!(
+                "note: S on '{}' requires a value with a declared shape type",
+                field_name
+            );
+            return Err("E024".to_string());
+        };
+        let fields = self.env.shapes.get(shape_name).ok_or_else(|| "E006".to_string())?;
+        let Some(pos) = fields.iter().position(|f| f == field_name) else {
+            eprintln!("note: shape '{}' has no field '{}'", shape_name, field_name);
+            return Err("E007".to_string());
+        };
+        let ft = self
+            .env
+            .shape_types
+            .get(shape_name)
+            .and_then(|ts| ts.get(pos))
+            .copied()
+            .unwrap_or(FieldType::Int);
+        let is_ptr = matches!(ft, FieldType::Str | FieldType::Bytes | FieldType::Json);
+        if !(val.is_null_sentinel && is_ptr) {
+            if let Some(ParamType::Kind(given)) = val.ty.to_param_type() {
+                if !ft.accepts(given) {
+                    eprintln!(
+                        "note: field '{}' of shape '{}' is {}; the value stored is {}",
+                        field_name,
+                        shape_name,
+                        ft.name(),
+                        given.name()
+                    );
+                    return Err("E024".to_string());
+                }
+            }
+        }
+
+        let stored_val = if ft == FieldType::F64 && !val.ty.is_f64() {
+            let id = self.coerce_to_f64(val.clone());
+            LoweredVal {
+                id,
+                ty: HirType::F64,
+                own: Ownership::Scalar,
+                is_null_sentinel: false,
+            }
+        } else {
+            val.clone()
+        };
+
+        let (final_stored, transferred) =
+            if is_ptr && !val.is_null_sentinel && val.own != Ownership::Static {
+                let owned = self.coerce_to_owned(stored_val);
+                if owned.own == Ownership::Owned {
+                    self.remove_live_owned(owned.id);
+                }
+                (owned, true)
+            } else {
+                (stored_val, false)
+            };
+
+        self.emit_let(
+            final_stored.ty.clone(),
+            HirRvalue::SoaSet {
+                inst: inst.id,
+                field_idx: (pos + 1) as u64,
+                is_f64: ft == FieldType::F64,
+                is_ptr,
+                index: index.id,
+                val: final_stored.id,
+            },
+        );
+        self.consume_or_drop_temp(&index);
+
+        let mut res = LoweredVal {
+            id: final_stored.id,
+            ty: final_stored.ty,
+            own: if transferred {
+                Ownership::Borrowed
+            } else {
+                final_stored.own
+            },
+            is_null_sentinel: final_stored.is_null_sentinel,
+        };
+        if inst.own == Ownership::Owned && transferred && res.ty.is_refcounted() {
+            res = self.coerce_to_owned(res);
+        }
+        self.consume_or_drop_temp(&inst);
+        Ok(res)
+    }
+
+    fn lower_json_pack(&mut self, e: &Expr) -> Result<LoweredVal, String> {
+        let inst = self.lower_expr(e)?;
+        let csv = self.shape_fields_csv(&inst, "jp")?;
+        let csv_id = self.emit_let(HirType::Str, HirRvalue::StrConst(csv));
+        let res_id = self.emit_let(
+            HirType::Str,
+            HirRvalue::RuntimeCall {
+                op: RuntimeOp::JsonPack,
+                args: vec![inst.id, csv_id],
+            },
+        );
+        self.consume_or_drop_temp(&inst);
+        let res = LoweredVal {
+            id: res_id,
+            ty: HirType::Str,
+            own: Ownership::Owned,
+            is_null_sentinel: false,
+        };
+        self.push_live_owned_if_needed(&res);
+        Ok(res)
+    }
+
+    fn lower_json_pack_row(&mut self, e: &Expr, idx_expr: &Expr) -> Result<LoweredVal, String> {
+        let inst = self.lower_expr(e)?;
+        let idx = self.lower_expr(idx_expr)?;
+        let csv = self.shape_fields_csv(&inst, "jpo")?;
+        if idx.ty != HirType::Never && !HirType::Int.accepts(&idx.ty) {
+            eprintln!("note: jpo index must be int, got {}", idx.ty.name());
+            return Err("E024".to_string());
+        }
+        let csv_id = self.emit_let(HirType::Str, HirRvalue::StrConst(csv));
+        let res_id = self.emit_let(
+            HirType::Str,
+            HirRvalue::RuntimeCall {
+                op: RuntimeOp::JsonPackRow,
+                args: vec![inst.id, csv_id, idx.id],
+            },
+        );
+        self.consume_or_drop_temp(&idx);
+        self.consume_or_drop_temp(&inst);
+        let res = LoweredVal {
+            id: res_id,
+            ty: HirType::Str,
+            own: Ownership::Owned,
+            is_null_sentinel: false,
+        };
+        self.push_live_owned_if_needed(&res);
+        Ok(res)
+    }
+
+    fn lower_json_pack_rows(&mut self, e: &Expr) -> Result<LoweredVal, String> {
+        let inst = self.lower_expr(e)?;
+        let csv = self.shape_fields_csv(&inst, "jpa")?;
+        let csv_id = self.emit_let(HirType::Str, HirRvalue::StrConst(csv));
+        let res_id = self.emit_let(
+            HirType::Str,
+            HirRvalue::RuntimeCall {
+                op: RuntimeOp::JsonPackRows,
+                args: vec![inst.id, csv_id],
+            },
+        );
+        self.consume_or_drop_temp(&inst);
+        let res = LoweredVal {
+            id: res_id,
+            ty: HirType::Str,
+            own: Ownership::Owned,
+            is_null_sentinel: false,
+        };
+        self.push_live_owned_if_needed(&res);
+        Ok(res)
+    }
+
+    fn lower_json_unpack(&mut self, e: &Expr, shape_name: &str) -> Result<LoweredVal, String> {
+        let json = self.lower_expr(e)?;
+        let csv = typed_fields_csv(&self.env.shapes, &self.env.shape_types, shape_name)
+            .ok_or_else(|| "E006".to_string())?;
+        let csv_id = self.emit_let(HirType::Str, HirRvalue::StrConst(csv));
+        let ty = HirType::Shape(shape_name.to_string());
+        let res_id = self.emit_let(
+            ty.clone(),
+            HirRvalue::RuntimeCall {
+                op: RuntimeOp::JsonUnpack,
+                args: vec![json.id, csv_id],
+            },
+        );
+        self.consume_or_drop_temp(&json);
+        let res = LoweredVal {
+            id: res_id,
+            ty,
+            own: Ownership::Owned,
+            is_null_sentinel: false,
+        };
+        self.push_live_owned_if_needed(&res);
+        Ok(res)
+    }
+
+    fn lower_join(&mut self, left: &Expr, right: &Expr, key: &str, out: &str) -> Result<LoweredVal, String> {
+        let l = self.lower_expr(left)?;
+        let r = self.lower_expr(right)?;
+        let shape_info = |v: &LoweredVal, which: &str| -> Result<(Vec<String>, Vec<FieldType>), String> {
+            if let HirType::Shape(ref s) = v.ty {
+                if let (Some(f), Some(t)) = (self.env.shapes.get(s), self.env.shape_types.get(s)) {
+                    return Ok((f.clone(), t.clone()));
+                }
+            }
+            eprintln!(
+                "note: jn cannot tell the shape of the {} input; bind it from N, ju, db query, db get, jn or a function returning one",
+                which
+            );
+            Err("E027".to_string())
+        };
+        let (lf, lt) = shape_info(&l, "left")?;
+        let (rf, rt) = shape_info(&r, "right")?;
+        let of = self.env.shapes.get(out).cloned().ok_or_else(|| {
+            eprintln!("note: jn output shape '{}' is not declared", out);
+            "E027".to_string()
+        })?;
+        let plan = join_plan(&lf, &lt, &rf, &rt, key, &of).map_err(|e| {
+            eprintln!("note: {}", e);
+            "E027".to_string()
+        })?;
+        let lk_id = self.emit_let(HirType::Int, HirRvalue::IntConst(plan.left_key as i64));
+        let rk_id = self.emit_let(HirType::Int, HirRvalue::IntConst(plan.right_key as i64));
+        let plan_id = self.emit_let(HirType::Str, HirRvalue::StrConst(plan.encode()));
+        let ty = HirType::Shape(out.to_string());
+        let res_id = self.emit_let(
+            ty.clone(),
+            HirRvalue::RuntimeCall {
+                op: RuntimeOp::ShapeJoin,
+                args: vec![l.id, r.id, lk_id, rk_id, plan_id],
+            },
+        );
+        self.consume_or_drop_temp(&l);
+        self.consume_or_drop_temp(&r);
+        let res = LoweredVal {
+            id: res_id,
+            ty,
+            own: Ownership::Owned,
+            is_null_sentinel: false,
+        };
+        self.push_live_owned_if_needed(&res);
+        Ok(res)
+    }
+
+    fn lower_soa_map(
+        &mut self,
+        inst_expr: &Expr,
+        field_name: &str,
+        func_expr: &Expr,
+    ) -> Result<LoweredVal, String> {
+        let inst = self.lower_expr(inst_expr)?;
+        let HirType::Shape(ref shape_name) = inst.ty else {
+            return Err("E006".to_string());
+        };
+        let fields = self.env.shapes.get(shape_name).ok_or_else(|| "E006".to_string())?;
+        let Some(pos) = fields.iter().position(|f| f == field_name) else {
+            eprintln!("note: shape '{}' has no field '{}'", shape_name, field_name);
+            return Err("E007".to_string());
+        };
+        let field_idx = pos + 1;
+        let col_types: Vec<u8> = self
+            .env
+            .shape_types
+            .get(shape_name)
+            .map(|ts| ts.iter().copied().map(field_type_to_soa_col).collect())
+            .unwrap_or_else(|| vec![crate::compiler::hir::SOA_COL_INT; fields.len()]);
+        let is_f64_col = col_types[pos] == crate::compiler::hir::SOA_COL_F64;
+
+        let mut func_name = None;
+        let mut ocl_kernel = None;
+        if let Expr::Identifier(name) = func_expr {
+            if !self.env.functions.contains_key(name) {
+                return Err("E010".to_string());
+            }
+            let resolved = self.env.resolve_func_name(name);
+            if !is_f64_col {
+                if let Some((params, body)) = self.env.templates.get(&resolved) {
+                    ocl_kernel = translate_to_opencl(params, body);
+                }
+            }
+            func_name = Some(resolved);
+        }
+
+        let unwind_drops = self.live_owned.clone();
+        let res_id = self.emit_let(
+            inst.ty.clone(),
+            HirRvalue::SoaMap {
+                inst: inst.id,
+                col_types,
+                field_idx,
+                func_name,
+                ocl_kernel,
+                unwind_drops,
+            },
+        );
+        let res = LoweredVal {
+            id: res_id,
+            ty: inst.ty.clone(),
+            own: Ownership::Owned,
+            is_null_sentinel: false,
+        };
+        self.push_live_owned_if_needed(&res);
+        self.consume_or_drop_temp(&inst);
+        Ok(res)
+    }
+
+    fn lower_soa_filter(&mut self, inst_expr: &Expr, func_expr: &Expr) -> Result<LoweredVal, String> {
+        let inst = self.lower_expr(inst_expr)?;
+        let HirType::Shape(ref shape_name) = inst.ty else {
+            return Err("E006".to_string());
+        };
+        let fields = self.env.shapes.get(shape_name).ok_or_else(|| "E006".to_string())?;
+        let col_types: Vec<u8> = self
+            .env
+            .shape_types
+            .get(shape_name)
+            .map(|ts| ts.iter().copied().map(field_type_to_soa_col).collect())
+            .unwrap_or_else(|| vec![crate::compiler::hir::SOA_COL_INT; fields.len()]);
+        let pred_name = if let Expr::Identifier(name) = func_expr {
+            if !self.env.functions.contains_key(name) {
+                return Err("E010".to_string());
+            }
+            Some(self.env.resolve_func_name(name))
+        } else {
+            None
+        };
+
+        let unwind_drops = self.live_owned.clone();
+        let res_id = self.emit_let(
+            inst.ty.clone(),
+            HirRvalue::SoaFilter {
+                inst: inst.id,
+                col_types,
+                pred_name,
+                unwind_drops,
+            },
+        );
+        let res = LoweredVal {
+            id: res_id,
+            ty: inst.ty.clone(),
+            own: Ownership::Owned,
+            is_null_sentinel: false,
+        };
+        self.push_live_owned_if_needed(&res);
+        self.consume_or_drop_temp(&inst);
+        Ok(res)
+    }
+
+    fn lower_apply(&mut self, func_expr: &Expr, args: &[Expr]) -> Result<LoweredVal, String> {
+        let Expr::Identifier(name) = func_expr else {
+            return Err("E012".to_string());
+        };
+        if self.env.db_helpers.contains(name) {
+            self.verify_db_helper(name, args)?;
+        }
+        let is_db_mod = self.env.imports.get(name).is_some_and(|m| m == "db");
+        let is_db_query = name == "query" && is_db_mod;
+        let is_db_call = (name == "query" || name == "exec") && is_db_mod;
+        let params_idx = if name == "query" { 3 } else { 2 };
+        if is_db_call && args.len() == params_idx + 1 {
+            if let Some(Expr::String(sql)) = args.get(1) {
+                let shape = self.peek_ast_shape(&args[params_idx]);
+                let fields = shape
+                    .as_ref()
+                    .and_then(|s| self.env.shapes.get(s))
+                    .cloned()
+                    .unwrap_or_default();
+                let known = shape.as_deref().map(|s| (s, fields.as_slice()));
+                if let Err(e) = sql_params::resolve(sql, known, self.env.shapes.iter()) {
+                    eprintln!("note: {}", e);
+                    return Err("E025".to_string());
+                }
+            }
+        }
+        if !self.env.functions.contains_key(name) {
+            eprintln!("note: unknown function '{}' (not defined or imported)", name);
+            return Err("E010".to_string());
+        }
+
+        // Rewrite DB helper SQL / column-list string args before lowering operands.
+        let effective_args = self.rewrite_db_args(name, args, is_db_mod, is_db_query, is_db_call, params_idx);
+
+        // Lower arguments left-to-right, forking complex pure leading args when enabled.
+        let lowered_args = self.lower_call_args(&effective_args)?;
+
+        // Type-check lowered arguments against callee parameter types (E024).
+        let resolved = self.env.resolve_func_name(name);
+        if let Some(types) = self.env.lookup_param_types(name, &resolved) {
+            self.check_call_arg_types(name, args, &lowered_args, types)?;
+        }
+
+        // Inline template expansion (`expand` parameters)
+        if let Some((params, body)) = self.env.templates.get(&resolved).cloned() {
+            return self.expand_template_call(&params, &body, lowered_args);
+        }
+
+        // Determine return type and ownership
+        let ret_param_ty = self
+            .env
+            .lookup_return_type(name, &resolved)
+            .cloned()
+            .unwrap_or(ParamType::Kind(FieldType::Int));
+        let ret_ty = if is_db_query || (is_db_mod && name == "get" && args.len() == 4) {
+            if let Some(Expr::String(s)) = args.get(2) {
+                HirType::Shape(s.clone())
+            } else {
+                HirType::from_param_type(&ret_param_ty)
+            }
+        } else {
+            HirType::from_param_type(&ret_param_ty)
+        };
+
+        let is_ffi = self.env.is_ffi(name);
+        let param_decls = self.env.lookup_param_types(name, &resolved).map(|s| s.to_vec());
+
+        if is_ffi {
+            return self.emit_ffi_call(&resolved, ret_ty, lowered_args, param_decls.as_deref());
+        }
+
+        // User / llmlang function call
+        let mut arg_ids = Vec::with_capacity(lowered_args.len());
+        let mut drop_after: Vec<LoweredVal> = Vec::new();
+
+        for (i, val) in lowered_args.into_iter().enumerate() {
+            let want = param_decls.as_ref().and_then(|v| v.get(i));
+            if let Some(want_ty) = want {
+                if want_ty.callee_drops() {
+                    let owned = self.coerce_to_owned(val);
+                    if owned.own == Ownership::Owned {
+                        self.remove_live_owned(owned.id);
+                    }
+                    arg_ids.push(owned.id);
+                    continue;
+                }
+                let coerced = self.coerce_for_param(val.clone(), want_ty);
+                if val.own == Ownership::Owned {
+                    drop_after.push(val);
+                }
+                arg_ids.push(coerced.id);
+            } else {
+                if val.own == Ownership::Owned {
+                    drop_after.push(val.clone());
+                }
+                arg_ids.push(val.id);
+            }
+        }
+
+        let unwind_drops = self.live_owned.clone();
+        let call_id = self.emit_let(
+            ret_ty.clone(),
+            HirRvalue::Call {
+                callee: resolved,
+                args: arg_ids,
+                is_ffi: false,
+                unwind_drops,
+            },
+        );
+        for val in &drop_after {
+            self.consume_or_drop_temp(val);
+        }
+        let res_own = if ret_ty.is_refcounted() {
+            Ownership::Owned
+        } else {
+            Ownership::Scalar
+        };
+        let res = LoweredVal {
+            id: call_id,
+            ty: ret_ty,
+            own: res_own,
+            is_null_sentinel: false,
+        };
+        self.push_live_owned_if_needed(&res);
+        Ok(res)
+    }
+
+    fn rewrite_db_args(
+        &self,
+        name: &str,
+        args: &[Expr],
+        is_db_mod: bool,
+        is_db_query: bool,
+        is_db_call: bool,
+        params_idx: usize,
+    ) -> Vec<Expr> {
+        let db_helper = is_db_mod
+            && ((name == "insert" && args.len() == 3) || (name == "get" && args.len() == 4));
+        let mut effective_args = Vec::with_capacity(args.len());
+        for (i, arg) in args.iter().enumerate() {
+            let final_arg = if db_helper && (i == 1 || (i == 2 && name == "get")) {
+                let fields_of = |e: &Expr| {
+                    self.peek_ast_shape(e)
+                        .and_then(|s| self.env.shapes.get(&s).cloned())
+                        .unwrap_or_default()
+                };
+                match (name, i, &args[1], &args[2]) {
+                    ("insert", 1, Expr::String(table), rows) => {
+                        Expr::String(insert_sql(table, &fields_of(rows)))
+                    }
+                    ("get", 1, Expr::String(table), Expr::String(out)) => {
+                        let out_fields = self.env.shapes.get(out).cloned().unwrap_or_default();
+                        Expr::String(get_sql(table, &out_fields, &fields_of(&args[3])))
+                    }
+                    ("get", 2, _, Expr::String(out)) => Expr::String(
+                        typed_fields_csv(&self.env.shapes, &self.env.shape_types, out)
+                            .unwrap_or_default(),
+                    ),
+                    _ => arg.clone(),
+                }
+            } else if is_db_call && i == 1 && args.len() == params_idx + 1 {
+                match arg {
+                    Expr::String(sql) => {
+                        let shape = self.peek_ast_shape(&args[params_idx]);
+                        let fields = shape
+                            .as_ref()
+                            .and_then(|s| self.env.shapes.get(s))
+                            .cloned()
+                            .unwrap_or_default();
+                        let known = shape.as_deref().map(|s| (s, fields.as_slice()));
+                        match sql_params::resolve(sql, known, self.env.shapes.iter()) {
+                            Ok(Some(rewritten)) => Expr::String(rewritten),
+                            _ => arg.clone(),
+                        }
+                    }
+                    _ => arg.clone(),
+                }
+            } else if is_db_query && i == 2 {
+                if let Expr::String(shape_name) = arg {
+                    if let Some(csv) = typed_fields_csv(
+                        &self.env.shapes,
+                        &self.env.shape_types,
+                        shape_name,
+                    ) {
+                        Expr::String(csv)
+                    } else {
+                        arg.clone()
+                    }
+                } else {
+                    arg.clone()
+                }
+            } else {
+                arg.clone()
+            };
+            effective_args.push(final_arg);
+        }
+        effective_args
+    }
+
+    fn lower_call_args(&mut self, effective_args: &[Expr]) -> Result<Vec<LoweredVal>, String> {
+        enum ArgEval {
+            Ready(LoweredVal),
+            Forked {
+                handle: LocalId,
+                ty: HirType,
+                own: Ownership,
+                is_null: bool,
+            },
+        }
+        let mut evals = Vec::with_capacity(effective_args.len());
+        for (i, arg) in effective_args.iter().enumerate() {
+            if self.parallel_depth < self.env.max_parallel_depth
+                && i + 1 < effective_args.len()
+                && arg.is_pure()
+                && arg.complexity() > self.env.parallel_threshold
+            {
+                let (handle, ty, own, is_null) = self.lower_parallel_fork(arg)?;
+                evals.push(ArgEval::Forked {
+                    handle,
+                    ty,
+                    own,
+                    is_null,
+                });
+            } else {
+                evals.push(ArgEval::Ready(self.lower_expr(arg)?));
+            }
+        }
+        let mut lowered_args = Vec::with_capacity(evals.len());
+        for ev in evals {
+            match ev {
+                ArgEval::Ready(v) => lowered_args.push(v),
+                ArgEval::Forked {
+                    handle,
+                    ty,
+                    own,
+                    is_null,
+                } => {
+                    let id = self.emit_let(
+                        ty.clone(),
+                        HirRvalue::ParallelJoin {
+                            handle,
+                            result_is_f64: ty.is_f64(),
+                            unwind_drops: self.live_owned.clone(),
+                        },
+                    );
+                    let v = LoweredVal {
+                        id,
+                        ty,
+                        own,
+                        is_null_sentinel: is_null,
+                    };
+                    self.push_live_owned_if_needed(&v);
+                    lowered_args.push(v);
+                }
+            }
+        }
+        Ok(lowered_args)
+    }
+
+    fn check_call_arg_types(
+        &self,
+        name: &str,
+        args: &[Expr],
+        lowered_args: &[LoweredVal],
+        types: &[ParamType],
+    ) -> Result<(), String> {
+        for (i, ((arg_val, arg_ast), want)) in lowered_args
+            .iter()
+            .zip(args.iter())
+            .zip(types.iter())
+            .enumerate()
+        {
+            let want_hir = HirType::from_param_type(want);
+            if arg_val.is_null_sentinel && want.returns_ptr() {
+                continue;
+            }
+            if matches!(want, ParamType::AnyShape) {
+                if !arg_val.ty.is_shape() {
+                    eprintln!(
+                        "note: parameter {} of '{}' expects a shape instance; the argument is {}",
+                        i + 1,
+                        name,
+                        arg_val.ty.name()
+                    );
+                    return Err("E024".to_string());
+                }
+                continue;
+            }
+            if arg_val.ty != HirType::Never && !want_hir.accepts(&arg_val.ty) {
+                match (want, &arg_val.ty) {
+                    (ParamType::Kind(want_k), HirType::Shape(shape)) => eprintln!(
+                        "note: parameter {} of '{}' is {}; the argument is a {} instance",
+                        i + 1,
+                        name,
+                        want_k.name(),
+                        shape
+                    ),
+                    (ParamType::Kind(want_k), _) => eprintln!(
+                        "note: parameter {} of '{}' is {}; the argument is {} ({})",
+                        i + 1,
+                        name,
+                        want_k.name(),
+                        arg_val.ty.name(),
+                        crate::compiler::ast::display::PrettyExpr::new(arg_ast, 0)
+                    ),
+                    (ParamType::Handle, _) => eprintln!(
+                        "note: parameter {} of '{}' is handle; the argument is {} ({})",
+                        i + 1,
+                        name,
+                        arg_val.ty.name(),
+                        crate::compiler::ast::display::PrettyExpr::new(arg_ast, 0)
+                    ),
+                    (ParamType::Shape(want_s), HirType::Shape(given_s)) => eprintln!(
+                        "note: parameter {} of '{}' is a {} instance; the argument is a {} instance",
+                        i + 1,
+                        name,
+                        want_s,
+                        given_s
+                    ),
+                    (ParamType::Shape(want_s), _) => eprintln!(
+                        "note: parameter {} of '{}' is a {} instance; the argument is {}",
+                        i + 1,
+                        name,
+                        want_s,
+                        arg_val.ty.name()
+                    ),
+                    (ParamType::AnyShape, _) => unreachable!(),
+                }
+                return Err("E024".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    fn expand_template_call(
+        &mut self,
+        params: &[crate::compiler::ast::Param],
+        body: &Expr,
+        lowered_args: Vec<LoweredVal>,
+    ) -> Result<LoweredVal, String> {
+        let saved_bindings_len = self.bindings.len();
+        let saved_expand = self.expand_map.clone();
+        for (param, val) in params.iter().zip(lowered_args.into_iter()) {
+            if param.expand {
+                self.expand_map.insert(param.name.clone(), self.bindings.len());
+            }
+            self.bindings.push(Binding {
+                id: val.id,
+                ty: val.ty,
+                own: val.own,
+                state: VariableState::Available,
+            });
+        }
+        let mut res = self.lower_expr(body)?;
+        let drained: Vec<Binding> = self.bindings.drain(saved_bindings_len..).collect();
+        self.expand_map = saved_expand;
+        for b in drained {
+            if b.own == Ownership::Owned
+                && b.state == VariableState::Available
+                && b.ty.is_refcounted()
+            {
+                if res.ty == HirType::Never {
+                    self.remove_live_owned(b.id);
+                } else {
+                    if res.own == Ownership::Borrowed && res.ty.is_refcounted() {
+                        res = self.coerce_to_owned(res);
+                    }
+                    self.remove_live_owned(b.id);
+                    self.emit_drop(b.id);
+                }
+            }
+        }
+        Ok(res)
+    }
+
+    fn emit_ffi_call(
+        &mut self,
+        resolved: &str,
+        ret_ty: HirType,
+        lowered_args: Vec<LoweredVal>,
+        param_decls: Option<&[ParamType]>,
+    ) -> Result<LoweredVal, String> {
+        let mut arg_ids = Vec::with_capacity(lowered_args.len());
+        for (i, val) in lowered_args.iter().enumerate() {
+            let coerced = if let Some(want) = param_decls.and_then(|v| v.get(i)) {
+                self.coerce_for_param(val.clone(), want)
+            } else {
+                val.clone()
+            };
+            arg_ids.push(coerced.id);
+        }
+        let call_id = self.emit_let(
+            ret_ty.clone(),
+            HirRvalue::Call {
+                callee: resolved.to_string(),
+                args: arg_ids,
+                is_ffi: true,
+                unwind_drops: Vec::new(),
+            },
+        );
+        for val in &lowered_args {
+            self.consume_or_drop_temp(val);
+        }
+        let res = LoweredVal {
+            id: call_id,
+            own: if ret_ty.is_refcounted() {
+                Ownership::Owned
+            } else {
+                Ownership::Scalar
+            },
+            ty: ret_ty,
+            is_null_sentinel: false,
+        };
+        self.push_live_owned_if_needed(&res);
+        Ok(res)
+    }
+
+    fn lower_io_read(&mut self, h: &Expr) -> Result<LoweredVal, String> {
+        let hv = self.lower_expr(h)?;
+        if hv.is_null_sentinel {
+            eprintln!("note: ( expects handle, got null 0 (use I io stdin)");
+            return Err("E024".to_string());
+        }
+        if hv.ty != HirType::Never && !HirType::Handle.accepts(&hv.ty) {
+            eprintln!(
+                "note: ( expects handle, got {} ({})",
+                hv.ty.name(),
+                crate::compiler::ast::display::PrettyExpr::new(h, 0)
+            );
+            return Err("E024".to_string());
+        }
+        self.emit_runtime_owned(RuntimeOp::IoRead, vec![hv], HirType::DynRef)
+    }
+
+    fn lower_io_write(&mut self, h: &Expr, s: &Expr) -> Result<LoweredVal, String> {
+        let hv = self.lower_expr(h)?;
+        if hv.is_null_sentinel {
+            eprintln!("note: ) expects handle, got null 0 (use I io stdout / stderr)");
+            return Err("E024".to_string());
+        }
+        if hv.ty != HirType::Never && !HirType::Handle.accepts(&hv.ty) {
+            eprintln!(
+                "note: ) expects handle, got {} ({})",
+                hv.ty.name(),
+                crate::compiler::ast::display::PrettyExpr::new(h, 0)
+            );
+            return Err("E024".to_string());
+        }
+        let sv = self.lower_expr(s)?;
+        if sv.ty != HirType::Never && !HirType::Str.accepts(&sv.ty) {
+            eprintln!(
+                "note: ) expects str data, got {} ({})",
+                sv.ty.name(),
+                crate::compiler::ast::display::PrettyExpr::new(s, 0)
+            );
+            return Err("E024".to_string());
+        }
+        self.emit_runtime_scalar(RuntimeOp::IoWrite, vec![hv, sv], HirType::Int)
+    }
+
+    fn lower_money_op(&mut self, op: &Token, left: &Expr, right: &Expr) -> Result<LoweredVal, String> {
+        let lv = self.lower_expr(left)?;
+        let rv = self.lower_expr(right)?;
+        self.expect_not(&lv, &NOT_MONEY, "money arithmetic", left)?;
+        self.expect_not(&rv, &NOT_MONEY, "money arithmetic", right)?;
+        let res_id = match op {
+            Token::Add | Token::Sub | Token::Mul | Token::Div => self.emit_let(
+                HirType::Money,
+                HirRvalue::MoneyOp {
+                    op: op.clone(),
+                    lhs: lv.id,
+                    rhs: rv.id,
+                },
+            ),
+            _ => return Err("E008".to_string()),
+        };
+        self.consume_or_drop_temp(&lv);
+        self.consume_or_drop_temp(&rv);
+        Ok(LoweredVal {
+            id: res_id,
+            ty: HirType::Money,
+            own: Ownership::Scalar,
+            is_null_sentinel: false,
+        })
+    }
+
+    fn lower_time_op(&mut self, op: &Token, left: &Expr, right: &Expr) -> Result<LoweredVal, String> {
+        let lv = self.lower_expr(left)?;
+        let rv = self.lower_expr(right)?;
+        let res_id = match op {
+            Token::Add | Token::Sub => self.emit_let(
+                HirType::Int,
+                HirRvalue::TimeOp {
+                    op: op.clone(),
+                    lhs: lv.id,
+                    rhs: rv.id,
+                },
+            ),
+            _ => return Err("E008".to_string()),
+        };
+        self.consume_or_drop_temp(&lv);
+        self.consume_or_drop_temp(&rv);
+        Ok(LoweredVal {
+            id: res_id,
+            ty: HirType::Int,
+            own: Ownership::Scalar,
+            is_null_sentinel: false,
+        })
+    }
+}
