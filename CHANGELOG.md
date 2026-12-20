@@ -2,6 +2,18 @@
 
 All notable changes to llmlang. Versions follow [SemVer](https://semver.org/) (see `RELEASE_GUIDE.md`); entries are grouped by kind, newest release first. Commit hashes point at the change itself.
 
+## [0.6.6] - 2026-12-20
+
+Patch release overhauling the `llm-mcp` stdio server for deterministic EOF flushing, automatic component `lib/` resolution, span-spliced `.llm` patching, compact definition snippets, and leading `//` doc comment attachment.
+
+### Fixed
+- **Synchronous `llm-mcp` stdio transport (#24).** Replaced `mcp-sdk-rs`, `tokio`, and `async-trait` with a direct synchronous JSON-RPC 2.0 `BufRead` / flushed `BufWriter` loop (`serve_stdio`) so responses flush cleanly before immediate stdin EOF without dropped messages, task panics, or notification responses, returning `-32700` on invalid JSON. (`7e0124f`)
+- **Component `lib/` auto-resolution and full diagnostics (#21).** Added `resolve_include_paths` (walking target, CWD, and executable ancestors for `lib/` plus `LLMLANG_LIB` and optional `include_paths`) across `analyze_codebase`, `get_diagnostics`, `patch_symbol`, and `-I` forwarding in `run_symbol_tests`, and wired `verify_module_with` into `get_diagnostics`. (`7e0124f`)
+
+### Changed
+- **Byte-span tracking and pre-validated span splicing (#22, #23).** Tracked UTF-8 token/body byte offsets (`TopLevelSpan` + `body_span`) in `Lexer` and `Parser` without altering `Expr`; updated `patch_symbol` to splice only target declaration/body spans (preserving unrelated code and comments), pre-validate via `Parser` + `verify_module_with` before writing, accept compact `.llm` syntax (`new_source`, `new_body_llm`, legacy `new_body_ast`), and support `create: true`. (`7e0124f`)
+- **Compact `get_definition` output and `//` doc comments (#23, #25).** `get_definition` now returns `.llm` source snippets alongside line range, signature, fingerprint, calls, and attached contiguous leading `//` doc comments (`extract_leading_doc`), also surfaced in `search_symbols` while keeping `structural_search` fingerprints comment-invariant. (`7e0124f`)
+
 ## [0.6.5] - 2026-12-20
 
 Patch release adding row-oriented JSON serialization (`jpo` / `jpa`), the `:json` raw-JSON field type, and raw multiline string literals (`"""..."""`).
