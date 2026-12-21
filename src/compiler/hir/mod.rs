@@ -3,7 +3,6 @@ use crate::compiler::lexer::Token;
 use std::collections::{HashMap, HashSet};
 
 pub mod lower;
-pub mod opencl;
 
 pub const SOA_COL_INT: u8 = 0;
 pub const SOA_COL_F64: u8 = 1;
@@ -316,7 +315,6 @@ pub enum HirRvalue {
         col_types: Vec<u8>,
         field_idx: usize,
         func_name: Option<String>,
-        ocl_kernel: Option<String>,
         unwind_drops: Vec<LocalId>,
     },
     SoaFilter {

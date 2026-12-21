@@ -380,6 +380,4 @@ extern long (*llm_http_client_hook)(long method_ptr, long url_ptr, long body_ptr
 // RT_TYPE_TLS_CTX, RT_TYPE_CRYPTO_KEY) owned by a component.
 void llm_rt_set_builtin_drop(unsigned int type, const char* name, llm_rt_drop_fn fn);
 
-__attribute__((weak)) long llm_opencl_map(long input_col_ptr, long output_col_ptr, long count, const char* kernel_src);
-
 #endif

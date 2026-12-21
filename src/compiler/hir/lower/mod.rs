@@ -5,7 +5,6 @@ mod parallel;
 pub use env::{
     check_param_shapes, compute_final_name, typed_fields_csv, unwrap_metadata, ModuleLowerEnv,
 };
-pub use super::opencl::translate_to_opencl;
 
 use crate::compiler::analysis::VariableState;
 use crate::compiler::ast::{Expr, FieldType, Param, ParamType};

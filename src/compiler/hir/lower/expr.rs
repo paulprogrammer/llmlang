@@ -1,7 +1,7 @@
 use super::{
     env::typed_fields_csv,
     parallel::unify_sub_fn_blocks,
-    translate_to_opencl, Binding, FnLowerer, LoweredVal, NOT_MONEY, NUMERIC, TEXTUAL,
+    Binding, FnLowerer, LoweredVal, NOT_MONEY, NUMERIC, TEXTUAL,
 };
 use crate::compiler::analysis::db_helpers::{get_sql, insert_sql, join_plan, valid_table};
 use crate::compiler::analysis::{sql_params, VariableState};
@@ -1043,20 +1043,12 @@ impl<'a> FnLowerer<'a> {
             .get(shape_name)
             .map(|ts| ts.iter().copied().map(field_type_to_soa_col).collect())
             .unwrap_or_else(|| vec![crate::compiler::hir::SOA_COL_INT; fields.len()]);
-        let is_f64_col = col_types[pos] == crate::compiler::hir::SOA_COL_F64;
-
         let mut func_name = None;
-        let mut ocl_kernel = None;
         if let Expr::Identifier(name) = func_expr {
             if !self.env.functions.contains_key(name) {
                 return Err("E010".to_string());
             }
             let resolved = self.env.resolve_func_name(name);
-            if !is_f64_col {
-                if let Some((params, body)) = self.env.templates.get(&resolved) {
-                    ocl_kernel = translate_to_opencl(params, body);
-                }
-            }
             func_name = Some(resolved);
         }
 
@@ -1068,7 +1060,6 @@ impl<'a> FnLowerer<'a> {
                 col_types,
                 field_idx,
                 func_name,
-                ocl_kernel,
                 unwind_drops,
             },
         );

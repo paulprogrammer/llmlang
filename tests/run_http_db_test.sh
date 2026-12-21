@@ -44,7 +44,7 @@ echo "Querying HTTP Database Server..."
 RES=$(curl_retry -s http://127.0.0.1:8085/test-db)
 echo "Response: $RES"
 
-EXPECTED="SQLite Bob: Bob, Redis: mock_value, Mongo: mock_id_123, K8s Count: 1"
+EXPECTED="SQLite Bob: Bob, Redis unlinked: 501, K8s Count: 1"
 if [ "$RES" != "$EXPECTED" ]; then
     echo "FAIL: unexpected response: '$RES'"
     echo "Expected: '$EXPECTED'"

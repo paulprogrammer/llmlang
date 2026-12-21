@@ -4,14 +4,12 @@ use inkwell::types::{BasicMetadataTypeEnum, BasicTypeEnum};
 use inkwell::values::BasicValueEnum;
 
 impl<'ctx> CodeGen<'ctx> {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_soa_map(
         &self,
         inst: LocalId,
         col_types: &[u8],
         field_idx: usize,
         func_name: Option<&str>,
-        ocl_kernel: Option<&str>,
         unwind_drops: &[LocalId],
         locals: &[Option<BasicValueEnum<'ctx>>],
     ) -> BasicValueEnum<'ctx> {
@@ -29,8 +27,8 @@ impl<'ctx> CodeGen<'ctx> {
         let count = self.as_int(count_val);
         let (struct_ptr_raw, new_inst_ptr_int) = self.gen_soa_alloc(count, col_types);
 
-        let (col_ptr, col_ptr_int) = self.gen_soa_col_ptr(inst_ptr, field_idx as u64);
-        let (new_col_ptr, new_col_ptr_int) =
+        let (col_ptr, _) = self.gen_soa_col_ptr(inst_ptr, field_idx as u64);
+        let (new_col_ptr, _) =
             self.gen_soa_col_ptr(struct_ptr_raw, field_idx as u64);
         let col_elem_ty: BasicTypeEnum = if is_f64_col {
             self.context.f64_type().into()
@@ -39,50 +37,9 @@ impl<'ctx> CodeGen<'ctx> {
         };
 
         let parent_func = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-        let cpu_map_bb = self.context.append_basic_block(parent_func, "cpu_map");
         let after_map_bb = self.context.append_basic_block(parent_func, "after_map");
-
-        if let Some(kernel_src) = ocl_kernel {
-            let ocl_fn_type = i64_ty.fn_type(
-                &[i64_ty.into(), i64_ty.into(), i64_ty.into(), ptr_ty.into()],
-                false,
-            );
-            let ocl_func = self.get_or_add_external_fn("llm_opencl_map", ocl_fn_type);
-            let kernel_src_val = self.gen_string_constant(kernel_src);
-            let call = self
-                .builder
-                .build_call(
-                    ocl_func,
-                    &[
-                        col_ptr_int.into(),
-                        new_col_ptr_int.into(),
-                        count.into(),
-                        kernel_src_val.into(),
-                    ],
-                    "ocl_res",
-                )
-                .unwrap();
-            let ocl_res = self.get_call_res(call);
-            let is_success = self
-                .builder
-                .build_int_compare(
-                    inkwell::IntPredicate::EQ,
-                    self.as_int(ocl_res),
-                    i64_ty.const_int(1, false),
-                    "ocl_ok",
-                )
-                .unwrap();
-            self.builder
-                .build_conditional_branch(is_success, after_map_bb, cpu_map_bb)
-                .unwrap();
-        } else {
-            self.builder.build_unconditional_branch(cpu_map_bb).unwrap();
-        }
-
-        self.builder.position_at_end(cpu_map_bb);
         let loop_bb = self.context.append_basic_block(parent_func, "map_loop");
         let loop_body_bb = self.context.append_basic_block(parent_func, "map_body");
-        let cpu_map_end_bb = self.context.append_basic_block(parent_func, "cpu_map_end");
         let i_ptr = self.builder.build_alloca(i64_ty, "i").unwrap();
         self.builder
             .build_store(i_ptr, i64_ty.const_int(0, false))
@@ -96,7 +53,7 @@ impl<'ctx> CodeGen<'ctx> {
             .build_int_compare(inkwell::IntPredicate::SLT, i, count, "loopcond")
             .unwrap();
         self.builder
-            .build_conditional_branch(cond, loop_body_bb, cpu_map_end_bb)
+            .build_conditional_branch(cond, loop_body_bb, after_map_bb)
             .unwrap();
 
         self.builder.position_at_end(loop_body_bb);
@@ -168,9 +125,6 @@ impl<'ctx> CodeGen<'ctx> {
             .unwrap();
         self.builder.build_store(i_ptr, next_i).unwrap();
         self.builder.build_unconditional_branch(loop_bb).unwrap();
-
-        self.builder.position_at_end(cpu_map_end_bb);
-        self.builder.build_unconditional_branch(after_map_bb).unwrap();
 
         self.builder.position_at_end(after_map_bb);
         if field_count > 1 {

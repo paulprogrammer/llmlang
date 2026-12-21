@@ -323,21 +323,6 @@ else
             fi
             mv -f "$tmp_ar" "$RT_OBJ_DIR/libllm_rt.a"
         fi
-
-        # Compile OpenCL dynamic library plugin if present
-        if [ -f "$RT_DIR/driver_src/opencl_driver.c" ]; then
-            if [ ! -f "$RT_OBJ_DIR/libllm_opencl.so" ] || [ "$RT_DIR/driver_src/opencl_driver.c" -nt "$RT_OBJ_DIR/libllm_opencl.so" ]; then
-                tmp_so="$RT_OBJ_DIR/libllm_opencl.so.$$"
-                "$CC_BIN" $debug_flags -fPIC -shared "$RT_DIR/driver_src/opencl_driver.c" -o "$tmp_so" -I"$RT_DIR" -ldl
-                mv -f "$tmp_so" "$RT_OBJ_DIR/libllm_opencl.so"
-            fi
-            # The runtime dlopens this from the working directory; only refresh the
-            # copy when it is missing or stale instead of clobbering it on every link.
-            if [ ! -f ./libllm_opencl.so ] || [ "$RT_OBJ_DIR/libllm_opencl.so" -nt ./libllm_opencl.so ]; then
-                cp -f "$RT_OBJ_DIR/libllm_opencl.so" "./libllm_opencl.so.$$"
-                mv -f "./libllm_opencl.so.$$" ./libllm_opencl.so
-            fi
-        fi
     ) 9> "$RT_OBJ_DIR.lock" || exit 1
 fi
 

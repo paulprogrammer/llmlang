@@ -5,12 +5,11 @@ I db query 4
 I db exec 3
 I db error 1
 
+I err code 0
+
 X # User id:int name:str age:int
 X # QueryParams min_age:int
 X # DummyParams val:int
-
-X # RedisResult key:str value:str
-X # DocResult id:str
 
 : h_db:int req:handle
     L conn @2 connect "sqlite" "sqlite://test.db"
@@ -43,26 +42,20 @@ X # DocResult id:str
     
     L bob_name G $ results name 0
     
-    // Verify Redis mock
+    // Unlinked datastore drivers must return null sentinel (0) and set error code 501
     L redis_conn @2 connect "redis" "redis://127.0.0.1:6379"
-    L redis_res @4 query $ redis_conn "GET foo" "RedisResult" $ dummy
-    L r_val G $ redis_res value 0
-    
-    // Verify MongoDB mock
-    L mongo_conn @2 connect "mongodb" "mongodb://127.0.0.1:27017"
-    L mongo_res @4 query $ mongo_conn "find users" "DocResult" $ dummy
-    L m_id G $ mongo_res id 0
-    
+    L redis_code @0 code
+    L redis_status ? $ redis_conn "ERR_CONNECTED" str $ redis_code
+
     // Verify K8s Service Binding
     L k8s_conn @2 connect_binding "sqlite" "db-primary"
     L k8s_res @4 query $ k8s_conn "SELECT id, name, age FROM users WHERE age > ?" "User" $ qp
     L k_count sl $ k8s_res
-    
+
     L part1 sc "SQLite Bob: " > bob_name
-    L part2 sc ", Redis: " > r_val
-    L part3 sc ", Mongo: " > m_id
-    L part4 ", K8s Count: "
-    L body sc $ part1 sc $ part2 sc $ part3 sc $ part4 str $ k_count
+    L part2 sc ", Redis unlinked: " > redis_status
+    L part3 ", K8s Count: "
+    L body sc $ part1 sc $ part2 sc $ part3 str $ k_count
     
     ) > req $ body
 
