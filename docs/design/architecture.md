@@ -8,7 +8,7 @@ This document consolidates llmlang's core language architecture, Rust-first runt
 * **Target Audience:** Large Language Models (LLMs), prioritizing token efficiency, deterministic execution, and structural predictability over human syntactic sugar.
 * **Prefix-Arity AST:** Removes delimiter/precedence ambiguity cleanly (`+ 1 2`, `@2 fn a b`).
 * **De Bruijn Indices:** Lexically bound parameters/locals resolve cleanly to relative stack/scope indices without variable-shadowing bugs.
-* **Implicit Pure Parallelism:** Pure expression branches above threshold are evaluated in parallel via `llm_fork` / `llm_join`.
+* **Explicit Structured Concurrency & Typed Channels:** Heuristic auto-parallelism is disabled/removed; concurrency uses explicit, compiler-checked `par` (fixed fan-out/fan-in), `fan` (bounded dynamic fan-out + deterministic ordered reduction), `pmap` (bounded parallel SoA map), and `chan:<T>` bounded FIFO channels (`lib/tasks/src/{scope,chan}.rs`), with compile-time loop-fork guards (`E031`) and captured-Shape mutation prevention (`E032`).
 
 ## 2. Memory, Ownership, & SoA Data Layout
 * **No Garbage Collector:** Deterministic latency with zero GC pauses.
@@ -32,11 +32,11 @@ This document consolidates llmlang's core language architecture, Rust-first runt
   * `lib/json`: `serde_json` parser/serializer with `jp`/`jpo`/`jpa`/`ju`, `:json` verbatim splice fields, and true `f64` FFI extraction.
   * `lib/db`, `lib/bytes`, `lib/join`: DB driver v2 dispatcher + `plugin.rs` (`LlmDriverV1` `dlopen` loader), length-prefixed `Bytes`, Unicode `str` folding, and `O(n + m)` hash join.
 * **Opt-In Components (`lib/<name>/component.toml`):** Auto-linked via `implies_drivers`, `implies_prefixes`, `implies_imports`, or `plugin`: `tls` (OpenSSL 3), `crypto` (OpenSSL 3), `fetch` (`ureq` + OpenSSL 3), `pg` (`postgres-protocol` + OpenSSL 3), `sqlite` (`rusqlite`), `duckdb` (DuckDB C API), `jose` (direct OpenSSL 3 EVP replacing `josekit`), `multipart`, `spool`, `store`, `store_gcs`.
-* **Minimal C/Assembly Shims (`src/runtime/`):** Architecture context switches saving/restoring callee-saved registers and per-task FP control state across all 3 architectures (`ctx_x86_64.S` with MXCSR/x87, `ctx_aarch64.S` with `FPCR` + BTI/PAC property notes, `ctx_riscv64.S` with `fcsr`, `ctx.c`), forced unwinding and dynamic `getline` I/O (`io.c`), per-task errors (`errors.c`), bounded worker-pool drain (`threads.c`), regex LRU cache (`strings.c`), TAI64 time (`time.c`), strict numeric parsing (`num.c`), and file handles (`file.c`).
+* **Minimal C/Assembly Shims (`src/runtime/`):** Architecture context switches saving/restoring callee-saved registers and per-task FP control state across all 3 architectures (`ctx_x86_64.S` with MXCSR/x87, `ctx_aarch64.S` with `FPCR` + BTI/PAC property notes, `ctx_riscv64.S` with `fcsr`, `ctx.c`), forced unwinding and dynamic `getline` I/O (`io.c`), per-task errors (`errors.c`), regex LRU cache (`strings.c`), TAI64 time (`time.c`), strict numeric parsing (`num.c`), and file handles (`file.c`).
 
-## 5. Coroutine Concurrency Model & Design Trade-Offs
+## 5. Coroutine & Structured Concurrency Model
 * **Pinned Per-Carrier Coroutines (Chosen over Prefork, Blocking-Thread-Per-Connection, and Stackless Async):** N carrier OS threads (default: CPU count), each owning its own `epoll`/`kqueue` reactor and run queue without work stealing in v1. Handlers remain ordinary synchronous llmlang code while slow sockets/timers park only their coroutine stack (`mmap`ed lazily with a guard page).
-* **Isolation from `llm_fork`:** Connection tasks never run on the compute worker pool (`llm_fork`), preventing `llm_join` from running long-lived connections inline; inside a task, `llm_join` parks the task cleanly until compute completes.
+* **Isolation from Compute Pool (`par`/`fan`/`pmap` & `chan:<T>`):** Connection tasks never execute inside compute worker threads; when an HTTP coroutine calls `par`/`fan`/`pmap` or blocks on `chan:<T>` (`TaskMutex` + `TaskWaitQueue`), the coroutine parks cleanly off its carrier until compute/channel operations complete. Inside a pull-based scope, non-coroutine callers participate in the pull loop and reclaim unstarted queued helper slots, preventing nested-scope deadlocks even when `LLM_THREADS=1`.
 * **Blocking Offload:** Non-reactor work (disk `fsync`, DuckDB statements, DNS resolution) runs via `llm_rt_blocking`, parking the calling coroutine while executing on a bounded offload pool.
 * **Failure Containment:** Unhandled panics inside request handlers unwind cleanly through C (`-fexceptions`) and Rust `extern "C-unwind"` frames (`tests/runtime/check_unwind_locks.sh`), return HTTP `500` if headers were not sent, drop every owned local/temp, and keep the server running.
 

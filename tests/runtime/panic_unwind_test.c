@@ -202,74 +202,37 @@ static void test_task_root_unwinds(void) {
     llm_task_set_panic_hook(NULL);
 }
 
-// --- a work item that panics on a joiner's stack -----------------------------
-// llm_join helps the pool while it waits, so a joiner can run someone
-// else's queued item. If that item panics, the unwind passes through the
-// pool code on the joiner's stack; the item's handle must still complete
-// (result 0), or whoever joins it waits forever.
-long llm_fork(long fn_ptr, long arg_ptr);
-long llm_join(long handle_ptr);
-
-static void* busy_work(void* arg) {
-    usleep((useconds_t)(long)arg);
-    return (void*)1;
+// --- structured scope worker panic unwinds and propagates to joiner trap --
+static long par_sibling_ok(const long* env) {
+    (void)env;
+    usleep(30000);
+    return (long)llm_rt_strdup("sibling-str");
 }
-static void* revalue_work(void* arg) {
-    (void)arg;
+static long par_revalue_panic(const long* env) {
+    (void)env;
     OWNED note = own("FX revaluation EUR/USD");
     llm_panic((long)"exchange rate feed unavailable");
-    return NULL;
+    return 0;
 }
-static void* totals_work(void* arg) {
+static long par_totals_work(const long* env) {
+    (void)env;
+    return 7;
+}
+static long par_scope_body(void* arg) {
     (void)arg;
-    return (void*)7;
-}
-static long join_body(void* arg) {
-    return llm_join((long)arg);
-}
-
-typedef struct {
-    long handle;
-    long result;
-    atomic_int finished;
-} JoinCtx;
-static void* join_thread(void* arg) {
-    JoinCtx* j = arg;
-    j->result = llm_join(j->handle);
-    atomic_store(&j->finished, 1);
-    return NULL;
+    long fns[3] = {(long)par_sibling_ok, (long)par_revalue_panic, (long)par_totals_work};
+    unsigned char ret_refs[3] = {1, 0, 0};
+    long out[3] = {0, 0, 0};
+    return llm_scope_run_par(3, 0, 3, fns, ret_refs, NULL, NULL, 0, out);
 }
 
 static void test_joiner_panic_completes_handle(void) {
     reset_counts();
-    long busy[16];
-    int nbusy = (int)llm_max_threads;
-    for (int i = 0; i < nbusy; i++) busy[i] = llm_fork((long)busy_work, 400000);
-    usleep(100000); // every worker is asleep in a busy item
-    long revalue = llm_fork((long)revalue_work, 0); // head of the queue
-    long totals = llm_fork((long)totals_work, 0);
-    // Joining totals from inside a trap: the main thread helps, takes the
-    // revaluation item and runs it on its own stack, where it panics.
-    long r = llm_try(join_body, (void*)totals, post_fallback, NULL);
-    CHECK(r == -1, "the panic reached the joiner's trap, result %ld", r);
+    long r = llm_try(par_scope_body, NULL, post_fallback, NULL);
+    CHECK(r == -1, "the panic reached the scope joiner trap, result %ld", r);
     CHECK_STR(llm_panic_msg, "exchange rate feed unavailable", "panic message");
     CHECK(atomic_load(&g_live) == 0 && atomic_load(&g_released) == 1,
           "live %ld, released %ld of 1", atomic_load(&g_live), atomic_load(&g_released));
-    // The panicked item's handle completed: joining it returns 0.
-    JoinCtx j = {.handle = revalue};
-    pthread_t th;
-    pthread_create(&th, NULL, join_thread, &j);
-    long deadline = llm_monotonic_ns() + 2000L * 1000000L;
-    while (!atomic_load(&j.finished) && llm_monotonic_ns() < deadline) usleep(1000);
-    CHECK(atomic_load(&j.finished), "joining the panicked item hung");
-    if (!atomic_load(&j.finished)) {
-        fprintf(stderr, "  joiner hung; aborting the test binary\n");
-        _exit(1);
-    }
-    pthread_join(th, NULL);
-    CHECK(j.result == 0, "panicked item result %ld, want 0", j.result);
-    CHECK(llm_join(totals) == 7, "the other item still completes");
-    for (int i = 0; i < nbusy; i++) llm_join(busy[i]);
 }
 
 // --- a panic with no trap still ends the process ----------------------------

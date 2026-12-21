@@ -14,8 +14,7 @@
 
 long llm_try(long (*body)(void*), void* arg, long (*fallback)(void*), void* farg);
 void llm_panic(long msg);
-long llm_fork(long fn_ptr, long arg_ptr);
-long llm_join(long handle_ptr);
+// Helpers defined in io.c and common.h (no public declaration needed here).
 long llm_otel_enter_span();
 void llm_otel_exit_span();
 
@@ -318,17 +317,25 @@ static void test_otel_isolation(void) {
     CHECK(a.trace_after_exit == 0 && b.trace_after_exit == 0, "span exit restores empty context");
 }
 
-// --- 8. llm_join from a task parks instead of blocking the carrier ----------
-static void* slow_compute(void* arg) {
+// --- 8. structured scope wait from a task parks instead of blocking carrier --
+static long slow_compute(const long* env) {
     usleep(200 * 1000);
-    return (void*)((long)arg + 1);
+    return env[0] + 1;
+}
+
+static long quick_compute(const long* env) {
+    return env[0] + 2;
 }
 
 static void joining_task(void* arg) {
     (void)arg;
-    long h = llm_fork((long)slow_compute, 41);
-    long r = llm_join(h);
-    CHECK(r == 42, "join result %ld", r);
+    long cap = 41;
+    unsigned char cap_ref = 0;
+    long fns[2] = {(long)slow_compute, (long)quick_compute};
+    unsigned char ret_refs[2] = {0, 0};
+    long out[2] = {0, 0};
+    llm_scope_run_par(2, 0, 2, fns, ret_refs, &cap, &cap_ref, 1, out);
+    CHECK(out[0] == 42 && out[1] == 43, "par results %ld, %ld", out[0], out[1]);
     mark_done();
 }
 

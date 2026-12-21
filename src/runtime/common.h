@@ -56,7 +56,7 @@ typedef enum {
 // Layout note: this header is also materialized by the compiler for string
 // constants (gen_string_constant in codegen/mod.rs emits {i32, i32, i32}),
 // so the two definitions must stay in lockstep: three 4-byte fields, no
-// padding, sizeof == 12. ref_cnt is atomic because llm_fork shares managed
+// padding, sizeof == 12. ref_cnt is atomic because structured concurrency tasks share managed
 // pointers with pool threads, and it is 32-bit so it cannot realistically
 // wrap.
 typedef struct {
@@ -290,6 +290,7 @@ typedef struct {
 } LlmError;
 extern __thread LlmError llm_last_error;
 void llm_set_error(int code, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+void llm_set_error_str(int code, const char* msg);
 void llm_clear_error(void);
 int llm_error_code(void);
 const char* llm_error_msg(void); // "" when none
@@ -331,8 +332,16 @@ long llm_otel_get_context();
 
 long llm_emit_async(long type, long arg1, long arg2, long arg3);
 void llm_emit_wait_all();
-void llm_shutdown_pool(long timeout_ms);
 __attribute__((weak)) void llm_runtime_shutdown(void);
+
+long llm_chan_new(long cap, int elem_is_ref);
+long llm_chan_send(long ch, long val, long timeout_ms);
+long llm_chan_recv(long ch, long timeout_ms);
+long llm_chan_close(long ch);
+long llm_chan_len(long ch);
+long llm_scope_run_par(long limit, long max_depth, long n, const long* fn_ptrs, const unsigned char* ret_is_ref, const long* cap_vals, const unsigned char* cap_is_ref, long num_caps, long* out_vals);
+long llm_scope_run_fan(long limit, long count, long max_depth, const long* cap_vals, const unsigned char* cap_is_ref, long num_caps, long task_fn, int val_is_ref, long init_val, int acc_is_ref, long reduce_fn);
+long llm_scope_run_pmap(long limit, long max_depth, long inst, long field_idx, const unsigned char* col_types_ptr, long num_cols, long thunk_fn);
 
 long llm_http_client(long method, long url, long body); // core trampoline to the fetch component
 __attribute__((weak)) long llm_http_server(long op, long arg);

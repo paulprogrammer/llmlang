@@ -354,6 +354,7 @@ def strip_rust_tests_and_comments(text: str) -> str:
 
 RUST_CALLBACK_CALL_RE = re.compile(
     r"\bdispatch\s*\(|\bhook\s*\(\s*req_ptr\b|\(\*\s*t\s*\)\s*\.\s*fn_\s*\)\s*\("
+    r"|\b(?:fn_ptr|task_fn|reduce_fn|thunk_fn)\s*\("
 )
 RUST_FN_SIG_RE = re.compile(
     r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:unsafe\s+)?(extern\s*(?:\S+)?\s*)?fn\s+(\w+)\s*\([^)]*\)[^{;]*\{",

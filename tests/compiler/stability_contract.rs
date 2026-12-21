@@ -75,9 +75,9 @@ fn builtin_and_core_component_llmi_signatures_are_stable() {
 }
 
 #[test]
-fn diagnostics_e000_through_e030_are_documented() {
+fn diagnostics_e000_through_e032_are_documented() {
     let diag = fs::read_to_string("docs/diagnostics.md").expect("docs/diagnostics.md must exist");
-    for code in 0..=30 {
+    for code in 0..=32 {
         let tag = format!("E{:03}", code);
         assert!(
             diag.contains(&tag),
@@ -98,6 +98,10 @@ I str regex_cache_stats\n\
     1\n\
 : deny_std:int r:handle\n\
     0\n\
+: inc:int x:int\n\
+    + $ x 1\n\
+: chan_echo:int q:chan:str\n\
+    csend $ q \"ok\"\n\
 M \"guard\" \"allow\"\n\
 M \"deny\" \"deny_std\"\n\
 X : handler:int req:handle\n\
@@ -105,6 +109,17 @@ X : handler:int req:handle\n\
 : main:int\n\
     . @2 regex_cache_config 64 \"lru\"\n\
     L st @0 regex_cache_stats\n\
+    L q chan str 2\n\
+    . @ chan_echo $ q\n\
+    L got crecv > q\n\
+    L r N Row 1\n\
+    . S $ r id 0 1\n\
+    L mapped pmap 2 > r \"id\" inc\n\
+    L sum fan 2 2 idx + $ idx 1 acc v 0 + $ acc $ v\n\
+    L pv par 2 2\n\
+        a + G $ mapped id 0 $ sum\n\
+        b sl $ got\n\
+        + > a > b\n\
     L s \"\"\"raw\nmultiline\n\"quoted\"\n\"\"\"\n\
     . ? = $ s \"\" R -1 0\n\
     match $ s 1\n\

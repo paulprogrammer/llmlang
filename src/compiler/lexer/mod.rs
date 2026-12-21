@@ -45,6 +45,15 @@ pub enum Token {
     Join, // jn left right "key" "Out"
     Map,       // map
     Filter,    // flt
+    Par,       // par
+    Fan,       // fan
+    ParMap,    // pmap
+    Chan,      // chan
+    ChanSend,  // csend
+    ChanSendTimeout, // csend_to
+    ChanRecv,  // crecv
+    ChanRecvTimeout, // crecv_to
+    ChanClose, // cclose
     Money,     // %
     Panic,     // !
     Trap,      // ^
@@ -213,14 +222,26 @@ impl Lexer {
             id_str.push(self.input[self.pos]);
             self.pos += 1;
         }
-        // `cents:money`: a type annotation, written without spaces. `: name`
-        // (a definition) always has whitespace before it.
+        // `cents:money` or `q:chan:Job`: a type annotation, written without spaces.
+        // `: name` (a definition) always has whitespace before it.
         if self.pos + 1 < self.input.len() && self.input[self.pos] == ':' && self.input[self.pos + 1].is_ascii_alphabetic() {
             self.pos += 1;
             let mut ty = String::new();
             while self.pos < self.input.len() && (self.input[self.pos].is_alphanumeric() || self.input[self.pos] == '_') {
                 ty.push(self.input[self.pos]);
                 self.pos += 1;
+            }
+            while ty.split(':').last() == Some("chan")
+                && self.pos + 1 < self.input.len()
+                && self.input[self.pos] == ':'
+                && self.input[self.pos + 1].is_ascii_alphabetic()
+            {
+                self.pos += 1;
+                ty.push(':');
+                while self.pos < self.input.len() && (self.input[self.pos].is_alphanumeric() || self.input[self.pos] == '_') {
+                    ty.push(self.input[self.pos]);
+                    self.pos += 1;
+                }
             }
             return Token::TypedName(id_str, ty);
         }
@@ -236,6 +257,15 @@ impl Lexer {
             "match" => Token::Match,
             "map" => Token::Map,
             "flt" => Token::Filter,
+            "par" => Token::Par,
+            "fan" => Token::Fan,
+            "pmap" => Token::ParMap,
+            "chan" => Token::Chan,
+            "csend" => Token::ChanSend,
+            "csend_to" => Token::ChanSendTimeout,
+            "crecv" => Token::ChanRecv,
+            "crecv_to" => Token::ChanRecvTimeout,
+            "cclose" => Token::ChanClose,
             "http" => Token::HttpClient,
             "srv" => Token::HttpServer,
             "rt" => Token::Router,

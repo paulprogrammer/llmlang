@@ -1,0 +1,83 @@
+// Memory-safety & leak test for structured concurrency and typed channels
+// (run under Valgrind by ./llm-test and under ASan/LSan/UBSan).
+I err code
+
+# Packet id:int body:str
+
+: make_str_task:str i:int
+    ? = $ i 4
+        ! "panic at 4"
+        sc "str-" sc str $ i "-payload"
+
+: reduce_panic_at_3:str i:int acc:str val:str
+    ? = $ i 3
+        ! "reducer boom"
+        sc > acc > val
+
+: ok_str_task:str i:int
+    sc "ok-" str $ i
+
+: upper_wrap:str s:str
+    sc "<" sc > s ">"
+
+: map_str_panic:str s:str
+    ? = $ s "hit"
+        ! "pmap boom"
+        sc "ok-" > s
+
+: main:int
+    // 1. Par sibling panic frees completed owned sibling strings
+    L p1 ^
+        par 3 6
+            a sc "s-" "a"
+            b sc "s-" "b"
+            c @ make_str_task 4
+            d @ make_str_task 1
+            e @ make_str_task 2
+            f @ make_str_task 3
+            + sl > a + sl > b + sl > c + sl > d + sl > e sl > f
+        ? = env "LLM_PANIC_MSG" "panic at 4" 1 0
+    ? = $ p1 1 0 R 1
+
+    // 2. Fan task panic frees already-completed owned strings AND init string
+    L p2 ^
+        fan 3 8 i @ make_str_task $ i acc s sc "init-" "s" sc > acc > s
+        ? = env "LLM_PANIC_MSG" "panic at 4" 1 0
+    ? = $ p2 1 0 R 2
+
+    // 3. Fan reducer panic frees in-flight acc/val AND remaining unreduced owned strings
+    L p3 ^
+        fan 3 6 i @ ok_str_task $ i acc s sc "base-" "0" @3 reduce_panic_at_3 $ i > acc > s
+        ? = env "LLM_PANIC_MSG" "reducer boom" 1 0
+    ? = $ p3 1 0 R 3
+
+    // 4. Channel drop frees unconsumed owned strings & Packets; timed csend frees payload on 408
+    L qs chan str 2
+    . csend $ qs sc "keep-" "1"
+    . csend $ qs sc "keep-" "2"
+    // Timeout send on full channel drops payload without leak
+    . ? = csend_to $ qs sc "drop-" "timeout" 0 0 0 R 4
+    . ? = @0 code 408 0 R 5
+    // Send Packet to q2 then drop unconsumed qs & q2
+    L q2 chan Packet 2
+    L pk1 N Packet 1
+    . S $ pk1 id 0 1
+    . S $ pk1 body 0 sc "pkt-" "one"
+    . csend $ q2 > pk1
+    // q2 and qs dropped at scope exit -> drains buffered Packets & strings cleanly
+
+    // 5. pmap panic frees partially filled output shape cleanly
+    L row N Packet 4
+    . S $ row body 0 sc "a" "1"
+    . S $ row body 1 sc "b" "2"
+    . S $ row body 2 "hit"
+    . S $ row body 3 sc "d" "4"
+    L p4 ^
+        pmap 2 $ row "body" map_str_panic
+        ? = env "LLM_PANIC_MSG" "pmap boom" 1 0
+    ? = $ p4 1 0 R 6
+
+    // Normal pmap frees input & output cleanly
+    L m pmap 2 > row "body" upper_wrap
+    ? = G $ m body 0 "<a1>" 0 R 7
+    0

@@ -1,0 +1,74 @@
+// Typed bounded channels (`chan:<T>`): int, f64, str, Shape; backpressure,
+// non-blocking / timed operations (408), close + drain + 410, sl length, and
+// sibling-panic scope cancellation waking blocked channel operations (499).
+I err code
+
+# Job seq:int payload:str
+
+: make_job:Job i:int
+    L j N Job 1
+    . S $ j seq 0 $ i
+    . S $ j payload 0 sc "job-" str $ i
+    > j
+
+: producer:int q:chan:Job n:int
+    ? lt $ n 1
+        . cclose > q 1
+        . csend $ q @ make_job $ n
+        @2 producer > q - $ n 1
+
+: consumer:int q:chan:Job acc:int
+    L j crecv $ q
+    ? = @0 code 410
+        $ acc
+        . ? = @0 code 0 0 ! "recv failed"
+        L s G $ j seq 0
+        ? = G $ j payload 0 sc "job-" str $ s
+            @2 consumer $ q + $ acc $ s
+            -999
+
+: send_f64:f64 q:chan:f64
+    . csend $ q 3.25
+    crecv > q
+
+: panicking_prod:int q:chan:int
+    ! "producer failed mid-flight"
+
+: main:int
+    // 1. chan:int FIFO, non-blocking csend_to/crecv_to (408), sl, cclose & drain (410)
+    L qi chan int 2
+    . ? = @0 code 0 0 R 1
+    . ? = csend_to $ qi 11 0 1 0 R 2
+    . ? = csend_to $ qi 22 0 1 0 R 3
+    . ? = sl $ qi 2 0 R 4
+    . ? = csend_to $ qi 33 0 0 0 R 5
+    . ? = @0 code 408 0 R 6
+    . ? = cclose $ qi 1 0 R 7
+    . ? = crecv $ qi 11 0 R 8
+    . ? = crecv_to $ qi 5 22 0 R 9
+    L empty_v crecv_to $ qi 5
+    . ? = @0 code 410 0 R 10
+    ? = $ empty_v 0 0 R 11
+
+    // 2. chan:f64 preserves IEEE float bits
+    L qf chan f64 2
+    ? = @ send_f64 > qf 3.25 0 R 12
+
+    // 3. Producer + Consumer under par with backpressure (cap=2, 120 items)
+    L qj chan Job 2
+    L total par 2 2
+        p @2 producer $ qj 120
+        c @2 consumer $ qj 0
+        ? = > p 1 > c -1
+    ? = $ total 7260 0 R 13
+
+    // 4. Sibling panic cancels blocked crecv immediately (no deadlock at any thread count)
+    L qcancel chan int 1
+    L cancelled ^
+        par 2 2
+            a crecv $ qcancel
+            b @ panicking_prod $ qcancel
+            + > a > b
+        ? = env "LLM_PANIC_MSG" "producer failed mid-flight" 1 0
+    ? = $ cancelled 1 0 R 14
+    0

@@ -306,13 +306,14 @@ mod tests {
     #[test]
     fn parses_valid_llmi_with_ffi_shapes_and_comments() {
         let sig = parse_signature(
-            "// comment\n@ffi\n# Item id:int raw:json\n: save 2 -> int h:handle row:Item\n",
+            "// comment\n@ffi\n# Item id:int raw:json\n: save 2 -> int h:handle row:Item\n: pipe 1 -> chan:Item q:chan:int\n",
         )
         .unwrap();
         assert!(sig.ffi);
         assert_eq!(sig.shapes.len(), 1);
         assert_eq!(sig.shapes[0].0, "Item");
-        assert_eq!(sig.funcs, vec![("save".to_string(), 2)]);
+        assert_eq!(sig.funcs, vec![("save".to_string(), 2), ("pipe".to_string(), 1)]);
+        assert_eq!(sig.returns.get("pipe"), Some(&ParamType::Chan(Box::new(ParamType::Shape("Item".to_string())))));
         assert_eq!(sig.returns["save"], ParamType::Kind(FieldType::Int));
     }
 

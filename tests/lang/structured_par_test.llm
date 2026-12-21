@@ -1,0 +1,69 @@
+// Structured `par` test: heterogeneous branch types, worker bounds, nesting,
+// early return in join_body, and panic propagation via `^` trap.
+
+# Pair left:int tag:str
+
+: make_pair:Pair k:int
+    L p N Pair 1
+    . S $ p left 0 $ k
+    . S $ p tag 0 sc "t-" str $ k
+    > p
+
+: scale_f64:f64 x:int
+    * $ x 1.5
+
+: early_par:int flag:int
+    par 2 2
+        a sc "alpha-" "1"
+        b + 40 2
+        . ? $ flag R + sl > a > b 0
+        + sl $ a > b
+
+: panic_branch:int mode:int
+    ? = $ mode 1
+        ! "par sibling boom"
+        + $ mode 10
+
+: main:int
+    // 1. Heterogeneous 4-branch par bounded to 2 workers
+    L r1 par 2 4
+        i_val + 10 20
+        f_val @ scale_f64 4
+        s_val sc "hello-" "world"
+        p_val @ make_pair 77
+        ? = G $ p_val left 0 77
+            ? = G $ p_val tag 0 "t-77"
+                ? = $ s_val "hello-world"
+                    ? = $ f_val 6.0
+                        $ i_val
+                        -101
+                    -102
+                -103
+            -104
+    ? = $ r1 30 0 R 1
+
+    // 2. Bound = 1 sequential mode + nested par
+    L r2 par 1 2
+        x par 2 2
+            x1 + 3 4
+            x2 * 5 6
+            + > x1 > x2
+        y + 1 2
+        + > x > y
+    ? = $ r2 40 0 R 2
+
+    // 3. Early return inside join_body drops all unconsumed owned par bindings
+    ? = @ early_par 1 49 0 R 3
+    ? = @ early_par 0 49 0 R 4
+
+    // 4. Panic in one sibling cancels/drains cleanly and reaches `^` trap
+    L trapped ^
+        par 4 3
+            s1 sc "live-" "str"
+            s2 @ panic_branch 1
+            s3 @ panic_branch 2
+            + sl > s1 + > s2 > s3
+        L msg env "LLM_PANIC_MSG"
+        ? = $ msg "par sibling boom" 999 -999
+    ? = $ trapped 999 0 R 5
+    0

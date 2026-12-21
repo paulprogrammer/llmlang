@@ -43,6 +43,7 @@ impl<'a> FnLowerer<'a> {
             }
             Expr::Map(e, _, _)
             | Expr::Filter(e, _)
+            | Expr::ParMap(_, e, _, _)
             | Expr::Move(e)
             | Expr::Borrow(e)
             | Expr::MutBorrow(e) => self.peek_ast_shape_depth(e, d),
@@ -155,6 +156,7 @@ impl<'a> FnLowerer<'a> {
                     ty: HirType::Int,
                     own: Ownership::Scalar,
                     is_null_sentinel: *i == 0,
+                    is_shared_borrow: false,
                 })
             }
             Expr::Float(f) => {
@@ -164,6 +166,7 @@ impl<'a> FnLowerer<'a> {
                     ty: HirType::F64,
                     own: Ownership::Scalar,
                     is_null_sentinel: false,
+                    is_shared_borrow: false,
                 })
             }
             Expr::String(s) => {
@@ -173,6 +176,7 @@ impl<'a> FnLowerer<'a> {
                     ty: HirType::Str,
                     own: Ownership::Static,
                     is_null_sentinel: false,
+                    is_shared_borrow: false,
                 })
             }
             Expr::Identifier(name) => {
@@ -193,6 +197,7 @@ impl<'a> FnLowerer<'a> {
                     ty,
                     own: Ownership::Scalar,
                     is_null_sentinel: false,
+                    is_shared_borrow: false,
                 })
             }
             Expr::DeBruijn(index) => self.lower_debruijn(*index),
@@ -249,6 +254,22 @@ impl<'a> FnLowerer<'a> {
             | Expr::HttpHeader(..)
             | Expr::FileOpen(..)
             | Expr::OtelEmit(..) => self.lower_runtime_builtin(expr),
+            Expr::Par(limit, branches, join_body) => self.lower_par(limit, branches, join_body),
+            Expr::Fan {
+                limit,
+                count,
+                task_body,
+                init,
+                reduce_body,
+                ..
+            } => self.lower_fan(limit, count, task_body, init, reduce_body),
+            Expr::ParMap(limit, inst, field, func) => self.lower_par_map(limit, inst, field, func),
+            Expr::ChanNew(..)
+            | Expr::ChanSend(..)
+            | Expr::ChanSendTimeout(..)
+            | Expr::ChanRecv(..)
+            | Expr::ChanRecvTimeout(..)
+            | Expr::ChanClose(..) => self.lower_channel_expr(expr),
             Expr::Panic(..) | Expr::Trap(..) | Expr::Metadata(..) => {
                 self.lower_panic_or_trap(expr)
             }
@@ -259,6 +280,7 @@ impl<'a> FnLowerer<'a> {
                     ty: HirType::Int,
                     own: Ownership::Scalar,
                     is_null_sentinel: false,
+                    is_shared_borrow: false,
                 })
             }
             Expr::Define(_, _, body, _, _) => self.lower_expr(body),
@@ -270,7 +292,15 @@ impl<'a> FnLowerer<'a> {
         match expr {
             Expr::Len(e) => {
                 let s = self.lower_expr(e)?;
-                let res_id = if s.ty.is_shape() {
+                let res_id = if matches!(s.ty, HirType::Chan(_)) {
+                    self.emit_let(
+                        HirType::Int,
+                        HirRvalue::RuntimeCall {
+                            op: RuntimeOp::ChanLen,
+                            args: vec![s.id],
+                        },
+                    )
+                } else if s.ty.is_shape() {
                     self.emit_let(HirType::Int, HirRvalue::SoaLen { inst: s.id })
                 } else {
                     self.emit_let(
@@ -287,6 +317,7 @@ impl<'a> FnLowerer<'a> {
                     ty: HirType::Int,
                     own: Ownership::Scalar,
                     is_null_sentinel: false,
+                    is_shared_borrow: false,
                 })
             }
             Expr::Cat(l, r) => {
@@ -441,14 +472,15 @@ impl<'a> FnLowerer<'a> {
                     ty: HirType::Never,
                     own: Ownership::Scalar,
                     is_null_sentinel: false,
+                    is_shared_borrow: false,
                 })
             }
             Expr::Trap(try_expr, fallback_expr) => {
                 let (captures, meta) = self.prepare_captures();
                 let (mut try_num_locals, mut try_block, try_val) =
-                    self.lower_sub_fn(try_expr, &captures, &meta, self.parallel_depth)?;
+                    self.lower_sub_fn(try_expr, &captures, &meta, self.in_concurrent_task, None)?;
                 let (mut fallback_num_locals, mut fallback_block, fallback_val) =
-                    self.lower_sub_fn(fallback_expr, &captures, &meta, self.parallel_depth)?;
+                    self.lower_sub_fn(fallback_expr, &captures, &meta, self.in_concurrent_task, None)?;
 
                 let (res_ty, res_own, res_null) = unify_sub_fn_blocks(
                     &try_val,
@@ -478,6 +510,7 @@ impl<'a> FnLowerer<'a> {
                     ty: res_ty,
                     own: res_own,
                     is_null_sentinel: res_null,
+                    is_shared_borrow: try_val.is_shared_borrow || fallback_val.is_shared_borrow,
                 };
                 self.push_live_owned_if_needed(&res);
                 Ok(res)
@@ -512,6 +545,7 @@ impl<'a> FnLowerer<'a> {
             ty: b.ty.clone(),
             own,
             is_null_sentinel: false,
+            is_shared_borrow: b.is_captured,
         })
     }
 
@@ -536,6 +570,7 @@ impl<'a> FnLowerer<'a> {
             ty: b.ty.clone(),
             own,
             is_null_sentinel: false,
+            is_shared_borrow: b.is_captured,
         })
     }
 
@@ -559,6 +594,7 @@ impl<'a> FnLowerer<'a> {
                     ty: b.ty.clone(),
                     own: b.own,
                     is_null_sentinel: false,
+                    is_shared_borrow: b.is_captured,
                 })
             }
             Expr::Expand(name) => {
@@ -581,6 +617,7 @@ impl<'a> FnLowerer<'a> {
                     ty: b.ty.clone(),
                     own: b.own,
                     is_null_sentinel: false,
+                    is_shared_borrow: b.is_captured,
                 })
             }
             _ => self.lower_expr(inner),
@@ -602,30 +639,7 @@ impl<'a> FnLowerer<'a> {
             _ => return Err(self.err("E008")),
         }
 
-        let lhs = if self.parallel_depth < self.env.max_parallel_depth
-            && left.is_pure()
-            && left.complexity() > self.env.parallel_threshold
-        {
-            let (handle, ty, own, is_null) = self.lower_parallel_fork(left)?;
-            let joined = self.emit_let(
-                ty.clone(),
-                HirRvalue::ParallelJoin {
-                    handle,
-                    result_is_f64: ty.is_f64(),
-                    unwind_drops: self.live_owned.clone(),
-                },
-            );
-            let v = LoweredVal {
-                id: joined,
-                ty,
-                own,
-                is_null_sentinel: is_null,
-            };
-            self.push_live_owned_if_needed(&v);
-            v
-        } else {
-            self.lower_expr(left)?
-        };
+        let lhs = self.lower_expr(left)?;
         let rhs = self.lower_expr(right)?;
 
         if matches!(
@@ -698,6 +712,7 @@ impl<'a> FnLowerer<'a> {
             ty: res_ty,
             own: Ownership::Scalar,
             is_null_sentinel: false,
+            is_shared_borrow: false,
         })
     }
 
@@ -711,6 +726,7 @@ impl<'a> FnLowerer<'a> {
             ty: val.ty.clone(),
             own: val.own,
             state: VariableState::Available,
+            is_captured: val.is_shared_borrow,
         });
         let mut body = self.lower_expr(body_expr)?;
         let binding = self.bindings.pop().unwrap();
@@ -825,6 +841,7 @@ impl<'a> FnLowerer<'a> {
             ty: res_ty,
             own: res_own,
             is_null_sentinel: res_null,
+            is_shared_borrow: then_val.is_shared_borrow || else_val.is_shared_borrow,
         };
         self.push_live_owned_if_needed(&res);
         Ok(res)
@@ -872,6 +889,7 @@ impl<'a> FnLowerer<'a> {
                 ty: HirType::F64,
                 own: Ownership::Scalar,
                 is_null_sentinel: false,
+                is_shared_borrow: false,
             };
         }
         let drops: Vec<LocalId> = self.live_owned.drain(..).collect();
@@ -884,6 +902,7 @@ impl<'a> FnLowerer<'a> {
             ty: HirType::Never,
             own: Ownership::Scalar,
             is_null_sentinel: false,
+            is_shared_borrow: false,
         })
     }
 
@@ -1021,6 +1040,8 @@ impl<'a> FnLowerer<'a> {
             .chain(std::iter::once((def_val.ty.clone(), def_val.is_null_sentinel)))
             .collect();
 
+        let any_shared_arm =
+            raw_arms.iter().any(|a| a.body_val.is_shared_borrow) || def_val.is_shared_borrow;
         let mut branches = Vec::with_capacity(raw_arms.len() + 1);
         let mut pat_meta = Vec::with_capacity(raw_arms.len());
         for a in raw_arms {
@@ -1085,6 +1106,7 @@ impl<'a> FnLowerer<'a> {
             ty: res_ty,
             own: res_own,
             is_null_sentinel: res_null,
+            is_shared_borrow: any_shared_arm,
         };
         self.push_live_owned_if_needed(&res);
         Ok(res)
@@ -1109,6 +1131,7 @@ impl<'a> FnLowerer<'a> {
             ty: HirType::Shape(shape_name.to_string()),
             own: Ownership::Owned,
             is_null_sentinel: false,
+            is_shared_borrow: false,
         };
         self.push_live_owned_if_needed(&res);
         Ok(res)
@@ -1157,6 +1180,7 @@ impl<'a> FnLowerer<'a> {
                 Ownership::Scalar
             },
             is_null_sentinel: false,
+            is_shared_borrow: inst.is_shared_borrow,
         };
         if inst.own == Ownership::Owned && res.ty.is_refcounted() {
             // Preserve loaded string/bytes before dropping the temporary instance.
@@ -1183,6 +1207,15 @@ impl<'a> FnLowerer<'a> {
                 format!("S on '{}' requires a shape instance, got {}", field_name, inst.ty.name()),
             ));
         };
+        if self.in_concurrent_task && inst.is_shared_borrow {
+            return Err(self.err_msg(
+                "E032",
+                format!(
+                    "cannot mutate captured shape '{}' field '{}' via 'S' inside concurrent task; return values to fan-in or send via chan",
+                    shape_name, field_name
+                ),
+            ));
+        }
         let fields = self.env.shapes.get(shape_name).ok_or_else(|| self.err_msg("E006", format!("unknown shape '{}'", shape_name)))?;
         let Some(pos) = fields.iter().position(|f| f == field_name) else {
             return Err(self.err_msg(
@@ -1222,6 +1255,7 @@ impl<'a> FnLowerer<'a> {
                 ty: HirType::F64,
                 own: Ownership::Scalar,
                 is_null_sentinel: false,
+                is_shared_borrow: false,
             }
         } else {
             val.clone()
@@ -1260,6 +1294,7 @@ impl<'a> FnLowerer<'a> {
                 final_stored.own
             },
             is_null_sentinel: final_stored.is_null_sentinel,
+            is_shared_borrow: inst.is_shared_borrow,
         };
         if inst.own == Ownership::Owned && transferred && res.ty.is_refcounted() {
             res = self.coerce_to_owned(res);
@@ -1285,6 +1320,7 @@ impl<'a> FnLowerer<'a> {
             ty: HirType::Str,
             own: Ownership::Owned,
             is_null_sentinel: false,
+            is_shared_borrow: false,
         };
         self.push_live_owned_if_needed(&res);
         Ok(res)
@@ -1313,6 +1349,7 @@ impl<'a> FnLowerer<'a> {
             ty: HirType::Str,
             own: Ownership::Owned,
             is_null_sentinel: false,
+            is_shared_borrow: false,
         };
         self.push_live_owned_if_needed(&res);
         Ok(res)
@@ -1335,6 +1372,7 @@ impl<'a> FnLowerer<'a> {
             ty: HirType::Str,
             own: Ownership::Owned,
             is_null_sentinel: false,
+            is_shared_borrow: false,
         };
         self.push_live_owned_if_needed(&res);
         Ok(res)
@@ -1359,6 +1397,7 @@ impl<'a> FnLowerer<'a> {
             ty,
             own: Ownership::Owned,
             is_null_sentinel: false,
+            is_shared_borrow: false,
         };
         self.push_live_owned_if_needed(&res);
         Ok(res)
@@ -1407,6 +1446,7 @@ impl<'a> FnLowerer<'a> {
             ty,
             own: Ownership::Owned,
             is_null_sentinel: false,
+            is_shared_borrow: false,
         };
         self.push_live_owned_if_needed(&res);
         Ok(res)
@@ -1459,6 +1499,7 @@ impl<'a> FnLowerer<'a> {
             ty: inst.ty.clone(),
             own: Ownership::Owned,
             is_null_sentinel: false,
+            is_shared_borrow: false,
         };
         self.push_live_owned_if_needed(&res);
         self.consume_or_drop_temp(&inst);
@@ -1501,6 +1542,7 @@ impl<'a> FnLowerer<'a> {
             ty: inst.ty.clone(),
             own: Ownership::Owned,
             is_null_sentinel: false,
+            is_shared_borrow: false,
         };
         self.push_live_owned_if_needed(&res);
         self.consume_or_drop_temp(&inst);
@@ -1539,13 +1581,36 @@ impl<'a> FnLowerer<'a> {
         // Rewrite DB helper SQL / column-list string args before lowering operands.
         let effective_args = self.rewrite_db_args(name, args, is_db_mod, is_db_query, is_db_call, params_idx);
 
-        // Lower arguments left-to-right, forking complex pure leading args when enabled.
+        // Lower arguments left-to-right deterministically.
         let lowered_args = self.lower_call_args(&effective_args)?;
 
         // Type-check lowered arguments against callee parameter types (E024).
         let resolved = self.env.resolve_func_name(name);
         if let Some(types) = self.env.lookup_param_types(name, &resolved) {
             self.check_call_arg_types(name, args, &lowered_args, types)?;
+        }
+
+        // Enforce E032: concurrent tasks cannot pass captured outer Shapes to mutating functions.
+        if self.in_concurrent_task {
+            let mut_flags = self
+                .env
+                .fn_mutates_shape_param
+                .get(name)
+                .or_else(|| self.env.fn_mutates_shape_param.get(&resolved));
+            if let Some(flags) = mut_flags {
+                for (i, (arg_val, &mutates)) in lowered_args.iter().zip(flags.iter()).enumerate() {
+                    if mutates && arg_val.is_shared_borrow {
+                        return Err(self.err_msg(
+                            "E032",
+                            format!(
+                                "cannot pass captured outer shape as parameter {} to mutating function '{}' inside concurrent task",
+                                i + 1,
+                                name
+                            ),
+                        ));
+                    }
+                }
+            }
         }
 
         // Inline template expansion (`expand` parameters)
@@ -1627,6 +1692,7 @@ impl<'a> FnLowerer<'a> {
             ty: ret_ty,
             own: res_own,
             is_null_sentinel: false,
+            is_shared_borrow: false,
         };
         self.push_live_owned_if_needed(&res);
         Ok(res)
@@ -1705,61 +1771,9 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn lower_call_args(&mut self, effective_args: &[Expr]) -> Result<Vec<LoweredVal>, CompileError> {
-        enum ArgEval {
-            Ready(LoweredVal),
-            Forked {
-                handle: LocalId,
-                ty: HirType,
-                own: Ownership,
-                is_null: bool,
-            },
-        }
-        let mut evals = Vec::with_capacity(effective_args.len());
-        for (i, arg) in effective_args.iter().enumerate() {
-            if self.parallel_depth < self.env.max_parallel_depth
-                && i + 1 < effective_args.len()
-                && arg.is_pure()
-                && arg.complexity() > self.env.parallel_threshold
-            {
-                let (handle, ty, own, is_null) = self.lower_parallel_fork(arg)?;
-                evals.push(ArgEval::Forked {
-                    handle,
-                    ty,
-                    own,
-                    is_null,
-                });
-            } else {
-                evals.push(ArgEval::Ready(self.lower_expr(arg)?));
-            }
-        }
-        let mut lowered_args = Vec::with_capacity(evals.len());
-        for ev in evals {
-            match ev {
-                ArgEval::Ready(v) => lowered_args.push(v),
-                ArgEval::Forked {
-                    handle,
-                    ty,
-                    own,
-                    is_null,
-                } => {
-                    let id = self.emit_let(
-                        ty.clone(),
-                        HirRvalue::ParallelJoin {
-                            handle,
-                            result_is_f64: ty.is_f64(),
-                            unwind_drops: self.live_owned.clone(),
-                        },
-                    );
-                    let v = LoweredVal {
-                        id,
-                        ty,
-                        own,
-                        is_null_sentinel: is_null,
-                    };
-                    self.push_live_owned_if_needed(&v);
-                    lowered_args.push(v);
-                }
-            }
+        let mut lowered_args = Vec::with_capacity(effective_args.len());
+        for arg in effective_args {
+            lowered_args.push(self.lower_expr(arg)?);
         }
         Ok(lowered_args)
     }
@@ -1836,6 +1850,13 @@ impl<'a> FnLowerer<'a> {
                         want_s,
                         arg_val.ty.name()
                     ),
+                    (ParamType::Chan(_), _) => format!(
+                        "parameter {} of '{}' expects {}; got {}",
+                        i + 1,
+                        name,
+                        want.name(),
+                        arg_val.ty.name()
+                    ),
                     (ParamType::AnyShape, _) => unreachable!(),
                 };
                 return Err(CompileError::with_message("E024", msg, &self.env.filename, arg_line));
@@ -1861,6 +1882,7 @@ impl<'a> FnLowerer<'a> {
                 ty: val.ty,
                 own: val.own,
                 state: VariableState::Available,
+                is_captured: val.is_shared_borrow,
             });
         }
         let mut res = self.lower_expr(body)?;
@@ -1922,6 +1944,7 @@ impl<'a> FnLowerer<'a> {
             },
             ty: ret_ty,
             is_null_sentinel: false,
+            is_shared_borrow: false,
         };
         self.push_live_owned_if_needed(&res);
         Ok(res)
@@ -1997,6 +2020,7 @@ impl<'a> FnLowerer<'a> {
             ty: HirType::Money,
             own: Ownership::Scalar,
             is_null_sentinel: false,
+            is_shared_borrow: false,
         })
     }
 
@@ -2021,6 +2045,220 @@ impl<'a> FnLowerer<'a> {
             ty: HirType::Int,
             own: Ownership::Scalar,
             is_null_sentinel: false,
+            is_shared_borrow: false,
         })
+    }
+
+    #[inline(never)]
+    fn lower_channel_expr(&mut self, expr: &Expr) -> Result<LoweredVal, CompileError> {
+        match expr {
+            Expr::ChanNew(ty, cap_expr) => {
+                if let Some(shape) = ty.referenced_shape() {
+                    if !self.env.shapes.contains_key(shape) {
+                        return Err(self.err_msg("E006", format!("unknown shape '{}' in chan type", shape)));
+                    }
+                }
+                if let Expr::Integer(n) = &**cap_expr {
+                    if !(1..=1_048_576).contains(n) {
+                        return Err(self.err_msg(
+                            "E031",
+                            format!("channel capacity must be in 1..=1048576, got {}", n),
+                        ));
+                    }
+                }
+                let cap = self.lower_expr(cap_expr)?;
+                if cap.ty != HirType::Never && (cap.ty.is_f64() || !HirType::Int.accepts(&cap.ty)) {
+                    return Err(self.err_msg(
+                        "E024",
+                        format!("chan capacity expects int, got {}", cap.ty.name()),
+                    ));
+                }
+                let elem_ty = HirType::from_param_type(ty);
+                let elem_is_ref = elem_ty.is_refcounted();
+                let unwind_drops = self.live_owned.clone();
+                let id = self.emit_let(
+                    HirType::Chan(Box::new(elem_ty.clone())),
+                    HirRvalue::ChanNew {
+                        cap: cap.id,
+                        elem_is_ref,
+                        unwind_drops,
+                    },
+                );
+                let ch_ty = HirType::Chan(Box::new(elem_ty));
+                let res = LoweredVal {
+                    id,
+                    ty: ch_ty,
+                    own: Ownership::Owned,
+                    is_null_sentinel: false,
+                    is_shared_borrow: false,
+                };
+                self.push_live_owned_if_needed(&res);
+                Ok(res)
+            }
+            Expr::ChanSend(ch_expr, val_expr) => self.lower_chan_send_common(ch_expr, val_expr, None),
+            Expr::ChanSendTimeout(ch_expr, val_expr, ms_expr) => {
+                self.lower_chan_send_common(ch_expr, val_expr, Some(ms_expr))
+            }
+            Expr::ChanRecv(ch_expr) => self.lower_chan_recv_common(ch_expr, None),
+            Expr::ChanRecvTimeout(ch_expr, ms_expr) => {
+                self.lower_chan_recv_common(ch_expr, Some(ms_expr))
+            }
+            Expr::ChanClose(ch_expr) => {
+                let ch = self.lower_expr(ch_expr)?;
+                if ch.ty != HirType::Never && !matches!(ch.ty, HirType::Chan(_)) {
+                    return Err(self.err_msg(
+                        "E024",
+                        format!("cclose expects chan:<T>, got {}", ch.ty.name()),
+                    ));
+                }
+                self.emit_runtime_scalar(RuntimeOp::ChanClose, vec![ch], HirType::Bool)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn lower_chan_send_common(
+        &mut self,
+        ch_expr: &Expr,
+        val_expr: &Expr,
+        ms_expr: Option<&Expr>,
+    ) -> Result<LoweredVal, CompileError> {
+        let ch = self.lower_expr(ch_expr)?;
+        let elem_ty = match &ch.ty {
+            HirType::Chan(inner) => (**inner).clone(),
+            HirType::Never => HirType::Int,
+            other => {
+                return Err(self.err_msg(
+                    "E024",
+                    format!(
+                        "{} expects chan:<T>, got {}",
+                        if ms_expr.is_some() { "csend_to" } else { "csend" },
+                        other.name()
+                    ),
+                ));
+            }
+        };
+        let mut val = self.lower_expr(val_expr)?;
+        let type_ok = val.ty == HirType::Never
+            || (val.is_null_sentinel && elem_ty.is_pointer_like())
+            || (elem_ty.accepts(&val.ty) && !(val.ty.is_f64() && !elem_ty.is_f64()))
+            || (elem_ty.is_f64() && matches!(val.ty, HirType::Int | HirType::Money | HirType::Bool));
+        if !type_ok {
+            return Err(self.err_msg(
+                "E024",
+                format!(
+                    "{} on chan:{} cannot send value of type {}",
+                    if ms_expr.is_some() { "csend_to" } else { "csend" },
+                    elem_ty.name(),
+                    val.ty.name()
+                ),
+            ));
+        }
+        if elem_ty.is_f64() && !val.ty.is_f64() && val.ty != HirType::Never {
+            let conv = self.coerce_to_f64(val);
+            val = LoweredVal {
+                id: conv,
+                ty: HirType::F64,
+                own: Ownership::Scalar,
+                is_null_sentinel: false,
+                is_shared_borrow: false,
+            };
+        }
+        let timeout_ms = if let Some(m) = ms_expr {
+            let mv = self.lower_expr(m)?;
+            if mv.ty != HirType::Never && (mv.ty.is_f64() || !HirType::Int.accepts(&mv.ty)) {
+                return Err(self.err_msg(
+                    "E024",
+                    format!("csend_to timeout expects int ms, got {}", mv.ty.name()),
+                ));
+            }
+            Some(mv.id)
+        } else {
+            None
+        };
+
+        if elem_ty.is_refcounted() && !val.is_null_sentinel && val.own != Ownership::Static {
+            val = self.coerce_to_owned(val);
+            if val.own == Ownership::Owned {
+                self.remove_live_owned(val.id);
+            }
+        } else if val.own == Ownership::Owned {
+            self.remove_live_owned(val.id);
+        }
+
+        let res_id = self.emit_let(
+            HirType::Bool,
+            HirRvalue::ChanSend {
+                ch: ch.id,
+                val: val.id,
+                val_is_f64: elem_ty.is_f64(),
+                timeout_ms,
+            },
+        );
+        self.consume_or_drop_temp(&ch);
+        Ok(LoweredVal {
+            id: res_id,
+            ty: HirType::Bool,
+            own: Ownership::Scalar,
+            is_null_sentinel: false,
+            is_shared_borrow: false,
+        })
+    }
+
+    fn lower_chan_recv_common(
+        &mut self,
+        ch_expr: &Expr,
+        ms_expr: Option<&Expr>,
+    ) -> Result<LoweredVal, CompileError> {
+        let ch = self.lower_expr(ch_expr)?;
+        let elem_ty = match &ch.ty {
+            HirType::Chan(inner) => (**inner).clone(),
+            HirType::Never => HirType::Int,
+            other => {
+                return Err(self.err_msg(
+                    "E024",
+                    format!(
+                        "{} expects chan:<T>, got {}",
+                        if ms_expr.is_some() { "crecv_to" } else { "crecv" },
+                        other.name()
+                    ),
+                ));
+            }
+        };
+        let timeout_ms = if let Some(m) = ms_expr {
+            let mv = self.lower_expr(m)?;
+            if mv.ty != HirType::Never && (mv.ty.is_f64() || !HirType::Int.accepts(&mv.ty)) {
+                return Err(self.err_msg(
+                    "E024",
+                    format!("crecv_to timeout expects int ms, got {}", mv.ty.name()),
+                ));
+            }
+            Some(mv.id)
+        } else {
+            None
+        };
+        let res_id = self.emit_let(
+            elem_ty.clone(),
+            HirRvalue::ChanRecv {
+                ch: ch.id,
+                result_is_f64: elem_ty.is_f64(),
+                timeout_ms,
+            },
+        );
+        self.consume_or_drop_temp(&ch);
+        let own = if elem_ty.is_refcounted() {
+            Ownership::Owned
+        } else {
+            Ownership::Scalar
+        };
+        let res = LoweredVal {
+            id: res_id,
+            ty: elem_ty,
+            own,
+            is_null_sentinel: false,
+            is_shared_borrow: false,
+        };
+        self.push_live_owned_if_needed(&res);
+        Ok(res)
     }
 }

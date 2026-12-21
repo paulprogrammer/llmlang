@@ -1,12 +1,18 @@
-// Parallelism Test
+// Explicit Structured Parallelism Test
 I io stdout
 
+M "max_fork_depth" 8
 : fib:int n:int
     ? < $ n 2
-        > n
-        + @ fib - $ n 1 @ fib - > n 2
+        $ n
+        par 2 2
+            a @ fib - $ n 1
+            b @ fib - $ n 2
+            + > a > b
 
 : main:int
     L res @ fib 20
-    . ) @0 stdout sc "Fib 20: " sc str > res "\n"
-    0
+    . ) @0 stdout sc "Fib 20: " sc str $ res "\n"
+    ? = > res 6765
+        0
+        1

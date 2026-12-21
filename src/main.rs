@@ -303,12 +303,6 @@ fn main() {
                     import_paths.push(args[i].clone());
                 }
             }
-            "--parallel" => {
-                i += 1;
-                if i < args.len() {
-                    config.parallel_threshold = args[i].parse().unwrap_or(50);
-                }
-            }
             "--threads" => {
                 i += 1;
                 if i < args.len() {

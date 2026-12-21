@@ -32,6 +32,7 @@ pub struct LoweredVal {
     pub ty: HirType,
     pub own: Ownership,
     pub is_null_sentinel: bool,
+    pub is_shared_borrow: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -40,11 +41,17 @@ pub(super) struct Binding {
     pub ty: HirType,
     pub own: Ownership,
     pub state: VariableState,
+    pub is_captured: bool,
 }
 
 /// Lowers an entire verified module into HIR.
 pub fn lower_module(exprs: &[Expr], opts: &LowerOptions) -> Result<HirModule, CompileError> {
     let env = ModuleLowerEnv::from_exprs(exprs, opts);
+    crate::compiler::analysis::concurrency::check_fork_cycles(
+        exprs,
+        &opts.filename,
+        &env.fn_lines,
+    )?;
     let mut shapes = Vec::new();
     let mut imports = Vec::new();
     let mut functions = Vec::new();
@@ -147,6 +154,13 @@ pub fn lower_single_function(
     lowerer.return_type = ret_ty.clone();
     lowerer.hir_return_type = hir_return_type.clone();
     lowerer.in_sub_fn = false;
+    lowerer.in_concurrent_task = false;
+    lowerer.max_fork_depth = env
+        .fn_max_fork_depth
+        .get(name)
+        .or_else(|| env.fn_max_fork_depth.get(&final_name))
+        .copied()
+        .unwrap_or(0);
     let mut hir_params = Vec::with_capacity(params.len());
 
     for p in params {
@@ -170,6 +184,7 @@ pub fn lower_single_function(
             ty: ty.clone(),
             own,
             state: VariableState::Available,
+            is_captured: false,
         });
         hir_params.push(HirParam {
             id,
@@ -219,6 +234,7 @@ pub fn lower_single_function(
                 ty: HirType::F64,
                 own: Ownership::Scalar,
                 is_null_sentinel: false,
+                is_shared_borrow: false,
             };
         }
     }
@@ -269,14 +285,14 @@ pub fn verify_single_expr(
         filename: "test.llm".to_string(),
         module_name: "test".to_string(),
         mangle_prefix: String::new(),
-        parallel_threshold: 50,
-        max_parallel_depth: 64,
         shapes: ctx.shapes.clone(),
         shape_types: ctx.shape_types.clone(),
         functions: ctx.functions.clone(),
         param_types: ctx.param_types.clone(),
         fn_returns: ctx.fn_returns.clone(),
         fn_final_names: HashMap::new(),
+        fn_max_fork_depth: HashMap::new(),
+        fn_mutates_shape_param: HashMap::new(),
         imports: HashMap::new(),
         ffi_modules: HashSet::new(),
         db_helpers: ctx.db_helpers.clone(),
@@ -312,6 +328,7 @@ pub fn verify_single_expr(
             ty,
             own,
             state: *state,
+            is_captured: false,
         });
     }
     lowerer.lower_expr(expr)?;
@@ -330,12 +347,13 @@ pub(super) struct FnLowerer<'a> {
     pub(super) return_type: ParamType,
     pub(super) hir_return_type: HirType,
     pub(super) in_sub_fn: bool,
+    pub(super) in_concurrent_task: bool,
+    pub(super) max_fork_depth: usize,
     pub(super) next_local: u32,
     pub(super) stmts: Vec<HirStmt>,
     pub(super) bindings: Vec<Binding>,
     pub(super) expand_map: HashMap<String, usize>,
     pub(super) live_owned: Vec<LocalId>,
-    pub(super) parallel_depth: usize,
     pub(super) expr_depth: usize,
 }
 
@@ -348,12 +366,13 @@ impl<'a> FnLowerer<'a> {
             return_type: ParamType::Kind(FieldType::Int),
             hir_return_type: HirType::Int,
             in_sub_fn: false,
+            in_concurrent_task: false,
+            max_fork_depth: 0,
             next_local: 0,
             stmts: Vec::new(),
             bindings: Vec::new(),
             expand_map: HashMap::new(),
             live_owned: Vec::new(),
-            parallel_depth: 0,
             expr_depth: 0,
         }
     }
@@ -419,6 +438,7 @@ impl<'a> FnLowerer<'a> {
                 ty: val.ty,
                 own: Ownership::Owned,
                 is_null_sentinel: false,
+                is_shared_borrow: val.is_shared_borrow,
             }
         } else {
             val
@@ -441,6 +461,7 @@ impl<'a> FnLowerer<'a> {
                 ty: HirType::F64,
                 own: Ownership::Scalar,
                 is_null_sentinel: false,
+                is_shared_borrow: false,
             }
         } else if !want.is_f64() && val.ty.is_f64() {
             let id = self.emit_let(HirType::Int, HirRvalue::ToInt(val.id));
@@ -449,6 +470,7 @@ impl<'a> FnLowerer<'a> {
                 ty: HirType::Int,
                 own: Ownership::Scalar,
                 is_null_sentinel: false,
+                is_shared_borrow: false,
             }
         } else {
             val
@@ -505,6 +527,7 @@ impl<'a> FnLowerer<'a> {
             ty: ret_ty,
             own: Ownership::Owned,
             is_null_sentinel: false,
+            is_shared_borrow: false,
         };
         self.push_live_owned_if_needed(&res);
         Ok(res)
@@ -529,6 +552,7 @@ impl<'a> FnLowerer<'a> {
             ty: ret_ty,
             own: Ownership::Scalar,
             is_null_sentinel: false,
+            is_shared_borrow: false,
         })
     }
 

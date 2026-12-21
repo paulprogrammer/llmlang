@@ -45,9 +45,8 @@ In addition to compiling `.llm` files directly (`llmlang <INPUT> [OPTIONS]`), th
 | `--emit-sig` | Emit a `.llmi` interface file alongside compilation. | `false` |
 | `-I <path>` | Add a directory to the module and component search path (repeatable). | none |
 | `-c, --config <file>` | Load a JSON config file. | `None` |
-| `--parallel <n>` | Complexity threshold for auto-parallelism. | `50` |
-| `--threads <n>` | Number of worker threads in the pool. | `8` |
-| `--queue <n>` | Work-stealing queue size. | `64` |
+| `--threads <n>` | Number of worker threads in the compute pool (`LLM_THREADS` env overrides at runtime). | `8` |
+| `--queue <n>` | Reserved runtime queue configuration parameter. | `64` |
 | `--target <triple>` | Emit the object for another 64-bit target, e.g. `aarch64-unknown-linux-gnu` (`llmlang` only; `llm-clang` links for the host). | host |
 | `--cpu <name>` | CPU to generate code for: `x86-64-v3` (default on x86_64), `generic` (default on aarch64/riscv64), `native` (the build machine), or an LLVM CPU name such as `x86-64-v2` or `neoverse-n1`. Also read from `LLM_CPU`; `llm-clang` passes it through. | `x86-64-v3` on x86_64, `generic` elsewhere |
 | `--sanitize` | Instrument generated code with AddressSanitizer (`llm-clang` also builds C runtime/components with ASan + UBSan; equivalent to `LLM_SANITIZE=1`). | `false` |
@@ -75,7 +74,6 @@ You can also use a JSON file for configuration. Flags provided on the CLI will o
 
 ```json
 {
-  "parallel_threshold": 100,
   "max_threads": 4,
   "queue_size": 32
 }
@@ -279,6 +277,10 @@ For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://
 | **Stringify**| `str int\|f64` | Convert integer or `f64` to string. |
 | **Split** | `sp s d idx` | Field `idx` of `s` split on literal delimiter `d`; empty fields are preserved (`sp "a,,b" "," 1 == ""`). |
 | **JSON** | `jp inst`, `jpo inst idx`, `jpa inst`, `ju json "Shape"` | Columnar SoA JSON (`jp`), row object (`jpo`), row array (`jpa`), and validating JSON unpack (`ju`). |
+| **Par** | `par lim N [n e]... join` | Bounded heterogeneous fan-out/fan-in (`1..=64` branches, `lim` `1..=1024`). |
+| **Fan** | `fan lim cnt i t a v init red` | Bounded dynamic `0..cnt` fan-out with ordered sequential reduction (`red`). |
+| **ParMap**| `pmap lim inst "f" fn` | Bounded parallel SoA column map over `"f"` with 1-arg function `fn`. |
+| **Chan** | `chan T cap`, `csend`/`csend_to`, `crecv`/`crecv_to`, `cclose` | Typed bounded FIFO channels (`chan:<T>`, `sl ch` = length; `408`/`410`/`499`). |
 | **Map** | `map inst "f" func` | Map 1-arg function over SoA column `"f"`. |
 | **Filter** | `flt inst func` | Filter SoA instance by predicate taking all shape fields in declared order. |
 | **Join** | `jn l r "key" "Out"` | In-memory inner equi-join of two SoA instances (`"lkey=rkey"` for differing names). |
@@ -299,7 +301,7 @@ For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://
 
 **Important Syntax Rules:**
 * **Reserved exact-word uppercase keywords:** `N`, `G`, `S`, `M`, `X`, `L`, `I`, `R` are standalone keywords (`E002` if used alone as a name); multi-character identifiers beginning with them (`InvoiceRow`, `StoredFile`, `Ledger`) are valid.
-* **Reserved lowercase keywords:** `match map flt http srv rt hdr env fo jp jpo jpa ju jn oe sl sc ss sf sr sp tn tns tz tg ts str gt lt xor` cannot be used as identifiers.
+* **Reserved lowercase keywords:** `match par fan pmap chan csend csend_to crecv crecv_to cclose map flt http srv rt hdr env fo jp jpo jpa ju jn oe sl sc ss sf sr sp tn tns tz tg ts str gt lt xor` cannot be used as identifiers.
 * **Function bodies cannot start with a bare variable:** write `: id:int x:int $ x` or `> x`, never `: id:int x:int x` (the latter fails with `E022`).
 * **Negative numbers:** write `-1` / `-2.5` with no space; `- 5 3` (with a space) is subtraction. Booleans are `1` and `0` (`true`/`false` are not keywords).
 
@@ -387,7 +389,7 @@ The harness's own validation suite lives at `tests/harness/run_harness_tests.sh`
 
 ## 8. Understanding Diagnostics
 
-Compiler and MCP `get_diagnostics` diagnostics emit structured messages of the form `CODE (file:line): <actionable explanation>` (for example `E024` type mismatches or `E002` reserved keyword hints). Refer to [diagnostics.md](./diagnostics.md) for the complete `E000`–`E030` mapping, [STABILITY.md](../STABILITY.md) for 1.0 SemVer compatibility guarantees, and [driver-sdk.md](./driver-sdk.md) for building 3rd-party `LlmDriverV1` database drivers.
+Compiler and MCP `get_diagnostics` diagnostics emit structured messages of the form `CODE (file:line): <actionable explanation>` (for example `E024` type mismatches or `E002` reserved keyword hints). Refer to [diagnostics.md](./diagnostics.md) for the complete `E000`–`E032` mapping, [STABILITY.md](../STABILITY.md) for 1.0 SemVer compatibility guarantees, and [driver-sdk.md](./driver-sdk.md) for building 3rd-party `LlmDriverV1` database drivers.
 
 ## 9. OpenTelemetry Auto-Instrumentation
 
@@ -440,5 +442,5 @@ The standard library `lib/otel.llm` provides the `OtelLog` shape and `emit_span`
 
 ## 10. Runtime Shutdown & Error Reporting
 * **Last Error (`I err`):** Core runtime calls (`fo`/`I file open`, `(`, `)`, `sr`, `I json parse`, `I num`, `I db`, `I crypto`, `I cms`) set a per-task error (`I err code` / `I err msg`, cleared via `I err clear` or on subsequent success).
-* **Bounded Shutdown (`LLM_SHUTDOWN_TIMEOUT_MS`):** At process exit, `llm_runtime_shutdown` drains compute (`llm_fork`) and blocking pool workers up to `LLM_SHUTDOWN_TIMEOUT_MS` (default `5000` ms), flushes OTel spans, and cancels/terminates service carrier threads cleanly.
+* **Bounded Shutdown (`LLM_SHUTDOWN_TIMEOUT_MS`):** At process exit, `llm_runtime_shutdown` drains structured-concurrency compute (`LLM_THREADS` worker pool, `LLM_MAX_FORK_DEPTH` default `8`) and blocking pool workers up to `LLM_SHUTDOWN_TIMEOUT_MS` (default `5000` ms), flushes OTel spans, and cancels/terminates service carrier threads cleanly.
 * **Runtime Limits:** `LLM_HTTP_MAX_BODY` (10 MiB), `LLM_HTTP_MAX_HEADER` (64 KiB), `MAX_HEADERS` (100/request), `LLM_HTTP_MAX_CONNECTIONS` (1024), outbound `DEFAULT_MAX_RESPONSE` (64 MiB), `http fetch` max request headers (32), outbound idle pool (`32` total / `8` per host / `60s`), `LLM_OTEL_STACK_DEPTH` (256), coroutine `STACK_CACHE_CAP` (32/carrier).

@@ -23,33 +23,6 @@ pub mod symbol;
 /// `LLM_MONEY_SCALE` in `src/runtime/common.h`.
 pub const MONEY_SCALE: u64 = 10000;
 
-fn get_stack_info() -> (usize, usize) {
-    #[cfg(target_os = "macos")]
-    // SAFETY: queries the current pthread's stack bounds via POSIX/Darwin APIs.
-    unsafe {
-        let thread = libc::pthread_self();
-        let stackaddr = libc::pthread_get_stackaddr_np(thread) as usize;
-        let stacksize = libc::pthread_get_stacksize_np(thread);
-        let stack_bottom = stackaddr - stacksize;
-        return (stack_bottom, stacksize);
-    }
-    #[cfg(target_os = "linux")]
-    // SAFETY: `attr` is initialized by `pthread_getattr_np` and always destroyed before returning.
-    unsafe {
-        let mut attr: libc::pthread_attr_t = std::mem::zeroed();
-        let mut stackaddr: *mut libc::c_void = std::ptr::null_mut();
-        let mut stacksize: libc::size_t = 0;
-        if libc::pthread_getattr_np(libc::pthread_self(), &mut attr) == 0 {
-            let res = libc::pthread_attr_getstack(&attr, &mut stackaddr, &mut stacksize);
-            libc::pthread_attr_destroy(&mut attr);
-            if res == 0 {
-                return (stackaddr as usize, stacksize);
-            }
-        }
-    }
-    (0, 8 * 1024 * 1024)
-}
-
 pub struct CodeGen<'ctx> {
     pub context: &'ctx Context,
     pub module: Module<'ctx>,
@@ -87,8 +60,8 @@ pub struct CodeGen<'ctx> {
     /// Declared return types of imported functions, from `.llmi`
     /// signatures (under symbol and module_symbol names).
     pub import_return_types: std::cell::RefCell<HashMap<String, ParamType>>,
-    pub max_parallel_depth: usize,
-    pub stack_bottom: usize,
+    pub fn_max_fork_depth: std::cell::RefCell<HashMap<String, usize>>,
+    pub fn_mutates_shape_param: std::cell::RefCell<HashMap<String, Vec<bool>>>,
     /// Monotonic counter for naming synthesized trap/parallel functions.
     pub synth_id: std::cell::Cell<usize>,
     pub current_line: std::cell::Cell<usize>,
@@ -142,8 +115,6 @@ impl<'ctx> CodeGen<'ctx> {
             filename: self.input_path.clone(),
             module_name: self.module_name.clone(),
             mangle_prefix: self.mangle_prefix.clone(),
-            parallel_threshold: self.config.parallel_threshold,
-            max_parallel_depth: self.max_parallel_depth,
             strip_tests,
             ffi_modules: self.ffi_modules.borrow().clone(),
             imported_params,
@@ -230,16 +201,6 @@ impl<'ctx> CodeGen<'ctx> {
         id
     }
 
-    pub fn has_sufficient_stack(&self) -> bool {
-        if self.stack_bottom == 0 {
-            return true;
-        }
-        let local_var = 0;
-        let current_sp = &local_var as *const _ as usize;
-        let min_safe_remaining = 256 * 1024;
-        current_sp > self.stack_bottom + min_safe_remaining
-    }
-
     pub fn new(context: &'ctx Context, module_name: &str, config: Config) -> Self {
         let module = context.create_module(module_name);
         let builder = context.create_builder();
@@ -254,9 +215,6 @@ impl<'ctx> CodeGen<'ctx> {
         queue_global.set_initializer(&i64_type.const_int(config.queue_size as u64, false));
         queue_global.set_constant(true);
         queue_global.set_linkage(inkwell::module::Linkage::WeakODR);
-
-        let (stack_bottom, stack_size) = get_stack_info();
-        let max_parallel_depth = (stack_size / 32768).max(1);
 
         let cached_module_name = std::path::Path::new(module_name)
             .file_stem()
@@ -290,8 +248,8 @@ impl<'ctx> CodeGen<'ctx> {
             import_param_decl: std::cell::RefCell::new(HashMap::new()),
             fn_return_types: std::cell::RefCell::new(HashMap::new()),
             import_return_types: std::cell::RefCell::new(HashMap::new()),
-            max_parallel_depth,
-            stack_bottom,
+            fn_max_fork_depth: std::cell::RefCell::new(HashMap::new()),
+            fn_mutates_shape_param: std::cell::RefCell::new(HashMap::new()),
             synth_id: std::cell::Cell::new(0),
             current_line: std::cell::Cell::new(1),
             fn_return_target: std::cell::RefCell::new(None),

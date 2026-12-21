@@ -1,5 +1,16 @@
 use crate::compiler::ast::ParamType;
 use crate::compiler::codegen::CodeGen;
+use std::borrow::Cow;
+
+fn strip_type_prefix<'a>(ty: &'a ParamType, prefix: &str) -> Cow<'a, str> {
+    match ty {
+        ParamType::Shape(s) if !prefix.is_empty() && s.starts_with(prefix) => {
+            Cow::Borrowed(&s[prefix.len()..])
+        }
+        ParamType::Chan(inner) => Cow::Owned(format!("chan:{}", strip_type_prefix(inner, prefix))),
+        other => other.name(),
+    }
+}
 
 impl<'ctx> CodeGen<'ctx> {
     pub fn emit_signature_file(&self) -> String {
@@ -41,7 +52,10 @@ impl<'ctx> CodeGen<'ctx> {
             let full_name = func.get_name().to_str().unwrap();
             if full_name == "main"
                 || full_name.starts_with("trap_")
-                || full_name.starts_with("parallel_")
+                || full_name.starts_with("par_task_")
+                || full_name.starts_with("fan_task_")
+                || full_name.starts_with("fan_reduce_")
+                || full_name.starts_with("pmap_thunk_")
                 || full_name.starts_with("__llm_")
             {
                 continue;
@@ -55,12 +69,7 @@ impl<'ctx> CodeGen<'ctx> {
                 let param_count = func.count_params();
                 sig.push_str(&format!(": {} {}", name, param_count));
                 if let Some(rt) = self.fn_return_types.borrow().get(name) {
-                    let rt_name = match rt {
-                        ParamType::Shape(s) if !prefix.is_empty() && s.starts_with(&prefix) => {
-                            &s[prefix.len()..]
-                        }
-                        other => other.name(),
-                    };
+                    let rt_name = strip_type_prefix(rt, &prefix);
                     sig.push_str(&format!(" -> {}", rt_name));
                 }
                 let decl = self
@@ -72,12 +81,7 @@ impl<'ctx> CodeGen<'ctx> {
                 let names = self.fn_param_names.borrow().get(name).cloned();
                 if let Some(names) = names.filter(|n| n.len() == param_count as usize) {
                     for (i, n) in names.iter().enumerate() {
-                        let ty_name = match &decl[i] {
-                            ParamType::Shape(s) if !prefix.is_empty() && s.starts_with(&prefix) => {
-                                &s[prefix.len()..]
-                            }
-                            other => other.name(),
-                        };
+                        let ty_name = strip_type_prefix(&decl[i], &prefix);
                         sig.push_str(&format!(" {}:{}", n, ty_name));
                     }
                 }
@@ -94,21 +98,11 @@ impl<'ctx> CodeGen<'ctx> {
             if exports.contains(&clean_name.to_string()) && seen_templates.insert(clean_name.to_string()) {
                 sig.push_str(&format!(": {} {}", clean_name, params.len()));
                 if let Some(rt) = self.fn_return_types.borrow().get(clean_name) {
-                    let rt_name = match rt {
-                        ParamType::Shape(s) if !prefix.is_empty() && s.starts_with(&prefix) => {
-                            &s[prefix.len()..]
-                        }
-                        other => other.name(),
-                    };
+                    let rt_name = strip_type_prefix(rt, &prefix);
                     sig.push_str(&format!(" -> {}", rt_name));
                 }
                 for p in params {
-                    let ty_name = match &p.ty {
-                        ParamType::Shape(s) if !prefix.is_empty() && s.starts_with(&prefix) => {
-                            &s[prefix.len()..]
-                        }
-                        other => other.name(),
-                    };
+                    let ty_name = strip_type_prefix(&p.ty, &prefix);
                     sig.push_str(&format!(" {}:{}", p.name, ty_name));
                 }
                 sig.push('\n');

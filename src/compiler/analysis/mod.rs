@@ -1,3 +1,4 @@
+pub mod concurrency;
 pub mod db_helpers;
 pub mod sql_params;
 pub mod verify;
@@ -15,95 +16,6 @@ use std::collections::HashMap;
 use crate::compiler::ast::{Expr, ParamType};
 
 impl Expr {
-    pub fn is_pure(&self) -> bool {
-        match self {
-            Expr::Integer(_) | Expr::Float(_) | Expr::String(_) | Expr::Identifier(_) | Expr::DeBruijn(_) | Expr::Expand(_) => true,
-            Expr::Move(e) | Expr::Borrow(e) | Expr::MutBorrow(e) | Expr::Len(e) | Expr::Str(e) => e.is_pure(),
-            Expr::Cat(l, r) | Expr::Loc(l, r) | Expr::Reg(l, r) | Expr::Seq(l, r) | Expr::BinaryOp(_, l, r) => l.is_pure() && r.is_pure(),
-            Expr::Sub(s, b, l) | Expr::Split(s, b, l) => s.is_pure() && b.is_pure() && l.is_pure(),
-            Expr::If(c, t, f) => c.is_pure() && t.is_pure() && f.is_pure(),
-            Expr::Let(_, v, b) => v.is_pure() && b.is_pure(),
-            Expr::New(_, c) => c.is_pure(),
-            Expr::Get(i, _, idx) => i.is_pure() && idx.is_pure(),
-            Expr::Set(_, _, _, _) | Expr::Write(_, _) | Expr::Read(_) | Expr::TimeNow | Expr::TimeNano | Expr::Env(_) | Expr::Panic(_) | Expr::Trap(_, _) | Expr::Return(_) | Expr::HttpClient(_, _, _) | Expr::HttpServer(_, _) | Expr::HttpHeader(_, _) | Expr::FileOpen(_, _) => false,
-            Expr::Match(s, arms, d) => s.is_pure() && arms.iter().all(|(p, b)| p.is_pure() && b.is_pure()) && d.is_pure(),
-            Expr::TimeGet(t, i) => t.is_pure() && i.is_pure(),
-            Expr::TimeSet(y, m, d, h, mn, s) => y.is_pure() && m.is_pure() && d.is_pure() && h.is_pure() && mn.is_pure() && s.is_pure(),
-            Expr::Pack(e) | Expr::PackRows(e) => e.is_pure(),
-            Expr::PackRow(e, i) => e.is_pure() && i.is_pure(),
-            Expr::Join(_, _, _, _) => false,
-            Expr::Metadata(_, _, t) => t.is_pure(),
-            Expr::OtelEmit(_, _, _, _) => false,
-            Expr::Unpack(e, _) => e.is_pure(),
-            Expr::Map(e, _, f) => e.is_pure() && f.is_pure(),
-            Expr::Filter(e, f) => e.is_pure() && f.is_pure(),
-            Expr::MoneyOp(_, l, r) => l.is_pure() && r.is_pure(),
-            Expr::MoneyStr(e) => e.is_pure(),
-            Expr::TimeOp(_, l, r) => l.is_pure() && r.is_pure(),
-            Expr::TimeZone => true,
-            Expr::Define(_, _, body, _, _) => body.is_pure(),
-            Expr::Apply(f, args) => {
-                if !f.is_pure() { return false; }
-                for arg in args { if !arg.is_pure() { return false; } }
-                true
-            }
-            Expr::Import(..) => false,
-            Expr::Shape(..) => true,
-        }
-    }
-
-    pub fn complexity(&self) -> usize {
-        match self {
-            Expr::Integer(_) | Expr::Float(_) | Expr::String(_) | Expr::Identifier(_) | Expr::DeBruijn(_) | Expr::Expand(_) => 1,
-            Expr::Move(e) | Expr::Borrow(e) | Expr::MutBorrow(e) | Expr::Len(e) | Expr::Str(e) => 1 + e.complexity(),
-            Expr::Cat(l, r) | Expr::Loc(l, r) | Expr::Reg(l, r) | Expr::Seq(l, r) | Expr::BinaryOp(_, l, r) => 5 + l.complexity() + r.complexity(),
-            Expr::Sub(s, b, l) | Expr::Split(s, b, l) => 5 + s.complexity() + b.complexity() + l.complexity(),
-            Expr::If(c, t, f) => 1 + c.complexity() + t.complexity() + f.complexity(),
-            Expr::Let(_, v, b) => 1 + v.complexity() + b.complexity(),
-            Expr::New(_, c) => 10 + c.complexity(),
-            Expr::Get(i, _, idx) => 2 + i.complexity() + idx.complexity(),
-            Expr::Set(i, _, idx, v) => 2 + i.complexity() + idx.complexity() + v.complexity(),
-            Expr::Define(_, _, body, _, _) => body.complexity(),
-            Expr::Read(h) => 1 + h.complexity(),
-            Expr::Write(h, s) => 1 + h.complexity() + s.complexity(),
-            Expr::Apply(f, args) => {
-                let mut sum = f.complexity();
-                for arg in args { sum += arg.complexity(); }
-                sum + 5
-            }
-            Expr::TimeNow | Expr::TimeNano | Expr::Env(_) => 5,
-            Expr::TimeGet(t, i) => 5 + t.complexity() + i.complexity(),
-            Expr::TimeSet(y, m, d, h, mn, s) => 10 + y.complexity() + m.complexity() + d.complexity() + h.complexity() + mn.complexity() + s.complexity(),
-            Expr::Pack(e) | Expr::PackRows(e) => 10 + e.complexity(),
-            Expr::PackRow(e, i) => 10 + e.complexity() + i.complexity(),
-            Expr::Metadata(tag, val, t) => tag.complexity() + val.complexity() + t.complexity(),
-            Expr::OtelEmit(t, a1, a2, a3) => 10 + t.complexity() + a1.complexity() + a2.complexity() + a3.complexity(),
-            Expr::Unpack(e, _) => 10 + e.complexity(),
-            Expr::Join(l, r, _, _) => 20 + l.complexity() + r.complexity(),
-            Expr::Map(e, _, f) => 20 + e.complexity() + f.complexity(),
-            Expr::Filter(e, f) => 20 + e.complexity() + f.complexity(),
-            Expr::MoneyOp(_, l, r) => 5 + l.complexity() + r.complexity(),
-            Expr::MoneyStr(e) => 10 + e.complexity(),
-            Expr::TimeOp(_, l, r) => 5 + l.complexity() + r.complexity(),
-            Expr::TimeZone => 5,
-            Expr::Panic(e) => 10 + e.complexity(),
-            Expr::Trap(t, f) => 20 + t.complexity() + f.complexity(),
-            Expr::Return(e) => 1 + e.complexity(),
-            Expr::Match(s, arms, d) => {
-                let mut total = 2 + s.complexity() + d.complexity();
-                for (p, b) in arms {
-                    total += 1 + p.complexity() + b.complexity();
-                }
-                total
-            }
-            Expr::HttpClient(method, url, body) => 10 + method.complexity() + url.complexity() + body.complexity(),
-            Expr::HttpServer(op, arg) => 10 + op.complexity() + arg.complexity(),
-            Expr::HttpHeader(req, name) => 10 + req.complexity() + name.complexity(),
-            Expr::FileOpen(path, mode) => 10 + path.complexity() + mode.complexity(),
-            Expr::Import(..) | Expr::Shape(..) => 1,
-        }
-    }
-
     pub fn get_calls(&self) -> Vec<String> {
         let mut calls = Vec::new();
         self.collect_calls(&mut calls);
@@ -129,8 +41,49 @@ impl Expr {
                     arg.collect_calls(calls);
                 }
             }
-            Expr::Move(expr) | Expr::Borrow(expr) | Expr::MutBorrow(expr) | Expr::Len(expr) | Expr::Str(expr) | Expr::Read(expr) | Expr::Env(expr) | Expr::Pack(expr) | Expr::PackRows(expr) | Expr::MoneyStr(expr) | Expr::Panic(expr) => {
+            Expr::Move(expr) | Expr::Borrow(expr) | Expr::MutBorrow(expr) | Expr::Len(expr) | Expr::Str(expr) | Expr::Read(expr) | Expr::Env(expr) | Expr::Pack(expr) | Expr::PackRows(expr) | Expr::MoneyStr(expr) | Expr::Panic(expr) | Expr::ChanRecv(expr) | Expr::ChanClose(expr) => {
                 expr.collect_calls(calls);
+            }
+            Expr::ChanNew(ty, cap) => {
+                if let Some(shape) = ty.referenced_shape() {
+                    calls.push(shape.to_string());
+                }
+                cap.collect_calls(calls);
+            }
+            Expr::ChanSend(ch, val) | Expr::ChanRecvTimeout(ch, val) => {
+                ch.collect_calls(calls);
+                val.collect_calls(calls);
+            }
+            Expr::ChanSendTimeout(ch, val, ms) => {
+                ch.collect_calls(calls);
+                val.collect_calls(calls);
+                ms.collect_calls(calls);
+            }
+            Expr::Par(limit, branches, join_body) => {
+                limit.collect_calls(calls);
+                for (_, expr) in branches {
+                    expr.collect_calls(calls);
+                }
+                join_body.collect_calls(calls);
+            }
+            Expr::Fan {
+                limit,
+                count,
+                task_body,
+                init,
+                reduce_body,
+                ..
+            } => {
+                limit.collect_calls(calls);
+                count.collect_calls(calls);
+                task_body.collect_calls(calls);
+                init.collect_calls(calls);
+                reduce_body.collect_calls(calls);
+            }
+            Expr::ParMap(limit, inst, _, func) => {
+                limit.collect_calls(calls);
+                inst.collect_calls(calls);
+                func.collect_calls(calls);
             }
             Expr::PackRow(e, i) => {
                 e.collect_calls(calls);
@@ -196,7 +149,15 @@ impl Expr {
                 val.collect_calls(calls);
                 body.collect_calls(calls);
             }
-            Expr::Define(_, _, body, _, _) => {
+            Expr::Define(_, params, body, _, ret_ty) => {
+                for p in params {
+                    if let Some(s) = p.ty.referenced_shape() {
+                        calls.push(s.to_string());
+                    }
+                }
+                if let Some(s) = ret_ty.referenced_shape() {
+                    calls.push(s.to_string());
+                }
                 body.collect_calls(calls);
             }
             Expr::Map(e, _, f) => { e.collect_calls(calls); f.collect_calls(calls); }
@@ -318,6 +279,37 @@ impl Expr {
                 req.collect_fingerprint(s);
                 name.collect_fingerprint(s);
             }
+            Expr::Par(limit, branches, join_body) => {
+                s.push_str(&format!("par{}", branches.len()));
+                limit.collect_fingerprint(s);
+                for (_, e) in branches {
+                    e.collect_fingerprint(s);
+                }
+                join_body.collect_fingerprint(s);
+            }
+            Expr::Fan { limit, count, task_body, init, reduce_body, .. } => {
+                s.push_str("fan");
+                limit.collect_fingerprint(s);
+                count.collect_fingerprint(s);
+                task_body.collect_fingerprint(s);
+                init.collect_fingerprint(s);
+                reduce_body.collect_fingerprint(s);
+            }
+            Expr::ParMap(limit, inst, _, func) => {
+                s.push_str("pmap");
+                limit.collect_fingerprint(s);
+                inst.collect_fingerprint(s);
+                func.collect_fingerprint(s);
+            }
+            Expr::ChanNew(ty, cap) => {
+                s.push_str(&format!("chan:{}", ty.name()));
+                cap.collect_fingerprint(s);
+            }
+            Expr::ChanSend(ch, val) => { s.push_str("csend"); ch.collect_fingerprint(s); val.collect_fingerprint(s); }
+            Expr::ChanSendTimeout(ch, val, ms) => { s.push_str("csend_to"); ch.collect_fingerprint(s); val.collect_fingerprint(s); ms.collect_fingerprint(s); }
+            Expr::ChanRecv(ch) => { s.push_str("crecv"); ch.collect_fingerprint(s); }
+            Expr::ChanRecvTimeout(ch, ms) => { s.push_str("crecv_to"); ch.collect_fingerprint(s); ms.collect_fingerprint(s); }
+            Expr::ChanClose(ch) => { s.push_str("cclose"); ch.collect_fingerprint(s); }
             _ => s.push_str("?"),
         }
     }

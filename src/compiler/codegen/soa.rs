@@ -9,7 +9,7 @@ use inkwell::values::{BasicValue, BasicValueEnum, IntValue, PointerValue};
 // (32 bytes) and followed by `field_count` column type tags (`SOA_COL_*`).
 
 impl<'ctx> CodeGen<'ctx> {
-    fn gen_soa_col_types_global(&self, col_types: &[u8]) -> PointerValue<'ctx> {
+    pub(crate) fn gen_soa_col_types_global(&self, col_types: &[u8]) -> PointerValue<'ctx> {
         let ptr_type = self.context.ptr_type(inkwell::AddressSpace::default());
         if col_types.is_empty() {
             return ptr_type.const_null();

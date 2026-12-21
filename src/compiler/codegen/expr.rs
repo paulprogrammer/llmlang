@@ -133,6 +133,7 @@ impl<'ctx> CodeGen<'ctx> {
         locals: &mut [Option<BasicValueEnum<'ctx>>],
     ) -> Result<Option<BasicValueEnum<'ctx>>, CompileError> {
         let i64_ty = self.context.i64_type();
+        let i32_ty = self.context.i32_type();
         let f64_ty = self.context.f64_type();
         match rvalue {
             HirRvalue::IntConst(i) => Ok(Some(i64_ty.const_int(*i as u64, false).into())),
@@ -652,56 +653,135 @@ impl<'ctx> CodeGen<'ctx> {
                     Ok(Some(raw))
                 }
             }
-            HirRvalue::ParallelFork {
+            HirRvalue::ParScope {
+                limit,
+                max_fork_depth,
                 captures,
-                num_locals,
-                body,
-                result_is_f64,
-            } => {
-                let task_id = self.next_synth_id();
-                let task_fn = self.emit_hir_sub_fn(
-                    &format!("parallel_task_{}", task_id),
-                    captures,
-                    *num_locals,
-                    body,
-                    *result_is_f64,
-                )?;
-                let env_int = self.emit_capture_env(captures, locals)?;
-                let fork_fn_type = i64_ty.fn_type(&[i64_ty.into(), i64_ty.into()], false);
-                let fork_fn = self.get_or_add_external_fn("llm_fork", fork_fn_type);
-                let fn_int = self
-                    .builder
-                    .build_ptr_to_int(
-                        task_fn.as_global_value().as_pointer_value(),
-                        i64_ty,
-                        "fn_ptr",
-                    )
-                    .unwrap();
-                let call = self
-                    .builder
-                    .build_call(fork_fn, &[fn_int.into(), env_int.into()], "handle")
-                    .unwrap();
-                Ok(Some(self.get_call_res(call)?))
-            }
-            HirRvalue::ParallelJoin {
-                handle,
-                result_is_f64,
+                tasks,
+                result_locals,
+                unwind_drops,
+            } => self.emit_par_scope(
+                *limit,
+                *max_fork_depth,
+                captures,
+                tasks,
+                result_locals,
+                unwind_drops,
+                locals,
+            ),
+            HirRvalue::FanScope {
+                limit,
+                count,
+                init,
+                max_fork_depth,
+                captures,
+                task_num_locals,
+                task_body,
+                val_is_f64,
+                val_is_ref,
+                reduce_num_locals,
+                reduce_body,
+                acc_is_f64,
+                acc_is_ref,
+                unwind_drops,
+            } => self.emit_fan_scope(
+                *limit,
+                *count,
+                *init,
+                *max_fork_depth,
+                captures,
+                *task_num_locals,
+                task_body,
+                *val_is_f64,
+                *val_is_ref,
+                *reduce_num_locals,
+                reduce_body,
+                *acc_is_f64,
+                *acc_is_ref,
+                unwind_drops,
+                locals,
+            ),
+            HirRvalue::ParMap {
+                limit,
+                max_fork_depth,
+                inst,
+                col_types,
+                field_idx,
+                func_name,
+                unwind_drops,
+            } => self.emit_par_map(
+                *limit,
+                *max_fork_depth,
+                *inst,
+                col_types,
+                *field_idx,
+                func_name,
+                unwind_drops,
+                locals,
+            ),
+            HirRvalue::ChanNew {
+                cap,
+                elem_is_ref,
                 unwind_drops,
             } => {
-                let h = self.local_val(locals, *handle)?;
-                let join_fn_type = i64_ty.fn_type(&[i64_ty.into()], false);
-                let join_fn = self.get_or_add_external_fn("llm_join", join_fn_type);
+                let cap_val = self.as_int(self.local_val(locals, *cap)?)?;
+                let is_ref = i32_ty.const_int(u64::from(*elem_is_ref), false);
+                let fn_ty = i64_ty.fn_type(&[i64_ty.into(), i32_ty.into()], false);
+                let f = self.get_or_add_external_fn("llm_chan_new", fn_ty);
                 let call = self.build_unwinding_call(
-                    join_fn,
-                    &[h],
-                    "join_res",
+                    f,
+                    &[cap_val.into(), is_ref.into()],
+                    "chan_new",
                     unwind_drops,
                     locals,
                     &[],
                 );
+                Ok(Some(self.get_call_res(call)?))
+            }
+            HirRvalue::ChanSend {
+                ch,
+                val,
+                val_is_f64,
+                timeout_ms,
+            } => {
+                let ch_val = self.as_int(self.local_val(locals, *ch)?)?;
+                let v = self.local_val(locals, *val)?;
+                let val_i64 = if *val_is_f64 && v.is_float_value() {
+                    self.builder.build_bit_cast(v, i64_ty, "send_f2i").unwrap()
+                } else {
+                    self.as_int(v)?.into()
+                };
+                let ms_val = match timeout_ms {
+                    Some(id) => self.as_int(self.local_val(locals, *id)?)?,
+                    None => i64_ty.const_int((-1i64) as u64, true),
+                };
+                let fn_ty = i64_ty.fn_type(&[i64_ty.into(), i64_ty.into(), i64_ty.into()], false);
+                let f = self.get_or_add_external_fn("llm_chan_send", fn_ty);
+                let call = self
+                    .builder
+                    .build_call(f, &[ch_val.into(), val_i64.into(), ms_val.into()], "csend")
+                    .unwrap();
+                Ok(Some(self.get_call_res(call)?))
+            }
+            HirRvalue::ChanRecv {
+                ch,
+                result_is_f64,
+                timeout_ms,
+            } => {
+                let ch_val = self.as_int(self.local_val(locals, *ch)?)?;
+                let ms_val = match timeout_ms {
+                    Some(id) => self.as_int(self.local_val(locals, *id)?)?,
+                    None => i64_ty.const_int((-1i64) as u64, true),
+                };
+                let fn_ty = i64_ty.fn_type(&[i64_ty.into(), i64_ty.into()], false);
+                let f = self.get_or_add_external_fn("llm_chan_recv", fn_ty);
+                let call = self
+                    .builder
+                    .build_call(f, &[ch_val.into(), ms_val.into()], "crecv")
+                    .unwrap();
                 let raw = self.get_call_res(call)?;
                 if *result_is_f64 {
-                    Ok(Some(self.builder.build_bit_cast(raw, f64_ty, "join_f64").unwrap()))
+                    Ok(Some(self.builder.build_bit_cast(raw, f64_ty, "recv_f64").unwrap()))
                 } else {
                     Ok(Some(raw))
                 }
@@ -767,6 +847,8 @@ impl<'ctx> CodeGen<'ctx> {
                     RuntimeOp::JsonPackRows => ("llm_pack_rows", 2),
                     RuntimeOp::JsonUnpack => ("llm_unpack", 2),
                     RuntimeOp::ShapeJoin => ("llm_shape_join", 5),
+                    RuntimeOp::ChanClose => ("llm_chan_close", 1),
+                    RuntimeOp::ChanLen => ("llm_chan_len", 1),
                     RuntimeOp::FloatToStr | RuntimeOp::AsyncHttp | RuntimeOp::OtelEmit => unreachable!(),
                 };
                 let mut vs = Vec::with_capacity(args.len());

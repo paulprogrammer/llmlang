@@ -8,14 +8,14 @@ pub struct ModuleLowerEnv {
     pub filename: String,
     pub module_name: String,
     pub mangle_prefix: String,
-    pub parallel_threshold: usize,
-    pub max_parallel_depth: usize,
     pub shapes: HashMap<String, Vec<String>>,
     pub shape_types: HashMap<String, Vec<FieldType>>,
     pub functions: HashMap<String, usize>,
     pub param_types: HashMap<String, Vec<ParamType>>,
     pub fn_returns: HashMap<String, ParamType>,
     pub fn_final_names: HashMap<String, String>,
+    pub fn_max_fork_depth: HashMap<String, usize>,
+    pub fn_mutates_shape_param: HashMap<String, Vec<bool>>,
     pub imports: HashMap<String, String>,
     pub ffi_modules: HashSet<String>,
     pub db_helpers: HashSet<String>,
@@ -35,8 +35,10 @@ impl ModuleLowerEnv {
         let mut db_helpers = HashSet::new();
         let mut templates = HashMap::new();
         let mut fn_final_names = HashMap::new();
+        let mut fn_max_fork_depth = HashMap::new();
 
         for expr in exprs {
+            let depth_opt = expr.max_fork_depth();
             let actual = unwrap_metadata(expr);
             match actual {
                 Expr::Shape(name, fields, _, types) => {
@@ -68,6 +70,10 @@ impl ModuleLowerEnv {
                         *exported,
                     );
                     fn_final_names.insert(name.clone(), final_name.clone());
+                    if let Some(d) = depth_opt {
+                        fn_max_fork_depth.insert(name.clone(), d);
+                        fn_max_fork_depth.insert(final_name.clone(), d);
+                    }
 
                     if params.iter().any(|p| p.expand) {
                         templates.insert(name.clone(), (params.clone(), (**body).clone()));
@@ -78,18 +84,21 @@ impl ModuleLowerEnv {
             }
         }
 
+        let fn_mutates_shape_param =
+            crate::compiler::analysis::concurrency::compute_mutated_shape_params(exprs);
+
         Self {
             filename: opts.filename.clone(),
             module_name: opts.module_name.clone(),
             mangle_prefix: opts.mangle_prefix.clone(),
-            parallel_threshold: opts.parallel_threshold,
-            max_parallel_depth: opts.max_parallel_depth,
             shapes,
             shape_types,
             functions,
             param_types,
             fn_returns,
             fn_final_names,
+            fn_max_fork_depth,
+            fn_mutates_shape_param,
             imports,
             ffi_modules: opts.ffi_modules.clone(),
             db_helpers,
@@ -164,20 +173,20 @@ pub fn check_param_shapes(
     shapes: &HashMap<String, Vec<String>>,
 ) -> Result<(), (&'static str, String)> {
     for p in params {
-        if let Some(shape) = p.shape() {
+        if let Some(shape) = p.ty.referenced_shape() {
             if !shapes.contains_key(shape) {
                 return Err((
                     "E006",
-                    format!("parameter '{}:{}' of '{}': no shape named '{}'", p.name, shape, fn_name, shape),
+                    format!("parameter '{}:{}' of '{}': no shape named '{}'", p.name, p.ty.name(), fn_name, shape),
                 ));
             }
         }
     }
-    if let ParamType::Shape(shape) = ret_ty {
+    if let Some(shape) = ret_ty.referenced_shape() {
         if !shapes.contains_key(shape) {
             return Err((
                 "E006",
-                format!("return type '{}:{}': no shape named '{}'", fn_name, shape, shape),
+                format!("return type '{}:{}': no shape named '{}'", fn_name, ret_ty.name(), shape),
             ));
         }
     }

@@ -16,6 +16,12 @@ void llm_set_error(int code, const char* fmt, ...) {
     llm_last_error.msg = strdup(buf);
 }
 
+void llm_set_error_str(int code, const char* msg) {
+    free(llm_last_error.msg);
+    llm_last_error.code = code > 0 ? code : 500;
+    llm_last_error.msg = strdup(msg ? msg : "");
+}
+
 void llm_clear_error(void) {
     free(llm_last_error.msg);
     llm_last_error.code = 0;

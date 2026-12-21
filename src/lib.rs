@@ -22,7 +22,6 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Config {
-    pub parallel_threshold: usize,
     pub max_threads: usize,
     pub queue_size: usize,
     /// Target triple for object emission (`--target`); None is the host.
@@ -48,7 +47,6 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            parallel_threshold: 50,
             max_threads: 8,
             queue_size: 64,
             target: None,

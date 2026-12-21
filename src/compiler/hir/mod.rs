@@ -1,5 +1,6 @@
 use crate::compiler::ast::{FieldType, ParamType};
 use crate::compiler::lexer::Token;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 pub mod lower;
@@ -33,6 +34,7 @@ pub enum HirType {
     Json,
     Handle,
     Shape(String),
+    Chan(Box<HirType>),
     FnRef(String),
     /// Result of `(` (`Expr::Read`): either `str` (file/stdin) or `handle` (accepted HTTP request).
     DynRef,
@@ -57,6 +59,7 @@ impl HirType {
             ParamType::Kind(k) => Self::from_field_type(*k),
             ParamType::Handle => HirType::Handle,
             ParamType::Shape(s) => HirType::Shape(s.clone()),
+            ParamType::Chan(elem) => HirType::Chan(Box::new(Self::from_param_type(elem))),
             ParamType::AnyShape => HirType::Shape(String::new()),
         }
     }
@@ -73,6 +76,7 @@ impl HirType {
             HirType::Handle => Some(ParamType::Handle),
             HirType::Shape(s) if s.is_empty() => Some(ParamType::AnyShape),
             HirType::Shape(s) => Some(ParamType::Shape(s.clone())),
+            HirType::Chan(elem) => Some(ParamType::Chan(Box::new(elem.to_param_type()?))),
             HirType::FnRef(_) | HirType::DynRef | HirType::Never => None,
         }
     }
@@ -84,7 +88,13 @@ impl HirType {
     pub fn is_refcounted(&self) -> bool {
         matches!(
             self,
-            HirType::Str | HirType::Bytes | HirType::Json | HirType::Handle | HirType::Shape(_) | HirType::DynRef
+            HirType::Str
+                | HirType::Bytes
+                | HirType::Json
+                | HirType::Handle
+                | HirType::Shape(_)
+                | HirType::Chan(_)
+                | HirType::DynRef
         )
     }
 
@@ -96,21 +106,22 @@ impl HirType {
         self.is_refcounted()
     }
 
-    pub fn name(&self) -> &str {
+    pub fn name(&self) -> Cow<'_, str> {
         match self {
-            HirType::Int => "int",
-            HirType::Money => "money",
-            HirType::F64 => "f64",
-            HirType::Bool => "bool",
-            HirType::Str => "str",
-            HirType::Bytes => "bytes",
-            HirType::Json => "json",
-            HirType::Handle => "handle",
-            HirType::Shape(s) if s.is_empty() => "any_shape",
-            HirType::Shape(s) => s,
-            HirType::FnRef(_) => "fn",
-            HirType::DynRef => "str|handle",
-            HirType::Never => "never",
+            HirType::Int => Cow::Borrowed("int"),
+            HirType::Money => Cow::Borrowed("money"),
+            HirType::F64 => Cow::Borrowed("f64"),
+            HirType::Bool => Cow::Borrowed("bool"),
+            HirType::Str => Cow::Borrowed("str"),
+            HirType::Bytes => Cow::Borrowed("bytes"),
+            HirType::Json => Cow::Borrowed("json"),
+            HirType::Handle => Cow::Borrowed("handle"),
+            HirType::Shape(s) if s.is_empty() => Cow::Borrowed("any_shape"),
+            HirType::Shape(s) => Cow::Borrowed(s),
+            HirType::Chan(elem) => Cow::Owned(format!("chan:{}", elem.name())),
+            HirType::FnRef(_) => Cow::Borrowed("fn"),
+            HirType::DynRef => Cow::Borrowed("str|handle"),
+            HirType::Never => Cow::Borrowed("never"),
         }
     }
 
@@ -118,6 +129,7 @@ impl HirType {
         match (self, given) {
             (HirType::Shape(w), HirType::Shape(g)) => w.is_empty() || w == g,
             (HirType::Handle, HirType::Handle) => true,
+            (HirType::Chan(w), HirType::Chan(g)) => w == g,
             (HirType::Str, HirType::Json) | (HirType::Json, HirType::Str) => true,
             (HirType::Str | HirType::Json | HirType::Handle, HirType::DynRef) => true,
             (HirType::Money, HirType::Int) | (HirType::Int, HirType::Money) => true,
@@ -148,6 +160,16 @@ pub struct Capture {
     pub outer: LocalId,
     pub inner: LocalId,
     pub ty: HirType,
+    pub live: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirParTask {
+    pub num_locals: u32,
+    pub body: HirBlock,
+    pub result_ty: HirType,
+    pub result_is_f64: bool,
+    pub result_is_ref: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -298,6 +320,8 @@ pub enum RuntimeOp {
     JsonPackRows,
     JsonUnpack,
     ShapeJoin,
+    ChanClose,
+    ChanLen,
 }
 
 #[derive(Debug, Clone)]
@@ -408,16 +432,54 @@ pub enum HirRvalue {
         result_is_f64: bool,
         unwind_drops: Vec<LocalId>,
     },
-    ParallelFork {
+    ParScope {
+        limit: LocalId,
+        max_fork_depth: usize,
         captures: Vec<Capture>,
-        num_locals: u32,
-        body: HirBlock,
-        result_is_f64: bool,
-    },
-    ParallelJoin {
-        handle: LocalId,
-        result_is_f64: bool,
+        tasks: Vec<HirParTask>,
+        result_locals: Vec<LocalId>,
         unwind_drops: Vec<LocalId>,
+    },
+    FanScope {
+        limit: LocalId,
+        count: LocalId,
+        init: LocalId,
+        max_fork_depth: usize,
+        captures: Vec<Capture>,
+        task_num_locals: u32,
+        task_body: HirBlock,
+        val_is_f64: bool,
+        val_is_ref: bool,
+        reduce_num_locals: u32,
+        reduce_body: HirBlock,
+        acc_is_f64: bool,
+        acc_is_ref: bool,
+        unwind_drops: Vec<LocalId>,
+    },
+    ParMap {
+        limit: LocalId,
+        max_fork_depth: usize,
+        inst: LocalId,
+        col_types: Vec<u8>,
+        field_idx: usize,
+        func_name: String,
+        unwind_drops: Vec<LocalId>,
+    },
+    ChanNew {
+        cap: LocalId,
+        elem_is_ref: bool,
+        unwind_drops: Vec<LocalId>,
+    },
+    ChanSend {
+        ch: LocalId,
+        val: LocalId,
+        val_is_f64: bool,
+        timeout_ms: Option<LocalId>,
+    },
+    ChanRecv {
+        ch: LocalId,
+        result_is_f64: bool,
+        timeout_ms: Option<LocalId>,
     },
 }
 
@@ -426,8 +488,6 @@ pub struct LowerOptions {
     pub filename: String,
     pub module_name: String,
     pub mangle_prefix: String,
-    pub parallel_threshold: usize,
-    pub max_parallel_depth: usize,
     pub strip_tests: bool,
     pub ffi_modules: HashSet<String>,
     pub imported_params: HashMap<String, Vec<ParamType>>,
@@ -442,8 +502,6 @@ impl Default for LowerOptions {
             filename: "main.llm".to_string(),
             module_name: "main".to_string(),
             mangle_prefix: String::new(),
-            parallel_threshold: 50,
-            max_parallel_depth: 64,
             strip_tests: false,
             ffi_modules: HashSet::new(),
             imported_params: HashMap::new(),

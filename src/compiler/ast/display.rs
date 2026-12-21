@@ -159,6 +159,56 @@ impl<'a> fmt::Display for PrettyExpr<'a> {
             Expr::HttpServer(op, arg) => write!(f, "srv {} {}", PrettyExpr::new(op, self.depth), PrettyExpr::new(arg, self.depth)),
             Expr::HttpHeader(req, name) => write!(f, "hdr {} {}", PrettyExpr::new(req, self.depth), PrettyExpr::new(name, self.depth)),
             Expr::FileOpen(p, m) => write!(f, "fo {} {}", PrettyExpr::new(p, self.depth), PrettyExpr::new(m, self.depth)),
+            Expr::Par(limit, branches, join_body) => {
+                write!(f, "par {} {}", PrettyExpr::new(limit, self.depth), branches.len())?;
+                for (name, expr) in branches {
+                    write!(f, "\n    {}{} {}", ind, name, PrettyExpr::new(expr, self.depth + 1))?;
+                }
+                write!(f, "\n    {}{}", ind, PrettyExpr::new(join_body, self.depth + 1))
+            }
+            Expr::Fan {
+                limit,
+                count,
+                idx_name,
+                task_body,
+                acc_name,
+                val_name,
+                init,
+                reduce_body,
+            } => write!(
+                f,
+                "fan {} {} {} {}\n    {}{} {} {}\n    {}{}",
+                PrettyExpr::new(limit, self.depth),
+                PrettyExpr::new(count, self.depth),
+                idx_name,
+                PrettyExpr::new(task_body, self.depth + 1),
+                ind,
+                acc_name,
+                val_name,
+                PrettyExpr::new(init, self.depth),
+                ind,
+                PrettyExpr::new(reduce_body, self.depth + 1),
+            ),
+            Expr::ParMap(limit, inst, field, func) => write!(
+                f,
+                "pmap {} {} \"{}\" {}",
+                PrettyExpr::new(limit, self.depth),
+                PrettyExpr::new(inst, self.depth),
+                field,
+                PrettyExpr::new(func, self.depth),
+            ),
+            Expr::ChanNew(ty, cap) => write!(f, "chan {} {}", ty.name(), PrettyExpr::new(cap, self.depth)),
+            Expr::ChanSend(ch, val) => write!(f, "csend {} {}", PrettyExpr::new(ch, self.depth), PrettyExpr::new(val, self.depth)),
+            Expr::ChanSendTimeout(ch, val, ms) => write!(
+                f,
+                "csend_to {} {} {}",
+                PrettyExpr::new(ch, self.depth),
+                PrettyExpr::new(val, self.depth),
+                PrettyExpr::new(ms, self.depth),
+            ),
+            Expr::ChanRecv(ch) => write!(f, "crecv {}", PrettyExpr::new(ch, self.depth)),
+            Expr::ChanRecvTimeout(ch, ms) => write!(f, "crecv_to {} {}", PrettyExpr::new(ch, self.depth), PrettyExpr::new(ms, self.depth)),
+            Expr::ChanClose(ch) => write!(f, "cclose {}", PrettyExpr::new(ch, self.depth)),
         }
     }
 }
@@ -307,6 +357,12 @@ mod tests {
         assert_roundtrip("srv 0 8080");
         assert_roundtrip("hdr 1 \"Host\"");
         assert_roundtrip("fo \"f.txt\" \"r\"");
+        assert_roundtrip(": use_ch:chan:int q:chan:int\n    > q");
+        assert_roundtrip("par 2 2\n    a + 1 2\n    b + 3 4\n    + > a > b");
+        assert_roundtrip("fan 4 8 i + $ i 1\n    acc v 0\n    + $ acc $ v");
+        assert_roundtrip("pmap 4 x \"f\" g");
+        assert_roundtrip("chan int 8");
+        assert_roundtrip("L q chan str 4\n. csend $ q \"hi\"\n. csend_to $ q \"lo\" 5\n. crecv_to $ q 5\n. cclose $ q\ncrecv > q");
     }
 
     #[test]

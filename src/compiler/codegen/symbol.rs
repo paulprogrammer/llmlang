@@ -412,14 +412,14 @@ impl<'ctx> CodeGen<'ctx> {
             filename: self.input_path.clone(),
             module_name: self.module_name.clone(),
             mangle_prefix: self.mangle_prefix.clone(),
-            parallel_threshold: self.config.parallel_threshold,
-            max_parallel_depth: self.max_parallel_depth,
             shapes,
             shape_types: self.shape_types.borrow().clone(),
             functions,
             param_types,
             fn_returns,
             fn_final_names,
+            fn_max_fork_depth: self.fn_max_fork_depth.borrow().clone(),
+            fn_mutates_shape_param: self.fn_mutates_shape_param.borrow().clone(),
             imports,
             ffi_modules: self.ffi_modules.borrow().clone(),
             db_helpers,
@@ -446,6 +446,8 @@ impl<'ctx> CodeGen<'ctx> {
         let env = ModuleLowerEnv::from_exprs(exprs, &opts);
 
         *self.imports.borrow_mut() = env.imports;
+        *self.fn_max_fork_depth.borrow_mut() = env.fn_max_fork_depth;
+        *self.fn_mutates_shape_param.borrow_mut() = env.fn_mutates_shape_param;
 
         let mod_name = self.get_module_name().to_string();
         let mut decls = self.fn_param_decl.borrow_mut();

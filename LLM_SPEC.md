@@ -16,7 +16,7 @@
   * `:` : Define. `: name:ret_type args body`. Every function definition must declare its return type and every parameter type: `: late_fee:money b:Bill days:int memo:str` (see §3e).
   * `#` : Shape (SoA). `# Name f1:type1 f2:type2 ...`; every shape field must declare its type (`# Bill vendor:str cents:money`, §3a).
   * `?` : Branch. `? cond t f` (branches on non-zero). When a branch diverges via `R`, outer moves in the diverging branch do not trigger `E009`.
-  * `R` : Return. `R expr` early-returns from the current function, dropping any remaining live owned bindings in LIFO order and closing active OTEL spans. Disallowed inside `^` trap bodies/fallbacks or parallel tasks (`E029`).
+  * `R` : Return. `R expr` early-returns from the current function, dropping any remaining live owned bindings in LIFO order and closing active OTEL spans. Disallowed inside `^` trap bodies/fallbacks or concurrent task/reducer bodies (`E029`; allowed in `par` join bodies).
   * `match` : Multi-way value match. `match scrutinee N [pat body]... default`, where `N` is a non-negative integer literal, evaluating `scrutinee` once (supports `int`/`money`/`bool`/`f64`/`str`/`json`/`bytes`/`handle`/`<Shape>`, plus `0` null sentinel for pointer-like scrutinees; patterns cannot move/consume variables (`E009`), pattern/arm types are checked (`E024`), and arm ownership moves are reconciled (`E009`, excluding diverging arms ending in `R`)).
   * `` ` `` : Expand (Template). `` ` name ``
   * `N` : New (SoA). `N Shape count`
@@ -26,7 +26,7 @@
   * `L` : Let (Local). `L name val body` (infers its type from `val`; MUST NOT carry `:type` — `L x:int 5` is E022).
   * `I` : Import. `I mod symbol` (Resolves arity/shape/types via built-in modules §3f or `<mod>.llmi`).
   * `^` : De Bruijn or Trap. `^0`, `^1` refer to De Bruijn variables, while a standalone `^` acts as a Trap: `^ try fallback`.
-  * `sl` : Len. `sl str` (byte length) or `sl inst` (row count on `<Shape>`; for `bytes`, use `I bytes len`).
+  * `sl` : Len. `sl str` (byte length), `sl inst` (row count on `<Shape>`), or `sl ch` (buffered item count on `chan:<T>`; for `bytes`, use `I bytes len`).
   * `sc` : Cat (String concatenation). `sc s1 s2`
   * `ss` : Sub (Substring). `ss s start len`
   * `sf` : Loc (String location/find). `sf s pat`
@@ -40,9 +40,14 @@
   * `jpo` : Pack Object (Row-oriented single row). `jpo inst idx` -> JSON object string (`{"col":val,...}`, or `"null"` if empty/out-of-bounds).
   * `jpa` : Pack Array (Row-oriented all rows). `jpa inst` -> JSON array of objects (`[{...},...]` or `"[]"` if empty).
   * `ju` : Unpack (Deserialize). `ju json "Shape"` -> inst. Validated against each field's declared type (§3b).
+  * `par` : Bounded Fixed Fan-Out/Fan-In. `par limit N [name expr]... join_body` evaluates `N` (`1..=64`) heterogeneous branch expressions concurrently bounded to `limit` workers (`1..=1024`), captures outer bindings into a heap refcounted frame (forbidding moves `E016`, `R` `E029`, and captured-Shape `S` mutations `E032`), binds each branch result in order as `name_0..name_{N-1}` for `join_body`, and drops any unconsumed owned results at scope exit. On sibling panic, cancels enclosing channel waits (`499`), drains all siblings, drops completed sibling results, and re-raises on the joiner.
+  * `fan` : Bounded Dynamic Fan-Out / Ordered Reduction. `fan limit count idx task_body acc val init reduce_body` runs `0..count` (`count >= 0`) concurrent task instances bounded to `limit` (`1..=1024`), collecting results and sequentially reducing `0..count` in deterministic order (`reduce_body` owns `acc` and `val` with `idx` bound as `^2`, and may mutate an `acc` Shape returned to the next step).
+  * `pmap` : Bounded Parallel SoA Map. `pmap limit inst "field" func` transforms column `"field"` in parallel across up to `limit` (`1..=1024`) workers using a 1-arg function `func` matching the column's declared `FieldType` (`E024`), copying untouched columns into a new owned SoA instance.
+  * `chan` / `csend` / `csend_to` / `crecv` / `crecv_to` / `cclose` : Typed Bounded Channels (`chan:<T>`). `chan Type cap` creates a refcounted bounded FIFO channel (`1 <= cap <= 1048576`, element type `int`/`money`/`f64`/`bool`/`str`/`bytes`/`json`/`handle`/`<Shape>`, never nested `chan:chan:...`). `csend ch val` and `csend_to ch val ms` transfer ownership of refcounted values into the buffer (`1` on success, `0` with `err code`: `408` timeout, `410` closed, `499` scope cancelled). `crecv ch` and `crecv_to ch ms` dequeue and return an owned element (draining buffered items after `cclose` until empty -> `410`). `cclose ch` closes the channel and wakes all waiters (`1` first close, `0` if already closed). Blocking channel ops park coroutine carriers without pinning OS threads.
   * `map` : Map (Iterator). `map inst "field" func` -> new inst (`func` takes 1 arg of that column's type and returns the same type; untouched columns are copied/duped).
   * `flt` : Filter (Iterator). `flt inst func` -> new inst (`func` takes ALL fields of the shape in declared order and returns non-zero to keep the row).
   * `jn` : Join (In-memory inner hash join). `jn left right "key" "Out"` (or `"lkey=rkey"`) -> new `Out` inst (§3d).
+  * **Loop-Fork Guard Metadata:** `M "max_fork_depth" N : fn ...` (`1 <= N <= 16`) explicitly opts a recursive function into bounded divide-and-conquer forking; unannotated call-graph cycles crossing `par`/`fan`/`pmap` fail at compile time with `E031`. Once `fork_depth >= max_depth` (runtime default `LLM_MAX_FORK_DEPTH=8`), nested scopes execute sequentially on the caller thread.
   * `%` : Money. Literals `%12.50`, `%5` (scaled by 10000, 4 fixed decimals) and ops `%+`, `%-`, `%*`, `%/` (`%` is money, NOT modulo; rejects `f64`, convert explicitly via `I num to_money` / `to_float`).
   * `% str` / `%str` : Money to String. `% str money` -> `"X.XXXX"` (or `"-X.XXXX"`).
   * `!` : Panic (NOT logical NOT). `! message` (Unwinds to nearest trap or aborts task/process).
@@ -64,7 +69,7 @@
   * `-1` : Negative literal (no space after `-`; also `-2.5`). `- 5 3` (with a space) is subtraction.
 * **Critical Lexical & Grammar Rules:**
   * **Reserved exact-word uppercase keywords:** `N`, `G`, `S`, `M`, `X`, `L`, `I`, `R` are exact-word keywords — standalone identifiers with these names are reserved (`E002`), whereas multi-character identifiers beginning with those letters (`InvoiceRow`, `Node`, `StoredFile`, `Ledger`, `Row`, `Remit`) are valid.
-  * **Reserved lowercase keywords:** `match map flt http srv rt hdr env fo jp jpo jpa ju jn oe sl sc ss sf sr sp tn tns tz tg ts str gt lt xor` cannot be used as identifiers.
+  * **Reserved lowercase keywords:** `match par fan pmap chan csend csend_to crecv crecv_to cclose map flt http srv rt hdr env fo jp jpo jpa ju jn oe sl sc ss sf sr sp tn tns tz tg ts str gt lt xor` cannot be used as identifiers.
   * **Function body start:** A function body CANNOT begin with a bare variable identifier (`: id:int x:int x` fails with E022 because the parameter parser reads `x` as an untyped parameter). Always prefix variable references with `$` (borrow) or `>` (move), or use `^0`.
   * **Bare names in expressions:** Inside an expression, a bare local/param borrows (same as `$`); a bare function name evaluates to a function pointer (`int`) for callbacks (`set_guard_deny`, `serve_rt`).
 
@@ -114,8 +119,8 @@
 * **Errors:** E027, E028 (see [docs/diagnostics.md](./docs/diagnostics.md)). Full design: [docs/design/SPEC-db-helpers.md](./docs/design/SPEC-db-helpers.md).
 
 ## 3e. Typed Parameters, Return Types, and `handle`
-* **Syntax:** `name:type` is mandatory on every function definition's return type and every parameter, no spaces: `: late_fee:money b:Bill days:int memo:str` or `: archive:int db:handle b:Bill`. Types are the field types (`int`, `money`, `f64`, `bool`, `str`, `bytes`, `json`), `handle` (managed component/runtime handles including `I io stdin`/`stdout`/`stderr`), or a shape name. A backtick follows the type: `n:int\``.
-* **Ownership:** decided by the type, never by inference (section 2, rule 5). `str`, `bytes`, `json`, and `handle` are owned/dropped by the callee; `int`/`money`/`f64`/`bool` are plain values; shapes are borrowed. Missing types fail with E022.
+* **Syntax:** `name:type` is mandatory on every function definition's return type and every parameter, no spaces: `: late_fee:money b:Bill days:int memo:str` or `: archive:int db:handle b:Bill` or `: pipe:int q:chan:Bill`. Types are the field types (`int`, `money`, `f64`, `bool`, `str`, `bytes`, `json`), `handle` (managed component/runtime handles including `I io stdin`/`stdout`/`stderr`), `<Shape>`, or `chan:<Elem>` (where `<Elem>` is any value type, `handle`, or `<Shape>`). A backtick follows the type: `n:int\``.
+* **Ownership:** decided by the type, never by inference (section 2, rule 5). `str`, `bytes`, `json`, `handle`, and `chan:<T>` are owned/dropped by the callee; `int`/`money`/`f64`/`bool` are plain values; shapes are borrowed. Missing types fail with E022.
 * **Return types:** `: fn:type` is checked against the body (E024 on mismatch, E006 on unknown shape; literal `0` is allowed as null sentinel for pointer return types).
 * **f64 FFI:** functions taking or returning `f64` (including `I json get_float`, `I num float`, `I num to_money`, `I num to_float`) use true IEEE 754 `double` ABI rather than `i64`.
 * **Shape parameters** are borrowed and carry their shape inside the body: `G`/`S` fields are checked (E007), and `jn`, `insert` and `get` accept them.
@@ -175,7 +180,7 @@ Import symbols by module and name (`I mod sym`), then call them by bare symbol n
 1.  **Consume-Once:** A variable is either **Moved** (`>`) once or **Dropped** (Auto-Drop).
 2.  **Borrowing:** Use `$` for multiple reads.
 3.  **Invalid Access:** Accessing a moved variable triggers `E004/E005`.
-4.  **Capture Safety:** You cannot move (`>`) a variable inside a parallel task or trap (`^`) if it was captured from a parent scope (triggers `E016`).
+4.  **Capture & Concurrency Safety:** You cannot move (`>`) a variable inside a concurrent scope task, reducer, or trap (`^`) if it was captured from a parent scope (`E016`). Inside `par` branches and `fan` tasks, captured outer Shape instances are strictly read-only — mutating one with `S` directly, via an alias, or via a mutating helper fails at compile time with `E032`. Unbounded recursive call cycles across `par`/`fan`/`pmap` fail with `E031` unless bounded with `M "max_fork_depth" N`.
 
 ## 6. Performance Strategy (SoA)
 Always prefer columnar access. Instead of an array of objects, use a single instance of a large Shape:
@@ -189,7 +194,7 @@ Always prefer columnar access. Instead of an array of objects, use a single inst
 *   **Panics unwind:** a panic runs back to the nearest trap (or the task's root, which ends the task), and every frame on the way releases what it owns: bound values, values passed in, and temporaries of the expression being evaluated (an earlier argument, the left side of `sc`, a `map` or `flt` result under construction). In an HTTP handler the server answers 500 and nothing the request touched leaks. A panic with no trap on the main thread prints its message and exits 1 without unwinding. C shims release through cleanup handlers compiled with `-fexceptions`; core Rust callback frames in `lib/http` and `lib/tasks` are declared `extern "C-unwind"` with no held locks or `Drop` locals across generated-code calls (verified by `tests/runtime/check_unwind_locks.sh`), and opt-in Rust components never call back into llmlang code.
 *   **Result Pattern:** Return `0` (null) for soft failures (common in `ju` JSON unpack).
 *   **Last Error:** Runtime and component calls (`file open`, `io`, `sr` regex compilation, `json parse`, `db`, `num`, `crypto`, `cms`, `tls`, `fetch`) that fail set a per-task error (`I err code` with HTTP-style codes 400, 401, 403, 404, 409, 413, 501, 503..., `I err msg`, `I err clear`) and clear it on success.
-*   **Graceful Bounded Shutdown:** Before `main` returns, `llm_runtime_shutdown` drains queued compute (`llm_fork`) and blocking worker tasks up to `LLM_SHUTDOWN_TIMEOUT_MS` (default `5000` ms), flushes pending OTel emissions, and cancels/terminates coroutine service carriers.
+*   **Graceful Bounded Shutdown:** Before `main` returns, `llm_runtime_shutdown` drains queued structured-concurrency compute (`lib/tasks/src/scope.rs`) and blocking worker tasks up to `LLM_SHUTDOWN_TIMEOUT_MS` (default `5000` ms), flushes pending OTel emissions, and cancels/terminates coroutine service carriers.
 *   **Numeric Parsing & Money/Float Conversions:** `I num ...`: see §3f. Bad input returns `0`/`0.0` with error 400; success clears the error (`? @0 code` right after). `I json get_float` returns a true `f64`; convert to `money` explicitly with `I num to_money`.
 *   **Bytes:** `I bytes ...`: see §3f. `find`/`rfind hay needle` return an offset or -1 and work on binary data; `sf` stops at the first NUL.
 *   **Runtime Limits & Caching:** Compiler expression nesting limit `128` (`E030`). Per-OS-thread `sr` regex cache (default `64` entries / `lru`, compiled with `REG_EXTENDED | REG_NOSUB`; configured via `LLM_REGEX_CACHE_SIZE`, `LLM_REGEX_CACHE_POLICY`, or `I str regex_cache_config`, and `rt` lowers methods/static routes to `=` instead of `sr`; callers should likewise use `=` for exact matches). `LLM_HTTP_MAX_BODY` (default 10 MiB), `LLM_HTTP_MAX_HEADER` (default 64 KiB), `MAX_HEADERS` (100 headers/request), `LLM_HTTP_MAX_CONNECTIONS` (default 1024), outbound `DEFAULT_MAX_RESPONSE` (64 MiB), `http fetch` max request headers (32), `LLM_OTEL_STACK_DEPTH` (256 frames), coroutine `STACK_CACHE_CAP` (32 per carrier), `LLM_SHUTDOWN_TIMEOUT_MS` (default 5000 ms), outbound keep-alive pool (`32` total idle / `8` per host / `60s` max idle age).

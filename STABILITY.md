@@ -7,18 +7,18 @@ This document defines the Semantic Versioning (SemVer) compatibility promises gu
 ## 1. Frozen Surfaces (SemVer Guaranteed in `1.x`)
 
 ### 1.1 Language Grammar, Types, & Built-in Modules
-- **Prefix-arity syntax** and exact-word uppercase keywords (`N`, `G`, `S`, `M`, `X`, `L`, `I`, `R`) plus reserved lowercase keywords (`match`, `map`, `flt`, `http`, `srv`, `rt`, `hdr`, `env`, `fo`, `jp`, `jpo`, `jpa`, `ju`, `jn`, `oe`, `sl`, `sc`, `ss`, `sf`, `sr`, `sp`, `tn`, `tns`, `tz`, `tg`, `ts`, `str`, `gt`, `lt`, `xor`).
-- **Mandatory static types**: `int`, `f64`, `money` (4-decimal fixed point scaled by `10000`), `bool`, `str`, `bytes`, `json`, `handle`, and declared Shapes (`# Name f1:t1 ...`).
-- **Control flow & ownership**: affine consume-once (`>` move, `$` borrow), `R` early return, `match`, `?`, `^` trap / `!` panic, `"""..."""` raw multiline strings, `=` value equality on `str`/`json`/`bytes`, and `rt` HTTP router lowering.
+- **Prefix-arity syntax** and exact-word uppercase keywords (`N`, `G`, `S`, `M`, `X`, `L`, `I`, `R`) plus reserved lowercase keywords (`match`, `par`, `fan`, `pmap`, `chan`, `csend`, `csend_to`, `crecv`, `crecv_to`, `cclose`, `map`, `flt`, `http`, `srv`, `rt`, `hdr`, `env`, `fo`, `jp`, `jpo`, `jpa`, `ju`, `jn`, `oe`, `sl`, `sc`, `ss`, `sf`, `sr`, `sp`, `tn`, `tns`, `tz`, `tg`, `ts`, `str`, `gt`, `lt`, `xor`).
+- **Mandatory static types**: `int`, `f64`, `money` (4-decimal fixed point scaled by `10000`), `bool`, `str`, `bytes`, `json`, `handle`, declared Shapes (`# Name f1:t1 ...`), and typed bounded channels (`chan:<T>`).
+- **Control flow, ownership, & structured concurrency**: affine consume-once (`>` move, `$` borrow), `R` early return, `match`, `?`, `^` trap / `!` panic, `par` / `fan` / `pmap` bounded fan-out/fan-in (`M "max_fork_depth"` loop-fork guard, no `S` mutation of captured Shapes), `chan:<T>` (`chan`, `csend`, `csend_to`, `crecv`, `crecv_to`, `cclose`, `sl`), `"""..."""` raw multiline strings, `=` value equality on `str`/`json`/`bytes`, and `rt` HTTP router lowering.
 - **Built-in modules (`I mod sym`)**: `io`, `err`, `num`, `file`, `http` (including typed `ctx_*`/`set_ctx_*` and `reply_bytes`), `db` (including `load_driver`), `json`, `bytes`, `crypto`, `cms`, `str` (`eq`, `eq_ci`, `eq_flat`, `eq_opts`, `fold`, `regex_cache_config`, `regex_cache_clear`, `regex_cache_stats`).
 
 ### 1.2 Module & Component Interfaces
 - **`.llmi` interface format**: `@ffi` directive, exported typed shapes (`X # Name field:type ...`), and exported typed function signatures (`: sym arity -> ret_type p1:type ...`).
 - **`component.toml` manifest schema**: `name`, `sources`, `depends`, `pkg_config`, `rust`, `init`, `implies_drivers`, `implies_prefixes`, `implies_imports`, and `plugin` (with `llmlang components` JSON/line resolution across `-I` paths).
 
-### 1.3 Compiler Diagnostics (`E000`–`E030`)
+### 1.3 Compiler Diagnostics (`E000`–`E032`)
 - Diagnostic format: `CODE (file:line): <actionable explanation>`.
-- Assigned codes `E000` through `E030` keep their semantic meaning across `1.x` releases and are never repurposed or reassigned. Retired codes (such as `E020`) remain reserved. New minor releases may only add new codes (`E031+`).
+- Assigned codes `E000` through `E032` keep their semantic meaning across `1.x` releases and are never repurposed or reassigned. Retired codes (such as `E020`) remain reserved. New minor releases may only add new codes (`E033+`).
 
 ### 1.4 3rd-Party Database Driver C ABI (`include/llmlang_driver.h`)
 - Public header [include/llmlang_driver.h](./include/llmlang_driver.h) (shipped in release bundles at `prebuilt/driver-sdk/llmlang_driver.h`).

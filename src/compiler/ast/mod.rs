@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 pub mod display;
 use crate::compiler::lexer::Token;
 
@@ -8,22 +9,30 @@ pub struct Param {
     pub ty: ParamType,
 }
 
-/// Declared type of a function parameter or return value: a value kind (the
-/// shape field types), a managed resource handle (`handle`), a shape, whose
-/// instances are always borrowed, or internal `AnyShape` for polymorphic `db`
-/// builtins.
+/// Declared type of a function parameter, return value, or channel element:
+/// a scalar/text kind, managed resource handle (`handle`), a shape (whose
+/// instances are borrowed when passed to functions), a typed bounded channel
+/// (`chan:<Elem>`), or internal `AnyShape` for polymorphic `db` builtins.
 #[derive(Debug, PartialEq, Eq, Clone, serde::Serialize, serde::Deserialize)]
 pub enum ParamType {
     Kind(FieldType),
     Handle,
     Shape(String),
+    Chan(Box<ParamType>),
     AnyShape,
 }
 
 impl ParamType {
-    /// `int`, `money`, `f64`, `bool`, `str`, `bytes`, `handle`, or a shape name
-    /// (capitalized). None for anything else.
+    /// `int`, `money`, `f64`, `bool`, `str`, `bytes`, `json`, `handle`,
+    /// `chan:<elem>`, or a shape name (capitalized). None for anything else.
     pub fn parse(name: &str) -> Option<ParamType> {
+        if let Some(elem_str) = name.strip_prefix("chan:") {
+            let elem = ParamType::parse(elem_str)?;
+            if matches!(elem, ParamType::Chan(_) | ParamType::AnyShape) {
+                return None;
+            }
+            return Some(ParamType::Chan(Box::new(elem)));
+        }
         if name == "handle" {
             return Some(ParamType::Handle);
         }
@@ -45,32 +54,45 @@ impl ParamType {
         }
     }
 
-    pub fn name(&self) -> &str {
+    pub fn name(&self) -> Cow<'_, str> {
         match self {
-            ParamType::Kind(k) => k.name(),
-            ParamType::Handle => "handle",
-            ParamType::Shape(s) => s,
-            ParamType::AnyShape => "any_shape",
+            ParamType::Kind(k) => Cow::Borrowed(k.name()),
+            ParamType::Handle => Cow::Borrowed("handle"),
+            ParamType::Shape(s) => Cow::Borrowed(s),
+            ParamType::Chan(elem) => Cow::Owned(format!("chan:{}", elem.name())),
+            ParamType::AnyShape => Cow::Borrowed("any_shape"),
+        }
+    }
+
+    /// Returns the referenced declared shape name, including through `chan:<Shape>`.
+    pub fn referenced_shape(&self) -> Option<&str> {
+        match self {
+            ParamType::Shape(s) => Some(s),
+            ParamType::Chan(inner) => inner.referenced_shape(),
+            _ => None,
         }
     }
 
     /// The callee owns (and drops) values of this type: runtime strings,
-    /// byte buffers, and managed handles. Numbers are not references; shape
-    /// instances are borrowed from the caller.
+    /// byte buffers, managed handles, and typed channels. Numbers are not
+    /// references; shape instances are borrowed from the caller.
     pub fn callee_drops(&self) -> bool {
         matches!(
             self,
-            ParamType::Kind(FieldType::Str | FieldType::Bytes | FieldType::Json) | ParamType::Handle
+            ParamType::Kind(FieldType::Str | FieldType::Bytes | FieldType::Json)
+                | ParamType::Handle
+                | ParamType::Chan(_)
         )
     }
 
     /// Whether a function returning this type yields a runtime pointer
-    /// (string, bytes, managed handle, or shape instance).
+    /// (string, bytes, managed handle, channel, or shape instance).
     pub fn returns_ptr(&self) -> bool {
         matches!(
             self,
             ParamType::Kind(FieldType::Str | FieldType::Bytes | FieldType::Json)
                 | ParamType::Handle
+                | ParamType::Chan(_)
                 | ParamType::Shape(_)
                 | ParamType::AnyShape
         )
@@ -87,6 +109,7 @@ impl ParamType {
             (ParamType::Kind(w), ParamType::Kind(g)) => w.accepts(*g),
             (ParamType::Handle, ParamType::Handle) => true,
             (ParamType::Shape(w), ParamType::Shape(g)) => w == g,
+            (ParamType::Chan(w), ParamType::Chan(g)) => w == g,
             (ParamType::AnyShape, ParamType::Shape(_) | ParamType::AnyShape) => true,
             _ => false,
         }
@@ -191,6 +214,14 @@ impl Expr {
             _ => None,
         })
     }
+
+    /// The `M "max_fork_depth"` limit in a metadata chain, if any.
+    pub fn max_fork_depth(&self) -> Option<usize> {
+        self.metadata_chain().0.into_iter().find_map(|(t, v)| match v {
+            Expr::Integer(n) if t == "max_fork_depth" && *n > 0 => Some(*n as usize),
+            _ => None,
+        })
+    }
 }
 
 #[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
@@ -250,4 +281,22 @@ pub enum Expr {
     HttpServer(Box<Expr>, Box<Expr>),       // srv op_code arg
     HttpHeader(Box<Expr>, Box<Expr>),       // hdr req header_name
     FileOpen(Box<Expr>, Box<Expr>),         // fo path mode
+    Par(Box<Expr>, Vec<(String, Expr)>, Box<Expr>), // par limit N [name expr]... join_body
+    Fan {
+        limit: Box<Expr>,
+        count: Box<Expr>,
+        idx_name: String,
+        task_body: Box<Expr>,
+        acc_name: String,
+        val_name: String,
+        init: Box<Expr>,
+        reduce_body: Box<Expr>,
+    },
+    ParMap(Box<Expr>, Box<Expr>, String, Box<Expr>), // pmap limit inst "field" func
+    ChanNew(ParamType, Box<Expr>),                   // chan Type cap
+    ChanSend(Box<Expr>, Box<Expr>),                  // csend ch val
+    ChanSendTimeout(Box<Expr>, Box<Expr>, Box<Expr>), // csend_to ch val ms
+    ChanRecv(Box<Expr>),                             // crecv ch
+    ChanRecvTimeout(Box<Expr>, Box<Expr>),           // crecv_to ch ms
+    ChanClose(Box<Expr>),                            // cclose ch
 }

@@ -162,6 +162,14 @@ impl Parser {
         name
     }
 
+    fn resolve_param_type(&self, ty: ParamType) -> ParamType {
+        match ty {
+            ParamType::Shape(n) => ParamType::Shape(self.resolve_shape_name(n)),
+            ParamType::Chan(inner) => ParamType::Chan(Box::new(self.resolve_param_type(*inner))),
+            other => other,
+        }
+    }
+
     fn load_signature(&self, module: &str) -> Result<Signature, CompileError> {
         let content = self
             .resolver
@@ -208,25 +216,32 @@ impl Parser {
             }
             self.imported_fns.insert(symbol.clone(), module.clone());
             let exported_shapes: Vec<&String> = sig.shapes.iter().map(|(n, _, _)| n).collect();
+            fn rewrite_imported_type(
+                t: &ParamType,
+                module: &str,
+                exported_shapes: &[&String],
+            ) -> ParamType {
+                match t {
+                    ParamType::Shape(n) if exported_shapes.contains(&n) => {
+                        ParamType::Shape(format!("{}_{}", module, n))
+                    }
+                    ParamType::Chan(inner) => ParamType::Chan(Box::new(rewrite_imported_type(
+                        inner,
+                        module,
+                        exported_shapes,
+                    ))),
+                    other => other.clone(),
+                }
+            }
             if let Some(types) = sig.params.get(&symbol) {
                 let types = types
                     .iter()
-                    .map(|t| match t {
-                        ParamType::Shape(n) if exported_shapes.contains(&n) => {
-                            ParamType::Shape(format!("{}_{}", module, n))
-                        }
-                        other => other.clone(),
-                    })
+                    .map(|t| rewrite_imported_type(t, &module, &exported_shapes))
                     .collect();
                 self.imported_params.insert(symbol.clone(), (module.clone(), types));
             }
             if let Some(ret_ty) = sig.returns.get(&symbol) {
-                let ret_ty = match ret_ty {
-                    ParamType::Shape(n) if exported_shapes.contains(&n) => {
-                        ParamType::Shape(format!("{}_{}", module, n))
-                    }
-                    other => other.clone(),
-                };
+                let ret_ty = rewrite_imported_type(ret_ty, &module, &exported_shapes);
                 self.imported_returns.insert(symbol.clone(), (module.clone(), ret_ty));
             }
             Ok(Expr::Import(module, symbol, *arity))
@@ -266,6 +281,15 @@ impl Parser {
             Token::Import => "reserved keyword 'I'".to_string(),
             Token::Return => "reserved keyword 'R'".to_string(),
             Token::Match => "reserved keyword 'match'".to_string(),
+            Token::Par => "reserved keyword 'par'".to_string(),
+            Token::Fan => "reserved keyword 'fan'".to_string(),
+            Token::ParMap => "reserved keyword 'pmap'".to_string(),
+            Token::Chan => "reserved keyword 'chan'".to_string(),
+            Token::ChanSend => "reserved keyword 'csend'".to_string(),
+            Token::ChanSendTimeout => "reserved keyword 'csend_to'".to_string(),
+            Token::ChanRecv => "reserved keyword 'crecv'".to_string(),
+            Token::ChanRecvTimeout => "reserved keyword 'crecv_to'".to_string(),
+            Token::ChanClose => "reserved keyword 'cclose'".to_string(),
             other => format!("token {:?}", other),
         }
     }
@@ -277,7 +301,7 @@ impl Parser {
             other => Err(self.error_msg(
                 "E002",
                 format!(
-                    "expected identifier {}, got {} (reserved keywords: N, G, S, M, X, L, I, R, match)",
+                    "expected identifier {}, got {} (reserved keywords: N, G, S, M, X, L, I, R, match, par, fan, pmap, chan, csend, csend_to, crecv, crecv_to, cclose)",
                     context,
                     Self::describe_token(&other)
                 ),
@@ -386,6 +410,15 @@ impl Parser {
             | Token::PackRows
             | Token::Map
             | Token::Filter => self.parse_soa_or_json(),
+            Token::Par => self.parse_par(),
+            Token::Fan => self.parse_fan(),
+            Token::ParMap => self.parse_par_map(),
+            Token::Chan => self.parse_chan_new(),
+            Token::ChanSend
+            | Token::ChanSendTimeout
+            | Token::ChanRecv
+            | Token::ChanRecvTimeout
+            | Token::ChanClose => self.parse_chan_op(),
             Token::Len
             | Token::StrSub
             | Token::Cat
@@ -481,13 +514,12 @@ impl Parser {
                 ));
             }
             Token::TypedName(s, t) => match ParamType::parse(&t) {
-                Some(ParamType::Shape(n)) => (s, ParamType::Shape(self.resolve_shape_name(n))),
-                Some(ty) => (s, ty),
+                Some(ty) => (s, self.resolve_param_type(ty)),
                 None => {
                     return Err(self.error_msg(
                         "E022",
                         format!(
-                            "return type '{}:{}': unknown type '{}' (expected {}, handle or a shape name)",
+                            "return type '{}:{}': unknown or invalid type '{}' (expected {}, handle, chan:<T>, or a shape name)",
                             s, t, t, FieldType::NAMES
                         ),
                     ));
@@ -517,14 +549,13 @@ impl Parser {
                     ));
                 }
                 Token::TypedName(p, t) => match ParamType::parse(t) {
-                    // An imported shape is named module_Shape here.
-                    Some(ParamType::Shape(n)) => (p.clone(), ParamType::Shape(self.resolve_shape_name(n))),
-                    Some(ty) => (p.clone(), ty),
+                    // An imported shape is named module_Shape here (including inside chan:<Shape>).
+                    Some(ty) => (p.clone(), self.resolve_param_type(ty)),
                     None => {
                         return Err(self.error_msg(
                             "E022",
                             format!(
-                                "parameter '{}:{}' of '{}': unknown type '{}' (expected {}, handle or a shape name)",
+                                "parameter '{}:{}' of '{}': unknown or invalid type '{}' (expected {}, handle, chan:<T>, or a shape name)",
                                 p, t, name, t, FieldType::NAMES
                             ),
                         ));
@@ -683,6 +714,30 @@ impl Parser {
                 }
                 if !matches!(inner, Expr::Define(_, _, _, _, _)) {
                     return Err(self.error_msg("E019", "M \"test\" must be attached to a function definition (:)"));
+                }
+            }
+            if tag_str == "max_fork_depth" {
+                let mut inner = &target;
+                while let Expr::Metadata(_, _, t) = inner {
+                    inner = t;
+                }
+                if !matches!(inner, Expr::Define(_, _, _, _, _)) {
+                    return Err(self.error_msg(
+                        "E031",
+                        "M \"max_fork_depth\" must be attached to a function definition (:)",
+                    ));
+                }
+                match &val {
+                    Expr::Integer(n) if (1..=16).contains(n) => {}
+                    other => {
+                        return Err(self.error_msg(
+                            "E031",
+                            format!(
+                                "M \"max_fork_depth\" expects an integer literal in 1..=16, got {}",
+                                crate::compiler::ast::display::PrettyExpr::new(other, 0)
+                            ),
+                        ));
+                    }
                 }
             }
         }
@@ -916,6 +971,184 @@ impl Parser {
                 let func = self.parse_box()?;
                 Ok(Expr::Filter(inst, func))
             }
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_par(&mut self) -> Result<Expr, CompileError> {
+        self.consume()?;
+        let limit = self.parse_box()?;
+        let n = match self.consume()? {
+            Token::Integer(n) if (1..=64).contains(&n) => n as usize,
+            Token::Integer(n) => {
+                return Err(self.error_msg(
+                    "E031",
+                    format!("par branch count must be in 1..=64, got {}", n),
+                ));
+            }
+            other => {
+                return Err(self.error_msg(
+                    "E001",
+                    format!(
+                        "par expects integer branch count N (par <limit> <N> [name expr]... <join>), got {}",
+                        Self::describe_token(&other)
+                    ),
+                ));
+            }
+        };
+        let mut branches = Vec::with_capacity(n);
+        let mut branch_lines = Vec::with_capacity(n);
+        for _ in 0..n {
+            let name = self.consume_ident("after par branch count for result binding")?;
+            if branches.iter().any(|(existing, _)| existing == &name) {
+                return Err(self.error_msg(
+                    "E002",
+                    format!("duplicate binding '{}' in par expression", name),
+                ));
+            }
+            let expr_line = self.cur_start_line;
+            let expr = self.parse_expr()?;
+            branches.push((name, expr));
+            branch_lines.push(expr_line);
+        }
+        for ((_, expr), line) in branches.iter().zip(branch_lines) {
+            self.expr_lines.insert(expr as *const Expr as usize, line);
+        }
+        for (name, _) in &branches {
+            self.add_variable(name.clone());
+        }
+        let join_body = self.parse_box()?;
+        if let Some(scope) = self.scopes.last_mut() {
+            for _ in 0..n {
+                scope.pop();
+            }
+        }
+        Ok(Expr::Par(limit, branches, join_body))
+    }
+
+    #[inline(never)]
+    fn parse_fan(&mut self) -> Result<Expr, CompileError> {
+        self.consume()?;
+        let limit = self.parse_box()?;
+        let count = self.parse_box()?;
+        let idx_name = self.consume_ident("for fan index variable")?;
+        self.add_variable(idx_name.clone());
+        let task_body = self.parse_box();
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.pop();
+        }
+        let task_body = task_body?;
+
+        let acc_name = self.consume_ident("for fan accumulator variable")?;
+        let val_name = self.consume_ident("for fan task-result variable")?;
+        if acc_name == val_name {
+            return Err(self.error_msg(
+                "E002",
+                format!("fan accumulator and value bindings must be distinct (got '{}')", acc_name),
+            ));
+        }
+        let init = self.parse_box()?;
+        self.add_variable(idx_name.clone());
+        self.add_variable(acc_name.clone());
+        self.add_variable(val_name.clone());
+        let reduce_body = self.parse_box();
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.pop();
+            scope.pop();
+            scope.pop();
+        }
+        let reduce_body = reduce_body?;
+
+        Ok(Expr::Fan {
+            limit,
+            count,
+            idx_name,
+            task_body,
+            acc_name,
+            val_name,
+            init,
+            reduce_body,
+        })
+    }
+
+    #[inline(never)]
+    fn parse_par_map(&mut self) -> Result<Expr, CompileError> {
+        self.consume()?;
+        let limit = self.parse_box()?;
+        let inst = self.parse_box()?;
+        let field = match self.consume()? {
+            Token::String(s) => s,
+            other => {
+                return Err(self.error_msg(
+                    "E002",
+                    format!("pmap expects field name as string literal, got {}", Self::describe_token(&other)),
+                ))
+            }
+        };
+        let func = self.parse_box()?;
+        Ok(Expr::ParMap(limit, inst, field, func))
+    }
+
+    #[inline(never)]
+    fn parse_chan_new(&mut self) -> Result<Expr, CompileError> {
+        self.consume()?;
+        let ty_str = match self.consume()? {
+            Token::Identifier(s) => s,
+            Token::Str => "str".to_string(),
+            Token::Chan => {
+                return Err(self.error_msg(
+                    "E022",
+                    "nested channels (chan chan ...) are not allowed",
+                ));
+            }
+            other => {
+                return Err(self.error_msg(
+                    "E022",
+                    format!(
+                        "chan expects element type ({}, handle, or Shape), got {}",
+                        FieldType::NAMES,
+                        Self::describe_token(&other)
+                    ),
+                ));
+            }
+        };
+        let Some(parsed) = ParamType::parse(&ty_str) else {
+            return Err(self.error_msg(
+                "E022",
+                format!(
+                    "chan unknown or invalid element type '{}' (expected {}, handle, or a shape name)",
+                    ty_str, FieldType::NAMES
+                ),
+            ));
+        };
+        let elem_ty = self.resolve_param_type(parsed);
+        let cap = self.parse_box()?;
+        Ok(Expr::ChanNew(elem_ty, cap))
+    }
+
+    #[inline(never)]
+    fn parse_chan_op(&mut self) -> Result<Expr, CompileError> {
+        let tok = self.consume()?;
+        match tok {
+            Token::ChanSend => {
+                let ch = self.parse_box()?;
+                let val = self.parse_box()?;
+                Ok(Expr::ChanSend(ch, val))
+            }
+            Token::ChanSendTimeout => {
+                let ch = self.parse_box()?;
+                let val = self.parse_box()?;
+                let ms = self.parse_box()?;
+                Ok(Expr::ChanSendTimeout(ch, val, ms))
+            }
+            Token::ChanRecv => Ok(Expr::ChanRecv(self.parse_box()?)),
+            Token::ChanRecvTimeout => {
+                let ch = self.parse_box()?;
+                let ms = self.parse_box()?;
+                Ok(Expr::ChanRecvTimeout(ch, ms))
+            }
+            Token::ChanClose => Ok(Expr::ChanClose(self.parse_box()?)),
             _ => unreachable!(),
         }
     }

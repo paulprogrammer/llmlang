@@ -2,25 +2,272 @@ use crate::common::*;
 use inkwell::context::Context;
 use llmlang::compiler::ast::Expr;
 use llmlang::compiler::codegen::CodeGen;
+use llmlang::compiler::error::CompileError;
+use llmlang::compiler::hir::lower::lower_module;
 use llmlang::compiler::lexer::Lexer;
+use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
+fn compile_hir_src(src: &str) -> Result<String, CompileError> {
+    let mut parser = new_parser(Lexer::new(src), "test.llm".to_string());
+    let exprs = parser.parse_module()?;
+    let context = Context::create();
+    let codegen = CodeGen::new(&context, "test.llm", llmlang::Config::default());
+    codegen.register_component_imports(&parser.ffi_modules);
+    codegen.register_imported_params(&parser.imported_params);
+    codegen.register_imported_returns(&parser.imported_returns);
+    let imp_params: HashMap<_, _> = parser
+        .imported_params
+        .iter()
+        .map(|(s, (_, t))| (s.clone(), t.clone()))
+        .collect();
+    let imp_returns: HashMap<_, _> = parser
+        .imported_returns
+        .iter()
+        .map(|(s, (_, t))| (s.clone(), t.clone()))
+        .collect();
+    let mut opts = codegen.lower_options(false, imp_params, imp_returns);
+    opts.fn_lines = parser.fn_lines();
+    opts.expr_lines = parser.expr_lines;
+    let hir = lower_module(&exprs, &opts)?;
+    codegen.emit_hir_module(&hir)?;
+    Ok(codegen.module.print_to_string().to_string())
+}
+
 #[test]
-fn test_positive_auto_parallelism() {
-    std::thread::Builder::new().stack_size(8 * 1024 * 1024).spawn(|| {
-        let context = Context::create();
-        let mut input = "X : main:int x:int ".to_string();
-        for _ in 0..30 { input.push_str("+ "); }
-        input.push_str("$ ^0 ");
-        for _ in 0..30 { input.push_str("1 "); }
-        let mut parser = new_parser(Lexer::new(&input), "test.llm".to_string());
-        let codegen = CodeGen::new(&context, "test", llmlang::Config { parallel_threshold: 10, ..llmlang::Config::default() });
-        if let Expr::Define(name, params, body, exported, rt) = parser.parse_module().unwrap()[0].clone() {
-            codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
-        }
-        let ir = codegen.module.print_to_string().to_string();
-        assert!(ir.contains("define i64 @parallel_task") || ir.contains("llm_fork"));
-    }).unwrap().join().unwrap();
+fn large_pure_expression_never_auto_forks() {
+    let mut input = ": main:int x:int ".to_string();
+    for _ in 0..30 {
+        input.push_str("+ ");
+    }
+    input.push_str("$ ^0 ");
+    for _ in 0..30 {
+        input.push_str("1 ");
+    }
+    let ir = compile_hir_src(&input).unwrap();
+    assert!(!ir.contains("llm_fork"), "unexpected implicit fork:\n{}", ir);
+    assert!(!ir.contains("llm_scope_run"), "unexpected implicit scope:\n{}", ir);
+    assert!(!ir.contains("parallel_task"), "unexpected parallel_task:\n{}", ir);
+}
+
+#[test]
+fn explicit_structured_concurrency_emits_scope_and_channel_ir() {
+    let src = "\
+# Item v:int
+: bump:int x:int
+    + $ x 1
+: work:int n:int
+    + $ n 2
+: main:int
+    L q chan int 4
+    . csend $ q 10
+    L row N Item 2
+    . S $ row v 0 3
+    . S $ row v 1 5
+    L mapped pmap 2 > row \"v\" bump
+    L tot fan 2 4 idx @ work $ idx acc val 0 + $ acc $ val
+    par 2 2
+        a @ work 1
+        b crecv $ q
+        + > a + > b + > tot G > mapped v 0
+";
+    let ir = compile_hir_src(src).unwrap();
+    assert!(ir.contains("call i64 @llm_chan_new"), "{}", ir);
+    assert!(ir.contains("call i64 @llm_chan_send"), "{}", ir);
+    assert!(ir.contains("call i64 @llm_chan_recv"), "{}", ir);
+    assert!(ir.contains("@llm_scope_run_par"), "{}", ir);
+    assert!(ir.contains("@llm_scope_run_fan"), "{}", ir);
+    assert!(ir.contains("@llm_scope_run_pmap"), "{}", ir);
+    assert!(ir.contains("define i64 @par_task_"), "{}", ir);
+    assert!(ir.contains("define i64 @fan_task_"), "{}", ir);
+    assert!(ir.contains("define i64 @fan_reduce_"), "{}", ir);
+    assert!(ir.contains("define i64 @pmap_thunk_"), "{}", ir);
+}
+
+#[test]
+fn loop_fork_guards_reject_unbounded_cycles_and_bad_bounds() {
+    // Direct recursion crossing `par` without M "max_fork_depth" -> E031
+    let direct = "\
+: fib:int n:int
+    ? lt $ n 2
+        $ n
+        par 2 2
+            a @ fib - $ n 1
+            b @ fib - $ n 2
+            + > a > b
+: main:int
+    @ fib 10
+";
+    let err = compile_hir_src(direct).unwrap_err();
+    assert_eq!(err.code, "E031", "{:?}", err);
+
+    // Mutual recursion crossing `fan` without M "max_fork_depth" -> E031
+    let mutual = "\
+: f:int n:int
+    ? lt $ n 1
+        0
+        fan 2 2 i @ g - $ n 1 acc v 0 + $ acc $ v
+: g:int n:int
+    @ f $ n
+: main:int
+    @ f 4
+";
+    let err_m = compile_hir_src(mutual).unwrap_err();
+    assert_eq!(err_m.code, "E031", "{:?}", err_m);
+
+    // Opt-in M "max_fork_depth" allows bounded divide-and-conquer
+    let opt_in = "\
+M \"max_fork_depth\" 4
+: fib:int n:int
+    ? lt $ n 2
+        $ n
+        par 2 2
+            a @ fib - $ n 1
+            b @ fib - $ n 2
+            + > a > b
+: main:int
+    @ fib 6
+";
+    compile_hir_src(opt_in).expect("annotated fork recursion should compile");
+
+    // Sequential loop calling `par` per iteration (outside `par`) is acyclic -> OK
+    let seq_loop = "\
+: pair_work:int x:int
+    par 2 2
+        a + $ x 1
+        b + $ x 2
+        + > a > b
+: loop_fn:int n:int acc:int
+    ? lt $ n 1
+        $ acc
+        @2 loop_fn - $ n 1 + $ acc @ pair_work $ n
+: main:int
+    @2 loop_fn 4 0
+";
+    compile_hir_src(seq_loop).expect("sequential outer loop around par should compile");
+
+    // Literal zero/negative/excess bounds -> E031
+    assert_eq!(compile_hir_src(": main:int\n    par 0 2\n        a 1\n        b 2\n        + > a > b\n").unwrap_err().code, "E031");
+    assert_eq!(compile_hir_src(": main:int\n    fan 0 4 i $ i acc v 0 + $ acc $ v\n").unwrap_err().code, "E031");
+    assert_eq!(compile_hir_src(": main:int\n    fan 2 -1 i $ i acc v 0 + $ acc $ v\n").unwrap_err().code, "E031");
+    assert_eq!(compile_hir_src(": main:int\n    L q chan int 0\n    sl > q\n").unwrap_err().code, "E031");
+    assert_eq!(compile_hir_src(": main:int\n    par 2 0 1\n").unwrap_err().code, "E031");
+    assert_eq!(compile_hir_src("M \"max_fork_depth\" 17\n: main:int\n    0\n").unwrap_err().code, "E031");
+    assert_eq!(compile_hir_src("M \"max_fork_depth\" 4\n# Row x:int\n: main:int\n    0\n").unwrap_err().code, "E031");
+}
+
+#[test]
+fn concurrent_task_forbids_captured_shape_mutation_move_and_early_return() {
+    // E032 direct S mutation on captured shape in par
+    let direct_mut = "\
+# Row v:int
+: main:int
+    L r N Row 2
+    par 2 2
+        a S $ r v 0 9
+        b 1
+        + > a > b
+";
+    assert_eq!(compile_hir_src(direct_mut).unwrap_err().code, "E032");
+
+    // E032 indirect via alias binding in fan
+    let alias_mut = "\
+# Row v:int
+: main:int
+    L r N Row 2
+    fan 2 2 i L alias $ r S $ alias v 0 $ i acc v 0 + $ acc $ v
+";
+    assert_eq!(compile_hir_src(alias_mut).unwrap_err().code, "E032");
+
+    // E032 transitive via helper function mutating shape param
+    let helper_mut = "\
+# Row v:int
+: mut_helper:int r:Row i:int
+    S $ r v 0 $ i
+: wrap_mut:int r:Row i:int
+    @2 mut_helper $ r $ i
+: main:int
+    L r N Row 2
+    par 2 2
+        a @2 wrap_mut $ r 5
+        b G $ r v 1
+        + > a > b
+";
+    assert_eq!(compile_hir_src(helper_mut).unwrap_err().code, "E032");
+
+    // Positive: read-only G on captured shape and local N inside task are allowed
+    let ok_local = "\
+# Row v:int
+: main:int
+    L r N Row 2
+    . S $ r v 0 7
+    par 2 2
+        a L loc N Row 1 . S $ loc v 0 3 + G $ r v 0 G > loc v 0
+        b G $ r v 0
+        + > a > b
+";
+    compile_hir_src(ok_local).expect("read-only capture and thread-local shape should pass");
+
+    // E016: moving captured outer variable in par task or fan reduce
+    let move_in_par = "\
+: main:int
+    L s sc \"a\" \"b\"
+    par 2 2
+        a sl > s
+        b 1
+        + > a > b
+";
+    assert_eq!(compile_hir_src(move_in_par).unwrap_err().code, "E016");
+
+    let move_in_reduce = "\
+: main:int
+    L s sc \"a\" \"b\"
+    fan 2 2 i $ i acc v 0 + $ acc sl > s
+";
+    assert_eq!(compile_hir_src(move_in_reduce).unwrap_err().code, "E016");
+
+    // E029: R inside par branch, fan task, fan reducer forbidden; R in par join_body allowed
+    let ret_par_branch = "\
+: main:int
+    par 2 2
+        a R 9
+        b 1
+        + > a > b
+";
+    assert_eq!(compile_hir_src(ret_par_branch).unwrap_err().code, "E029");
+
+    let ret_fan_task = "\
+: main:int
+    fan 2 2 i R $ i acc v 0 + $ acc $ v
+";
+    assert_eq!(compile_hir_src(ret_fan_task).unwrap_err().code, "E029");
+
+    let ret_fan_reduce = "\
+: main:int
+    fan 2 2 i $ i acc v 0 R $ acc
+";
+    assert_eq!(compile_hir_src(ret_fan_reduce).unwrap_err().code, "E029");
+
+    let ret_par_join = "\
+: check:int
+    par 2 2
+        a 10
+        b 20
+        ? gt $ a 5 R > a > b
+: main:int
+    @0 check
+";
+    compile_hir_src(ret_par_join).expect("R in par join_body should be allowed");
+}
+
+#[test]
+fn typed_channel_and_pmap_type_errors() {
+    assert_eq!(compile_hir_src(": main:int\n    L q chan int 4\n    . csend $ q \"bad\"\n    0\n").unwrap_err().code, "E024");
+    assert_eq!(compile_hir_src(": f:int q:chan:int\n    csend $ q \"bad\"\n: main:int\n    0\n").unwrap_err().code, "E024");
+    assert_eq!(compile_hir_src(": bad:chan:chan:int\n    0\n").unwrap_err().code, "E022");
+    assert_eq!(compile_hir_src(": bad:chan:MissingShape\n    0\n").unwrap_err().code, "E006");
+    assert_eq!(compile_hir_src("# Row v:int\n: two:int a:int b:int\n    + $ a $ b\n: main:int\n    L r N Row 2\n    . pmap 2 > r \"v\" two\n    0\n").unwrap_err().code, "E024");
+    assert_eq!(compile_hir_src("# Row v:int\n: bad_ret:str a:int\n    str $ a\n: main:int\n    L r N Row 2\n    . pmap 2 > r \"v\" bad_ret\n    0\n").unwrap_err().code, "E024");
 }
 
 #[test]
@@ -108,42 +355,6 @@ fn test_integration_complex_fault_tolerance() {
     let ir = codegen.module.print_to_string().to_string();
     assert!(ir.contains("llm_try"));
     assert!(ir.contains("call i64 @loop"));
-}
-
-#[test]
-fn test_esoteric_parallel_recursion() {
-    let context = Context::create();
-    let input = "X : main:int x:int ? $ x + 1 @ main - $ x 1 0";
-    let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
-    let codegen = CodeGen::new(&context, "test", llmlang::Config { parallel_threshold: 1, ..llmlang::Config::default() });
-    let exprs = parser.parse_module().unwrap();
-    codegen.analyze_module_types(&exprs);
-    if let Expr::Define(name, params, body, exported, rt) = exprs[0].clone() {
-        codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
-    }
-    let ir = codegen.module.print_to_string().to_string();
-    assert!(ir.contains("call i64 @llm_fork"));
-}
-
-#[test]
-fn test_esoteric_parallel_inside_trap() {
-    let context = Context::create();
-    let mut input = "X : main:int ^ ".to_string();
-    for _ in 0..10 { input.push_str("+ "); }
-    input.push_str("1 ");
-    for _ in 0..10 { input.push_str("1 "); }
-    input.push_str("42");
-
-    let mut parser = new_parser(Lexer::new(&input), "test.llm".to_string());
-    let codegen = CodeGen::new(&context, "test", llmlang::Config { parallel_threshold: 1, ..llmlang::Config::default() });
-    let exprs = parser.parse_module().unwrap();
-    codegen.analyze_module_types(&exprs);
-    if let Expr::Define(name, params, body, exported, rt) = exprs[0].clone() {
-        codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
-    }
-    let ir = codegen.module.print_to_string().to_string();
-    assert!(ir.contains("define i64 @trap_try_"));
-    assert!(ir.contains("define i64 @parallel_task_"));
 }
 
 #[test]
