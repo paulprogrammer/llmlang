@@ -14,3 +14,5 @@ mod parallel_trap;
 mod soa_json;
 #[path = "compiler/types_shapes.rs"]
 mod types_shapes;
+#[path = "compiler/fuzz_property.rs"]
+mod fuzz_property;

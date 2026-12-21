@@ -21,6 +21,7 @@ pub(super) const NUMERIC: [FieldType; 4] = [
     FieldType::F64,
     FieldType::Bool,
 ];
+pub(super) const MAX_EXPR_DEPTH: usize = 128;
 pub(super) const TEXTUAL: [FieldType; 3] = [FieldType::Str, FieldType::Bytes, FieldType::Json];
 pub(super) const NOT_MONEY: [FieldType; 4] =
     [FieldType::Str, FieldType::Bytes, FieldType::F64, FieldType::Json];
@@ -335,6 +336,7 @@ pub(super) struct FnLowerer<'a> {
     pub(super) expand_map: HashMap<String, usize>,
     pub(super) live_owned: Vec<LocalId>,
     pub(super) parallel_depth: usize,
+    pub(super) expr_depth: usize,
 }
 
 impl<'a> FnLowerer<'a> {
@@ -352,6 +354,7 @@ impl<'a> FnLowerer<'a> {
             expand_map: HashMap::new(),
             live_owned: Vec::new(),
             parallel_depth: 0,
+            expr_depth: 0,
         }
     }
 

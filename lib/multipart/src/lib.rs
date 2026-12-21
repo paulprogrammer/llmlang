@@ -591,4 +591,37 @@ mod tests {
         assert_eq!(safe_filename("inv\u{0}oice\n.pdf"), "invoice.pdf");
         assert_eq!(safe_filename(".htaccess"), "htaccess");
     }
+
+    #[test]
+    fn fuzz_multipart_parser_never_panics() {
+        let mut state: u64 = 0x4D55_4C54_F022_0003;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let chunks = [
+            "multipart/form-data; boundary=", "B", "\"B\"", "--B\r\n", "--B--\r\n",
+            "Content-Disposition: form-data; name=\"f\"; filename=\"a/b.txt\"\r\n",
+            "Content-Type: application/octet-stream\r\n",
+            "\r\n", "\n", "\0", "..\\", "../../", ";", "=", "xyz",
+        ];
+        for i in 0..1100usize {
+            let mut hdr = String::new();
+            for _ in 0..(1 + next() as usize % 8) {
+                hdr.push_str(chunks[next() as usize % chunks.len()]);
+            }
+            let _ = boundary_of(&hdr);
+            let clean = safe_filename(&hdr);
+            assert!(!clean.is_empty());
+
+            let mut data = Vec::new();
+            for _ in 0..(1 + next() as usize % 18) {
+                data.extend_from_slice(chunks[next() as usize % chunks.len()].as_bytes());
+            }
+            let step = [1usize, 3, 17, 4096][i % 4];
+            let _ = run(&data, step, "B");
+        }
+    }
 }

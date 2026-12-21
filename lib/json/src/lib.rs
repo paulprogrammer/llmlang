@@ -292,4 +292,52 @@ mod tests {
         rt::drop_value(good);
         rt::drop_value(bad);
     }
+
+    #[test]
+    fn fuzz_json_parse_and_unpack_never_panic() {
+        let mut state: u64 = 0x4A53_4F4E_F022_0002;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let frags = [
+            "{", "}", "[", "]", ":", ",", "\"", "\\", "\\u0000", "null", "true", "false",
+            "123", "-99.95", "1e999", "\"abc\"", "\"SGVsbG8=\"", "!", "\n", "\t", "k",
+        ];
+        let types = [
+            money::FieldType::Int,
+            money::FieldType::Money,
+            money::FieldType::F64,
+            money::FieldType::Bool,
+            money::FieldType::Str,
+            money::FieldType::Bytes,
+            money::FieldType::Json,
+        ];
+        for i in 0..1100usize {
+            let n_toks = 1 + (next() as usize % 20);
+            let mut s = String::new();
+            for _ in 0..n_toks {
+                s.push_str(frags[next() as usize % frags.len()]);
+            }
+            let _ = problem_details((i % 600) as i32, &s, &s, &s);
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&s) {
+                for &ty in &types {
+                    if let Ok((cell, owned)) = soa_unpack::unpack_cell(ty, "f", Some(&val)) {
+                        if owned && cell != 0 {
+                            rt::drop_value(cell as i64);
+                        }
+                    }
+                }
+            } else {
+                let raw = rt::new_string(&s);
+                let parsed = json_parse(raw);
+                if parsed != 0 {
+                    rt::drop_value(parsed);
+                }
+                rt::drop_value(raw);
+            }
+        }
+    }
 }

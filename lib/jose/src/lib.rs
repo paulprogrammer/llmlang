@@ -473,4 +473,53 @@ mod tests {
         assert_eq!(max_age_s(None), 300);
         assert_eq!(max_age_s(Some("max-age=999999".into())), 86_400);
     }
+
+    #[test]
+    fn fuzz_jws_and_jwk_parsers_never_panic() {
+        let mut state: u64 = 0x4A4F_5345_F022_0004;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let segs = [
+            "", ".", "eyJhbGciOiJFUzI1NiIsImtpZCI6ImVrIn0",
+            "eyJhbGciOiJSUzI1NiIsImtpZCI6InJrIiwiY3JpdCI6WyJleHAiXX0",
+            "eyJpc3MiOiJodHRwczovL2lkcCIsImF1ZCI6ImFwaSIsImV4cCI6OTk5OTk5OTk5OX0",
+            "{}", "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"k\",\"n\":\"AA\",\"e\":\"AQAB\"}]}",
+            "{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":\"c\",\"x\":\"AA\",\"y\":\"BB\"}]}",
+            "!!!!", "AAAA", "a.b", "\"bad\"", "true", "0", "\0",
+        ];
+        for i in 0..1100usize {
+            let mut token = String::new();
+            let dots = next() as usize % 5;
+            for d in 0..=dots {
+                if d > 0 {
+                    token.push('.');
+                }
+                token.push_str(segs[next() as usize % segs.len()]);
+            }
+            // Rejects on syntax/alg/kid/crit or non-https jwks_url before any network I/O
+            let _ = verify_with(&token, "not-https://invalid.local/jwks", "https://idp", "api", &["ES256", "RS256"]);
+
+            let mut jwk_blob = String::new();
+            for _ in 0..(1 + next() as usize % 6) {
+                jwk_blob.push_str(segs[next() as usize % segs.len()]);
+            }
+            let _ = JwkSet::parse(jwk_blob.as_bytes());
+            let _ = b64_json(&jwk_blob, "fuzz");
+
+            if i % 2 == 0 {
+                let mut m = Map::new();
+                m.insert("iss".into(), serde_json::json!(segs[next() as usize % segs.len()]));
+                m.insert("aud".into(), serde_json::json!([segs[next() as usize % segs.len()]]));
+                m.insert("exp".into(), serde_json::json!((next() % 2_000_000_000) as i64));
+                if next() % 2 == 0 {
+                    m.insert("sub".into(), serde_json::json!("u"));
+                }
+                let _ = validate_claims(&m, "https://idp", "api");
+            }
+        }
+    }
 }

@@ -200,4 +200,55 @@ mod tests {
         assert_eq!(parse_request(b"GET / HTTP/1.1\r\nX-Null: a\x00b\r\n\r\n"), ParseStatus::Error);
         assert_eq!(parse_request(b"GET / HTTP/1.1\r\nX-Cr: a\rb\r\n\r\n"), ParseStatus::Error);
     }
+
+    #[test]
+    fn fuzz_http_parser_never_panics() {
+        let mut state: u64 = 0x4854_5450_F022_0001;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let seeds: &[&[u8]] = &[
+            b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"POST /items?a=1&b=2 HTTP/1.0\r\nContent-Length: 99999999999999999\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"HEAD /path\x00bad HTTP/1.1\nX: y\n\n",
+            b"",
+            b"\r\n\r\n",
+        ];
+        for i in 0..2200usize {
+            let mut buf = if i < seeds.len() * 20 {
+                seeds[i % seeds.len()].to_vec()
+            } else {
+                let len = (next() as usize) % 512;
+                (0..len).map(|_| (next() & 0xff) as u8).collect()
+            };
+            if i % 3 == 0 && !buf.is_empty() {
+                for _ in 0..3 {
+                    let pos = (next() as usize) % buf.len();
+                    let val = match next() % 6 {
+                        0 => b'\r',
+                        1 => b'\n',
+                        2 => b':',
+                        3 => b' ',
+                        4 => 0,
+                        _ => (next() & 0xff) as u8,
+                    };
+                    buf[pos] = val;
+                }
+            }
+            if let ParseStatus::Complete(req) = parse_request(&buf) {
+                assert!(req.consumed <= buf.len());
+                assert!(req.headers.len() <= MAX_HEADERS);
+            }
+        }
+        // Header flood (> MAX_HEADERS) must cleanly reject
+        let mut flood = b"GET / HTTP/1.1\r\n".to_vec();
+        for n in 0..=MAX_HEADERS {
+            flood.extend_from_slice(format!("X-H{}: v\r\n", n).as_bytes());
+        }
+        flood.extend_from_slice(b"\r\n");
+        assert_eq!(parse_request(&flood), ParseStatus::Error);
+    }
 }

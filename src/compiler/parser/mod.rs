@@ -8,6 +8,8 @@ pub mod signature;
 
 pub use signature::{parse_signature, FsSignatureResolver, Signature, SignatureResolver};
 
+pub const MAX_EXPR_DEPTH: usize = 128;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TopLevelSpan {
     pub kind: &'static str,
@@ -49,6 +51,7 @@ pub struct Parser {
     pub debug_router: bool,
     /// Function bodies being parsed; a `:` inside one is an error.
     body_depth: usize,
+    expr_depth: usize,
     pub top_level_spans: Vec<TopLevelSpan>,
     cur_start_byte: usize,
     cur_end_byte: usize,
@@ -78,6 +81,7 @@ impl Parser {
             resolver: Box::new(FsSignatureResolver),
             generated_funcs: Vec::new(),
             body_depth: 0,
+            expr_depth: 0,
             ffi_modules: std::collections::HashSet::new(),
             guard_sites: Vec::new(),
             deny_sites: Vec::new(),
@@ -294,234 +298,535 @@ impl Parser {
     }
 
     pub fn parse_expr(&mut self) -> Result<Expr, CompileError> {
-        let res = match &self.current_token {
+        if self.expr_depth >= MAX_EXPR_DEPTH {
+            return Err(self.error_msg(
+                "E030",
+                format!("expression nesting exceeds maximum depth ({})", MAX_EXPR_DEPTH),
+            ));
+        }
+        self.expr_depth += 1;
+        let res = self.parse_expr_inner();
+        self.expr_depth -= 1;
+        res
+    }
+
+    fn parse_expr_inner(&mut self) -> Result<Expr, CompileError> {
+        match &self.current_token {
             Token::Integer(i) => {
                 let val = *i;
                 self.consume()?;
-                Expr::Integer(val)
+                Ok(Expr::Integer(val))
             }
             Token::Float(f) => {
                 let val = *f;
                 self.consume()?;
-                Expr::Float(val)
+                Ok(Expr::Float(val))
             }
-            Token::TypedName(f, t) => {
-                return Err(self.error_msg(
-                    "E022",
-                    format!(
-                        "'{}:{}': types are written on shape fields (# Name {}:{}) and function parameters (: fn {}:{})",
-                        f, t, f, t, f, t
-                    ),
-                ));
-            }
+            Token::TypedName(_, _) => self.parse_unexpected_token(),
             Token::Identifier(s) => {
                 let val = s.clone();
                 if let Some(idx) = self.resolve_variable(&val) {
                     self.consume()?;
-                    Expr::DeBruijn(idx)
+                    Ok(Expr::DeBruijn(idx))
                 } else {
                     self.consume()?;
-                    Expr::Identifier(val)
+                    Ok(Expr::Identifier(val))
                 }
             }
             Token::String(s) => {
                 let val = s.clone();
                 self.consume()?;
-                Expr::String(val)
+                Ok(Expr::String(val))
+            }
+            Token::DeBruijn(index) => {
+                let val = *index;
+                self.consume()?;
+                Ok(Expr::DeBruijn(val))
             }
             Token::Move => {
                 self.consume()?;
-                Expr::Move(self.parse_box()?)
+                Ok(Expr::Move(self.parse_box()?))
             }
             Token::Borrow => {
                 self.consume()?;
-                Expr::Borrow(self.parse_box()?)
+                Ok(Expr::Borrow(self.parse_box()?))
             }
             Token::MutBorrow => {
                 self.consume()?;
-                Expr::MutBorrow(self.parse_box()?)
+                Ok(Expr::MutBorrow(self.parse_box()?))
             }
-            Token::Len => {
+            Token::Bang => {
                 self.consume()?;
-                Expr::Len(self.parse_box()?)
+                Ok(Expr::Expand(self.consume_ident("after '`' for expand parameter")?))
             }
-            Token::StrSub => {
+            Token::Router => self.parse_router(),
+            Token::Return => {
                 self.consume()?;
-                let s = self.parse_box()?;
-                let b = self.parse_box()?;
-                let l = self.parse_box()?;
-                Expr::Sub(s, b, l)
+                Ok(Expr::Return(self.parse_box()?))
             }
-            Token::Cat => {
-                self.consume()?;
-                let left = self.parse_box()?;
-                let right = self.parse_box()?;
-                Expr::Cat(left, right)
+            Token::Let => self.parse_let(),
+            Token::Define => self.parse_define(),
+            Token::Shape => self.parse_shape(),
+            Token::Metadata => self.parse_metadata(),
+            Token::Export => self.parse_export(),
+            Token::Money => self.parse_money(),
+            Token::Import => self.parse_import(),
+            Token::Apply(arity) => {
+                let arity = *arity;
+                self.parse_apply(arity)
             }
-            Token::Let => {
-                self.consume()?;
-                if let Token::TypedName(f, t) = &self.current_token {
+            Token::Question => self.parse_if(),
+            Token::Match => self.parse_match(),
+            Token::New
+            | Token::Get
+            | Token::Set
+            | Token::Join
+            | Token::Pack(_)
+            | Token::PackRow
+            | Token::PackRows
+            | Token::Map
+            | Token::Filter => self.parse_soa_or_json(),
+            Token::Len
+            | Token::StrSub
+            | Token::Cat
+            | Token::Loc
+            | Token::Reg
+            | Token::Read
+            | Token::Write
+            | Token::Str
+            | Token::Split
+            | Token::OtelEmit(_)
+            | Token::Panic
+            | Token::Trap
+            | Token::TimeNow
+            | Token::TimeZone
+            | Token::TimeNano
+            | Token::TimeGet
+            | Token::TimeSet
+            | Token::Env
+            | Token::FileOpen
+            | Token::HttpClient
+            | Token::HttpServer
+            | Token::HttpHeader => self.parse_builtin_expr(),
+            Token::Dot
+            | Token::Add
+            | Token::Sub
+            | Token::Mul
+            | Token::Div
+            | Token::Eq
+            | Token::Lt
+            | Token::Gt
+            | Token::BitAnd
+            | Token::BitOr
+            | Token::BitXor => self.parse_binary_op(),
+            _ => self.parse_unexpected_token(),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_unexpected_token(&self) -> Result<Expr, CompileError> {
+        match &self.current_token {
+            Token::TypedName(f, t) => Err(self.error_msg(
+                "E022",
+                format!(
+                    "'{}:{}': types are written on shape fields (# Name {}:{}) and function parameters (: fn {}:{})",
+                    f, t, f, t, f, t
+                ),
+            )),
+            other => Err(self.error_msg(
+                "E001",
+                format!("unexpected {} where an expression was expected", Self::describe_token(other)),
+            )),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_let(&mut self) -> Result<Expr, CompileError> {
+        self.consume()?;
+        if let Token::TypedName(f, t) = &self.current_token {
+            return Err(self.error_msg(
+                "E022",
+                format!(
+                    "'L {}:{}': bindings take the type of their value; types are written on shape fields and function parameters",
+                    f, t
+                ),
+            ));
+        }
+        let name = self.consume_ident("after 'L' for binding name")?;
+        let val = self.parse_box()?;
+        self.add_variable(name.clone());
+        let body = self.parse_box()?;
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.pop();
+        }
+        Ok(Expr::Let(name, val, body))
+    }
+
+    #[inline(never)]
+    fn parse_define(&mut self) -> Result<Expr, CompileError> {
+        if self.body_depth > 0 {
+            // Usually an operator took one operand too many (`- 1` for
+            // -1), so the previous body ran on into this definition.
+            return Err(self.error_msg(
+                "E001",
+                "function definition inside another function's body; check the expression above for wrong operand count (write negative numbers as -1 with no space)",
+            ));
+        }
+        self.consume()?;
+        let (name, ret_ty) = match self.consume()? {
+            Token::Identifier(s) => {
+                return Err(self.error_msg(
+                    "E022",
+                    format!("function '{}' must declare a return type (e.g. ': {}:int ...')", s, s),
+                ));
+            }
+            Token::TypedName(s, t) => match ParamType::parse(&t) {
+                Some(ParamType::Shape(n)) => (s, ParamType::Shape(self.resolve_shape_name(n))),
+                Some(ty) => (s, ty),
+                None => {
                     return Err(self.error_msg(
                         "E022",
                         format!(
-                            "'L {}:{}': bindings take the type of their value; types are written on shape fields and function parameters",
-                            f, t
+                            "return type '{}:{}': unknown type '{}' (expected {}, handle or a shape name)",
+                            s, t, t, FieldType::NAMES
                         ),
                     ));
                 }
-                let name = self.consume_ident("after 'L' for binding name")?;
-                let val = self.parse_box()?;
-                self.add_variable(name.clone());
-                let body = self.parse_box()?;
-                if let Some(scope) = self.scopes.last_mut() {
-                    scope.pop();
-                }
-                Expr::Let(name, val, body)
+            },
+            other => {
+                return Err(self.error_msg(
+                    "E002",
+                    format!(
+                        "expected function name:return_type after ':', got {}",
+                        Self::describe_token(&other)
+                    ),
+                ));
             }
-            Token::Define => {
-                if self.body_depth > 0 {
-                    // Usually an operator took one operand too many (`- 1` for
-                    // -1), so the previous body ran on into this definition.
+        };
+        self.push_scope();
+        let mut params = Vec::new();
+        loop {
+            let (p_name, ty) = match &self.current_token {
+                Token::Identifier(p) => {
                     return Err(self.error_msg(
-                        "E001",
-                        "function definition inside another function's body; check the expression above for wrong operand count (write negative numbers as -1 with no space)",
+                        "E022",
+                        format!(
+                            "parameter '{}' of '{}' must declare a type (e.g. '{}:int', '{}:str', '{}:handle', or '{}:<Shape>')",
+                            p, name, p, p, p, p
+                        ),
                     ));
                 }
-                self.consume()?;
-                let (name, ret_ty) = match self.consume()? {
-                    Token::Identifier(s) => {
+                Token::TypedName(p, t) => match ParamType::parse(t) {
+                    // An imported shape is named module_Shape here.
+                    Some(ParamType::Shape(n)) => (p.clone(), ParamType::Shape(self.resolve_shape_name(n))),
+                    Some(ty) => (p.clone(), ty),
+                    None => {
                         return Err(self.error_msg(
                             "E022",
-                            format!("function '{}' must declare a return type (e.g. ': {}:int ...')", s, s),
-                        ));
-                    }
-                    Token::TypedName(s, t) => match ParamType::parse(&t) {
-                        Some(ParamType::Shape(n)) => (s, ParamType::Shape(self.resolve_shape_name(n))),
-                        Some(ty) => (s, ty),
-                        None => {
-                            return Err(self.error_msg(
-                                "E022",
-                                format!(
-                                    "return type '{}:{}': unknown type '{}' (expected {}, handle or a shape name)",
-                                    s, t, t, FieldType::NAMES
-                                ),
-                            ));
-                        }
-                    },
-                    other => {
-                        return Err(self.error_msg(
-                            "E002",
                             format!(
-                                "expected function name:return_type after ':', got {}",
-                                Self::describe_token(&other)
+                                "parameter '{}:{}' of '{}': unknown type '{}' (expected {}, handle or a shape name)",
+                                p, t, name, t, FieldType::NAMES
                             ),
                         ));
                     }
-                };
-                self.push_scope();
-                let mut params = Vec::new();
-                loop {
-                    let (p_name, ty) = match &self.current_token {
-                        Token::Identifier(p) => {
-                            return Err(self.error_msg(
-                                "E022",
-                                format!(
-                                    "parameter '{}' of '{}' must declare a type (e.g. '{}:int', '{}:str', '{}:handle', or '{}:<Shape>')",
-                                    p, name, p, p, p, p
-                                ),
-                            ));
-                        }
-                        Token::TypedName(p, t) => match ParamType::parse(t) {
-                            // An imported shape is named module_Shape here.
-                            Some(ParamType::Shape(n)) => (p.clone(), ParamType::Shape(self.resolve_shape_name(n))),
-                            Some(ty) => (p.clone(), ty),
-                            None => {
-                                return Err(self.error_msg(
-                                    "E022",
-                                    format!(
-                                        "parameter '{}:{}' of '{}': unknown type '{}' (expected {}, handle or a shape name)",
-                                        p, t, name, t, FieldType::NAMES
-                                    ),
-                                ));
-                            }
-                        },
-                        _ => break,
-                    };
-                    self.consume()?;
-                    let mut expand = false;
-                    if let Token::Bang = self.current_token {
-                        self.consume()?;
-                        expand = true;
-                    }
-                    self.add_variable(p_name.clone());
-                    params.push(Param { name: p_name, expand, ty });
-                }
-                let body_start_byte = self.cur_start_byte;
-                let body_start_line = self.cur_start_line;
-                self.body_depth += 1;
-                let body = self.parse_box();
-                self.body_depth -= 1;
-                let body = body?;
-                if self.body_depth == 0 {
-                    self.last_define_body_span = Some((
-                        body_start_byte,
-                        self.prev_end_byte,
-                        body_start_line,
-                        self.prev_end_line,
+                },
+                _ => break,
+            };
+            self.consume()?;
+            let mut expand = false;
+            if let Token::Bang = self.current_token {
+                self.consume()?;
+                expand = true;
+            }
+            self.add_variable(p_name.clone());
+            params.push(Param { name: p_name, expand, ty });
+        }
+        let body_start_byte = self.cur_start_byte;
+        let body_start_line = self.cur_start_line;
+        self.body_depth += 1;
+        let body = self.parse_box();
+        self.body_depth -= 1;
+        let body = body?;
+        if self.body_depth == 0 {
+            self.last_define_body_span = Some((
+                body_start_byte,
+                self.prev_end_byte,
+                body_start_line,
+                self.prev_end_line,
+            ));
+        }
+        self.pop_scope();
+        Ok(Expr::Define(name, params, body, false, ret_ty))
+    }
+
+    #[inline(never)]
+    fn parse_shape(&mut self) -> Result<Expr, CompileError> {
+        self.consume()?;
+        let name = self.consume_ident("after '#' for shape name")?;
+        let mut fields: Vec<String> = Vec::new();
+        let mut types = Vec::new();
+        loop {
+            let (field, ty) = match &self.current_token {
+                Token::Identifier(f) => {
+                    return Err(self.error_msg(
+                        "E022",
+                        format!("field '{}' of shape '{}' must declare a type (types: {})", f, name, FieldType::NAMES),
                     ));
                 }
-                self.pop_scope();
-                Expr::Define(name, params, body, false, ret_ty)
-            }
-            Token::Shape => {
-                self.consume()?;
-                let name = self.consume_ident("after '#' for shape name")?;
-                let mut fields: Vec<String> = Vec::new();
-                let mut types = Vec::new();
-                loop {
-                    let (field, ty) = match &self.current_token {
-                        Token::Identifier(f) => {
-                            return Err(self.error_msg(
-                                "E022",
-                                format!("field '{}' of shape '{}' must declare a type (types: {})", f, name, FieldType::NAMES),
-                            ));
-                        }
-                        Token::TypedName(f, t) => match FieldType::parse(t) {
-                            Some(ft) => (f.clone(), ft),
-                            None => {
-                                return Err(self.error_msg(
-                                    "E022",
-                                    format!("field '{}' of shape '{}' has unknown type '{}' (types: {})", f, name, t, FieldType::NAMES),
-                                ));
-                            }
-                        },
-                        _ => break,
-                    };
-                    if fields.contains(&field) {
+                Token::TypedName(f, t) => match FieldType::parse(t) {
+                    Some(ft) => (f.clone(), ft),
+                    None => {
                         return Err(self.error_msg(
-                            "E023",
-                            format!("shape '{}' declares field '{}' twice", name, field),
+                            "E022",
+                            format!("field '{}' of shape '{}' has unknown type '{}' (types: {})", f, name, t, FieldType::NAMES),
                         ));
                     }
-                    fields.push(field);
-                    types.push(ty);
-                    self.consume()?;
-                }
-                Expr::Shape(name, fields, false, types)
+                },
+                _ => break,
+            };
+            if fields.contains(&field) {
+                return Err(self.error_msg(
+                    "E023",
+                    format!("shape '{}' declares field '{}' twice", name, field),
+                ));
             }
+            fields.push(field);
+            types.push(ty);
+            self.consume()?;
+        }
+        Ok(Expr::Shape(name, fields, false, types))
+    }
+
+    #[inline(never)]
+    fn parse_if(&mut self) -> Result<Expr, CompileError> {
+        self.consume()?;
+        let cond = self.parse_box()?;
+        let t = self.parse_box()?;
+        let f = self.parse_box()?;
+        Ok(Expr::If(cond, t, f))
+    }
+
+    #[inline(never)]
+    fn parse_metadata(&mut self) -> Result<Expr, CompileError> {
+        self.consume()?;
+        let tag_line = self.cur_start_line;
+        let tag = self.parse_expr()?;
+        let val_line = self.cur_start_line;
+        let val = self.parse_expr()?;
+        let target_line = self.cur_start_line;
+        let target = self.parse_expr()?;
+        if let Expr::String(tag_str) = &tag {
+            if tag_str == "guard" {
+                let mut inner = &target;
+                while let Expr::Metadata(_, _, t) = inner {
+                    inner = t;
+                }
+                let spec = match &val {
+                    Expr::String(v) => v.clone(),
+                    _ => String::new(),
+                };
+                match inner {
+                    Expr::Define(name, params, _, _, _) if !params.is_empty() => {
+                        if guards::parse_spec(&spec).is_none() {
+                            return Err(self.error_msg(
+                                "E026",
+                                format!("M \"guard\" \"{}\": expected \"name\" or \"name:arg\" with an identifier name", spec),
+                            ));
+                        }
+                        self.guard_sites.push(guards::GuardSite { handler: name.clone(), spec, line: self.lexer.line });
+                    }
+                    Expr::Define(name, _, _, _, _) => {
+                        return Err(self.error_msg(
+                            "E026",
+                            format!("guarded function '{}' takes no parameters; its first parameter must be the request", name),
+                        ));
+                    }
+                    _ => {
+                        return Err(self.error_msg("E026", "M \"guard\" must be attached to a function definition (:)"));
+                    }
+                }
+            }
+            if tag_str == "deny" {
+                let mut inner = &target;
+                while let Expr::Metadata(_, _, t) = inner {
+                    inner = t;
+                }
+                let spec = match &val {
+                    Expr::String(v) => v.clone(),
+                    _ => String::new(),
+                };
+                match inner {
+                    Expr::Define(name, params, _, _, _) if !params.is_empty() => {
+                        if !guards::is_ident(&spec) {
+                            return Err(self.error_msg(
+                                "E026",
+                                format!("M \"deny\" \"{}\": expected a deny handler function name (identifier)", spec),
+                            ));
+                        }
+                        self.deny_sites.push(guards::GuardSite { handler: name.clone(), spec, line: self.lexer.line });
+                    }
+                    Expr::Define(name, _, _, _, _) => {
+                        return Err(self.error_msg(
+                            "E026",
+                            format!("guarded function '{}' takes no parameters; its first parameter must be the request", name),
+                        ));
+                    }
+                    _ => {
+                        return Err(self.error_msg("E026", "M \"deny\" must be attached to a function definition (:)"));
+                    }
+                }
+            }
+            if tag_str == "test" {
+                let mut inner = &target;
+                while let Expr::Metadata(_, _, t) = inner {
+                    inner = t;
+                }
+                if !matches!(inner, Expr::Define(_, _, _, _, _)) {
+                    return Err(self.error_msg("E019", "M \"test\" must be attached to a function definition (:)"));
+                }
+            }
+        }
+        Ok(Expr::Metadata(
+            self.box_with_line(tag, tag_line),
+            self.box_with_line(val, val_line),
+            self.box_with_line(target, target_line),
+        ))
+    }
+
+    #[inline(never)]
+    fn parse_export(&mut self) -> Result<Expr, CompileError> {
+        self.consume()?;
+        let mut inner = self.parse_expr()?;
+        match &mut inner {
+            Expr::Define(_, _, _, exported, _) => *exported = true,
+            Expr::Shape(_, _, exported, _) => *exported = true,
+            _ => {
+                return Err(self.error_msg(
+                    "E015",
+                    "X export prefix may only wrap a function (:) or shape (#) definition",
+                ))
+            }
+        }
+        Ok(inner)
+    }
+
+    #[inline(never)]
+    fn parse_money(&mut self) -> Result<Expr, CompileError> {
+        self.consume()?;
+        match &self.current_token {
+            Token::Str => {
+                self.consume()?;
+                Ok(Expr::MoneyStr(self.parse_box()?))
+            }
+            Token::Add | Token::Sub | Token::Mul | Token::Div => {
+                let op = self.consume()?;
+                let left = self.parse_box()?;
+                let right = self.parse_box()?;
+                Ok(Expr::MoneyOp(op, left, right))
+            }
+            Token::Integer(i) => {
+                let val = *i;
+                self.consume()?;
+                Ok(Expr::Integer(val * 10000))
+            }
+            Token::Float(f) => {
+                let val = *f;
+                self.consume()?;
+                Ok(Expr::Integer((val * 10000.0) as i64))
+            }
+            other => Err(self.error_msg(
+                "E002",
+                format!("expected '+', '-', '*', '/', 'str', or numeric literal after '%', got {}", Self::describe_token(&other)),
+            )),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_import(&mut self) -> Result<Expr, CompileError> {
+        self.consume()?;
+        let module = match self.consume()? {
+            Token::Identifier(s) => s,
+            Token::HttpClient => "http".to_string(),
+            Token::Str => "str".to_string(),
+            other => {
+                return Err(self.error_msg(
+                    "E002",
+                    format!("expected module name identifier after 'I', got {}", Self::describe_token(&other)),
+                ))
+            }
+        };
+        let symbol = self.consume_ident("after module name in 'I' import")?;
+        self.import_symbol(module, symbol)
+    }
+
+    #[inline(never)]
+    fn parse_apply(&mut self, arity: usize) -> Result<Expr, CompileError> {
+        self.consume()?;
+        let func = self.parse_box()?;
+        let cap = arity.min(64);
+        let mut args = Vec::with_capacity(cap);
+        let mut arg_lines = Vec::with_capacity(cap);
+        for _ in 0..arity {
+            arg_lines.push(self.cur_start_line);
+            args.push(self.parse_expr()?);
+        }
+        for (slot, line) in args.iter().zip(arg_lines) {
+            self.expr_lines.insert(slot as *const Expr as usize, line);
+        }
+        Ok(Expr::Apply(func, args))
+    }
+
+    #[inline(never)]
+    fn parse_match(&mut self) -> Result<Expr, CompileError> {
+        self.consume()?;
+        let scrutinee = self.parse_box()?;
+        let num_arms = match self.consume()? {
+            Token::Integer(n) if n >= 0 => n as usize,
+            other => {
+                return Err(self.error_msg(
+                    "E001",
+                    format!(
+                        "match expects a non-negative integer arm count (match <scrutinee> <N> [pat body]... <default>), got {}",
+                        Self::describe_token(&other)
+                    ),
+                ));
+            }
+        };
+        let cap = num_arms.min(64);
+        let mut arms = Vec::with_capacity(cap);
+        let mut arm_lines = Vec::with_capacity(cap);
+        for _ in 0..num_arms {
+            let pat_line = self.cur_start_line;
+            let pat = self.parse_expr()?;
+            let body_line = self.cur_start_line;
+            let body = self.parse_expr()?;
+            arms.push((pat, body));
+            arm_lines.push((pat_line, body_line));
+        }
+        for ((pat, body), (pl, bl)) in arms.iter().zip(arm_lines) {
+            self.expr_lines.insert(pat as *const Expr as usize, pl);
+            self.expr_lines.insert(body as *const Expr as usize, bl);
+        }
+        let default = self.parse_box()?;
+        Ok(Expr::Match(scrutinee, arms, default))
+    }
+
+    #[inline(never)]
+    fn parse_soa_or_json(&mut self) -> Result<Expr, CompileError> {
+        match &self.current_token {
             Token::New => {
                 self.consume()?;
                 let name = self.consume_ident("after 'N' for shape name")?;
                 let resolved_name = self.resolve_shape_name(name);
                 let count = self.parse_box()?;
-                Expr::New(resolved_name, count)
+                Ok(Expr::New(resolved_name, count))
             }
             Token::Get => {
                 self.consume()?;
                 let inst = self.parse_box()?;
                 let field = self.consume_ident("after instance for field name in 'G'")?;
                 let idx = self.parse_box()?;
-                Expr::Get(inst, field, idx)
+                Ok(Expr::Get(inst, field, idx))
             }
             Token::Set => {
                 self.consume()?;
@@ -529,219 +834,7 @@ impl Parser {
                 let field = self.consume_ident("after instance for field name in 'S'")?;
                 let idx = self.parse_box()?;
                 let val = self.parse_box()?;
-                Expr::Set(inst, field, idx, val)
-            }
-            Token::Question => {
-                self.consume()?;
-                let cond = self.parse_box()?;
-                let t = self.parse_box()?;
-                let f = self.parse_box()?;
-                Expr::If(cond, t, f)
-            }
-            Token::Bang => {
-                self.consume()?;
-                let name = self.consume_ident("after '`' for expand parameter")?;
-                Expr::Expand(name)
-            }
-            Token::Metadata => {
-                self.consume()?;
-                let tag_line = self.cur_start_line;
-                let tag = self.parse_expr()?;
-                let val_line = self.cur_start_line;
-                let val = self.parse_expr()?;
-                let target_line = self.cur_start_line;
-                let target = self.parse_expr()?;
-                if let Expr::String(tag_str) = &tag {
-                    if tag_str == "guard" {
-                        let mut inner = &target;
-                        while let Expr::Metadata(_, _, t) = inner {
-                            inner = t;
-                        }
-                        let spec = match &val {
-                            Expr::String(v) => v.clone(),
-                            _ => String::new(),
-                        };
-                        match inner {
-                            Expr::Define(name, params, _, _, _) if !params.is_empty() => {
-                                if guards::parse_spec(&spec).is_none() {
-                                    return Err(self.error_msg(
-                                        "E026",
-                                        format!("M \"guard\" \"{}\": expected \"name\" or \"name:arg\" with an identifier name", spec),
-                                    ));
-                                }
-                                self.guard_sites.push(guards::GuardSite { handler: name.clone(), spec, line: self.lexer.line });
-                            }
-                            Expr::Define(name, _, _, _, _) => {
-                                return Err(self.error_msg(
-                                    "E026",
-                                    format!("guarded function '{}' takes no parameters; its first parameter must be the request", name),
-                                ));
-                            }
-                            _ => {
-                                return Err(self.error_msg("E026", "M \"guard\" must be attached to a function definition (:)"));
-                            }
-                        }
-                    }
-                    if tag_str == "deny" {
-                        let mut inner = &target;
-                        while let Expr::Metadata(_, _, t) = inner {
-                            inner = t;
-                        }
-                        let spec = match &val {
-                            Expr::String(v) => v.clone(),
-                            _ => String::new(),
-                        };
-                        match inner {
-                            Expr::Define(name, params, _, _, _) if !params.is_empty() => {
-                                if !guards::is_ident(&spec) {
-                                    return Err(self.error_msg(
-                                        "E026",
-                                        format!("M \"deny\" \"{}\": expected a deny handler function name (identifier)", spec),
-                                    ));
-                                }
-                                self.deny_sites.push(guards::GuardSite { handler: name.clone(), spec, line: self.lexer.line });
-                            }
-                            Expr::Define(name, _, _, _, _) => {
-                                return Err(self.error_msg(
-                                    "E026",
-                                    format!("guarded function '{}' takes no parameters; its first parameter must be the request", name),
-                                ));
-                            }
-                            _ => {
-                                return Err(self.error_msg("E026", "M \"deny\" must be attached to a function definition (:)"));
-                            }
-                        }
-                    }
-                    if tag_str == "test" {
-                        let mut inner = &target;
-                        while let Expr::Metadata(_, _, t) = inner {
-                            inner = t;
-                        }
-                        if !matches!(inner, Expr::Define(_, _, _, _, _)) {
-                            return Err(self.error_msg("E019", "M \"test\" must be attached to a function definition (:)"));
-                        }
-                    }
-                }
-                Expr::Metadata(
-                    self.box_with_line(tag, tag_line),
-                    self.box_with_line(val, val_line),
-                    self.box_with_line(target, target_line),
-                )
-            }
-            Token::Export => {
-                self.consume()?;
-                let mut inner = self.parse_expr()?;
-                match &mut inner {
-                    Expr::Define(_, _, _, exported, _) => *exported = true,
-                    Expr::Shape(_, _, exported, _) => *exported = true,
-                    _ => {
-                        return Err(self.error_msg(
-                            "E015",
-                            "X export prefix may only wrap a function (:) or shape (#) definition",
-                        ))
-                    }
-                }
-                inner
-            }
-            Token::Money => {
-                self.consume()?;
-                match &self.current_token {
-                    Token::Str => {
-                        self.consume()?;
-                        Expr::MoneyStr(self.parse_box()?)
-                    }
-                    Token::Add | Token::Sub | Token::Mul | Token::Div => {
-                        let op = self.consume()?;
-                        let left = self.parse_box()?;
-                        let right = self.parse_box()?;
-                        Expr::MoneyOp(op, left, right)
-                    }
-                    Token::Integer(i) => {
-                        let val = *i;
-                        self.consume()?;
-                        Expr::Integer(val * 10000)
-                    }
-                    Token::Float(f) => {
-                        let val = *f;
-                        self.consume()?;
-                        Expr::Integer((val * 10000.0) as i64)
-                    }
-                    other => {
-                        return Err(self.error_msg(
-                            "E002",
-                            format!("expected '+', '-', '*', '/', 'str', or numeric literal after '%', got {}", Self::describe_token(&other)),
-                        ))
-                    }
-                }
-            }
-            Token::Import => {
-                self.consume()?;
-                let module = match self.consume()? {
-                    Token::Identifier(s) => s,
-                    Token::HttpClient => "http".to_string(),
-                    Token::Str => "str".to_string(),
-                    other => {
-                        return Err(self.error_msg(
-                            "E002",
-                            format!("expected module name identifier after 'I', got {}", Self::describe_token(&other)),
-                        ))
-                    }
-                };
-                let symbol = self.consume_ident("after module name in 'I' import")?;
-                self.import_symbol(module, symbol)?
-            }
-            Token::Apply(arity) => {
-                let arity = *arity;
-                self.consume()?;
-                let func = self.parse_box()?;
-                let mut args = Vec::with_capacity(arity);
-                let mut arg_lines = Vec::with_capacity(arity);
-                for _ in 0..arity {
-                    arg_lines.push(self.cur_start_line);
-                    args.push(self.parse_expr()?);
-                }
-                for (slot, line) in args.iter().zip(arg_lines) {
-                    self.expr_lines.insert(slot as *const Expr as usize, line);
-                }
-                Expr::Apply(func, args)
-            }
-            Token::DeBruijn(index) => {
-                let val = *index;
-                self.consume()?;
-                Expr::DeBruijn(val)
-            }
-            Token::Loc => {
-                self.consume()?;
-                let s = self.parse_box()?;
-                let p = self.parse_box()?;
-                Expr::Loc(s, p)
-            }
-            Token::Reg => {
-                self.consume()?;
-                let s = self.parse_box()?;
-                let r = self.parse_box()?;
-                Expr::Reg(s, r)
-            }
-            Token::Read => {
-                self.consume()?;
-                Expr::Read(self.parse_box()?)
-            }
-            Token::Write => {
-                self.consume()?;
-                let h = self.parse_box()?;
-                let s = self.parse_box()?;
-                Expr::Write(h, s)
-            }
-            Token::Str => {
-                self.consume()?;
-                Expr::Str(self.parse_box()?)
-            }
-            Token::Split => {
-                self.consume()?;
-                let s = self.parse_box()?;
-                let d = self.parse_box()?;
-                let i = self.parse_box()?;
-                Expr::Split(s, d, i)
+                Ok(Expr::Set(inst, field, idx, val))
             }
             Token::Join => {
                 self.consume()?;
@@ -771,26 +864,24 @@ impl Parser {
                         ));
                     }
                 };
-                Expr::Join(left, right, key, out)
+                Ok(Expr::Join(left, right, key, out))
             }
             Token::Pack(arity) => {
                 let arity = *arity;
                 self.consume()?;
                 if arity == 1 {
-                    Expr::Pack(self.parse_box()?)
+                    Ok(Expr::Pack(self.parse_box()?))
                 } else {
                     let s = self.parse_box()?;
                     match self.consume()? {
                         Token::String(shape_name) => {
                             let resolved_name = self.resolve_shape_name(shape_name);
-                            Expr::Unpack(s, resolved_name)
+                            Ok(Expr::Unpack(s, resolved_name))
                         }
-                        other => {
-                            return Err(self.error_msg(
-                                "E002",
-                                format!("ju expects target shape name as string literal, got {}", Self::describe_token(&other)),
-                            ));
-                        }
+                        other => Err(self.error_msg(
+                            "E002",
+                            format!("ju expects target shape name as string literal, got {}", Self::describe_token(&other)),
+                        )),
                     }
                 }
             }
@@ -798,19 +889,11 @@ impl Parser {
                 self.consume()?;
                 let inst = self.parse_box()?;
                 let idx = self.parse_box()?;
-                Expr::PackRow(inst, idx)
+                Ok(Expr::PackRow(inst, idx))
             }
             Token::PackRows => {
                 self.consume()?;
-                Expr::PackRows(self.parse_box()?)
-            }
-            Token::OtelEmit(_) => {
-                self.consume()?;
-                let t = self.parse_box()?;
-                let a1 = self.parse_box()?;
-                let a2 = self.parse_box()?;
-                let a3 = self.parse_box()?;
-                Expr::OtelEmit(t, a1, a2, a3)
+                Ok(Expr::PackRows(self.parse_box()?))
             }
             Token::Map => {
                 self.consume()?;
@@ -825,23 +908,88 @@ impl Parser {
                     }
                 };
                 let func = self.parse_box()?;
-                Expr::Map(inst, field, func)
+                Ok(Expr::Map(inst, field, func))
             }
             Token::Filter => {
                 self.consume()?;
                 let inst = self.parse_box()?;
                 let func = self.parse_box()?;
-                Expr::Filter(inst, func)
+                Ok(Expr::Filter(inst, func))
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_builtin_expr(&mut self) -> Result<Expr, CompileError> {
+        match &self.current_token {
+            Token::Len => {
+                self.consume()?;
+                Ok(Expr::Len(self.parse_box()?))
+            }
+            Token::StrSub => {
+                self.consume()?;
+                let s = self.parse_box()?;
+                let b = self.parse_box()?;
+                let l = self.parse_box()?;
+                Ok(Expr::Sub(s, b, l))
+            }
+            Token::Cat => {
+                self.consume()?;
+                let left = self.parse_box()?;
+                let right = self.parse_box()?;
+                Ok(Expr::Cat(left, right))
+            }
+            Token::Loc => {
+                self.consume()?;
+                let s = self.parse_box()?;
+                let p = self.parse_box()?;
+                Ok(Expr::Loc(s, p))
+            }
+            Token::Reg => {
+                self.consume()?;
+                let s = self.parse_box()?;
+                let r = self.parse_box()?;
+                Ok(Expr::Reg(s, r))
+            }
+            Token::Read => {
+                self.consume()?;
+                Ok(Expr::Read(self.parse_box()?))
+            }
+            Token::Write => {
+                self.consume()?;
+                let h = self.parse_box()?;
+                let s = self.parse_box()?;
+                Ok(Expr::Write(h, s))
+            }
+            Token::Str => {
+                self.consume()?;
+                Ok(Expr::Str(self.parse_box()?))
+            }
+            Token::Split => {
+                self.consume()?;
+                let s = self.parse_box()?;
+                let d = self.parse_box()?;
+                let i = self.parse_box()?;
+                Ok(Expr::Split(s, d, i))
+            }
+            Token::OtelEmit(_) => {
+                self.consume()?;
+                let t = self.parse_box()?;
+                let a1 = self.parse_box()?;
+                let a2 = self.parse_box()?;
+                let a3 = self.parse_box()?;
+                Ok(Expr::OtelEmit(t, a1, a2, a3))
             }
             Token::Panic => {
                 self.consume()?;
-                Expr::Panic(self.parse_box()?)
+                Ok(Expr::Panic(self.parse_box()?))
             }
             Token::Trap => {
                 self.consume()?;
                 let try_expr = self.parse_box()?;
                 let fallback_expr = self.parse_box()?;
-                Expr::Trap(try_expr, fallback_expr)
+                Ok(Expr::Trap(try_expr, fallback_expr))
             }
             Token::TimeNow => {
                 self.consume()?;
@@ -849,24 +997,24 @@ impl Parser {
                     let op = self.consume()?;
                     let left = self.parse_box()?;
                     let right = self.parse_box()?;
-                    Expr::TimeOp(op, left, right)
+                    Ok(Expr::TimeOp(op, left, right))
                 } else {
-                    Expr::TimeNow
+                    Ok(Expr::TimeNow)
                 }
             }
             Token::TimeZone => {
                 self.consume()?;
-                Expr::TimeZone
+                Ok(Expr::TimeZone)
             }
             Token::TimeNano => {
                 self.consume()?;
-                Expr::TimeNano
+                Ok(Expr::TimeNano)
             }
             Token::TimeGet => {
                 self.consume()?;
                 let t = self.parse_box()?;
                 let i = self.parse_box()?;
-                Expr::TimeGet(t, i)
+                Ok(Expr::TimeGet(t, i))
             }
             Token::TimeSet => {
                 self.consume()?;
@@ -876,98 +1024,51 @@ impl Parser {
                 let h = self.parse_box()?;
                 let mn = self.parse_box()?;
                 let sc = self.parse_box()?;
-                Expr::TimeSet(y, m, d, h, mn, sc)
+                Ok(Expr::TimeSet(y, m, d, h, mn, sc))
             }
             Token::Env => {
                 self.consume()?;
-                Expr::Env(self.parse_box()?)
+                Ok(Expr::Env(self.parse_box()?))
             }
             Token::FileOpen => {
                 self.consume()?;
                 let path = self.parse_box()?;
                 let mode = self.parse_box()?;
-                Expr::FileOpen(path, mode)
+                Ok(Expr::FileOpen(path, mode))
             }
             Token::HttpClient => {
                 self.consume()?;
                 let method = self.parse_box()?;
                 let url = self.parse_box()?;
                 let body = self.parse_box()?;
-                Expr::HttpClient(method, url, body)
+                Ok(Expr::HttpClient(method, url, body))
             }
             Token::HttpServer => {
                 self.consume()?;
                 let op = self.parse_box()?;
                 let arg = self.parse_box()?;
-                Expr::HttpServer(op, arg)
+                Ok(Expr::HttpServer(op, arg))
             }
             Token::HttpHeader => {
                 self.consume()?;
                 let req = self.parse_box()?;
                 let name = self.parse_box()?;
-                Expr::HttpHeader(req, name)
+                Ok(Expr::HttpHeader(req, name))
             }
-            Token::Router => {
-                self.parse_router()?
-            }
-            Token::Return => {
-                self.consume()?;
-                Expr::Return(self.parse_box()?)
-            }
-            Token::Match => {
-                self.consume()?;
-                let scrutinee = self.parse_box()?;
-                let num_arms = match self.consume()? {
-                    Token::Integer(n) if n >= 0 => n as usize,
-                    other => {
-                        return Err(self.error_msg(
-                            "E001",
-                            format!(
-                                "match expects a non-negative integer arm count (match <scrutinee> <N> [pat body]... <default>), got {}",
-                                Self::describe_token(&other)
-                            ),
-                        ));
-                    }
-                };
-                let mut arms = Vec::with_capacity(num_arms);
-                let mut arm_lines = Vec::with_capacity(num_arms);
-                for _ in 0..num_arms {
-                    let pat_line = self.cur_start_line;
-                    let pat = self.parse_expr()?;
-                    let body_line = self.cur_start_line;
-                    let body = self.parse_expr()?;
-                    arms.push((pat, body));
-                    arm_lines.push((pat_line, body_line));
-                }
-                for ((pat, body), (pl, bl)) in arms.iter().zip(arm_lines) {
-                    self.expr_lines.insert(pat as *const Expr as usize, pl);
-                    self.expr_lines.insert(body as *const Expr as usize, bl);
-                }
-                let default = self.parse_box()?;
-                Expr::Match(scrutinee, arms, default)
-            }
-            Token::Dot => {
-                self.consume()?;
-                let e1 = self.parse_box()?;
-                let e2 = self.parse_box()?;
-                Expr::Seq(e1, e2)
-            }
-            Token::Add | Token::Sub | Token::Mul | Token::Div |
-            Token::Eq | Token::Lt | Token::Gt | 
-            Token::BitAnd | Token::BitOr | Token::BitXor => {
-                let op = self.consume()?;
-                let left = self.parse_box()?;
-                let right = self.parse_box()?;
-                Expr::BinaryOp(op, left, right)
-            }
-            other => {
-                return Err(self.error_msg(
-                    "E001",
-                    format!("unexpected {} where an expression was expected", Self::describe_token(other)),
-                ))
-            }
-        };
-        Ok(res)
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_binary_op(&mut self) -> Result<Expr, CompileError> {
+        let op = self.consume()?;
+        let left = self.parse_box()?;
+        let right = self.parse_box()?;
+        if matches!(op, Token::Dot) {
+            Ok(Expr::Seq(left, right))
+        } else {
+            Ok(Expr::BinaryOp(op, left, right))
+        }
     }
 
     pub fn parse_module(&mut self) -> Result<Vec<Expr>, CompileError> {

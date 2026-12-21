@@ -29,6 +29,14 @@ impl<'a> FnLowerer<'a> {
     /// can validate `E027`/`E025` and rewrite literal strings while preserving
     /// left-to-right operand evaluation.
     pub(super) fn peek_ast_shape(&self, expr: &Expr) -> Option<String> {
+        self.peek_ast_shape_depth(expr, 0)
+    }
+
+    fn peek_ast_shape_depth(&self, expr: &Expr, depth: usize) -> Option<String> {
+        if depth >= super::MAX_EXPR_DEPTH {
+            return None;
+        }
+        let d = depth + 1;
         match expr {
             Expr::New(name, _) | Expr::Unpack(_, name) | Expr::Join(_, _, _, name) => {
                 Some(name.clone())
@@ -37,11 +45,11 @@ impl<'a> FnLowerer<'a> {
             | Expr::Filter(e, _)
             | Expr::Move(e)
             | Expr::Borrow(e)
-            | Expr::MutBorrow(e) => self.peek_ast_shape(e),
-            Expr::Metadata(_, _, t) | Expr::Seq(_, t) | Expr::Return(t) => self.peek_ast_shape(t),
+            | Expr::MutBorrow(e) => self.peek_ast_shape_depth(e, d),
+            Expr::Metadata(_, _, t) | Expr::Seq(_, t) | Expr::Return(t) => self.peek_ast_shape_depth(t, d),
             Expr::Match(_, arms, def) => self
-                .peek_ast_shape(def)
-                .or_else(|| arms.iter().find_map(|(_, b)| self.peek_ast_shape(b))),
+                .peek_ast_shape_depth(def, d)
+                .or_else(|| arms.iter().find_map(|(_, b)| self.peek_ast_shape_depth(b, d))),
             Expr::Expand(name) => self
                 .expand_map
                 .get(name)
@@ -118,11 +126,22 @@ impl<'a> FnLowerer<'a> {
     }
 
     pub(super) fn lower_expr(&mut self, expr: &Expr) -> Result<LoweredVal, CompileError> {
+        if self.expr_depth >= super::MAX_EXPR_DEPTH {
+            return Err(self.err_msg(
+                "E030",
+                format!(
+                    "expression nesting exceeds maximum depth ({})",
+                    super::MAX_EXPR_DEPTH
+                ),
+            ));
+        }
         let prev_line = self.current_line;
         if let Some(&line) = self.env.expr_lines.get(&(expr as *const Expr as usize)) {
             self.current_line = line;
         }
+        self.expr_depth += 1;
         let res = self.lower_expr_inner(expr);
+        self.expr_depth -= 1;
         self.current_line = prev_line;
         res
     }
@@ -207,6 +226,48 @@ impl<'a> FnLowerer<'a> {
             }
             Expr::Filter(inst_expr, func_expr) => self.lower_soa_filter(inst_expr, func_expr),
             Expr::Apply(func_expr, args) => self.lower_apply(func_expr, args),
+            Expr::Len(..)
+            | Expr::Cat(..)
+            | Expr::Sub(..)
+            | Expr::Split(..)
+            | Expr::Loc(..)
+            | Expr::Reg(..)
+            | Expr::Str(..) => self.lower_string_builtin(expr),
+            Expr::Read(h) => self.lower_io_read(h),
+            Expr::Write(h, s) => self.lower_io_write(h, s),
+            Expr::MoneyOp(op, left, right) => self.lower_money_op(op, left, right),
+            Expr::TimeOp(op, left, right) => self.lower_time_op(op, left, right),
+            Expr::MoneyStr(..)
+            | Expr::TimeNow
+            | Expr::TimeNano
+            | Expr::TimeZone
+            | Expr::TimeGet(..)
+            | Expr::TimeSet(..)
+            | Expr::Env(..)
+            | Expr::HttpClient(..)
+            | Expr::HttpServer(..)
+            | Expr::HttpHeader(..)
+            | Expr::FileOpen(..)
+            | Expr::OtelEmit(..) => self.lower_runtime_builtin(expr),
+            Expr::Panic(..) | Expr::Trap(..) | Expr::Metadata(..) => {
+                self.lower_panic_or_trap(expr)
+            }
+            Expr::Shape(..) | Expr::Import(..) => {
+                let id = self.emit_let(HirType::Int, HirRvalue::IntConst(0));
+                Ok(LoweredVal {
+                    id,
+                    ty: HirType::Int,
+                    own: Ownership::Scalar,
+                    is_null_sentinel: false,
+                })
+            }
+            Expr::Define(_, _, body, _, _) => self.lower_expr(body),
+        }
+    }
+
+    #[inline(never)]
+    fn lower_string_builtin(&mut self, expr: &Expr) -> Result<LoweredVal, CompileError> {
+        match expr {
             Expr::Len(e) => {
                 let s = self.lower_expr(e)?;
                 let res_id = if s.ty.is_shape() {
@@ -263,8 +324,6 @@ impl<'a> FnLowerer<'a> {
                 self.expect_not(&rv, &NUMERIC, "a string search", r)?;
                 self.emit_runtime_scalar(RuntimeOp::StrReg, vec![sv, rv], HirType::Bool)
             }
-            Expr::Read(h) => self.lower_io_read(h),
-            Expr::Write(h, s) => self.lower_io_write(h, s),
             Expr::Str(e) => {
                 let v = self.lower_expr(e)?;
                 self.expect_not(&v, &TEXTUAL, "str (number to text)", e)?;
@@ -275,7 +334,13 @@ impl<'a> FnLowerer<'a> {
                 };
                 self.emit_runtime_owned(op, vec![v], HirType::Str)
             }
-            Expr::MoneyOp(op, left, right) => self.lower_money_op(op, left, right),
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(never)]
+    fn lower_runtime_builtin(&mut self, expr: &Expr) -> Result<LoweredVal, CompileError> {
+        match expr {
             Expr::MoneyStr(e) => {
                 let v = self.lower_expr(e)?;
                 self.expect_not(&v, &NOT_MONEY, "% str (money to text)", e)?;
@@ -300,7 +365,6 @@ impl<'a> FnLowerer<'a> {
                 ];
                 self.emit_runtime_scalar(RuntimeOp::TimeSet, vals, HirType::Int)
             }
-            Expr::TimeOp(op, left, right) => self.lower_time_op(op, left, right),
             Expr::Env(k) => {
                 let kv = self.lower_expr(k)?;
                 self.emit_runtime_owned(RuntimeOp::EnvGet, vec![kv], HirType::Str)
@@ -345,6 +409,13 @@ impl<'a> FnLowerer<'a> {
                 ];
                 self.emit_runtime_scalar(RuntimeOp::OtelEmit, vals, HirType::Int)
             }
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(never)]
+    fn lower_panic_or_trap(&mut self, expr: &Expr) -> Result<LoweredVal, CompileError> {
+        match expr {
             Expr::Panic(e) => {
                 let msg = self.lower_expr(e)?;
                 if msg.ty != HirType::Never && !HirType::Str.accepts(&msg.ty) {
@@ -418,16 +489,7 @@ impl<'a> FnLowerer<'a> {
                 self.consume_or_drop_temp(&vv);
                 self.lower_expr(t)
             }
-            Expr::Shape(..) | Expr::Import(..) => {
-                let id = self.emit_let(HirType::Int, HirRvalue::IntConst(0));
-                Ok(LoweredVal {
-                    id,
-                    ty: HirType::Int,
-                    own: Ownership::Scalar,
-                    is_null_sentinel: false,
-                })
-            }
-            Expr::Define(_, _, body, _, _) => self.lower_expr(body),
+            _ => unreachable!(),
         }
     }
 
