@@ -317,6 +317,9 @@ fn carrier_agent() -> Agent {
             let config = Config::builder()
                 .http_status_as_error(false)
                 .max_redirects(0)
+                .max_idle_connections(32)
+                .max_idle_connections_per_host(8)
+                .max_idle_age(Duration::from_secs(60))
                 .user_agent("llmlang-http-client/1.1")
                 .build();
             *g = Some(Agent::with_parts(
@@ -468,6 +471,8 @@ fn execute_fetch(rq: &rt::FetchRequest<'_>) -> Result<rt::FetchResponse, String>
                 Err(e) => return Err(e.to_string()),
             }
         }
+    } else {
+        let _ = resp.into_body().read_to_vec();
     }
 
     Ok(rt::FetchResponse::new(status, data, headers_str))
@@ -679,5 +684,97 @@ mod tests {
         assert!(err.contains("exceeds 256 bytes"), "unexpected error: {}", err);
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn http_keepalive_reuses_single_tcp_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let served = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let served_srv = Arc::clone(&served);
+
+        let server = std::thread::spawn(move || {
+            while served_srv.load(Ordering::SeqCst) < 4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let mut rdr = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    if served_srv.load(Ordering::SeqCst) >= 4 {
+                        break;
+                    }
+                    let mut req_line = String::new();
+                    match rdr.read_line(&mut req_line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    if req_line.trim().is_empty() {
+                        break;
+                    }
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        match rdr.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                        if line == "\r\n" || line == "\n" || line.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body = vec![0u8; content_len];
+                    if content_len > 0 {
+                        rdr.read_exact(&mut body).unwrap();
+                    }
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let path = parts.next().unwrap_or("/");
+                    let reply_body = format!("{}:{}:{}", method, path, String::from_utf8_lossy(&body)).into_bytes();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                        reply_body.len()
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                    if method != "HEAD" {
+                        stream.write_all(&reply_body).unwrap();
+                    }
+                    stream.flush().unwrap();
+                    served_srv.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+
+        let u1 = format!("http://{}/r1", addr);
+        let r1 = execute_fetch(&rt::FetchRequest::new("GET", &u1)).unwrap();
+        assert_eq!(r1.status, 200);
+        assert_eq!(r1.body, b"GET:/r1:");
+
+        let u2 = format!("http://{}/r2", addr);
+        let r2 = execute_fetch(&rt::FetchRequest::new("POST", &u2).body(b"hello")).unwrap();
+        assert_eq!(r2.status, 200);
+        assert_eq!(r2.body, b"POST:/r2:hello");
+
+        let u3 = format!("http://{}/r3", addr);
+        let r3 = execute_fetch(&rt::FetchRequest::new("HEAD", &u3)).unwrap();
+        assert_eq!(r3.status, 200);
+        assert_eq!(r3.body, b"");
+
+        let u4 = format!("http://{}/r4", addr);
+        let r4 = execute_fetch(&rt::FetchRequest::new("GET", &u4)).unwrap();
+        assert_eq!(r4.status, 200);
+        assert_eq!(r4.body, b"GET:/r4:");
+
+        server.join().unwrap();
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+        assert_eq!(served.load(Ordering::SeqCst), 4);
     }
 }

@@ -29,6 +29,7 @@ _\name:
 // void llm_ctx_swap(void** save, void* next)
 FUNC llm_ctx_swap
     .cfi_startproc
+    hint #34
     sub sp, sp, #176
     .cfi_adjust_cfa_offset 176
     stp x19, x20, [sp, #0]
@@ -68,6 +69,7 @@ END llm_ctx_swap
 // send an unwinder that walked past the root around in a loop.)
 FUNC llm_task_entry
     .cfi_startproc
+    hint #34
     .cfi_undefined x30
     mov x29, #0
     mov x30, #0
@@ -80,4 +82,14 @@ END llm_task_entry
 
 #if defined(__linux__) && defined(__ELF__)
     .section .note.GNU-stack,"",%progbits
+    .section .note.gnu.property,"a",%note
+    .p2align 3
+    .word 4
+    .word 16
+    .word 5
+    .asciz "GNU"
+    .word 0xc0000000
+    .word 4
+    .word 3
+    .word 0
 #endif

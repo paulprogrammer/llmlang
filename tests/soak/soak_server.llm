@@ -1,0 +1,85 @@
+// Long-running / high-throughput soak server for tests/soak/run_soak.sh.
+// Exercises keep-alive HTTP/1.1 handling, JSON unpack/pack (ju/jpo/jpa),
+// SQLite reads & writes under WAL concurrency, and panic forced-unwinding.
+
+I io stdout
+I http reply
+I http body
+I bytes to_str
+I db connect
+I db exec
+I db query
+
+# Dummy v:int
+# Item name:str qty:int
+
+: init_soak_db:int
+    L db @2 connect "sqlite" env "SOAK_DB"
+    L d N Dummy 1
+    . S $ d v 0 0
+    . @3 exec $ db "PRAGMA journal_mode=WAL" $ d
+    . @3 exec $ db "PRAGMA busy_timeout=5000" $ d
+    @3 exec $ db "CREATE TABLE IF NOT EXISTS items (name TEXT, qty INTEGER)" $ d
+
+: open_soak_db:handle
+    L conn @2 connect "sqlite" env "SOAK_DB"
+    L d N Dummy 1
+    . S $ d v 0 0
+    . @3 exec $ conn "PRAGMA busy_timeout=5000" $ d
+    $ conn
+
+: panic_helper:int s:str
+    L extra sc > s "-inner"
+    ? = sl $ extra 0
+        0
+        ! "soak panic"
+
+: h_health:int req:handle
+    @4 reply > req 200 "Content-Type: text/plain" "ok"
+
+: h_add_item:int req:handle
+    L raw @1 body $ req
+    . ? = $ raw 0
+        R @4 reply > req 400 "Content-Type: text/plain" "missing body"
+        0
+    L txt @1 to_str > raw
+    L itm ju > txt "Item"
+    . ? = $ itm 0
+        R @4 reply > req 400 "Content-Type: text/plain" "bad json"
+        0
+    L conn @0 open_soak_db
+    L n @3 exec $ conn "INSERT INTO items (name, qty) VALUES (:name, :qty)" $ itm
+    ? lt $ n 0
+        @4 reply > req 500 "Content-Type: text/plain" "insert failed"
+        @4 reply > req 200 "Content-Type: application/json" jpo $ itm 0
+
+: h_list_items:int req:handle
+    L conn @0 open_soak_db
+    L d N Dummy 1
+    . S $ d v 0 0
+    L rows @4 query $ conn "SELECT name, qty FROM items ORDER BY rowid DESC LIMIT 20" "Item" $ d
+    ? = $ rows 0
+        @4 reply > req 500 "Content-Type: text/plain" "query failed"
+        @4 reply > req 200 "Content-Type: application/json" jpa $ rows
+
+: h_panic:int req:handle
+    L owned sc "soak-" "panic-payload"
+    L items N Item 4
+    . S $ items name 0 $ owned
+    . S $ items qty 0 42
+    . @1 panic_helper > owned
+    @4 reply > req 200 "Content-Type: text/plain" "unreachable"
+
+: h_fallback:int req:handle
+    @4 reply > req 404 "Content-Type: text/plain" "not found"
+
+: main:int
+    . @0 init_soak_db
+    . rt env "SOAK_PORT" 4
+        "GET" "/health" h_health
+        "POST" "/items" h_add_item
+        "GET" "/items" h_list_items
+        "GET" "/panic" h_panic
+        h_fallback
+    . ) @0 stdout "soak-server stopped\n"
+    0

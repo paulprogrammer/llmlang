@@ -443,6 +443,7 @@ if [ "$(uname -s)" = "Darwin" ] || printf '%s\n' "$ldd_ver" | grep -i "glibc\|gn
     llm_pool_spawn consume_result "$WORK_DIR/c_portable.out" run_portable_c_tests
 fi
 llm_pool_spawn consume_result "$WORK_DIR/timing.out" bash tests/lib/timing_test.sh
+llm_pool_spawn consume_result "$WORK_DIR/unwind_locks.out" bash tests/runtime/check_unwind_locks.sh
 llm_pool_spawn consume_result "$WORK_DIR/link.out" run_link_closure
 idx=0
 for s in tests/run_http_server_test.sh tests/run_http_router_test.sh tests/run_http_dynamic_router_test.sh \

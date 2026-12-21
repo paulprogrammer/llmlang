@@ -2,6 +2,11 @@
 I file open
 I file close
 
+: double_str:str s:str n:int
+    ? gt $ n 0
+        @2 double_str sc $ s $ s - $ n 1
+        $ s
+
 : main:int
     L path "test_file.txt"
     . L wh fo $ path "w"
@@ -22,4 +27,17 @@ I file close
     . ? sr $ content2 "^Hello File I/O 2$"
         0
         ! "File read mismatch 2"
+    L long_str @2 double_str "x" 14
+    . L wh3 @2 open $ path "w"
+        . ) $ wh3 sc $ long_str "\n"
+        . @1 close > wh3
+        0
+    L rh3 fo $ path "r"
+    L long_read ( $ rh3
+    . ? = sl $ long_read 16384
+        0
+        ! "Long line read truncated"
+    . ? = $ long_read $ long_str
+        0
+        ! "Long line read content mismatch"
     0

@@ -1,3 +1,6 @@
+#if !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "common.h"
 #include <errno.h>
 #include <pthread.h>
@@ -70,18 +73,26 @@ long llm_read(long handle) {
             llm_set_error(400, "io read: closed file handle");
             return 0;
         }
-        char stack_buf[4096];
-        if (!fgets(stack_buf, sizeof(stack_buf), lf->fp)) {
+        char* line = NULL;
+        size_t cap = 0;
+        ssize_t nread = getline(&line, &cap, lf->fp);
+        if (nread < 0) {
+            int err = errno;
+            free(line);
             if (ferror(lf->fp)) {
-                llm_set_error(500, "io read: %s", strerror(errno));
+                llm_set_error(500, "io read: %s", strerror(err));
             } else {
                 llm_clear_error();
             }
             return 0;
         }
-        stack_buf[strcspn(stack_buf, "\n")] = 0;
+        if (nread > 0 && line[nread - 1] == '\n') {
+            line[nread - 1] = '\0';
+        }
+        char* dup = llm_rt_strdup(line);
+        free(line);
         llm_clear_error();
-        return (long)llm_rt_strdup(stack_buf);
+        return (long)dup;
     }
     llm_set_error(400, "io read: invalid handle");
     return 0;
