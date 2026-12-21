@@ -7,7 +7,7 @@
 - **MINOR** version for adding functionality in a backwards-compatible manner (e.g., new operators, new MCP tools).
 - **PATCH** version for backwards-compatible bug fixes.
 
-Current Version: **v0.7.0**
+Current Version: **v0.8.0**
 
 ## 2. Release Process
 
@@ -22,8 +22,8 @@ The release process is automated via GitHub Actions (`.github/workflows/release.
 Create and push an annotated (or GPG-signed) git tag following the `vX.Y.Z` format:
 
 ```bash
-git tag -s v0.7.0 -m "Release v0.7.0"
-git push origin v0.7.0
+git tag -s v0.8.0 -m "Release v0.8.0"
+git push origin v0.8.0
 ```
 
 ### Step 3: Automated Assets
@@ -31,7 +31,7 @@ The GitHub Action triggers on the `v*` tag (or manual `workflow_dispatch`) acros
 1. Builds `llmlang` (with `target-aarch64` on macOS, `target-x86` + `target-aarch64` on Linux/Alpine).
 2. Builds `llm-mcp` with `--no-default-features` (~1 MB, no LLVM dependency).
 3. Runs `cargo test --release` and `./llm-test` (with `LLM_TEST_TIME_SCALE=3`).
-4. Runs `scripts/package-release.sh` to assemble the distributable `dist/` bundle containing `llmlang`, `llm-mcp`, `llm-clang`, prebuilt static archives under `runtime/` (`libllm_rt.a`, `libllm_components.a`, `components/lib{crypto,tls}.a`, `native-libs`, `manifest.txt`), and client interfaces/manifests under `lib/`.
+4. Runs `scripts/package-release.sh` to assemble the distributable `dist/` bundle containing `llmlang`, `llm-mcp`, `llm-clang`, prebuilt static archives under `runtime/` (`libllm_rt.a`, `libllm_components.a`, `native-libs`, `manifest.txt`), and client interfaces/manifests under `lib/`.
 5. Verifies the packaged bundle end-to-end with `tests/test_prebuilt_dist.sh` (read-only install, symlinked binaries, zero `cargo`/`rustc` on `PATH`), then archives `llmlang-<platform>.tar.gz` and attaches all tarballs to the GitHub Release.
 
 ## 3. Package Management Integration

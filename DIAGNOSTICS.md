@@ -1,11 +1,11 @@
 # llmlang Diagnostic Codes
 
-This document maps the token-efficient diagnostic codes emitted by the compiler to human-readable explanations.
+This document maps the token-efficient diagnostic codes emitted by the compiler to human-readable explanations. Compiler and MCP diagnostics are emitted as `CODE (file:line): <actionable explanation>`.
 
 ## Errors (E)
 - **E000**: Unexpected EOF during parsing, or unterminated raw multiline string literal (`"""..."""`).
 - **E001**: Unexpected token encountered. Also reported for a function definition (`:`) inside another function's body: an operator or call in the previous function took more operands than were written, so its body ran on into the next definition (often `- 1` written for `-1`).
-- **E002**: Expected identifier after definition marker (`:` or `#`). Commonly triggered when an identifier starts with a reserved single-letter uppercase token (`N`, `G`, `S`, `M`, `X`, `L`, `I`, such as `InvoiceRow` or `Node`) or uses a reserved lowercase keyword (`map`, `flt`, `jpo`, `jpa`, `str`, `rt`, etc.).
+- **E002**: Expected identifier after definition marker (`:` or `#`). Commonly triggered when a standalone identifier uses a reserved exact-word uppercase keyword (`N`, `G`, `S`, `M`, `X`, `L`, `I`, `R`) or a reserved lowercase keyword (`match`, `map`, `flt`, `jpo`, `jpa`, `str`, `rt`, etc.). Multi-character identifiers starting with uppercase keywords (such as `InvoiceRow`, `Node`, `StoredFile`, `Ledger`) are valid.
 - **E003**: De Bruijn index out of bounds.
 - **E004**: Variable already moved; cannot access.
 - **E005**: Cannot move variable; already moved.
@@ -32,6 +32,7 @@ This document maps the token-efficient diagnostic codes emitted by the compiler 
 - **E026**: Guard error: `M "guard"` or `M "deny"` not on a function definition, on a function with no parameters, with a malformed spec (`"name"` or `"name:arg"` for guard; `"name"` for deny), naming a function that does not exist, with the wrong arity (1 for `"name"`, 2 for `"name:arg"`, 1 for deny), or `M "deny"` without any `M "guard"` or duplicated on the same handler. See [SPEC-guards.md](./SPEC-guards.md).
 - **E027**: Row helper or join error: `db insert` / `db get` with a table that is not a literal identifier (`name` or `schema.name`), a row or key value whose shape is unknown (e.g. a non-shape `int` parameter), or an undeclared result shape; `jn` with a non-literal key or output shape, an input whose shape is unknown, a key field missing on one side, or an output field on neither input. See [SPEC-db-helpers.md](./SPEC-db-helpers.md).
 - **E028**: The same name imported from two modules (`I http get` and `I db get`); keep one and use the other module's longer form.
+- **E029**: Early return (`R`) used inside a `^` trap body/fallback or parallel task sub-function. Move control flow outside the trap/parallel block or return a status value instead.
 
 ## Warnings (W)
 - *(No warnings are currently emitted; `W001` unconsumed bindings are auto-dropped cleanly and `W002` untyped declarations are now `E022` hard errors.)*

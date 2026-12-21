@@ -107,13 +107,13 @@ Precision math types (`money`) and automatic Struct-of-Arrays (SoA) layout mappi
 - **[Row Helpers & Joins](./SPEC-db-helpers.md):** `db insert`, `db get`, and `jn` in-memory hash join specification.
 - **[Panic Unwinding](./SPEC-panic-unwinding.md):** Forced unwinding and cleanup semantics for `!` panics and `^` traps.
 - **[MCP Server Guide](./MCP_GUIDE.md):** Using the `llm-mcp` binary for structural codebase traversal and semantic patching.
-- **[Diagnostics](./DIAGNOSTICS.md):** Complete reference of compiler diagnostic codes (`E000`–`E028`).
+- **[Diagnostics](./DIAGNOSTICS.md):** Complete reference of compiler diagnostic codes (`E000`–`E029`).
 - **[Changelog](./CHANGELOG.md):** Release notes and history.
 - **[Release Guide](./RELEASE_GUIDE.md):** Versioning strategy and automated release process.
 - **[License](./LICENSE):** GPLv3 with the `llmlang` Runtime Exception (Free to use, unrestricted output).
 
 ## Versioning
-`llmlang` uses SemVer. Current version: **v0.7.0**
+`llmlang` uses SemVer. Current version: **v0.8.0**
 
 ## Getting Started
 From a release tarball (no Rust toolchain required) or a source checkout, compile and link a program in one command:

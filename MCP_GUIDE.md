@@ -30,7 +30,7 @@ Instead of generic text embeddings, `llm-mcp` generates **Structural Fingerprint
 | `analyze_codebase` | Indexes all `.llm` files in a path (auto-resolving ancestor `lib/` components; accepts optional `include_paths`). |
 | `search_symbols` | Returns matching functions or shapes with locations, signatures, and leading `//` doc summaries. |
 | `get_definition` | Returns the compact `.llm` source snippet, line range, signature, fingerprint, and `//` doc comment of a symbol. |
-| `get_diagnostics` | Runs parsing and full semantic verification (`E000–E028`) with auto-resolved `lib/` and optional `include_paths`. |
+| `get_diagnostics` | Runs parsing and full semantic verification (`E000–E029`) with auto-resolved `lib/` and optional `include_paths`. |
 | `find_callers` | Returns a list of functions that call a specific symbol. |
 | `structural_search` | Finds all functions in the project whose AST body shares the same comment-invariant structural fingerprint. |
 | `patch_symbol` | Span-splices a single function or shape using `new_source`, `new_body_llm`, or legacy `new_body_ast` (or appends with `create: true`), pre-validating before writing and preserving unrelated symbols and comments. |

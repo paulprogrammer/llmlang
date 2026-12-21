@@ -2,6 +2,29 @@
 
 All notable changes to llmlang. Versions follow [SemVer](https://semver.org/) (see `RELEASE_GUIDE.md`); entries are grouped by kind, newest release first. Commit hashes point at the change itself.
 
+## [0.8.0] - 2026-12-21
+
+Minor release delivering language ergonomics (`R` early return, multi-way `match`, `str`/`bytes` value equality + `I str` Unicode case/diacritic folding, exact-word keyword lexing), actionable `CompileError` diagnostics, manifest-driven component discovery, OpenSSL 3 TLS/Crypto migration, bounded runtime shutdown, and platform hardening (aarch64 BTI/PAC, keep-alive connection pooling, unwind lock checking, and a sustained soak harness).
+
+### Added
+- **Early return (`R`), multi-way `match`, and exact-word keyword lexing (#29).** Added `R expr` early returns (with LIFO auto-drops, OTEL span exit closure, `E029` enforcement inside `^` traps/parallel tasks, and diverging `?` branch move relaxation), multi-way `match scrutinee N [pat body]... default` across integers/money/bool/str/json/bytes, and exact-word matching for uppercase keywords `N G S M X L I R` so identifiers like `InvoiceRow`, `StoredFile`, and `Ledger` remain valid. (`618db6c`)
+- **Value equality (`=`) for `str`/`bytes` and Unicode folding (`I str`) (#32).** Changed `=` on `str`/`json` and `bytes` to compare UTF-8/byte contents (`llm_str_eq` / `llm_bytes_eq`) while keeping `= $ ref 0` as null-pointer check (`E024` against non-zero `int`), and added built-in `I str` functions (`eq`, `eq_ci`, `eq_flat`, `eq_opts`, `fold`) supporting Unicode case-folding and diacritic flattening. (`5470f22`)
+- **Manifest-driven implied component discovery (#31).** Added `implies_drivers`, `implies_prefixes`, and `implies_imports` to `component.toml` and `discover_implied_components` across `-I` paths (so literal `"postgresql"`/`"postgres"`, `"duckdb"`, `"sqlite"`, and `"gs://..."` auto-link without compiler changes and external drivers can drop in). (`9389621`)
+- **Actionable explanations on `CompileError` diagnostics (#30).** Attached `message: Option<String>` explanations across lexer, parser, HIR lowering, and codegen diagnostics (`E000`–`E029`) surfaced in both CLI stderr and MCP `get_diagnostics`. (`67106f6`)
+- **Platform & verification hardening.** Added AArch64 BTI (`hint #34`) landing pads and `BTI, PAC` GNU property note in `src/runtime/ctx_aarch64.S`, unwind lock/ABI verification (`tests/runtime/check_unwind_locks.sh`, wired into `llm-test`), and a sustained keep-alive HTTP + SQLite + panic-unwind soak harness (`tests/soak/run_soak.sh`). (`ac52f14`)
+
+### Changed
+- **OpenSSL 3 migration for `lib/tls` and `lib/crypto` (#26).** Replaced the C `mbedtls` components with pure-Rust OpenSSL 3 crates in `lib/llm-components` (`75f97a4`), and updated build/packaging docs accordingly.
+- **Span propagation & zero-panic codegen.** Propagated per-expression source spans through HIR and converted internal codegen `expect`/`panic!` paths to structured `CompileError` returns. (`a1f3600`)
+- **Bounded shutdown & frozen `.llmi` 1.0 ABI.** Added `llm_runtime_shutdown` bounded worker-pool drain + service carrier cancellation (`LLM_SHUTDOWN_TIMEOUT_MS`, default `5000` ms, `15932fc`), standardized `http_reply` / `io` / `db` runtime error signaling and froze `.llmi` ABI checks (`01b0c31`), and eliminated cold `rust.lock` contention in `llm-clang` and `tests/runtime/build_runtime.sh` (`11e054a`).
+- **I/O & outbound HTTP keep-alive hardening.** Switched `llm_read` (`src/runtime/io.c`) from fixed 4 KiB `fgets` to dynamic `getline` (tested on 16 KiB lines under Valgrind), configured explicit `ureq` idle pool bounds (`32` total / `8` per host / `60s` max age) and `HEAD` body drain in `lib/fetch`, and added an HTTP/1.1 connection-reuse test. (`ac52f14`)
+
+### Fixed
+- **Empty-preserving `sp` and route param indexing.** Fixed `llm_split` (`sp`) to preserve empty delimited fields (`sp "a,,b" "," 1 == ""`) and simplified generated `rt` `:param` extraction. (`891ed8d`)
+
+### Removed
+- **Broken OpenCL prototype and dead C database stubs.** Removed unmaintained OpenCL compute prototype (tracked for SIMD/GPU hoisting in #27) and dead Redis/MongoDB C stubs (tracked for component drivers in #28). (`8c15219`)
+
 ## [0.7.0] - 2026-12-20
 
 Minor release modularizing large compiler, MCP server, runtime, and component Rust modules for readability and unit-testability, adding positive and negative unit tests across all new submodules.

@@ -8,7 +8,7 @@ A complete service that uses every component is in `tests/integration/e2e/payabl
 
 ## 1. How Components Are Linked
 
-A component is a directory `lib/<id>/` with a `component.toml` manifest and a `<id>.llmi` interface. Importing any symbol from it (`I pg begin`) makes `llm-clang` resolve its dependencies and link it. In a release install, `llm-clang` links against the prebuilt static archives shipped in `runtime/` (`libllm_rt.a`, `libllm_components.a`, `components/lib{crypto,tls}.a`) with no `cargo` or C compilation required; in a source checkout without `runtime/`, `llm-clang` compiles and caches component libraries on demand. Either way, programs that import no component link nothing extra.
+A component is a directory `lib/<id>/` with a `component.toml` manifest and a `<id>.llmi` interface. Importing any symbol from it (`I pg begin`) makes `llm-clang` resolve its dependencies and link it. In a release install, `llm-clang` links against the prebuilt static archives shipped in `runtime/` (`libllm_rt.a`, `libllm_components.a`, `native-libs`, `manifest.txt`) with no `cargo` or C compilation required; in a source checkout without `runtime/`, `llm-clang` compiles and caches component libraries on demand. Either way, programs that import no component link nothing extra.
 
 | Manifest key | Meaning |
 |---|---|
@@ -18,25 +18,31 @@ A component is a directory `lib/<id>/` with a `component.toml` manifest and a `<
 | `pkg_config` | System libraries resolved with `pkg-config` (for example `openssl`, `sqlite3`, `duckdb`). |
 | `rust = true` | The component is a Rust crate. All selected Rust components build into one staticlib (`lib/llm-components`, one copy of `std`). Requires cargo. |
 | `init = "symbol"` | Registration function called from a generated constructor at startup. Used by plugins (`pg`, `sqlite`, `duckdb`, `store_gcs`) that nothing calls directly. |
+| `implies_drivers` | Driver string literals passed to `db connect` / `connect_binding` (e.g. `["postgresql", "postgres"]`) that auto-link this component. |
+| `implies_prefixes` | URL prefix literals (e.g. `["gs://"]`) that auto-link this component. |
+| `implies_imports` | Built-in `mod.sym` tokens or expression forms (e.g. `"http.get"`, `"http_expr"`, `"crypto.*"`) that auto-link this component. |
 
-Some components exist only to register a plugin. Import their `enabled` symbol to link them: `I pg enabled`, `I sqlite enabled`, `I duckdb enabled`, `I store_gcs enabled`.
+Because implied discovery is driven directly by `component.toml` manifests across `-I` directories (earlier `-I` wins), external driver components can be dropped onto `-I` and auto-linked without modifying compiler source code. Some components exist only to register a plugin; when selecting a driver or backend dynamically from `env`, import their `enabled` symbol explicitly (`I pg enabled`, `I sqlite enabled`, `I duckdb enabled`, `I store_gcs enabled`).
 
-### Builtin modules backed by components
+### Builtin and implied components
 
-The core runtime links only libc (and libdl, libpthread where separate), plus the core Rust staticlib (`bytes`, `join`, `json`, `db`, `memory`, `http`, `tasks`). Outbound HTTP, TLS, crypto, and SQLite live in four opt-in components that `llm-clang` adds automatically when a program's code uses them:
+The core runtime links only libc (and libdl, libpthread where separate), plus the core Rust staticlib (`bytes`, `join`, `json`, `db`, `memory`, `http`, `tasks`). Opt-in components declare their auto-implication triggers in `component.toml` and `llm-clang` adds them automatically when a program's code uses them:
 
-| Component | Backing Library | Linked when the source has |
+| Component | Backing Library | Auto-linked via `component.toml` when source has |
 |---|---|---|
 | `fetch` | Rust (`ureq` + OpenSSL 3) | `I http get`, `I http post`, `I http fetch`, the `http method url body` expression, `oe`, `I otel`; and as a dependency of `jose` and `store_gcs` |
-| `tls` | C (`mbedtls`) | `I http https_serve` |
-| `crypto` | C (`mbedtls`: crypto, x509) | `I crypto ...`, `I cms ...` |
-| `sqlite` | Rust (`rusqlite` + `libsqlite3`) | the literal `"sqlite"` (as in `connect "sqlite" path`), or `I sqlite enabled` |
+| `tls` | Rust (OpenSSL 3) | `I http https_serve` |
+| `crypto` | Rust (OpenSSL 3) | `I crypto ...`, `I cms ...` |
+| `sqlite` | Rust (`rusqlite` + `libsqlite3`) | literal `"sqlite"` passed to `connect`/`connect_binding`, or `I sqlite enabled` |
+| `pg` | Rust (`postgres-protocol` + OpenSSL 3) | literal `"postgresql"` or `"postgres"` passed to `connect`/`connect_binding`, or `I pg enabled` |
+| `duckdb` | Rust (DuckDB C API) | literal `"duckdb"` passed to `connect`/`connect_binding`, or `I duckdb enabled` |
+| `store_gcs` | Rust (`fetch` + OpenSSL 3) | literal `"gs://..."` URL prefix, or `I store_gcs enabled` |
 
-The core reaches them through hooks the components set at startup. A program that selects the SQLite driver from a runtime value (`connect env "DB_DRIVER" ...`) must import `I sqlite enabled`; otherwise `connect` fails with 501 and a message naming that import. Otel spans with no `fetch` linked are printed to stdout with a one-time warning. `llm-clang` always searches this checkout's `lib/` for these four, and the build plan fails with E019 if one cannot be found.
+The core reaches them through hooks the components set at startup. A program that selects a driver or storage URL from a runtime value (`connect env "DB_DRIVER" ...`) must import `I <driver> enabled`; otherwise `connect` fails with 501 and a message naming that import. `@4 fetch method url headers body` returns `"<status>\n<body>"` (or `""` on transport error, up to 32 `\n`-separated `"Name: value"` request headers). Otel spans with no `fetch` linked are printed to stdout with a one-time warning. `llm-clang` always searches this checkout's `lib/` for components, and the build plan fails with E019 if one cannot be found.
 
 Effect on a server that uses only PostgreSQL (`tests/integration/pg/ap_ledger.llm`): because `pg` is pure Rust over OpenSSL 3 (no `libpq` or `libcurl`), its shared-library closure on Linux is just OpenSSL + libc (**7 libraries, ~10.6 MiB** — down from 40 libraries / 24.1 MB in v0.5.0). `tests/link/run_link_tests.sh`, run by `llm-test`, verifies these closures for each component.
 
-Build requirements: OpenSSL 3 development files (`libssl-dev` on Debian/Ubuntu, `openssl-devel` on Fedora/RHEL, `openssl-dev` on Alpine, `brew install openssl@3` on macOS) for `fetch`, `pg`, `jose`, and `store_gcs`; `mbedtls` for `tls`/`crypto`; `libsqlite3` for `sqlite`; and `lib/duckdb/fetch_libduckdb.sh` for `duckdb`. Neither `libcurl` nor `libpq` is required.
+Build requirements: OpenSSL 3 development files (`libssl-dev` on Debian/Ubuntu, `openssl-devel` on Fedora/RHEL, `openssl-dev` on Alpine, `brew install openssl@3` on macOS) for `tls`, `crypto`, `fetch`, `pg`, `jose`, and `store_gcs`; `libsqlite3` for `sqlite`; and `lib/duckdb/fetch_libduckdb.sh` for `duckdb`. Neither `libcurl`, `libpq`, nor `mbedtls` is required.
 
 ## 2. Errors
 
@@ -232,7 +238,7 @@ Cells follow the driver v2 conventions. Types other than integers, text and BLOB
 
 These apply to all llmlang code, and most often surface when using components.
 
-- **Reserved initial letters.** `N`, `G`, `S`, `M`, `X`, `L` and `I` are single-character tokens, so an identifier starting with one of them (`InvoiceRow`, `MongoResult`, `SubmitIn`) fails with E002. Choose names that start with another letter.
+- **Reserved exact-word keywords.** `N`, `G`, `S`, `M`, `X`, `L`, `I`, `R`, and `match` are exact-word keywords (`E002` when used as an identifier name); multi-character names starting with uppercase letters (like `InvoiceRow`, `StoredFile`, `Ledger`) are valid.
 - **Parameters bind by shape field order for `?`, or by name for `:name`.** A params shape `# BlobIn sku:str image:bytes` binds `sku` to the first `?` placeholder. Prefer named parameters (`:sku`, `:image`) in literal SQL so field order cannot silently drift (checked at compile time with E025).
 - **Query result cells live with their result set (`S` drops replaced cells immediately).** `G` borrows the cell without copying it; returning a `G` cell past its owner's scope automatically duplicates it (`llm_dup`), while overwriting a `str`/`bytes` cell with `S` immediately drops the old cell — do not hold a borrowed `G` reference across an overwriting `S` on the same slot.
 - **Shapes and types are mandatory and checked.** Missing or unknown types fail with `E022`, type mismatches (including `G`/`S` on a non-shape value) fail with `E024`, and `map`/`flt` on a non-shape fail with `E006`. Values from `N`, `ju`, `db query`, `db get`, `jn`, shape-typed parameters (`b:Bill`), and typed function returns all preserve their shape.

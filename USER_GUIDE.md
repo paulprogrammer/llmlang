@@ -195,6 +195,8 @@ For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://
 | **Export** | `X ...` | Mark a definition for external consumption. |
 | **Apply** | `@<n> func args` | Call a function with `<n>` arguments (`@` defaults to 1); call imports by bare name. |
 | **Branch** | `? cond t f` | Conditional branch (`t` if `cond` is non-zero, else `f`). |
+| **Return** | `R expr` | Early return from the current function (drops live owned bindings cleanly; disallowed in `^`/parallel with `E029`). |
+| **Match** | `match s N [p b]... d` | Multi-way value match (`N` arms + default `d`; supports `int`/`money`/`bool`/`str`/`json`/`bytes`). |
 | **Move** | `> x` / `> ^idx` | Consume a variable (Affine Ownership). |
 | **Borrow** | `$ x` / `$ ^idx` | Read a variable without consuming. |
 | **De Bruijn** | `^0`, `^1` | Reference variables by scope depth. |
@@ -204,7 +206,7 @@ For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://
 | **Set** | `S instance f idx v`| Store value to SoA column (drops any replaced `str`/`bytes` cell). |
 | **Let** | `L name val body` | Create a local binding (type inferred from `val`; do not write `:type`). |
 | **Import** | `I mod symbol` | Import external symbol (resolved via built-in modules or `<mod>.llmi`). |
-| **Compare** | `=`, `lt`, `gt` | Compare values (`1`/`0`). `<` aliases `lt`. `=` compares numbers or pointer identity (use `sr` or `I bytes eq` for string content). |
+| **Compare** | `=`, `lt`, `gt` | Compare values (`1`/`0`). `<` aliases `lt`. `=` checks value equality on numbers, `str`/`json`, and `bytes`, and `= $ ref 0` checks null (`I str` provides case/diacritic folding). |
 | **Bitwise** | `&`, `\|`, `xor` | Bitwise AND, OR, XOR. |
 | **String** | `"text"` / `"""..."""` | Escaped single-line string (`\n`, `\t`, `\r`, `\\`, `\"`) or raw multiline string (no backslash escaping; strips one leading newline). |
 | **Len** | `sl str\|inst` | Byte length of `str`, or row count of `<Shape>` (use `I bytes len` for `bytes`). |
@@ -236,8 +238,8 @@ For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://
 | **Sequence** | `. e1 e2` | Evaluate e1 then e2, returning e2. |
 
 **Important Syntax Rules:**
-* **Reserved initial uppercase letters:** `N`, `G`, `S`, `M`, `X`, `L`, `I` are single-char tokens — identifiers (shapes, fields, functions, params, locals) must not start with them (`E002`).
-* **Reserved lowercase keywords:** `map flt http srv rt hdr env fo jp jpo jpa ju jn oe sl sc ss sf sr sp tn tns tz tg ts str gt lt xor` cannot be used as identifiers.
+* **Reserved exact-word uppercase keywords:** `N`, `G`, `S`, `M`, `X`, `L`, `I`, `R` are standalone keywords (`E002` if used alone as a name); multi-character identifiers beginning with them (`InvoiceRow`, `StoredFile`, `Ledger`) are valid.
+* **Reserved lowercase keywords:** `match map flt http srv rt hdr env fo jp jpo jpa ju jn oe sl sc ss sf sr sp tn tns tz tg ts str gt lt xor` cannot be used as identifiers.
 * **Function bodies cannot start with a bare variable:** write `: id:int x:int $ x` or `> x`, never `: id:int x:int x` (the latter fails with `E022`).
 * **Negative numbers:** write `-1` / `-2.5` with no space; `- 5 3` (with a space) is subtraction. Booleans are `1` and `0` (`true`/`false` are not keywords).
 
@@ -321,7 +323,7 @@ found") and `1` on any failure. The same engine backs the `run_symbol_tests`
 MCP tool, which maps failures to AST fingerprints for diagnostic loops (see
 [MCP_GUIDE.md](./MCP_GUIDE.md)).
 
-The harness's own validation suite lives at `tests/harness/run_harness_tests.sh`.
+The harness's own validation suite lives at `tests/harness/run_harness_tests.sh`. Sustained keep-alive HTTP + SQLite + panic-unwind soak and RSS verification lives at `tests/soak/run_soak.sh` (supports `SOAK_DURATION_S` for multi-hour runs), and panic-unwind lock/ABI checks run in `tests/runtime/check_unwind_locks.sh`.
 
 ## 8. Understanding Diagnostics
 
@@ -379,3 +381,4 @@ The standard library `lib/otel.llm` provides the `OtelLog` shape and `emit_span`
 ## 10. Runtime Shutdown & Error Reporting
 * **Last Error (`I err`):** Core runtime calls (`fo`/`I file open`, `(`, `)`, `sr`, `I json parse`, `I num`, `I db`, `I crypto`, `I cms`) set a per-task error (`I err code` / `I err msg`, cleared via `I err clear` or on subsequent success).
 * **Bounded Shutdown (`LLM_SHUTDOWN_TIMEOUT_MS`):** At process exit, `llm_runtime_shutdown` drains compute (`llm_fork`) and blocking pool workers up to `LLM_SHUTDOWN_TIMEOUT_MS` (default `5000` ms), flushes OTel spans, and cancels/terminates service carrier threads cleanly.
+* **Runtime Limits:** `LLM_HTTP_MAX_BODY` (10 MiB), `LLM_HTTP_MAX_HEADER` (64 KiB), `MAX_HEADERS` (100/request), `LLM_HTTP_MAX_CONNECTIONS` (1024), outbound `DEFAULT_MAX_RESPONSE` (64 MiB), `http fetch` max request headers (32), outbound idle pool (`32` total / `8` per host / `60s`), `LLM_OTEL_STACK_DEPTH` (256), coroutine `STACK_CACHE_CAP` (32/carrier).

@@ -69,7 +69,7 @@ X # DummyParams val:int
 ### A. Direct Connection (`connect`)
 * **Syntax**: `L conn @2 connect <driver: string> <connection_string: string>`
 * **Supported Drivers**: `"sqlite"`, `"postgresql"` / `"postgres"`, `"duckdb"` (see sections 8 and 8a; unlinked/unsupported drivers such as `"redis"` or `"mongodb"` return the null sentinel `0` with error code `501` — tracked in issue #28).
-* **Linking the SQLite driver**: writing the literal `"sqlite"` in the program links it automatically. When the driver name comes from configuration (`connect env "DB_DRIVER" ...`), add `I sqlite enabled`; without it, `connect` fails with 501.
+* **Auto-linking database drivers:** passing the literal driver name (`"sqlite"`, `"postgresql"`, `"postgres"`, or `"duckdb"`) to `connect` or `connect_binding` links that driver automatically via its `component.toml` manifest (`implies_drivers`). When the driver name comes from runtime configuration (`connect env "DB_DRIVER" ...`), add `I <driver> enabled` (`sqlite`, `pg`, or `duckdb`); without it, `connect` fails with 501.
 * **Example**:
   ```llm
   L conn @2 connect "sqlite" "sqlite://prod.db"
@@ -201,7 +201,7 @@ Failed `query` and `exec` calls also set the per-task last error (`I err code`, 
 
 ## 8. PostgreSQL
 
-Import `I pg enabled` to link the driver, then connect with a URL:
+Passing literal `"postgresql"` or `"postgres"` to `connect`/`connect_binding` auto-links `pg` (or import `I pg enabled` for dynamic URLs/drivers), then connect with a URL:
 
 ```llm
 L db @2 connect "postgresql" "postgresql://ap:secret@db.internal:5432/ledger?sslmode=verify-full&sslrootcert=/etc/ssl/db-ca.pem"
@@ -229,7 +229,7 @@ The full set of `PG_*` settings and error mappings is in [COMPONENTS_GUIDE.md](.
 
 ## 8a. DuckDB
 
-Import `I duckdb enabled` to link the driver, then connect with a file path (or `:memory:`) and optional DuckDB settings:
+Passing literal `"duckdb"` to `connect`/`connect_binding` auto-links `duckdb` (or import `I duckdb enabled` for dynamic drivers), then connect with a file path (or `:memory:`) and optional DuckDB settings:
 
 ```llm
 L db @2 connect "duckdb" "/srv/analytics/ap.duckdb?threads=4&memory_limit=2GB"

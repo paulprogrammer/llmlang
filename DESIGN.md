@@ -51,8 +51,7 @@
     * `lib/json`: `serde_json`-backed parser/serializer with typed `jp`/`ju` and true `f64` extraction.
     * `lib/db`, `lib/bytes`, `lib/join`: database driver v2 dispatcher, length-prefixed binary-safe `Bytes`, and O(n+m) hash join.
   * **Opt-In Components** (`lib/<name>/component.toml`, linked only when imported or implied):
-    * Rust: `fetch` (`ureq` + OpenSSL 3), `pg` (`postgres-protocol` + OpenSSL 3), `sqlite` (`rusqlite`), `duckdb` (DuckDB C API), `jose` (OpenSSL 3 EVP), `multipart`, `spool`, `store`, `store_gcs`.
-    * C: `tls` and `crypto` (`mbedtls`).
+    * Rust: `tls` (OpenSSL 3), `crypto` (OpenSSL 3), `fetch` (`ureq` + OpenSSL 3), `pg` (`postgres-protocol` + OpenSSL 3), `sqlite` (`rusqlite`), `duckdb` (DuckDB C API), `jose` (OpenSSL 3 EVP), `multipart`, `spool`, `store`, `store_gcs`.
   * **Minimal C/Assembly Platform Shims (`src/runtime/`):** Architecture context switches (`ctx_x86_64.S`, `ctx_aarch64.S`, `ctx_riscv64.S`, `ctx.c`), forced unwinding and I/O (`io.c`), per-task errors (`errors.c`), work-stealing thread pool (`threads.c`), regex/string helpers (`strings.c`), TAI64 clock (`time.c`), strict numeric parsing (`num.c`), and file handles (`file.c`).
 * **Computational Power:** Turing Complete.
 

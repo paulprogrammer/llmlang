@@ -33,7 +33,7 @@ The parser expands `rt` at parse time into a generated per-request dispatcher fu
 The in-place `rt` expression expands to:
 * `L s srv 0 port @2 serve_rt > s _rt_dispatch_N`
 
-`serve_rt` runs the nonblocking acceptor and spawns each accepted connection on its own lightweight coroutine task across carrier threads (`epoll`/`kqueue`), supporting HTTP/1.1 keep-alive, header/body/idle timeouts, connection caps, panic containment (500 without crashing the process), and graceful `SIGTERM` drain.
+`serve_rt` runs the nonblocking acceptor and spawns each accepted connection on its own lightweight coroutine task across carrier threads (`epoll`/`kqueue`), supporting HTTP/1.1 keep-alive, header/body/idle timeouts, connection caps, panic containment (500 without crashing the process), and graceful `SIGTERM` drain. Default server limits: `LLM_HTTP_MAX_BODY` (10 MiB), `LLM_HTTP_MAX_HEADER` (64 KiB), `MAX_HEADERS` (100 headers/request), and `LLM_HTTP_MAX_CONNECTIONS` (1024).
 
 ## 3. Ownership, Guards, and Memory
 * **Request consumption:** Handlers and fallbacks consume `req` (`> req`), typically via `@4 reply > req ...` or `) > req ...`.

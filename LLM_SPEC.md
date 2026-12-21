@@ -11,11 +11,13 @@
   * `>` : Move (Consume). `> x` or `> ^idx`
   * `$` : Borrow (Read). `$ x` or `$ ^idx`
   * `~` : MutBorrow (currently lowers as borrow). `~ x` or `~ ^idx`
-  * `=` , `<`, `gt`, `lt` : Binary Comparison returning `bool` (`1`/`0`; `<` or `lt` for less-than, `gt` for greater-than). `=` compares numbers or pointer identity (`= $ x 0` for null checks; for string content equality use `sr $ s "^exact$"` or `I bytes eq` via `from_str`). No `!=`/`<=`/`>=` operators (invert via `= ... 0`); no `true`/`false` literals (use `1`/`0`; `?` branches on non-zero).
+  * `=` , `<`, `gt`, `lt` : Binary Comparison returning `bool` (`1`/`0`; `<` or `lt` for less-than, `gt` for greater-than). `=` performs value equality on `int`/`money`/`f64`/`bool`, **`str`/`json`** (`llm_str_eq`, UTF-8 byte equality), and **`bytes`** (`llm_bytes_eq`), while `= $ ref 0` remains a null-pointer check (`str`/`bytes` vs non-zero `int` is `E024`). For case-insensitive or diacritic-insensitive string equality, use `I str {eq_ci, eq_flat, eq_opts, fold}`. No `!=`/`<=`/`>=` operators (invert via `= ... 0`); no `true`/`false` literals (use `1`/`0`; `?` branches on non-zero).
   * `&`, `|`, `xor` : Bitwise operations.
   * `:` : Define. `: name:ret_type args body`. Every function definition must declare its return type and every parameter type: `: late_fee:money b:Bill days:int memo:str` (see §3e).
   * `#` : Shape (SoA). `# Name f1:type1 f2:type2 ...`; every shape field must declare its type (`# Bill vendor:str cents:money`, §3a).
-  * `?` : Branch. `? cond t f` (branches on non-zero).
+  * `?` : Branch. `? cond t f` (branches on non-zero). When a branch diverges via `R`, outer moves in the diverging branch do not trigger `E009`.
+  * `R` : Return. `R expr` early-returns from the current function, dropping any remaining live owned bindings in LIFO order and closing active OTEL spans. Disallowed inside `^` trap bodies/fallbacks or parallel tasks (`E029`).
+  * `match` : Multi-way value match. `match scrutinee N [pat body]... default`, where `N` is a non-negative integer literal, evaluating `scrutinee` once (supports `int`/`money`/`bool`/`str`/`json`/`bytes`; patterns and arm types checked with `E024`, arm ownership moves reconciled with `E009`).
   * `` ` `` : Expand (Template). `` ` name ``
   * `N` : New (SoA). `N Shape count`
   * `G` : Get (SoA). `G inst field idx`
@@ -61,8 +63,8 @@
   * `"""` : Raw Multiline String Literal. `"""..."""` passes quotes (`"Ticket"`), newlines, and backslashes verbatim with no escape processing (strips a single leading newline immediately after opening `"""`, and allows up to two trailing `"` before closing `"""`, e.g. `"""SELECT "id""""`). Emits a compile-time constant string (`E000` if unterminated).
   * `-1` : Negative literal (no space after `-`; also `-2.5`). `- 5 3` (with a space) is subtraction.
 * **Critical Lexical & Grammar Rules:**
-  * **Reserved initial uppercase letters:** `N`, `G`, `S`, `M`, `X`, `L`, `I` are single-char tokens — NO shape, field, function, param, or local may start with these letters (`InvoiceRow`, `LineIn`, `Node`, `State` → E002).
-  * **Reserved lowercase keywords:** `map flt http srv rt hdr env fo jp jpo jpa ju jn oe sl sc ss sf sr sp tn tns tz tg ts str gt lt xor` cannot be used as identifiers.
+  * **Reserved exact-word uppercase keywords:** `N`, `G`, `S`, `M`, `X`, `L`, `I`, `R` are exact-word keywords — standalone identifiers with these names are reserved (`E002`), whereas multi-character identifiers beginning with those letters (`InvoiceRow`, `Node`, `StoredFile`, `Ledger`, `Row`, `Remit`) are valid.
+  * **Reserved lowercase keywords:** `match map flt http srv rt hdr env fo jp jpo jpa ju jn oe sl sc ss sf sr sp tn tns tz tg ts str gt lt xor` cannot be used as identifiers.
   * **Function body start:** A function body CANNOT begin with a bare variable identifier (`: id:int x:int x` fails with E022 because the parameter parser reads `x` as an untyped parameter). Always prefix variable references with `$` (borrow) or `>` (move), or use `^0`.
   * **Bare names in expressions:** Inside an expression, a bare local/param borrows (same as `$`); a bare function name evaluates to a function pointer (`int`) for callbacks (`set_guard_deny`, `serve_rt`).
 
@@ -137,6 +139,9 @@ Import symbols by module and name (`I mod sym`), then call them by bare symbol n
 | `bytes` | `from_str 1 -> bytes s:str`, `to_str 1 -> str b:bytes`, `len 1 -> int b:bytes`, `at 2 -> int b:bytes idx:int`, `slice 3 -> bytes b:bytes off:int len:int`, `concat 2 -> bytes a:bytes b:bytes`, `eq 2 -> bool a:bytes b:bytes`, `find 2 -> int hay:bytes needle:bytes`, `rfind 2 -> int hay:bytes needle:bytes`, `b64url 1 -> str b:bytes`, `b64 1 -> str b:bytes`, `from_b64url 1 -> bytes s:str`, `from_b64 1 -> bytes s:str`, `hex 1 -> str b:bytes`, `from_hex 1 -> bytes s:str`, `read_file 2 -> bytes path:str max_len:int`, `write_file 2 -> int path:str b:bytes` |
 | `crypto` | `sign 2 -> str key:str data:str`, `verify 3 -> int key:str sig:str data:str`, `encrypt 2 -> str key:str data:str`, `decrypt 2 -> str key:str data:str` |
 | `cms` | `unwrap 2 -> str data:str key:str` |
+| `str` | `eq 2 -> bool a:str b:str`, `eq_ci 2 -> bool a:str b:str`, `eq_flat 2 -> bool a:str b:str`, `eq_opts 3 -> bool a:str b:str flags:int` (`0`=exact, `1`=Unicode case-fold, `2`=diacritic-flatten, `3`=both), `fold 2 -> str s:str flags:int` |
+
+* **`http fetch` wire format & manifest auto-implication:** `@4 fetch method url headers body` returns `"<status>\n<body>"` (or `""` on transport error), accepting up to 32 `\n`-separated `"Name: value"` request headers. Component manifests (`component.toml`) declare `implies_drivers`, `implies_prefixes`, and `implies_imports` so passing literal `"sqlite"`, `"postgresql"`/`"postgres"`, or `"duckdb"` to `connect`/`connect_binding` or `"gs://..."` automatically links `sqlite`, `pg`, `duckdb`, or `store_gcs`; dynamic driver/URL values require `I <driver> enabled`.
 
 ## 4. Examples (Dense)
 - Add: `+ 10 20`
@@ -172,6 +177,7 @@ Always prefer columnar access. Instead of an array of objects, use a single inst
 *   **Graceful Bounded Shutdown:** Before `main` returns, `llm_runtime_shutdown` drains queued compute (`llm_fork`) and blocking worker tasks up to `LLM_SHUTDOWN_TIMEOUT_MS` (default `5000` ms), flushes pending OTel emissions, and cancels/terminates coroutine service carriers.
 *   **Numeric Parsing & Money/Float Conversions:** `I num ...`: see §3f. Bad input returns `0`/`0.0` with error 400; success clears the error (`? @0 code` right after). `I json get_float` returns a true `f64`; convert to `money` explicitly with `I num to_money`.
 *   **Bytes:** `I bytes ...`: see §3f. `find`/`rfind hay needle` return an offset or -1 and work on binary data; `sf` stops at the first NUL.
+*   **Runtime Limits:** `LLM_HTTP_MAX_BODY` (default 10 MiB), `LLM_HTTP_MAX_HEADER` (default 64 KiB), `MAX_HEADERS` (100 headers/request), `LLM_HTTP_MAX_CONNECTIONS` (default 1024), outbound `DEFAULT_MAX_RESPONSE` (64 MiB), `http fetch` max request headers (32), `LLM_OTEL_STACK_DEPTH` (256 frames), coroutine `STACK_CACHE_CAP` (32 per carrier), `LLM_SHUTDOWN_TIMEOUT_MS` (default 5000 ms), outbound keep-alive pool (`32` total idle / `8` per host / `60s` max idle age).
 
 ## 8. Canonical Patterns
 **Recursive Loop:**

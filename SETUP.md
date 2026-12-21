@@ -2,7 +2,7 @@
 
 ## 0. Installing from a Release Tarball (No Rust Toolchain)
 
-Prebuilt release tarballs (`llmlang-<platform>.tar.gz`) bundle the compiler (`llmlang`), standalone MCP server (`llm-mcp`), driver (`llm-clang`), prebuilt static runtime/component archives (`runtime/libllm_rt.a`, `runtime/libllm_components.a`, `runtime/components/lib{crypto,tls}.a`), and component interfaces (`lib/`). Unpacking the archive gives a ready-to-link toolchain without installing Rust or Cargo:
+Prebuilt release tarballs (`llmlang-<platform>.tar.gz`) bundle the compiler (`llmlang`), standalone MCP server (`llm-mcp`), driver (`llm-clang`), prebuilt static runtime/component archives (`runtime/libllm_rt.a`, `runtime/libllm_components.a`), and component interfaces (`lib/`). Unpacking the archive gives a ready-to-link toolchain without installing Rust or Cargo:
 
 ```bash
 tar -xzf llmlang-<platform>.tar.gz -C /opt/llmlang
@@ -10,7 +10,7 @@ ln -sf /opt/llmlang/llm-clang /opt/llmlang/llmlang /opt/llmlang/llm-mcp /usr/loc
 llm-clang app.llm -o app
 ```
 
-- Only a host C linker driver (`clang`, `cc`, or `gcc`; override with `LLM_CC`) and the runtime shared libraries for any optional components you actually import (OpenSSL 3 for `pg`/`fetch`/`jose`/`store_gcs`, mbedTLS for `tls`/`crypto`, SQLite 3 for `sqlite`, or `lib/duckdb/fetch_libduckdb.sh` for `duckdb`) are required.
+- Only a host C linker driver (`clang`, `cc`, or `gcc`; override with `LLM_CC`) and the runtime shared libraries for any optional components you actually import (OpenSSL 3 for `tls`/`crypto`/`pg`/`fetch`/`jose`/`store_gcs`, SQLite 3 for `sqlite`, or `lib/duckdb/fetch_libduckdb.sh` for `duckdb`) are required.
 - Unused components pull in zero extra shared libraries thanks to opt-in component resolution and section GC.
 - Use `LLM_RUNTIME_DIR` to point `llm-clang` at an alternate `runtime/` directory, or `--sanitize` / `LLM_BUILD_RUNTIME=1` in a full source checkout when rebuilding the runtime from `src/runtime`.
 
