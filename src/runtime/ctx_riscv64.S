@@ -40,6 +40,8 @@ FUNC(llm_ctx_swap)
     fsd fs9, 176(sp)
     fsd fs10, 184(sp)
     fsd fs11, 192(sp)
+    frcsr t0
+    sd t0, 200(sp)
 #endif
     sd sp, 0(a0)
     mv sp, a1
@@ -69,6 +71,8 @@ FUNC(llm_ctx_swap)
     fld fs9, 176(sp)
     fld fs10, 184(sp)
     fld fs11, 192(sp)
+    ld t0, 200(sp)
+    fscsr t0
 #endif
     addi sp, sp, LLM_CTX_FRAME
     .cfi_adjust_cfa_offset -LLM_CTX_FRAME

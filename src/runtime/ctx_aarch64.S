@@ -44,9 +44,13 @@ FUNC llm_ctx_swap
     stp d10, d11, [sp, #112]
     stp d12, d13, [sp, #128]
     stp d14, d15, [sp, #144]
+    mrs x10, fpcr
+    str x10, [sp, #160]
     mov x9, sp
     str x9, [x0]
     mov sp, x1
+    ldr x10, [sp, #160]
+    msr fpcr, x10
     ldp x19, x20, [sp, #0]
     ldp x21, x22, [sp, #16]
     ldp x23, x24, [sp, #32]

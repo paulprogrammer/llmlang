@@ -106,8 +106,8 @@ static void test_callee_saved_registers_survive(void) {
     munmap(stack, STACK_SIZE);
 }
 
-// --- each context keeps its own floating-point control state (x86-64) --------
-#if defined(__x86_64__) && defined(LLM_CTX_ASM)
+// --- each context keeps its own floating-point control state ----------------
+#if (defined(__x86_64__) || defined(__aarch64__) || (defined(__riscv) && __riscv_xlen == 64 && defined(__riscv_float_abi_double))) && defined(LLM_CTX_ASM)
 static int g_seen_mode;
 static void rounding_entry(void) {
     fesetround(FE_UPWARD);
@@ -260,7 +260,7 @@ int main(void) {
 #endif
     RUN(test_ping_pong_million_switches);
     RUN(test_callee_saved_registers_survive);
-#if defined(__x86_64__) && defined(LLM_CTX_ASM)
+#if (defined(__x86_64__) || defined(__aarch64__) || (defined(__riscv) && __riscv_xlen == 64 && defined(__riscv_float_abi_double))) && defined(LLM_CTX_ASM)
     RUN(test_rounding_mode_is_per_context);
 #endif
     RUN(test_fresh_context_has_clean_stack_bottom);

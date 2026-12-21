@@ -33,13 +33,14 @@
 #define LLM_CTX_ENTRY_SLOT 5
 #define LLM_CTX_RET_SLOT 7
 #elif defined(__aarch64__)
-// x19..x28, x29 (fp), x30 (lr), d8..d15. x19 carries entry().
+// x19..x28, x29 (fp), x30 (lr), d8..d15, fpcr (slot 20 at offset 160).
+// x19 carries entry(). Frame remains 16-byte aligned (176 bytes).
 #define LLM_CTX_FRAME 176
 #define LLM_CTX_ENTRY_SLOT 0
 #define LLM_CTX_RET_SLOT 11
 #elif defined(__riscv)
-// ra, s0..s11, then fs0..fs11 when the ABI has double-precision FP
-// registers. s1 carries entry().
+// ra, s0..s11, then fs0..fs11 and fcsr (slot 25 at offset 200) when the ABI
+// has double-precision FP registers. s1 carries entry().
 #if defined(__riscv_float_abi_double)
 #define LLM_CTX_FRAME 208
 #else

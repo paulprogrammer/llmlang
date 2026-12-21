@@ -20,6 +20,8 @@ void* llm_ctx_init(void* base, size_t size, void (*entry)(void)) {
     // half, default x87 control word in the high half.
     frame[0] = 0x037F00001F80ull;
 #endif
+    // On aarch64 and riscv64 LP64D, default FPCR / fcsr (round-to-nearest,
+    // all exceptions masked) is 0, already cleared by memset above.
     frame[LLM_CTX_ENTRY_SLOT] = (uint64_t)(uintptr_t)entry;
     frame[LLM_CTX_RET_SLOT] = (uint64_t)(uintptr_t)llm_task_entry;
     return frame;
