@@ -1,0 +1,3 @@
+// expect: E024
+: main:int
+    = "hello" 42

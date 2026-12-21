@@ -1,0 +1,54 @@
+I str eq
+I str eq_ci
+I str eq_flat
+I str eq_opts
+I str fold
+I bytes from_str
+
+: main:int
+    L a sc "ad" "min"
+    . ? = $ a "admin"
+        0
+        ! "dynamic string equality failed"
+    . ? = $ a "other"
+        ! "dynamic string inequality failed"
+        0
+    . ? = $ a 0
+        ! "non-null string compared equal to 0"
+        0
+    L nul ""
+    L ba @1 from_str "abc"
+    L bb @1 from_str sc "a" "bc"
+    L bc @1 from_str "abd"
+    . ? = $ ba $ bb
+        0
+        ! "bytes equality failed"
+    . ? = $ ba $ bc
+        ! "bytes inequality failed"
+        0
+    . ? @2 eq "hello" "hello"
+        0
+        ! "str eq failed"
+    . ? @2 eq_ci "Straße" "STRASSE"
+        0
+        ! "str eq_ci sharp-s failed"
+    . ? @2 eq_ci "café" "cafe"
+        ! "str eq_ci should keep diacritics distinct"
+        0
+    . ? @3 eq_opts "Café" "Cafe" 2
+        0
+        ! "str eq_opts diacritic fold should keep case distinct"
+    . ? @3 eq_opts "Café" "cafe" 2
+        ! "str eq_opts flag 2 must remain case sensitive"
+        0
+    . ? @2 eq_flat "São Paulo" "sao paulo"
+        0
+        ! "str eq_flat failed"
+    . ? @2 eq_flat "CAFÉ" "cafe"
+        0
+        ! "str eq_flat accent case failed"
+        0
+    L folded @2 fold "Crème Brûlée" 3
+    ? = > folded "creme brulee"
+        0
+        ! "str fold output mismatch"

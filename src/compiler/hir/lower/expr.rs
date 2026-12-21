@@ -570,6 +570,28 @@ impl<'a> FnLowerer<'a> {
             self.expect_not(&rhs, &TEXTUAL, "arithmetic", right)?;
         }
 
+        if matches!(op, Token::Eq) && !(lhs.is_null_sentinel || rhs.is_null_sentinel) {
+            let lhs_str = matches!(lhs.ty, HirType::Str | HirType::Json);
+            let rhs_str = matches!(rhs.ty, HirType::Str | HirType::Json);
+            let is_str_eq = (lhs_str && (rhs_str || rhs.ty == HirType::DynRef))
+                || (lhs.ty == HirType::DynRef && rhs_str);
+            let is_bytes_eq = lhs.ty == HirType::Bytes && rhs.ty == HirType::Bytes;
+            if is_str_eq {
+                return self.emit_runtime_scalar(RuntimeOp::StrEq, vec![lhs, rhs], HirType::Bool);
+            }
+            if is_bytes_eq {
+                return self.emit_runtime_scalar(RuntimeOp::BytesEq, vec![lhs, rhs], HirType::Bool);
+            }
+            if lhs_str || rhs_str || lhs.ty == HirType::Bytes || rhs.ty == HirType::Bytes {
+                eprintln!(
+                    "note: '=' cannot compare {} and {} (use 0 for null check)",
+                    lhs.ty.name(),
+                    rhs.ty.name()
+                );
+                return Err(self.err("E024"));
+            }
+        }
+
         let res_ty = match op {
             Token::Eq | Token::Lt | Token::Gt => HirType::Bool,
             _ if lhs.ty.is_f64() || rhs.ty.is_f64() => HirType::F64,

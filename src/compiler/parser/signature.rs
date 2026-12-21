@@ -83,6 +83,14 @@ impl SignatureResolver for FsSignatureResolver {
             // Per-task last error set by components (see errors.c).
             return Ok("@ffi\n: code 0 -> int\n: msg 0 -> str\n: clear 0 -> int\n: fail 2 -> int code:int msg:str\n".to_string());
         }
+        if module == "str" {
+            return Ok("@ffi\n\
+: eq 2 -> bool a:str b:str\n\
+: eq_ci 2 -> bool a:str b:str\n\
+: eq_flat 2 -> bool a:str b:str\n\
+: eq_opts 3 -> bool a:str b:str flags:int\n\
+: fold 2 -> str s:str flags:int\n".to_string());
+        }
         if module == "bytes" {
             // core-bytes. Return types determine ownership deterministically via returns_ptr().
             return Ok("@ffi\n\

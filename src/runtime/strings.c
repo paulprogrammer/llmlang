@@ -79,6 +79,12 @@ long llm_strdup(long s) {
     return (long)llm_rt_strdup((char*)s);
 }
 
+long llm_str_eq(long a, long b) {
+    if (a == b) return 1;
+    if (!a || !b) return 0;
+    return strcmp((const char*)a, (const char*)b) == 0 ? 1 : 0;
+}
+
 // Splits on `delim` as a literal substring and returns field `index`,
 // skipping empty fields (so "/orders/7" on "/" gives "orders", "7", and
 // "a,,b" on "," gives "a", "b"). strtok_r treated the delimiter as a set of

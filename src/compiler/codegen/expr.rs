@@ -533,6 +533,8 @@ impl<'ctx> CodeGen<'ctx> {
                     RuntimeOp::StrSub => ("llm_sub", 3),
                     RuntimeOp::StrLoc => ("llm_loc", 2),
                     RuntimeOp::StrReg => ("llm_reg", 2),
+                    RuntimeOp::StrEq => ("llm_str_eq", 2),
+                    RuntimeOp::BytesEq => ("llm_bytes_eq", 2),
                     RuntimeOp::StrSplit => ("llm_split", 3),
                     RuntimeOp::IntToStr => ("llm_itoa", 1),
                     RuntimeOp::MoneyToStr => ("llm_money_format", 1),

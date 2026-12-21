@@ -5,6 +5,9 @@
 
 use llm_rt_sys as rt;
 
+mod str_eq;
+pub use str_eq::*;
+
 #[cfg(test)]
 extern crate llm_memory;
 use memchr::memmem;
@@ -333,6 +336,17 @@ pub extern "C" fn bytes_rfind(hay: c_long, needle: c_long) -> c_long {
     })
     .flatten()
     .unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "C" fn llm_bytes_eq(a: c_long, b: c_long) -> c_long {
+    if a == b {
+        return 1;
+    }
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    bytes_eq(a, b)
 }
 
 #[no_mangle]

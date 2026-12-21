@@ -295,6 +295,7 @@ int llm_error_code(void);
 const char* llm_error_msg(void); // "" when none
 void llm_drop(long s);
 long llm_dup(long s);
+long llm_str_eq(long a, long b);
 long io_stdin(void);
 long io_stdout(void);
 long io_stderr(void);

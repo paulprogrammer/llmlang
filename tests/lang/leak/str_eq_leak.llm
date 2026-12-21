@@ -1,0 +1,28 @@
+I str eq_flat
+I str fold
+I bytes from_str
+
+: loop_step:int i:int
+    L s sc "Crème_" str $ i
+    L folded @2 fold $ s 3
+    L eq1 = $ s sc "Crème_" str $ i
+    L eq2 @2 eq_flat $ s sc "creme_" str $ i
+    L ba @1 from_str $ s
+    L bb @1 from_str $ s
+    L eq3 = > ba > bb
+    L ok & & $ eq1 $ eq2 $ eq3
+    ? = $ folded sc "creme_" str $ i
+        $ ok
+        0
+
+: check_n:int n:int
+    ? = $ n 0
+        1
+        ? = @1 loop_step $ n 1
+            @1 check_n - $ n 1
+            0
+
+: main:int
+    ? = @1 check_n 200 1
+        0
+        ! "str eq leak test failed"

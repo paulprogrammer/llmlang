@@ -568,6 +568,7 @@ impl Parser {
                 let module = match self.consume()? {
                     Token::Identifier(s) => s,
                     Token::HttpClient => "http".to_string(),
+                    Token::Str => "str".to_string(),
                     _ => return Err(self.error("E002")),
                 };
                 let symbol = if let Token::Identifier(s) = self.consume()? { s } else { return Err(self.error("E002")); };

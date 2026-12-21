@@ -232,6 +232,8 @@ pub enum RuntimeOp {
     StrSub,
     StrLoc,
     StrReg,
+    StrEq,
+    BytesEq,
     StrSplit,
     IntToStr,
     FloatToStr,
