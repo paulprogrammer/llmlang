@@ -6,3 +6,4 @@ name = "pg"
 rust = true
 pkg_config = ["openssl"]
 init = "pg_register"
+implies_drivers = ["postgresql", "postgres"]

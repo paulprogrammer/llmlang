@@ -4,3 +4,4 @@ name = "tls"
 rust = true
 pkg_config = ["openssl"]
 init = "llm_tls_component_init"
+implies_imports = ["http:https_serve"]

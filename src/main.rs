@@ -88,7 +88,7 @@ fn run_components_command(args: &[String]) -> ! {
                 modules.push(m);
             }
         }
-        for m in llmlang::components::implied_components(&src) {
+        for m in llmlang::components::discover_implied_components(&src, &import_paths) {
             if !modules.contains(&m) {
                 modules.push(m.clone());
             }

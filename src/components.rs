@@ -33,6 +33,15 @@ pub struct Manifest {
     /// Registration function called from a generated constructor at
     /// startup (store backends). Avoids whole-archive linking.
     pub init: Option<String>,
+    /// Driver names matched at `connect "<driver>"` (when `db` is imported)
+    /// that automatically imply this component.
+    pub implies_drivers: Vec<String>,
+    /// String literal prefixes (such as URI schemes like `"gs://"`) that
+    /// automatically imply this component when present in source literals.
+    pub implies_prefixes: Vec<String>,
+    /// Module/symbol imports (`"module:symbol"` or `"module:*"`) that
+    /// automatically imply this component.
+    pub implies_imports: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -181,6 +190,9 @@ pub fn parse_manifest(text: &str, dir: &Path) -> Result<Manifest, String> {
         self_register,
         rust,
         init,
+        implies_drivers: get_list("implies_drivers")?,
+        implies_prefixes: get_list("implies_prefixes")?,
+        implies_imports: get_list("implies_imports")?,
     })
 }
 
@@ -207,6 +219,7 @@ pub fn imported_modules(source: &str) -> Vec<String> {
             let module = match toks.get(i + 1) {
                 Some(Token::Identifier(m)) => Some(m.as_str()),
                 Some(Token::HttpClient) => Some("http"),
+                Some(Token::Str) => Some("str"),
                 _ => None,
             };
             if let Some(m) = module {
@@ -219,54 +232,175 @@ pub fn imported_modules(source: &str) -> Vec<String> {
     out
 }
 
-/// Components a source needs without importing them by name: the builtin
-/// modules `http`, `cms` and `otel` are implemented by opt-in components,
-/// and the SQLite driver is selected by a string at runtime.
-///
-/// - `I http get|post|fetch`, `I otel ...`, the `oe` token or the `http`
-///   expression: `fetch`
-/// - `I http https_serve`: `tls`
-/// - `I cms ...`: `crypto` (`I crypto ...` resolves by name)
-/// - the literal `"sqlite"` anywhere (`connect "sqlite" ...`): `sqlite`
-///
-/// A driver name computed at runtime (`connect env "DB_DRIVER" ...`) cannot be
-/// seen here: such programs import `I sqlite enabled`, or `db connect` fails
-/// with 501 naming the import.
-pub fn implied_components(source: &str) -> Vec<String> {
+/// Loads all component manifests discoverable across `import_paths`. Earlier
+/// paths win on conflicting component names.
+pub fn scan_manifests(import_paths: &[String]) -> Vec<Manifest> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for root in import_paths {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        let mut subdirs: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| p.is_dir() && p.join("component.toml").is_file())
+            .collect();
+        subdirs.sort();
+        for dir in subdirs {
+            let Ok(text) = std::fs::read_to_string(dir.join("component.toml")) else {
+                continue;
+            };
+            let Ok(m) = parse_manifest(&text, &dir) else {
+                continue;
+            };
+            if seen.insert(m.name.clone()) {
+                out.push(m);
+            }
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct SourceTriggers {
+    drivers: Vec<String>,
+    literals: Vec<String>,
+    imports: Vec<(String, String)>,
+}
+
+fn collect_source_triggers(source: &str) -> SourceTriggers {
     use crate::compiler::lexer::Token;
     let toks = tokenize_source(source);
-    let mut out: Vec<String> = Vec::new();
-    let add = |n: &str, out: &mut Vec<String>| {
-        if !out.iter().any(|x| x == n) {
-            out.push(n.to_string());
+    let mut trig = SourceTriggers::default();
+    let push_uniq = |vec: &mut Vec<String>, val: String| {
+        if !vec.contains(&val) {
+            vec.push(val);
         }
     };
+    let push_imp = |vec: &mut Vec<(String, String)>, m: &str, s: &str| {
+        let pair = (m.to_string(), s.to_string());
+        if !vec.contains(&pair) {
+            vec.push(pair);
+        }
+    };
+
     for (i, t) in toks.iter().enumerate() {
         match t {
-            Token::String(s) if s == "sqlite" => add("sqlite", &mut out),
-            Token::OtelEmit(_) => add("fetch", &mut out),
+            Token::String(s) => {
+                push_uniq(&mut trig.literals, s.clone());
+            }
+            Token::Identifier(id) if id == "connect" || id == "connect_binding" => {
+                if let Some(Token::String(drv)) = toks.get(i + 1) {
+                    push_uniq(&mut trig.drivers, drv.clone());
+                }
+            }
+            Token::OtelEmit(_) => push_imp(&mut trig.imports, "otel", "*"),
             // `http method url body` vs `I http ...`
             Token::HttpClient if i == 0 || !matches!(toks[i - 1], Token::Import) => {
-                add("fetch", &mut out);
+                push_imp(&mut trig.imports, "http", "fetch");
             }
             Token::Import => {
                 let module = match toks.get(i + 1) {
                     Some(Token::Identifier(m)) => m.as_str(),
                     Some(Token::HttpClient) => "http",
+                    Some(Token::Str) => "str",
                     _ => "",
                 };
                 let symbol = match toks.get(i + 2) {
                     Some(Token::Identifier(s)) => s.as_str(),
                     _ => "",
                 };
-                match (module, symbol) {
-                    ("http", "get" | "post" | "fetch") | ("otel", _) => add("fetch", &mut out),
-                    ("http", "https_serve") => add("tls", &mut out),
-                    ("cms", _) => add("crypto", &mut out),
-                    _ => {}
+                if !module.is_empty() {
+                    push_imp(&mut trig.imports, module, symbol);
                 }
             }
             _ => {}
+        }
+    }
+    trig
+}
+
+/// Discovers components needed without explicit `I <component> ...` imports.
+/// When `import_paths` is non-empty, triggers are loaded dynamically from
+/// `component.toml` (`implies_drivers`, `implies_prefixes`, `implies_imports`),
+/// allowing bundled and external drivers to opt into auto-implication.
+/// When `import_paths` is empty, falls back to built-in triggers so missing
+/// `-I <llmlang>/lib` produces an explicit error for core builtin components.
+pub fn discover_implied_components(source: &str, import_paths: &[String]) -> Vec<String> {
+    if import_paths.is_empty() {
+        return implied_components(source);
+    }
+    let manifests = scan_manifests(import_paths);
+    if manifests.is_empty() {
+        return implied_components(source);
+    }
+    let trig = collect_source_triggers(source);
+    let mut out = Vec::new();
+    let mut add = |name: &str| {
+        if !out.iter().any(|x| x == name) {
+            out.push(name.to_string());
+        }
+    };
+
+    for drv in &trig.drivers {
+        for m in &manifests {
+            if m.implies_drivers.iter().any(|d| d == drv) {
+                add(&m.name);
+                break;
+            }
+        }
+    }
+    for lit in &trig.literals {
+        for m in &manifests {
+            if m.implies_prefixes.iter().any(|p| !p.is_empty() && lit.starts_with(p)) {
+                add(&m.name);
+            }
+        }
+    }
+    for (mod_name, sym_name) in &trig.imports {
+        for m in &manifests {
+            let matched = m.implies_imports.iter().any(|pat| match pat.split_once(':') {
+                Some((pm, "*")) => pm == mod_name,
+                Some((pm, ps)) => pm == mod_name && ps == sym_name,
+                None => false,
+            });
+            if matched {
+                add(&m.name);
+            }
+        }
+    }
+    out
+}
+
+/// Fallback static component implication rules used when no `-I` search paths
+/// are provided.
+pub fn implied_components(source: &str) -> Vec<String> {
+    let trig = collect_source_triggers(source);
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |n: &str| {
+        if !out.iter().any(|x| x == n) {
+            out.push(n.to_string());
+        }
+    };
+    for (module, symbol) in &trig.imports {
+        match (module.as_str(), symbol.as_str()) {
+            ("http", "get" | "post" | "fetch") | ("otel", _) => add("fetch"),
+            ("http", "https_serve") => add("tls"),
+            ("cms", _) => add("crypto"),
+            _ => {}
+        }
+    }
+    for drv in &trig.drivers {
+        match drv.as_str() {
+            "sqlite" => add("sqlite"),
+            "postgresql" | "postgres" => add("pg"),
+            "duckdb" => add("duckdb"),
+            _ => {}
+        }
+    }
+    for lit in &trig.literals {
+        if lit.starts_with("gs://") {
+            add("store_gcs");
         }
     }
     out
@@ -366,23 +500,71 @@ mod tests {
 
     #[test]
     fn implied_components_follow_builtin_use() {
-        // A pg-only API server: reply/body/decode are core, nothing implied.
-        let pg_only = "I http reply\nI http body\nI http decode\nI pg enabled\nI db connect\n: main\n    @2 connect \"postgresql\" env \"PG_URL\"\n";
-        assert!(implied_components(pg_only).is_empty());
+        let pg_explicit = "I http reply\nI http body\nI http decode\nI pg enabled\nI db connect\n: main:int\n    0\n";
+        assert!(implied_components(pg_explicit).is_empty());
         assert_eq!(implied_components("I http fetch\nI http reply\n"), vec!["fetch"]);
         assert_eq!(implied_components("I http get\nI http post\n"), vec!["fetch"]);
         assert_eq!(implied_components("I http https_serve\n"), vec!["tls"]);
         assert_eq!(implied_components("I cms unwrap\n"), vec!["crypto"]);
         assert_eq!(implied_components("I otel span\n"), vec!["fetch"]);
-        assert_eq!(implied_components(": f\n    oe 3 \"POST\" $ u $ b\n"), vec!["fetch"]);
+        assert_eq!(implied_components(": f:int\n    oe 3 \"POST\" $ u $ b\n"), vec!["fetch"]);
         // The outbound request expression, as opposed to the module name.
         assert_eq!(implied_components("    L stock http \"GET\" $ url \"\"\n"), vec!["fetch"]);
         assert_eq!(implied_components("    L db @2 connect \"sqlite\" \":memory:\"\n"), vec!["sqlite"]);
-        // Mentions in comments: an unquoted name pulls nothing in; `I` and
-        // `http` after // are ignored.
+        assert_eq!(implied_components("    L db @2 connect \"postgresql\" env \"PG\"\n"), vec!["pg"]);
+        assert_eq!(implied_components("    L db @2 connect \"postgres\" env \"PG\"\n"), vec!["pg"]);
+        assert_eq!(implied_components("    L db @2 connect \"duckdb\" \":memory:\"\n"), vec!["duckdb"]);
+        // Log/error strings containing driver names do not trigger false positives.
+        assert!(implied_components("L msg \"failed to reach postgresql server\"\n").is_empty());
+        // Mentions in comments are ignored.
         assert!(implied_components("// talks to sqlite via http, see I http get\n").is_empty());
         let both = implied_components("I http https_serve\nI http fetch\nL d @2 connect \"sqlite\" p\n");
         assert_eq!(both, vec!["tls", "fetch", "sqlite"]);
+    }
+
+    #[test]
+    fn manifest_driven_discovery_supports_external_drivers_and_precedence() {
+        let base = std::env::temp_dir().join(format!("llm_manifest_disc_{}", std::process::id()));
+        let vendor = base.join("vendor");
+        let bundled = base.join("lib");
+        let _ = std::fs::remove_dir_all(&base);
+        write_component(
+            &bundled,
+            "pg",
+            "name = \"pg\"\nrust = true\nimplies_drivers = [\"postgresql\", \"postgres\"]\n",
+        );
+        write_component(
+            &bundled,
+            "store_gcs",
+            "name = \"store_gcs\"\nrust = true\nimplies_prefixes = [\"gs://\"]\n",
+        );
+        write_component(
+            &vendor,
+            "custom_kv",
+            "name = \"custom_kv\"\nimplies_drivers = [\"custom_kv\"]\n",
+        );
+        // Earlier -I path overrides pg with a custom implementation.
+        write_component(
+            &vendor,
+            "alt_pg",
+            "name = \"alt_pg\"\nimplies_drivers = [\"postgresql\"]\n",
+        );
+        let paths = vec![vendor.display().to_string(), bundled.display().to_string()];
+
+        let src = "I db connect\n: main:int\n    L c @2 connect \"custom_kv\" \"addr\"\n    0\n";
+        assert_eq!(discover_implied_components(src, &paths), vec!["custom_kv"]);
+
+        let gcs_src = ": main:int\n    L b @1 open \"gs://bucket/prefix\"\n    0\n";
+        assert_eq!(discover_implied_components(gcs_src, &paths), vec!["store_gcs"]);
+
+        let override_src = ": main:int\n    L c @2 connect \"postgresql\" \"url\"\n    0\n";
+        assert_eq!(discover_implied_components(override_src, &paths), vec!["alt_pg"]);
+
+        // Without unrelated vendor override, bundled `pg` matches `"postgresql"`.
+        let bundled_only = vec![bundled.display().to_string()];
+        assert_eq!(discover_implied_components(override_src, &bundled_only), vec!["pg"]);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     fn write_component(root: &Path, name: &str, body: &str) {

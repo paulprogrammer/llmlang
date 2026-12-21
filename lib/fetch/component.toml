@@ -6,3 +6,4 @@ name = "fetch"
 rust = true
 pkg_config = ["openssl"]
 init = "llm_fetch_component_init"
+implies_imports = ["http:get", "http:post", "http:fetch", "otel:*"]

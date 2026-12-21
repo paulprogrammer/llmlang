@@ -4,3 +4,4 @@ name = "crypto"
 rust = true
 pkg_config = ["openssl"]
 init = "llm_crypto_component_init"
+implies_imports = ["cms:*"]

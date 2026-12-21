@@ -4,3 +4,4 @@ name = "sqlite"
 rust = true
 ldflags = ["-lsqlite3"]
 init = "sqlite_component_register"
+implies_drivers = ["sqlite"]

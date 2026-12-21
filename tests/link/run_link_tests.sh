@@ -56,6 +56,7 @@ llm_pool_spawn on_link_done "$OUT/sign_remittance.out" check_one sign_remittance
 llm_pool_spawn on_link_done "$OUT/runtime_driver.out" check_one runtime_driver tests/link/runtime_driver.llm "" "$UNWANTED_ALL"
 if pkg-config --exists openssl 2>/dev/null; then
     llm_pool_spawn on_link_done "$OUT/pg_only.out" check_one pg_only tests/integration/pg/ap_ledger.llm "libssl|libcrypto" 'libpq|libcurl|libsqlite3|libmbed'
+    llm_pool_spawn on_link_done "$OUT/pg_auto.out" check_one pg_auto tests/link/pg_auto.llm "libssl|libcrypto" 'libpq|libcurl|libsqlite3|libmbed'
 fi
 llm_pool_drain on_link_done
 

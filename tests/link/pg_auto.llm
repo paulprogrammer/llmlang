@@ -1,0 +1,8 @@
+// Verifies that connect "postgresql" auto-implies the pg component without `I pg enabled`.
+I db connect
+
+: main:int
+    L db @2 connect "postgresql" "postgres://127.0.0.1:1/unused?connect_timeout=1"
+    ? = $ db 0
+        0
+        1

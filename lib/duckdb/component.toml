@@ -7,3 +7,4 @@ name = "duckdb"
 rust = true
 pkg_config = ["duckdb"]
 init = "duckdb_component_register"
+implies_drivers = ["duckdb"]
