@@ -44,16 +44,36 @@ pub fn verify_module_with(
     imported_params: &HashMap<String, Vec<ParamType>>,
     imported_returns: &HashMap<String, ParamType>,
 ) -> Result<(), CompileError> {
+    verify_module_with_spans(
+        exprs,
+        filename,
+        imported_params,
+        imported_returns,
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+}
+
+pub fn verify_module_with_spans(
+    exprs: &[Expr],
+    filename: &str,
+    imported_params: &HashMap<String, Vec<ParamType>>,
+    imported_returns: &HashMap<String, ParamType>,
+    expr_lines: &HashMap<usize, usize>,
+    fn_lines: &HashMap<String, usize>,
+) -> Result<(), CompileError> {
     let opts = LowerOptions {
         filename: filename.to_string(),
         strip_tests: false,
         imported_params: imported_params.clone(),
         imported_returns: imported_returns.clone(),
+        expr_lines: expr_lines.clone(),
+        fn_lines: fn_lines.clone(),
         ..LowerOptions::default()
     };
     crate::compiler::hir::lower::lower_module(exprs, &opts).map(|_| ())
 }
 
 pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(), String> {
-    crate::compiler::hir::lower::verify_single_expr(expr, context)
+    crate::compiler::hir::lower::verify_single_expr(expr, context).map_err(|e| e.code)
 }

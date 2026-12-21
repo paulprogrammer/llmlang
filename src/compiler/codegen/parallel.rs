@@ -1,4 +1,5 @@
 use crate::compiler::codegen::CodeGen;
+use crate::compiler::error::CompileError;
 use crate::compiler::hir::{Capture, HirBlock};
 use inkwell::values::{BasicValueEnum, FunctionValue, IntValue};
 
@@ -10,7 +11,7 @@ impl<'ctx> CodeGen<'ctx> {
         num_locals: u32,
         body: &HirBlock,
         result_is_f64: bool,
-    ) -> FunctionValue<'ctx> {
+    ) -> Result<FunctionValue<'ctx>, CompileError> {
         let i64_ptr = self.context.ptr_type(inkwell::AddressSpace::default());
         let task_fn_type = self.context.i64_type().fn_type(&[i64_ptr.into()], false);
         let task_fn = self.module.add_function(name, task_fn_type, None);
@@ -37,24 +38,24 @@ impl<'ctx> CodeGen<'ctx> {
             sub_locals[cap.inner.0 as usize] = Some(loaded);
         }
 
-        let res = self.emit_hir_block(body, &mut sub_locals);
+        let res = self.emit_hir_block(body, &mut sub_locals)?;
         let ret_i64: BasicValueEnum<'ctx> = if result_is_f64 && res.is_float_value() {
             self.builder
                 .build_bit_cast(res, self.context.i64_type(), "sub_f2i")
                 .unwrap()
         } else {
-            self.as_int(res).into()
+            self.as_int(res)?.into()
         };
         self.builder.build_return(Some(&ret_i64)).unwrap();
         self.builder.position_at_end(current_bb);
-        task_fn
+        Ok(task_fn)
     }
 
     pub fn emit_capture_env(
         &self,
         captures: &[Capture],
         outer_locals: &[Option<BasicValueEnum<'ctx>>],
-    ) -> IntValue<'ctx> {
+    ) -> Result<IntValue<'ctx>, CompileError> {
         let i64_type = self.context.i64_type();
         let slot_count = captures.iter().map(|c| c.outer.0 as u64 + 1).max().unwrap_or(0);
         let env_alloc = self
@@ -69,13 +70,14 @@ impl<'ctx> CodeGen<'ctx> {
                         .build_bit_cast(val, i64_type, "cap_f2i")
                         .unwrap()
                 } else {
-                    self.as_int(val).into()
+                    self.as_int(val)?.into()
                 };
                 self.builder.build_store(member_ptr, stored).unwrap();
             }
         }
-        self.builder
+        Ok(self
+            .builder
             .build_ptr_to_int(env_alloc, i64_type, "env_ptr")
-            .unwrap()
+            .unwrap())
     }
 }

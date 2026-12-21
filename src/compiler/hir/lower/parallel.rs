@@ -1,6 +1,7 @@
 use super::{merge_types, Binding, FnLowerer, LoweredVal};
 use crate::compiler::analysis::VariableState;
 use crate::compiler::ast::Expr;
+use crate::compiler::error::CompileError;
 use crate::compiler::hir::{
     Capture, HirBlock, HirRvalue, HirStmt, HirType, LocalId, Ownership,
 };
@@ -12,8 +13,9 @@ impl<'a> FnLowerer<'a> {
         captures: &[Capture],
         captured_meta: &[(VariableState, Ownership, bool)],
         parallel_depth: usize,
-    ) -> Result<(u32, HirBlock, LoweredVal), String> {
+    ) -> Result<(u32, HirBlock, LoweredVal), CompileError> {
         let mut sub = FnLowerer::new(self.env);
+        sub.current_line = self.current_line;
         sub.parallel_depth = parallel_depth;
         sub.expand_map = self.expand_map.clone();
         for (cap, (state, own, _null)) in captures.iter().zip(captured_meta.iter()) {
@@ -66,7 +68,8 @@ impl<'a> FnLowerer<'a> {
     pub(super) fn lower_parallel_fork(
         &mut self,
         expr: &Expr,
-    ) -> Result<(LocalId, HirType, Ownership, bool), String> {
+    ) -> Result<(LocalId, HirType, Ownership, bool), CompileError> {
+        let fork_line = self.current_line;
         let (captures, meta) = self.prepare_captures();
         let next_depth = self.parallel_depth + 1;
         let (num_locals, mut block, mut val) = self.lower_sub_fn(expr, &captures, &meta, next_depth)?;
@@ -80,6 +83,7 @@ impl<'a> FnLowerer<'a> {
                 id: dup_id,
                 ty: val.ty.clone(),
                 rvalue: HirRvalue::Dup(val.id),
+                line: fork_line,
             });
             block.result = dup_id;
             val.id = dup_id;
@@ -115,6 +119,7 @@ pub(super) fn unify_sub_fn_blocks(
     fb_val: &LoweredVal,
     fb_block: &mut HirBlock,
     fb_num_locals: &mut u32,
+    line: usize,
 ) -> (HirType, Ownership, bool) {
     if try_val.ty == HirType::Never && fb_val.ty == HirType::Never {
         return (HirType::Never, Ownership::Scalar, false);
@@ -136,6 +141,7 @@ pub(super) fn unify_sub_fn_blocks(
                 id: new_id,
                 ty: HirType::F64,
                 rvalue: HirRvalue::IntToFloat(try_block.result),
+                line,
             });
             try_block.result = new_id;
             try_block.result_ty = HirType::F64;
@@ -147,6 +153,7 @@ pub(super) fn unify_sub_fn_blocks(
                 id: new_id,
                 ty: HirType::F64,
                 rvalue: HirRvalue::IntToFloat(fb_block.result),
+                line,
             });
             fb_block.result = new_id;
             fb_block.result_ty = HirType::F64;
@@ -173,6 +180,7 @@ pub(super) fn unify_sub_fn_blocks(
                     id: new_id,
                     ty: res_ty.clone(),
                     rvalue: HirRvalue::Dup(try_block.result),
+                    line,
                 });
                 try_block.result = new_id;
             }
@@ -183,6 +191,7 @@ pub(super) fn unify_sub_fn_blocks(
                     id: new_id,
                     ty: res_ty.clone(),
                     rvalue: HirRvalue::Dup(fb_block.result),
+                    line,
                 });
                 fb_block.result = new_id;
             }

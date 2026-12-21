@@ -1,4 +1,5 @@
 use crate::compiler::ast::{Expr, Param, ParamType};
+use crate::compiler::error::CompileError;
 use crate::compiler::hir::{LocalId, LowerOptions};
 use crate::Config;
 use inkwell::builder::Builder;
@@ -88,6 +89,7 @@ pub struct CodeGen<'ctx> {
     pub stack_bottom: usize,
     /// Monotonic counter for naming synthesized trap/parallel functions.
     pub synth_id: std::cell::Cell<usize>,
+    pub current_line: std::cell::Cell<usize>,
 }
 
 impl<'ctx> CodeGen<'ctx> {
@@ -136,6 +138,8 @@ impl<'ctx> CodeGen<'ctx> {
             ffi_modules: self.ffi_modules.borrow().clone(),
             imported_params,
             imported_returns,
+            expr_lines: HashMap::new(),
+            fn_lines: HashMap::new(),
         }
     }
 
@@ -279,7 +283,12 @@ impl<'ctx> CodeGen<'ctx> {
             max_parallel_depth,
             stack_bottom,
             synth_id: std::cell::Cell::new(0),
+            current_line: std::cell::Cell::new(1),
         }
+    }
+
+    pub(crate) fn err(&self, msg: &str) -> CompileError {
+        CompileError::new(msg, &self.input_path, self.current_line.get())
     }
 
     /// The cleanup-only personality from libgcc / compiler-rt / libunwind.
@@ -362,10 +371,13 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
 
-    fn get_call_res(&self, call: inkwell::values::CallSiteValue<'ctx>) -> BasicValueEnum<'ctx> {
+    pub(crate) fn get_call_res(
+        &self,
+        call: inkwell::values::CallSiteValue<'ctx>,
+    ) -> Result<BasicValueEnum<'ctx>, CompileError> {
         call.try_as_basic_value()
             .basic()
-            .expect("expected non-void call result")
+            .ok_or_else(|| self.err("E999: Expected non-void call result"))
     }
 
     fn build_gep_elem(
@@ -384,23 +396,25 @@ impl<'ctx> CodeGen<'ctx> {
         self.build_gep_elem(i64_type.into(), ptr, i64_type.const_int(index, false), name)
     }
 
-    fn as_int(&self, val: BasicValueEnum<'ctx>) -> IntValue<'ctx> {
+    pub(crate) fn as_int(&self, val: BasicValueEnum<'ctx>) -> Result<IntValue<'ctx>, CompileError> {
         if val.is_int_value() {
-            val.into_int_value()
+            Ok(val.into_int_value())
         } else if val.is_pointer_value() {
-            self.builder
+            Ok(self
+                .builder
                 .build_ptr_to_int(
                     val.into_pointer_value(),
                     self.context.i64_type(),
                     "ptr_to_int",
                 )
-                .unwrap()
+                .unwrap())
         } else if val.is_float_value() {
-            self.builder
+            Ok(self
+                .builder
                 .build_float_to_signed_int(val.into_float_value(), self.context.i64_type(), "f_to_i")
-                .unwrap()
+                .unwrap())
         } else {
-            panic!("E996: Expected integer-convertible value");
+            Err(self.err("E996: Expected integer-convertible value"))
         }
     }
 

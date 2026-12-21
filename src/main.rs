@@ -426,11 +426,14 @@ fn main() {
     // 1. Semantic Verification Pass, over every function: a function that
     //    nothing calls yet is still checked, so its errors surface now
     //    instead of when a caller is added.
-    if let Err(err_code) = llmlang::compiler::analysis::verify::verify_module_with(
+    let fn_lines = parser.fn_lines();
+    if let Err(err_code) = llmlang::compiler::analysis::verify::verify_module_with_spans(
         &expressions,
         input_path_str,
         &imported_params,
         &imported_returns,
+        &parser.expr_lines,
+        &fn_lines,
     ) {
         eprintln!("{}", err_code);
         process::exit(1);
@@ -439,7 +442,9 @@ fn main() {
     // 2. Dead Function Elimination (DFE)
     let expressions = llmlang::compiler::analysis::prune_dead_code(expressions);
 
-    let lower_opts = codegen.lower_options(true, imported_params, imported_returns);
+    let mut lower_opts = codegen.lower_options(true, imported_params, imported_returns);
+    lower_opts.expr_lines = parser.expr_lines;
+    lower_opts.fn_lines = fn_lines;
     let hir = match llmlang::compiler::hir::lower::lower_module(&expressions, &lower_opts) {
         Ok(hir) => hir,
         Err(err) => {
@@ -447,7 +452,10 @@ fn main() {
             process::exit(1);
         }
     };
-    codegen.emit_hir_module(&hir);
+    if let Err(err) = codegen.emit_hir_module(&hir) {
+        eprintln!("{}", err);
+        process::exit(1);
+    }
 
     if emit_sig || (output_path.is_some() && codegen.has_exports.get()) {
         let sig = codegen.emit_signature_file();

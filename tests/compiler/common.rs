@@ -77,7 +77,7 @@ pub fn compile_ir_module(input: &str) -> String {
         &codegen.lower_options(false, imp_params, imp_returns),
     )
     .unwrap();
-    codegen.emit_hir_module(&hir);
+    codegen.emit_hir_module(&hir).unwrap();
     codegen.module.print_to_string().to_string()
 }
 

@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 /// Module-wide type and signature environment built from AST definitions and `.llmi` imports.
 #[derive(Debug, Clone)]
 pub struct ModuleLowerEnv {
+    pub filename: String,
     pub module_name: String,
     pub mangle_prefix: String,
     pub parallel_threshold: usize,
@@ -19,6 +20,8 @@ pub struct ModuleLowerEnv {
     pub ffi_modules: HashSet<String>,
     pub db_helpers: HashSet<String>,
     pub templates: HashMap<String, (Vec<Param>, Expr)>,
+    pub expr_lines: HashMap<usize, usize>,
+    pub fn_lines: HashMap<String, usize>,
 }
 
 impl ModuleLowerEnv {
@@ -76,6 +79,7 @@ impl ModuleLowerEnv {
         }
 
         Self {
+            filename: opts.filename.clone(),
             module_name: opts.module_name.clone(),
             mangle_prefix: opts.mangle_prefix.clone(),
             parallel_threshold: opts.parallel_threshold,
@@ -90,6 +94,8 @@ impl ModuleLowerEnv {
             ffi_modules: opts.ffi_modules.clone(),
             db_helpers,
             templates,
+            expr_lines: opts.expr_lines.clone(),
+            fn_lines: opts.fn_lines.clone(),
         }
     }
 

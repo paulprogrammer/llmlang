@@ -139,11 +139,51 @@ mod tests {
         let ctx = Context::create();
         let cg = CodeGen::new(&ctx, "billing.llm", Config::default());
         let hir = lower_module(&exprs, &cg.lower_options(false, HashMap::new(), HashMap::new())).unwrap();
-        cg.emit_hir_module(&hir);
+        cg.emit_hir_module(&hir).unwrap();
         let sig = cg.emit_signature_file();
         assert!(sig.contains("# Row id:int name:str"), "{}", sig);
         assert!(sig.contains(": pub_fn 1 -> Row r:Row"), "{}", sig);
         assert!(!sig.contains("secret"), "{}", sig);
         assert!(!sig.contains("main"), "{}", sig);
+    }
+
+    #[test]
+    fn codegen_returns_compile_error_instead_of_panicking() {
+        use crate::compiler::ast::ParamType;
+        use crate::compiler::hir::{HirBlock, HirFunction, HirModule, HirRvalue, HirStmt, HirType, LocalId};
+
+        let ctx = Context::create();
+        let cg = CodeGen::new(&ctx, "err_unit.llm", Config::default());
+        let bad_hir = HirModule {
+            shapes: Vec::new(),
+            imports: Vec::new(),
+            exported_templates: Vec::new(),
+            functions: vec![HirFunction {
+                name: "broken".to_string(),
+                final_name: "broken".to_string(),
+                exported: false,
+                is_main: false,
+                line: 42,
+                params: Vec::new(),
+                return_type: ParamType::Kind(crate::compiler::ast::FieldType::Int),
+                hir_return_type: HirType::Int,
+                otel_span: None,
+                num_locals: 1,
+                body: HirBlock {
+                    stmts: vec![HirStmt::Let {
+                        id: LocalId(0),
+                        ty: HirType::Int,
+                        rvalue: HirRvalue::FnRef("nonexistent_fn".to_string()),
+                        line: 45,
+                    }],
+                    result: LocalId(0),
+                    result_ty: HirType::Int,
+                },
+            }],
+        };
+        let err = cg.emit_hir_module(&bad_hir).unwrap_err();
+        assert!(err.code.starts_with("E013"), "{:?}", err);
+        assert_eq!(err.line, 45);
+        assert_eq!(err.filename, "err_unit.llm");
     }
 }

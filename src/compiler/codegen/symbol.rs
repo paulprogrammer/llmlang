@@ -64,7 +64,7 @@ impl<'ctx> CodeGen<'ctx> {
     }
 
     /// Emits a complete lowered HIR module into LLVM IR.
-    pub fn emit_hir_module(&self, hir: &HirModule) {
+    pub fn emit_hir_module(&self, hir: &HirModule) -> Result<(), CompileError> {
         for shape in &hir.shapes {
             self.gen_shape(&shape.name, &shape.fields, &shape.types, shape.exported);
         }
@@ -138,11 +138,13 @@ impl<'ctx> CodeGen<'ctx> {
         }
 
         for func in &hir.functions {
-            self.emit_hir_function(func);
+            self.emit_hir_function(func)?;
         }
+        Ok(())
     }
 
-    pub fn emit_hir_function(&self, func: &HirFunction) -> FunctionValue<'ctx> {
+    pub fn emit_hir_function(&self, func: &HirFunction) -> Result<FunctionValue<'ctx>, CompileError> {
+        self.current_line.set(func.line);
         let param_types: Vec<ParamType> = func.params.iter().map(|p| p.param_ty.clone()).collect();
         let fn_type = self.llvm_fn_type_from_sig(&param_types, &func.return_type, func.is_main);
         let llvm_fn = if let Some(f) = self.module.get_function(&func.final_name) {
@@ -173,7 +175,7 @@ impl<'ctx> CodeGen<'ctx> {
                 self.builder
                     .build_call(get_time_fn, &[], "start_time")
                     .unwrap(),
-            ));
+            )?);
             let enter_span_fn = self.get_or_add_external_fn(
                 "llm_otel_enter_span",
                 self.context.void_type().fn_type(&[], false),
@@ -183,7 +185,7 @@ impl<'ctx> CodeGen<'ctx> {
                 .unwrap();
         }
 
-        let ret_val = self.emit_hir_block(&func.body, &mut locals);
+        let ret_val = self.emit_hir_block(&func.body, &mut locals)?;
 
         if let (Some(span_name), Some(start)) = (func.otel_span.as_deref(), start_time) {
             let get_time_fn = self.get_or_add_external_fn(
@@ -194,7 +196,7 @@ impl<'ctx> CodeGen<'ctx> {
                 self.builder
                     .build_call(get_time_fn, &[], "end_time")
                     .unwrap(),
-            );
+            )?;
             let emit_span_fn = self.get_or_add_external_fn(
                 "llm_otel_emit_span",
                 self.context.void_type().fn_type(
@@ -210,7 +212,7 @@ impl<'ctx> CodeGen<'ctx> {
             self.builder
                 .build_call(
                     emit_span_fn,
-                    &[self.as_int(name_ptr).into(), start.into(), end_time.into()],
+                    &[self.as_int(name_ptr)?.into(), start.into(), end_time.into()],
                     "emit_span",
                 )
                 .unwrap();
@@ -235,19 +237,19 @@ impl<'ctx> CodeGen<'ctx> {
 
         let ret_val = match llvm_fn.get_type().get_return_type() {
             Some(inkwell::types::BasicTypeEnum::FloatType(_)) if !ret_val.is_float_value() => {
-                let i = self.as_int(ret_val);
+                let i = self.as_int(ret_val)?;
                 self.builder
                     .build_signed_int_to_float(i, self.context.f64_type(), "ret_f64")
                     .unwrap()
                     .into()
             }
             Some(inkwell::types::BasicTypeEnum::IntType(_)) if !ret_val.is_int_value() => {
-                self.as_int(ret_val).into()
+                self.as_int(ret_val)?.into()
             }
             _ => ret_val,
         };
         self.builder.build_return(Some(&ret_val)).unwrap();
-        llvm_fn
+        Ok(llvm_fn)
     }
 
     pub fn gen_function(
@@ -325,9 +327,8 @@ impl<'ctx> CodeGen<'ctx> {
 
         let env = self.build_lower_env(name, &params, &ret_ty, &final_name);
         let hir_fn =
-            lower_single_function(name, &params, body, exported, &ret_ty, otel_span_name, &env)
-                .map_err(|code| CompileError::new(&code, &self.input_path, 1))?;
-        Ok(self.emit_hir_function(&hir_fn))
+            lower_single_function(name, &params, body, exported, &ret_ty, otel_span_name, &env)?;
+        self.emit_hir_function(&hir_fn)
     }
 
     fn build_lower_env(
@@ -385,6 +386,7 @@ impl<'ctx> CodeGen<'ctx> {
         }
 
         ModuleLowerEnv {
+            filename: self.input_path.clone(),
             module_name: self.module_name.clone(),
             mangle_prefix: self.mangle_prefix.clone(),
             parallel_threshold: self.config.parallel_threshold,
@@ -399,6 +401,8 @@ impl<'ctx> CodeGen<'ctx> {
             ffi_modules: self.ffi_modules.borrow().clone(),
             db_helpers,
             templates,
+            expr_lines: HashMap::new(),
+            fn_lines: HashMap::new(),
         }
     }
 

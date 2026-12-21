@@ -1,4 +1,5 @@
 use crate::compiler::codegen::CodeGen;
+use crate::compiler::error::CompileError;
 use crate::compiler::hir::{LocalId, SOA_COL_BYTES, SOA_COL_F64, SOA_COL_STR};
 use inkwell::types::{BasicMetadataTypeEnum, BasicTypeEnum};
 use inkwell::values::BasicValueEnum;
@@ -12,24 +13,24 @@ impl<'ctx> CodeGen<'ctx> {
         func_name: Option<&str>,
         unwind_drops: &[LocalId],
         locals: &[Option<BasicValueEnum<'ctx>>],
-    ) -> BasicValueEnum<'ctx> {
+    ) -> Result<BasicValueEnum<'ctx>, CompileError> {
         let field_count = col_types.len();
         let is_f64_col = col_types[field_idx - 1] == SOA_COL_F64;
         let mapped_is_ptr = matches!(col_types[field_idx - 1], SOA_COL_STR | SOA_COL_BYTES);
         let i64_ty = self.context.i64_type();
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
-        let inst_ptr_int = self.as_int(self.local_val(locals, inst));
+        let inst_ptr_int = self.as_int(self.local_val(locals, inst)?)?;
         let inst_ptr = self
             .builder
             .build_int_to_ptr(inst_ptr_int, ptr_ty, "inst_ptr")
             .unwrap();
         let count_val = self.builder.build_load(i64_ty, inst_ptr, "count").unwrap();
-        let count = self.as_int(count_val);
-        let (struct_ptr_raw, new_inst_ptr_int) = self.gen_soa_alloc(count, col_types);
+        let count = self.as_int(count_val)?;
+        let (struct_ptr_raw, new_inst_ptr_int) = self.gen_soa_alloc(count, col_types)?;
 
-        let (col_ptr, _) = self.gen_soa_col_ptr(inst_ptr, field_idx as u64);
+        let (col_ptr, _) = self.gen_soa_col_ptr(inst_ptr, field_idx as u64)?;
         let (new_col_ptr, _) =
-            self.gen_soa_col_ptr(struct_ptr_raw, field_idx as u64);
+            self.gen_soa_col_ptr(struct_ptr_raw, field_idx as u64)?;
         let col_elem_ty: BasicTypeEnum = if is_f64_col {
             self.context.f64_type().into()
         } else {
@@ -47,7 +48,7 @@ impl<'ctx> CodeGen<'ctx> {
         self.builder.build_unconditional_branch(loop_bb).unwrap();
 
         self.builder.position_at_end(loop_bb);
-        let i = self.as_int(self.builder.build_load(i64_ty, i_ptr, "i_val").unwrap());
+        let i = self.as_int(self.builder.build_load(i64_ty, i_ptr, "i_val").unwrap())?;
         let cond = self
             .builder
             .build_int_compare(inkwell::IntPredicate::SLT, i, count, "loopcond")
@@ -61,19 +62,22 @@ impl<'ctx> CodeGen<'ctx> {
         let dup_fn =
             self.get_or_add_external_fn("llm_dup", i64_ty.fn_type(&[i64_ty.into()], false));
         let res_val = if let Some(resolved) = func_name {
-            let function = self.module.get_function(resolved).expect("E010");
+            let function = self
+                .module
+                .get_function(resolved)
+                .ok_or_else(|| self.err(&format!("E010: Unknown function '{}'", resolved)))?;
             let coerced_arg = match function.get_type().get_param_types().first() {
                 Some(BasicMetadataTypeEnum::FloatType(_)) if !old_val.is_float_value() => self
                     .builder
                     .build_signed_int_to_float(
-                        self.as_int(old_val),
+                        self.as_int(old_val)?,
                         self.context.f64_type(),
                         "map_f64",
                     )
                     .unwrap()
                     .into(),
                 Some(BasicMetadataTypeEnum::IntType(_)) if !old_val.is_int_value() => {
-                    self.as_int(old_val).into()
+                    self.as_int(old_val)?.into()
                 }
                 _ => old_val,
             };
@@ -82,7 +86,7 @@ impl<'ctx> CodeGen<'ctx> {
                     .builder
                     .build_call(dup_fn, &[coerced_arg.into()], "map_dup")
                     .unwrap();
-                self.get_call_res(c)
+                self.get_call_res(c)?
             } else {
                 coerced_arg
             };
@@ -94,19 +98,19 @@ impl<'ctx> CodeGen<'ctx> {
                 unwind_drops,
                 locals,
                 &extra,
-            ));
+            ))?;
             if is_f64_col && !out.is_float_value() {
                 out = self
                     .builder
                     .build_signed_int_to_float(
-                        self.as_int(out),
+                        self.as_int(out)?,
                         self.context.f64_type(),
                         "map_out_f64",
                     )
                     .unwrap()
                     .into();
             } else if !is_f64_col && out.is_float_value() {
-                out = self.as_int(out).into();
+                out = self.as_int(out)?.into();
             }
             out
         } else if mapped_is_ptr {
@@ -114,7 +118,7 @@ impl<'ctx> CodeGen<'ctx> {
                 .builder
                 .build_call(dup_fn, &[old_val.into()], "map_copy_dup")
                 .unwrap();
-            self.get_call_res(c)
+            self.get_call_res(c)?
         } else {
             old_val
         };
@@ -138,7 +142,7 @@ impl<'ctx> CodeGen<'ctx> {
             self.builder.build_unconditional_branch(copy_loop_bb).unwrap();
 
             self.builder.position_at_end(copy_loop_bb);
-            let ic = self.as_int(self.builder.build_load(i64_ty, i_ptr_copy, "ic_val").unwrap());
+            let ic = self.as_int(self.builder.build_load(i64_ty, i_ptr_copy, "ic_val").unwrap())?;
             let condc = self
                 .builder
                 .build_int_compare(inkwell::IntPredicate::SLT, ic, count, "loopcond_c")
@@ -150,16 +154,16 @@ impl<'ctx> CodeGen<'ctx> {
             self.builder.position_at_end(copy_body_bb);
             for current_idx in 1..=field_count {
                 if current_idx != field_idx {
-                    let (src_col, _) = self.gen_soa_col_ptr(inst_ptr, current_idx as u64);
+                    let (src_col, _) = self.gen_soa_col_ptr(inst_ptr, current_idx as u64)?;
                     let mut val = self.gen_soa_elem_load(i64_ty.into(), src_col, ic);
                     if matches!(col_types[current_idx - 1], SOA_COL_STR | SOA_COL_BYTES) {
                         let c = self
                             .builder
                             .build_call(dup_fn, &[val.into()], "copy_dup")
                             .unwrap();
-                        val = self.get_call_res(c);
+                        val = self.get_call_res(c)?;
                     }
-                    let (dst_col, _) = self.gen_soa_col_ptr(struct_ptr_raw, current_idx as u64);
+                    let (dst_col, _) = self.gen_soa_col_ptr(struct_ptr_raw, current_idx as u64)?;
                     self.gen_soa_elem_store(i64_ty.into(), dst_col, ic, val);
                 }
             }
@@ -173,7 +177,7 @@ impl<'ctx> CodeGen<'ctx> {
             self.builder.position_at_end(copy_after_bb);
         }
 
-        new_inst_ptr_int.into()
+        Ok(new_inst_ptr_int.into())
     }
 
     pub(super) fn emit_soa_filter(
@@ -183,17 +187,17 @@ impl<'ctx> CodeGen<'ctx> {
         pred_name: Option<&str>,
         unwind_drops: &[LocalId],
         locals: &[Option<BasicValueEnum<'ctx>>],
-    ) -> BasicValueEnum<'ctx> {
+    ) -> Result<BasicValueEnum<'ctx>, CompileError> {
         let field_is_f64: Vec<bool> = col_types.iter().map(|&t| t == SOA_COL_F64).collect();
         let i64_ty = self.context.i64_type();
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
-        let inst_ptr_int = self.as_int(self.local_val(locals, inst));
+        let inst_ptr_int = self.as_int(self.local_val(locals, inst)?)?;
         let inst_ptr = self
             .builder
             .build_int_to_ptr(inst_ptr_int, ptr_ty, "inst_ptr")
             .unwrap();
         let count_val = self.builder.build_load(i64_ty, inst_ptr, "count").unwrap();
-        let count = self.as_int(count_val);
+        let count = self.as_int(count_val)?;
 
         let parent_func = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let count_loop_bb = self
@@ -216,7 +220,7 @@ impl<'ctx> CodeGen<'ctx> {
         self.builder.build_unconditional_branch(count_loop_bb).unwrap();
 
         self.builder.position_at_end(count_loop_bb);
-        let i = self.as_int(self.builder.build_load(i64_ty, i_ptr, "i_val").unwrap());
+        let i = self.as_int(self.builder.build_load(i64_ty, i_ptr, "i_val").unwrap())?;
         let cond = self
             .builder
             .build_int_compare(inkwell::IntPredicate::SLT, i, count, "loopcond")
@@ -229,14 +233,14 @@ impl<'ctx> CodeGen<'ctx> {
             .unwrap();
 
         self.builder.position_at_end(count_body_bb);
-        let row_vals = self.gen_soa_row_load(inst_ptr, &field_is_f64, i);
+        let row_vals = self.gen_soa_row_load(inst_ptr, &field_is_f64, i)?;
         let matched =
-            self.gen_soa_predicate(pred_name, col_types, &row_vals, unwind_drops, locals, &[]);
+            self.gen_soa_predicate(pred_name, col_types, &row_vals, unwind_drops, locals, &[])?;
         let cur_matching = self.as_int(
             self.builder
                 .build_load(i64_ty, matching_count_ptr, "c")
                 .unwrap(),
-        );
+        )?;
         let inc = self
             .builder
             .build_int_z_extend(matched, i64_ty, "inc")
@@ -262,9 +266,9 @@ impl<'ctx> CodeGen<'ctx> {
             self.builder
                 .build_load(i64_ty, matching_count_ptr, "final_c")
                 .unwrap(),
-        );
+        )?;
         let (struct_ptr_raw, new_inst_ptr_int) =
-            self.gen_soa_alloc(final_matching_count, col_types);
+            self.gen_soa_alloc(final_matching_count, col_types)?;
 
         let copy_loop_bb = self
             .context
@@ -282,7 +286,7 @@ impl<'ctx> CodeGen<'ctx> {
         self.builder.build_unconditional_branch(copy_loop_bb).unwrap();
 
         self.builder.position_at_end(copy_loop_bb);
-        let i2 = self.as_int(self.builder.build_load(i64_ty, i_ptr, "i_val").unwrap());
+        let i2 = self.as_int(self.builder.build_load(i64_ty, i_ptr, "i_val").unwrap())?;
         let cond2 = self
             .builder
             .build_int_compare(inkwell::IntPredicate::SLT, i2, count, "loopcond")
@@ -295,10 +299,10 @@ impl<'ctx> CodeGen<'ctx> {
             .unwrap();
 
         self.builder.position_at_end(copy_body_bb);
-        let row_vals2 = self.gen_soa_row_load(inst_ptr, &field_is_f64, i2);
+        let row_vals2 = self.gen_soa_row_load(inst_ptr, &field_is_f64, i2)?;
         let extra = [new_inst_ptr_int.into()];
         let matched2 =
-            self.gen_soa_predicate(pred_name, col_types, &row_vals2, unwind_drops, locals, &extra);
+            self.gen_soa_predicate(pred_name, col_types, &row_vals2, unwind_drops, locals, &extra)?;
         let then_copy_bb = self.context.append_basic_block(parent_func, "then_copy");
         let end_copy_bb = self.context.append_basic_block(parent_func, "end_copy");
         self.builder
@@ -310,11 +314,11 @@ impl<'ctx> CodeGen<'ctx> {
             self.builder
                 .build_load(i64_ty, next_dst_idx_ptr, "d")
                 .unwrap(),
-        );
+        )?;
         let dup_fn =
             self.get_or_add_external_fn("llm_dup", i64_ty.fn_type(&[i64_ty.into()], false));
         for (idx, &ct) in col_types.iter().enumerate() {
-            let (dst_col, _) = self.gen_soa_col_ptr(struct_ptr_raw, (idx + 1) as u64);
+            let (dst_col, _) = self.gen_soa_col_ptr(struct_ptr_raw, (idx + 1) as u64)?;
             let elem_ty: BasicTypeEnum = if ct == SOA_COL_F64 {
                 self.context.f64_type().into()
             } else {
@@ -325,7 +329,7 @@ impl<'ctx> CodeGen<'ctx> {
                     .builder
                     .build_call(dup_fn, &[row_vals2[idx].into()], "flt_dup")
                     .unwrap();
-                self.get_call_res(c)
+                self.get_call_res(c)?
             } else {
                 row_vals2[idx]
             };
@@ -353,6 +357,6 @@ impl<'ctx> CodeGen<'ctx> {
         self.builder.build_unconditional_branch(copy_loop_bb).unwrap();
 
         self.builder.position_at_end(copy_after_bb);
-        new_inst_ptr_int.into()
+        Ok(new_inst_ptr_int.into())
     }
 }

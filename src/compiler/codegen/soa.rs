@@ -1,4 +1,5 @@
 use crate::compiler::codegen::CodeGen;
+use crate::compiler::error::CompileError;
 use crate::compiler::hir::{LocalId, SOA_COL_BYTES, SOA_COL_STR};
 use inkwell::types::{BasicMetadataTypeEnum, BasicTypeEnum};
 use inkwell::values::{BasicValue, BasicValueEnum, IntValue, PointerValue};
@@ -40,7 +41,7 @@ impl<'ctx> CodeGen<'ctx> {
         &self,
         count: IntValue<'ctx>,
         col_types: &[u8],
-    ) -> (PointerValue<'ctx>, IntValue<'ctx>) {
+    ) -> Result<(PointerValue<'ctx>, IntValue<'ctx>), CompileError> {
         let i64_type = self.context.i64_type();
         let ptr_type = self.context.ptr_type(inkwell::AddressSpace::default());
         let alloc_fn_type =
@@ -57,12 +58,12 @@ impl<'ctx> CodeGen<'ctx> {
                 "struct_ptr_raw",
             )
             .unwrap();
-        let struct_ptr_raw = self.get_call_res(call).into_pointer_value();
+        let struct_ptr_raw = self.get_call_res(call)?.into_pointer_value();
         let struct_ptr_int = self
             .builder
             .build_ptr_to_int(struct_ptr_raw, i64_type, "struct_ptr")
             .unwrap();
-        (struct_ptr_raw, struct_ptr_int)
+        Ok((struct_ptr_raw, struct_ptr_int))
     }
 
     /// Load column `field_idx`'s base pointer out of a SoA descriptor.
@@ -71,14 +72,14 @@ impl<'ctx> CodeGen<'ctx> {
         &self,
         struct_ptr: PointerValue<'ctx>,
         field_idx: u64,
-    ) -> (PointerValue<'ctx>, IntValue<'ctx>) {
+    ) -> Result<(PointerValue<'ctx>, IntValue<'ctx>), CompileError> {
         let i64_type = self.context.i64_type();
         let col_ptr_ptr = self.build_gep_i64(struct_ptr, field_idx, "col_ptr_ptr");
         let col_ptr_int_val = self
             .builder
             .build_load(i64_type, col_ptr_ptr, "col_ptr_int")
             .unwrap();
-        let col_ptr_int = self.as_int(col_ptr_int_val);
+        let col_ptr_int = self.as_int(col_ptr_int_val)?;
         let col_ptr = self
             .builder
             .build_int_to_ptr(
@@ -87,7 +88,7 @@ impl<'ctx> CodeGen<'ctx> {
                 "col_ptr",
             )
             .unwrap();
-        (col_ptr, col_ptr_int)
+        Ok((col_ptr, col_ptr_int))
     }
 
     /// 8-byte-aligned element load from `col_ptr[index]`.
@@ -124,18 +125,18 @@ impl<'ctx> CodeGen<'ctx> {
         inst_ptr: PointerValue<'ctx>,
         field_is_f64: &[bool],
         index: IntValue<'ctx>,
-    ) -> Vec<BasicValueEnum<'ctx>> {
+    ) -> Result<Vec<BasicValueEnum<'ctx>>, CompileError> {
         field_is_f64
             .iter()
             .enumerate()
             .map(|(idx, &is_f64)| {
-                let (col_ptr, _) = self.gen_soa_col_ptr(inst_ptr, (idx + 1) as u64);
+                let (col_ptr, _) = self.gen_soa_col_ptr(inst_ptr, (idx + 1) as u64)?;
                 let llvm_type: BasicTypeEnum = if is_f64 {
                     self.context.f64_type().into()
                 } else {
                     self.context.i64_type().into()
                 };
-                self.gen_soa_elem_load(llvm_type, col_ptr, index)
+                Ok(self.gen_soa_elem_load(llvm_type, col_ptr, index))
             })
             .collect()
     }
@@ -150,40 +151,42 @@ impl<'ctx> CodeGen<'ctx> {
         unwind_drops: &[LocalId],
         locals: &[Option<BasicValueEnum<'ctx>>],
         extra: &[BasicValueEnum<'ctx>],
-    ) -> IntValue<'ctx> {
+    ) -> Result<IntValue<'ctx>, CompileError> {
         if let Some(resolved) = pred_name {
-            let function = self.module.get_function(resolved).expect("E010");
+            let function = self
+                .module
+                .get_function(resolved)
+                .ok_or_else(|| self.err(&format!("E010: Unknown function '{}'", resolved)))?;
             let param_types = function.get_type().get_param_types();
             let i64_ty = self.context.i64_type();
-            let coerced: Vec<BasicValueEnum<'ctx>> = row_vals
-                .iter()
-                .enumerate()
-                .map(|(i, &val)| {
-                    let v = match param_types.get(i).copied() {
-                        Some(BasicMetadataTypeEnum::FloatType(_)) if !val.is_float_value() => self
-                            .builder
-                            .build_signed_int_to_float(
-                                self.as_int(val),
-                                self.context.f64_type(),
-                                "pred_f64",
-                            )
-                            .unwrap()
-                            .into(),
-                        Some(BasicMetadataTypeEnum::IntType(_)) if !val.is_int_value() => {
-                            self.as_int(val).into()
-                        }
-                        _ => val,
-                    };
-                    if matches!(col_types.get(i).copied(), Some(SOA_COL_STR | SOA_COL_BYTES)) {
-                        let dup_fn =
-                            self.get_or_add_external_fn("llm_dup", i64_ty.fn_type(&[i64_ty.into()], false));
-                        let call = self.builder.build_call(dup_fn, &[v.into()], "pred_dup").unwrap();
-                        self.get_call_res(call)
-                    } else {
-                        v
+            let mut coerced: Vec<BasicValueEnum<'ctx>> = Vec::with_capacity(row_vals.len());
+            for (i, &val) in row_vals.iter().enumerate() {
+                let v = match param_types.get(i).copied() {
+                    Some(BasicMetadataTypeEnum::FloatType(_)) if !val.is_float_value() => self
+                        .builder
+                        .build_signed_int_to_float(
+                            self.as_int(val)?,
+                            self.context.f64_type(),
+                            "pred_f64",
+                        )
+                        .unwrap()
+                        .into(),
+                    Some(BasicMetadataTypeEnum::IntType(_)) if !val.is_int_value() => {
+                        self.as_int(val)?.into()
                     }
-                })
-                .collect();
+                    _ => val,
+                };
+                if matches!(col_types.get(i).copied(), Some(SOA_COL_STR | SOA_COL_BYTES)) {
+                    let dup_fn = self.get_or_add_external_fn(
+                        "llm_dup",
+                        i64_ty.fn_type(&[i64_ty.into()], false),
+                    );
+                    let call = self.builder.build_call(dup_fn, &[v.into()], "pred_dup").unwrap();
+                    coerced.push(self.get_call_res(call)?);
+                } else {
+                    coerced.push(v);
+                }
+            }
             let res_val = self.get_call_res(self.build_unwinding_call(
                 function,
                 &coerced,
@@ -191,18 +194,19 @@ impl<'ctx> CodeGen<'ctx> {
                 unwind_drops,
                 locals,
                 extra,
-            ));
-            let res = self.as_int(res_val);
-            self.builder
+            ))?;
+            let res = self.as_int(res_val)?;
+            Ok(self
+                .builder
                 .build_int_compare(
                     inkwell::IntPredicate::NE,
                     res,
                     self.context.i64_type().const_int(0, false),
                     "is_matched",
                 )
-                .unwrap()
+                .unwrap())
         } else {
-            self.context.bool_type().const_int(1, false)
+            Ok(self.context.bool_type().const_int(1, false))
         }
     }
 }

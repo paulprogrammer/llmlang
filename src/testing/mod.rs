@@ -164,6 +164,8 @@ struct ParsedImports {
     ffi_modules: std::collections::HashSet<String>,
     imported_params: std::collections::HashMap<String, (String, Vec<crate::compiler::ast::ParamType>)>,
     imported_returns: std::collections::HashMap<String, (String, crate::compiler::ast::ParamType)>,
+    expr_lines: std::collections::HashMap<usize, usize>,
+    fn_lines: std::collections::HashMap<String, usize>,
 }
 
 fn parse_module_with_imports(source_path: &str, import_paths: &[String]) -> Result<(Vec<Expr>, ParsedImports), String> {
@@ -176,10 +178,13 @@ fn parse_module_with_imports(source_path: &str, import_paths: &[String]) -> Resu
         parser.import_paths.push(parent.display().to_string());
     }
     let exprs = parser.parse_module().map_err(|e| e.to_string())?;
+    let fn_lines = parser.fn_lines();
     let imports = ParsedImports {
         ffi_modules: parser.ffi_modules,
         imported_params: parser.imported_params,
         imported_returns: parser.imported_returns,
+        expr_lines: parser.expr_lines,
+        fn_lines,
     };
     Ok((exprs, imports))
 }
@@ -221,6 +226,7 @@ fn compile_harness(
     let main_exprs = main_parser
         .parse_module()
         .map_err(|e| format!("harness generation error: {}", e))?;
+    let main_fn_lines = main_parser.fn_lines();
     exprs.extend(main_exprs);
 
     let mut ffi_modules = imports.ffi_modules.clone();
@@ -242,10 +248,14 @@ fn compile_harness(
     codegen.register_component_imports(&ffi_modules);
     codegen.register_imported_params(&all_imported_params);
     codegen.register_imported_returns(&all_imported_returns);
-    let lower_opts = codegen.lower_options(false, imported_params, imported_returns);
+    let mut lower_opts = codegen.lower_options(false, imported_params, imported_returns);
+    lower_opts.expr_lines = imports.expr_lines.clone();
+    lower_opts.fn_lines = imports.fn_lines.clone();
+    lower_opts.fn_lines.extend(main_fn_lines);
+    lower_opts.expr_lines.extend(main_parser.expr_lines);
     let hir = crate::compiler::hir::lower::lower_module(&exprs, &lower_opts)
         .map_err(|e| e.to_string())?;
-    codegen.emit_hir_module(&hir);
+    codegen.emit_hir_module(&hir).map_err(|e| e.to_string())?;
 
     let obj_path = work_dir.join("llmtest_harness.o");
     let bin_path = work_dir.join("llmtest_harness_bin");

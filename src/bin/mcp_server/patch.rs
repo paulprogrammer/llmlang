@@ -1,7 +1,7 @@
 use crate::includes::parse_include_paths_arg;
 use crate::tools::MCPServerState;
 use crate::transport::RpcError;
-use llmlang::compiler::analysis::verify::verify_module_with;
+use llmlang::compiler::analysis::verify::verify_module_with_spans;
 use llmlang::compiler::ast::display::PrettyExpr;
 use llmlang::compiler::ast::{Expr, ParamType};
 use llmlang::compiler::lexer::Lexer;
@@ -15,6 +15,8 @@ pub struct ParsedModule {
     pub spans: Vec<TopLevelSpan>,
     pub imported_params: HashMap<String, Vec<ParamType>>,
     pub imported_returns: HashMap<String, ParamType>,
+    pub expr_lines: HashMap<usize, usize>,
+    pub fn_lines: HashMap<String, usize>,
 }
 
 pub fn parse_module_with_includes(
@@ -25,6 +27,7 @@ pub fn parse_module_with_includes(
     let mut parser = Parser::new(Lexer::new(source), path.to_string()).map_err(|e| e.to_string())?;
     parser.import_paths = include_paths.to_vec();
     let expressions = parser.parse_module().map_err(|e| e.to_string())?;
+    let fn_lines = parser.fn_lines();
     let imported_params = parser
         .imported_params
         .iter()
@@ -40,15 +43,19 @@ pub fn parse_module_with_includes(
         spans: parser.top_level_spans,
         imported_params,
         imported_returns,
+        expr_lines: parser.expr_lines,
+        fn_lines,
     })
 }
 
 pub fn verify_parsed_module(parsed: &ParsedModule, path: &str) -> Result<(), String> {
-    verify_module_with(
+    verify_module_with_spans(
         &parsed.expressions,
         path,
         &parsed.imported_params,
         &parsed.imported_returns,
+        &parsed.expr_lines,
+        &parsed.fn_lines,
     )
     .map_err(|e| e.to_string())
 }

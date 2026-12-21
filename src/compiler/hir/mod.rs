@@ -196,6 +196,7 @@ pub struct HirFunction {
     pub final_name: String,
     pub exported: bool,
     pub is_main: bool,
+    pub line: usize,
     pub params: Vec<HirParam>,
     pub return_type: ParamType,
     pub hir_return_type: HirType,
@@ -217,6 +218,7 @@ pub enum HirStmt {
         id: LocalId,
         ty: HirType,
         rvalue: HirRvalue,
+        line: usize,
     },
     Drop {
         local: LocalId,
@@ -371,6 +373,8 @@ pub struct LowerOptions {
     pub ffi_modules: HashSet<String>,
     pub imported_params: HashMap<String, Vec<ParamType>>,
     pub imported_returns: HashMap<String, ParamType>,
+    pub expr_lines: HashMap<usize, usize>,
+    pub fn_lines: HashMap<String, usize>,
 }
 
 impl Default for LowerOptions {
@@ -385,6 +389,8 @@ impl Default for LowerOptions {
             ffi_modules: HashSet::new(),
             imported_params: HashMap::new(),
             imported_returns: HashMap::new(),
+            expr_lines: HashMap::new(),
+            fn_lines: HashMap::new(),
         }
     }
 }

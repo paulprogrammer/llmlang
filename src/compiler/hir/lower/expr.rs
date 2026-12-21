@@ -6,23 +6,24 @@ use super::{
 use crate::compiler::analysis::db_helpers::{get_sql, insert_sql, join_plan, valid_table};
 use crate::compiler::analysis::{sql_params, VariableState};
 use crate::compiler::ast::{Expr, FieldType, ParamType};
+use crate::compiler::error::CompileError;
 use crate::compiler::hir::{
     field_type_to_soa_col, HirRvalue, HirType, LocalId, Ownership, RuntimeOp,
 };
 use crate::compiler::lexer::Token;
 
 impl<'a> FnLowerer<'a> {
-    pub(super) fn shape_fields_csv(&self, inst: &LoweredVal, op_name: &str) -> Result<String, String> {
+    pub(super) fn shape_fields_csv(&self, inst: &LoweredVal, op_name: &str) -> Result<String, CompileError> {
         let HirType::Shape(ref shape_name) = inst.ty else {
             eprintln!("note: {} requires a value with a declared shape type", op_name);
-            return Err("E006".to_string());
+            return Err(self.err("E006"));
         };
         if shape_name.is_empty() {
             eprintln!("note: {} requires a value with a declared shape type", op_name);
-            return Err("E006".to_string());
+            return Err(self.err("E006"));
         }
         typed_fields_csv(&self.env.shapes, &self.env.shape_types, shape_name)
-            .ok_or_else(|| "E006".to_string())
+            .ok_or_else(|| self.err("E006"))
     }
 
     /// Lightweight shape peek before lowering `Apply` arguments so DB helper SQL
@@ -73,10 +74,10 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    pub(super) fn verify_db_helper(&self, name: &str, args: &[Expr]) -> Result<(), String> {
-        let fail = |msg: String| -> Result<(), String> {
+    pub(super) fn verify_db_helper(&self, name: &str, args: &[Expr]) -> Result<(), CompileError> {
+        let fail = |msg: String| -> Result<(), CompileError> {
             eprintln!("note: {}", msg);
-            Err("E027".to_string())
+            Err(self.err("E027"))
         };
         match args.get(1) {
             Some(Expr::String(t)) if valid_table(t) => {}
@@ -118,7 +119,17 @@ impl<'a> FnLowerer<'a> {
         Ok(())
     }
 
-    pub(super) fn lower_expr(&mut self, expr: &Expr) -> Result<LoweredVal, String> {
+    pub(super) fn lower_expr(&mut self, expr: &Expr) -> Result<LoweredVal, CompileError> {
+        let prev_line = self.current_line;
+        if let Some(&line) = self.env.expr_lines.get(&(expr as *const Expr as usize)) {
+            self.current_line = line;
+        }
+        let res = self.lower_expr_inner(expr);
+        self.current_line = prev_line;
+        res
+    }
+
+    fn lower_expr_inner(&mut self, expr: &Expr) -> Result<LoweredVal, CompileError> {
         match expr {
             Expr::Integer(i) => {
                 let id = self.emit_let(HirType::Int, HirRvalue::IntConst(*i));
@@ -149,7 +160,7 @@ impl<'a> FnLowerer<'a> {
             }
             Expr::Identifier(name) => {
                 if !self.env.functions.contains_key(name) {
-                    return Err(format!("E013: Unknown identifier {}", name));
+                    return Err(self.err(&format!("E013: Unknown identifier {}", name)));
                 }
                 let resolved = self.env.resolve_func_name(name);
                 let ty = HirType::FnRef(name.clone());
@@ -334,7 +345,7 @@ impl<'a> FnLowerer<'a> {
                         msg.ty.name(),
                         crate::compiler::ast::display::PrettyExpr::new(e, 0)
                     );
-                    return Err("E024".to_string());
+                    return Err(self.err("E024"));
                 }
                 let unwind_drops = self.live_owned.clone();
                 let id = self.emit_let(
@@ -365,6 +376,7 @@ impl<'a> FnLowerer<'a> {
                     &fallback_val,
                     &mut fallback_block,
                     &mut fallback_num_locals,
+                    self.current_line,
                 );
 
                 let unwind_drops = self.live_owned.clone();
@@ -409,14 +421,14 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    fn lower_debruijn(&self, index: usize) -> Result<LoweredVal, String> {
+    fn lower_debruijn(&self, index: usize) -> Result<LoweredVal, CompileError> {
         if index >= self.bindings.len() {
-            return Err("E003".to_string());
+            return Err(self.err("E003"));
         }
         let actual = self.bindings.len() - 1 - index;
         let b = &self.bindings[actual];
         if b.state == VariableState::Moved {
-            return Err("E004".to_string());
+            return Err(self.err("E004"));
         }
         let own = if b.own == Ownership::Owned {
             Ownership::Borrowed
@@ -431,16 +443,16 @@ impl<'a> FnLowerer<'a> {
         })
     }
 
-    fn lower_expand(&self, name: &str) -> Result<LoweredVal, String> {
+    fn lower_expand(&self, name: &str) -> Result<LoweredVal, CompileError> {
         let Some(&idx) = self.expand_map.get(name) else {
-            return Err(format!("E013: Unknown identifier {}", name));
+            return Err(self.err(&format!("E013: Unknown identifier {}", name)));
         };
         if idx >= self.bindings.len() {
-            return Err("E003".to_string());
+            return Err(self.err("E003"));
         }
         let b = &self.bindings[idx];
         if b.state == VariableState::Moved {
-            return Err("E004".to_string());
+            return Err(self.err("E004"));
         }
         let own = if b.own == Ownership::Owned {
             Ownership::Borrowed
@@ -455,19 +467,19 @@ impl<'a> FnLowerer<'a> {
         })
     }
 
-    fn lower_move(&mut self, inner: &Expr) -> Result<LoweredVal, String> {
+    fn lower_move(&mut self, inner: &Expr) -> Result<LoweredVal, CompileError> {
         match inner {
             Expr::DeBruijn(index) => {
                 if *index >= self.bindings.len() {
-                    return Err("E003".to_string());
+                    return Err(self.err("E003"));
                 }
                 let actual = self.bindings.len() - 1 - *index;
                 let b = &mut self.bindings[actual];
                 if b.state == VariableState::Moved {
-                    return Err("E005".to_string());
+                    return Err(self.err("E005"));
                 }
                 if b.state == VariableState::Borrowed {
-                    return Err("E016".to_string());
+                    return Err(self.err("E016"));
                 }
                 b.state = VariableState::Moved;
                 Ok(LoweredVal {
@@ -479,17 +491,17 @@ impl<'a> FnLowerer<'a> {
             }
             Expr::Expand(name) => {
                 let Some(&idx) = self.expand_map.get(name) else {
-                    return Err(format!("E013: Unknown identifier {}", name));
+                    return Err(self.err(&format!("E013: Unknown identifier {}", name)));
                 };
                 if idx >= self.bindings.len() {
-                    return Err("E003".to_string());
+                    return Err(self.err("E003"));
                 }
                 let b = &mut self.bindings[idx];
                 if b.state == VariableState::Moved {
-                    return Err("E005".to_string());
+                    return Err(self.err("E005"));
                 }
                 if b.state == VariableState::Borrowed {
-                    return Err("E016".to_string());
+                    return Err(self.err("E016"));
                 }
                 b.state = VariableState::Moved;
                 Ok(LoweredVal {
@@ -503,7 +515,7 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    fn lower_binary_op(&mut self, op: &Token, left: &Expr, right: &Expr) -> Result<LoweredVal, String> {
+    fn lower_binary_op(&mut self, op: &Token, left: &Expr, right: &Expr) -> Result<LoweredVal, CompileError> {
         match op {
             Token::Add
             | Token::Sub
@@ -515,7 +527,7 @@ impl<'a> FnLowerer<'a> {
             | Token::Eq
             | Token::Lt
             | Token::Gt => {}
-            _ => return Err("E008".to_string()),
+            _ => return Err(self.err("E008")),
         }
 
         let lhs = if self.parallel_depth < self.env.max_parallel_depth
@@ -593,7 +605,7 @@ impl<'a> FnLowerer<'a> {
         })
     }
 
-    fn lower_let(&mut self, val_expr: &Expr, body_expr: &Expr) -> Result<LoweredVal, String> {
+    fn lower_let(&mut self, val_expr: &Expr, body_expr: &Expr) -> Result<LoweredVal, CompileError> {
         let val = self.lower_expr(val_expr)?;
         self.bindings.push(Binding {
             id: val.id,
@@ -620,7 +632,7 @@ impl<'a> FnLowerer<'a> {
         Ok(body)
     }
 
-    fn lower_seq(&mut self, e1: &Expr, e2: &Expr) -> Result<LoweredVal, String> {
+    fn lower_seq(&mut self, e1: &Expr, e2: &Expr) -> Result<LoweredVal, CompileError> {
         if let Expr::HttpClient(method, url, body) = e1 {
             let m_val = self.lower_expr(method)?;
             let u_val = self.lower_expr(url)?;
@@ -642,7 +654,7 @@ impl<'a> FnLowerer<'a> {
         self.lower_expr(e2)
     }
 
-    fn lower_if(&mut self, cond_expr: &Expr, then_expr: &Expr, else_expr: &Expr) -> Result<LoweredVal, String> {
+    fn lower_if(&mut self, cond_expr: &Expr, then_expr: &Expr, else_expr: &Expr) -> Result<LoweredVal, CompileError> {
         let cond = self.lower_expr(cond_expr)?;
         self.consume_or_drop_temp(&cond);
 
@@ -671,7 +683,7 @@ impl<'a> FnLowerer<'a> {
         self.stmts = outer_stmts;
 
         if then_states != else_states {
-            return Err("E009".to_string());
+            return Err(self.err("E009"));
         }
 
         let (then_block, else_block, res_ty, res_own, res_null, post_live) =
@@ -703,9 +715,9 @@ impl<'a> FnLowerer<'a> {
         Ok(res)
     }
 
-    fn lower_soa_new(&mut self, shape_name: &str, count_expr: &Expr) -> Result<LoweredVal, String> {
+    fn lower_soa_new(&mut self, shape_name: &str, count_expr: &Expr) -> Result<LoweredVal, CompileError> {
         let Some(types) = self.env.shape_types.get(shape_name) else {
-            return Err("E006".to_string());
+            return Err(self.err("E006"));
         };
         let col_types: Vec<u8> = types.iter().copied().map(field_type_to_soa_col).collect();
         let count = self.lower_expr(count_expr)?;
@@ -727,7 +739,7 @@ impl<'a> FnLowerer<'a> {
         Ok(res)
     }
 
-    fn lower_soa_get(&mut self, inst_expr: &Expr, field_name: &str, index_expr: &Expr) -> Result<LoweredVal, String> {
+    fn lower_soa_get(&mut self, inst_expr: &Expr, field_name: &str, index_expr: &Expr) -> Result<LoweredVal, CompileError> {
         let inst = self.lower_expr(inst_expr)?;
         let index = self.lower_expr(index_expr)?;
         let HirType::Shape(ref shape_name) = inst.ty else {
@@ -735,12 +747,12 @@ impl<'a> FnLowerer<'a> {
                 "note: G on '{}' requires a value with a declared shape type",
                 field_name
             );
-            return Err("E024".to_string());
+            return Err(self.err("E024"));
         };
-        let fields = self.env.shapes.get(shape_name).ok_or_else(|| "E006".to_string())?;
+        let fields = self.env.shapes.get(shape_name).ok_or_else(|| self.err("E006"))?;
         let Some(pos) = fields.iter().position(|f| f == field_name) else {
             eprintln!("note: shape '{}' has no field '{}'", shape_name, field_name);
-            return Err("E007".to_string());
+            return Err(self.err("E007"));
         };
         let ft = self
             .env
@@ -784,7 +796,7 @@ impl<'a> FnLowerer<'a> {
         field_name: &str,
         index_expr: &Expr,
         val_expr: &Expr,
-    ) -> Result<LoweredVal, String> {
+    ) -> Result<LoweredVal, CompileError> {
         let inst = self.lower_expr(inst_expr)?;
         let index = self.lower_expr(index_expr)?;
         let val = self.lower_expr(val_expr)?;
@@ -794,12 +806,12 @@ impl<'a> FnLowerer<'a> {
                 "note: S on '{}' requires a value with a declared shape type",
                 field_name
             );
-            return Err("E024".to_string());
+            return Err(self.err("E024"));
         };
-        let fields = self.env.shapes.get(shape_name).ok_or_else(|| "E006".to_string())?;
+        let fields = self.env.shapes.get(shape_name).ok_or_else(|| self.err("E006"))?;
         let Some(pos) = fields.iter().position(|f| f == field_name) else {
             eprintln!("note: shape '{}' has no field '{}'", shape_name, field_name);
-            return Err("E007".to_string());
+            return Err(self.err("E007"));
         };
         let ft = self
             .env
@@ -819,7 +831,7 @@ impl<'a> FnLowerer<'a> {
                         ft.name(),
                         given.name()
                     );
-                    return Err("E024".to_string());
+                    return Err(self.err("E024"));
                 }
             }
         }
@@ -877,7 +889,7 @@ impl<'a> FnLowerer<'a> {
         Ok(res)
     }
 
-    fn lower_json_pack(&mut self, e: &Expr) -> Result<LoweredVal, String> {
+    fn lower_json_pack(&mut self, e: &Expr) -> Result<LoweredVal, CompileError> {
         let inst = self.lower_expr(e)?;
         let csv = self.shape_fields_csv(&inst, "jp")?;
         let csv_id = self.emit_let(HirType::Str, HirRvalue::StrConst(csv));
@@ -899,13 +911,13 @@ impl<'a> FnLowerer<'a> {
         Ok(res)
     }
 
-    fn lower_json_pack_row(&mut self, e: &Expr, idx_expr: &Expr) -> Result<LoweredVal, String> {
+    fn lower_json_pack_row(&mut self, e: &Expr, idx_expr: &Expr) -> Result<LoweredVal, CompileError> {
         let inst = self.lower_expr(e)?;
         let idx = self.lower_expr(idx_expr)?;
         let csv = self.shape_fields_csv(&inst, "jpo")?;
         if idx.ty != HirType::Never && !HirType::Int.accepts(&idx.ty) {
             eprintln!("note: jpo index must be int, got {}", idx.ty.name());
-            return Err("E024".to_string());
+            return Err(self.err("E024"));
         }
         let csv_id = self.emit_let(HirType::Str, HirRvalue::StrConst(csv));
         let res_id = self.emit_let(
@@ -927,7 +939,7 @@ impl<'a> FnLowerer<'a> {
         Ok(res)
     }
 
-    fn lower_json_pack_rows(&mut self, e: &Expr) -> Result<LoweredVal, String> {
+    fn lower_json_pack_rows(&mut self, e: &Expr) -> Result<LoweredVal, CompileError> {
         let inst = self.lower_expr(e)?;
         let csv = self.shape_fields_csv(&inst, "jpa")?;
         let csv_id = self.emit_let(HirType::Str, HirRvalue::StrConst(csv));
@@ -949,10 +961,10 @@ impl<'a> FnLowerer<'a> {
         Ok(res)
     }
 
-    fn lower_json_unpack(&mut self, e: &Expr, shape_name: &str) -> Result<LoweredVal, String> {
+    fn lower_json_unpack(&mut self, e: &Expr, shape_name: &str) -> Result<LoweredVal, CompileError> {
         let json = self.lower_expr(e)?;
         let csv = typed_fields_csv(&self.env.shapes, &self.env.shape_types, shape_name)
-            .ok_or_else(|| "E006".to_string())?;
+            .ok_or_else(|| self.err("E006"))?;
         let csv_id = self.emit_let(HirType::Str, HirRvalue::StrConst(csv));
         let ty = HirType::Shape(shape_name.to_string());
         let res_id = self.emit_let(
@@ -973,10 +985,10 @@ impl<'a> FnLowerer<'a> {
         Ok(res)
     }
 
-    fn lower_join(&mut self, left: &Expr, right: &Expr, key: &str, out: &str) -> Result<LoweredVal, String> {
+    fn lower_join(&mut self, left: &Expr, right: &Expr, key: &str, out: &str) -> Result<LoweredVal, CompileError> {
         let l = self.lower_expr(left)?;
         let r = self.lower_expr(right)?;
-        let shape_info = |v: &LoweredVal, which: &str| -> Result<(Vec<String>, Vec<FieldType>), String> {
+        let shape_info = |v: &LoweredVal, which: &str| -> Result<(Vec<String>, Vec<FieldType>), CompileError> {
             if let HirType::Shape(ref s) = v.ty {
                 if let (Some(f), Some(t)) = (self.env.shapes.get(s), self.env.shape_types.get(s)) {
                     return Ok((f.clone(), t.clone()));
@@ -986,17 +998,17 @@ impl<'a> FnLowerer<'a> {
                 "note: jn cannot tell the shape of the {} input; bind it from N, ju, db query, db get, jn or a function returning one",
                 which
             );
-            Err("E027".to_string())
+            Err(self.err("E027"))
         };
         let (lf, lt) = shape_info(&l, "left")?;
         let (rf, rt) = shape_info(&r, "right")?;
         let of = self.env.shapes.get(out).cloned().ok_or_else(|| {
             eprintln!("note: jn output shape '{}' is not declared", out);
-            "E027".to_string()
+            self.err("E027")
         })?;
         let plan = join_plan(&lf, &lt, &rf, &rt, key, &of).map_err(|e| {
             eprintln!("note: {}", e);
-            "E027".to_string()
+            self.err("E027")
         })?;
         let lk_id = self.emit_let(HirType::Int, HirRvalue::IntConst(plan.left_key as i64));
         let rk_id = self.emit_let(HirType::Int, HirRvalue::IntConst(plan.right_key as i64));
@@ -1026,15 +1038,15 @@ impl<'a> FnLowerer<'a> {
         inst_expr: &Expr,
         field_name: &str,
         func_expr: &Expr,
-    ) -> Result<LoweredVal, String> {
+    ) -> Result<LoweredVal, CompileError> {
         let inst = self.lower_expr(inst_expr)?;
         let HirType::Shape(ref shape_name) = inst.ty else {
-            return Err("E006".to_string());
+            return Err(self.err("E006"));
         };
-        let fields = self.env.shapes.get(shape_name).ok_or_else(|| "E006".to_string())?;
+        let fields = self.env.shapes.get(shape_name).ok_or_else(|| self.err("E006"))?;
         let Some(pos) = fields.iter().position(|f| f == field_name) else {
             eprintln!("note: shape '{}' has no field '{}'", shape_name, field_name);
-            return Err("E007".to_string());
+            return Err(self.err("E007"));
         };
         let field_idx = pos + 1;
         let col_types: Vec<u8> = self
@@ -1046,7 +1058,7 @@ impl<'a> FnLowerer<'a> {
         let mut func_name = None;
         if let Expr::Identifier(name) = func_expr {
             if !self.env.functions.contains_key(name) {
-                return Err("E010".to_string());
+                return Err(self.err("E010"));
             }
             let resolved = self.env.resolve_func_name(name);
             func_name = Some(resolved);
@@ -1074,12 +1086,12 @@ impl<'a> FnLowerer<'a> {
         Ok(res)
     }
 
-    fn lower_soa_filter(&mut self, inst_expr: &Expr, func_expr: &Expr) -> Result<LoweredVal, String> {
+    fn lower_soa_filter(&mut self, inst_expr: &Expr, func_expr: &Expr) -> Result<LoweredVal, CompileError> {
         let inst = self.lower_expr(inst_expr)?;
         let HirType::Shape(ref shape_name) = inst.ty else {
-            return Err("E006".to_string());
+            return Err(self.err("E006"));
         };
-        let fields = self.env.shapes.get(shape_name).ok_or_else(|| "E006".to_string())?;
+        let fields = self.env.shapes.get(shape_name).ok_or_else(|| self.err("E006"))?;
         let col_types: Vec<u8> = self
             .env
             .shape_types
@@ -1088,7 +1100,7 @@ impl<'a> FnLowerer<'a> {
             .unwrap_or_else(|| vec![crate::compiler::hir::SOA_COL_INT; fields.len()]);
         let pred_name = if let Expr::Identifier(name) = func_expr {
             if !self.env.functions.contains_key(name) {
-                return Err("E010".to_string());
+                return Err(self.err("E010"));
             }
             Some(self.env.resolve_func_name(name))
         } else {
@@ -1116,9 +1128,9 @@ impl<'a> FnLowerer<'a> {
         Ok(res)
     }
 
-    fn lower_apply(&mut self, func_expr: &Expr, args: &[Expr]) -> Result<LoweredVal, String> {
+    fn lower_apply(&mut self, func_expr: &Expr, args: &[Expr]) -> Result<LoweredVal, CompileError> {
         let Expr::Identifier(name) = func_expr else {
-            return Err("E012".to_string());
+            return Err(self.err("E012"));
         };
         if self.env.db_helpers.contains(name) {
             self.verify_db_helper(name, args)?;
@@ -1138,13 +1150,13 @@ impl<'a> FnLowerer<'a> {
                 let known = shape.as_deref().map(|s| (s, fields.as_slice()));
                 if let Err(e) = sql_params::resolve(sql, known, self.env.shapes.iter()) {
                     eprintln!("note: {}", e);
-                    return Err("E025".to_string());
+                    return Err(self.err("E025"));
                 }
             }
         }
         if !self.env.functions.contains_key(name) {
             eprintln!("note: unknown function '{}' (not defined or imported)", name);
-            return Err("E010".to_string());
+            return Err(self.err("E010"));
         }
 
         // Rewrite DB helper SQL / column-list string args before lowering operands.
@@ -1315,7 +1327,7 @@ impl<'a> FnLowerer<'a> {
         effective_args
     }
 
-    fn lower_call_args(&mut self, effective_args: &[Expr]) -> Result<Vec<LoweredVal>, String> {
+    fn lower_call_args(&mut self, effective_args: &[Expr]) -> Result<Vec<LoweredVal>, CompileError> {
         enum ArgEval {
             Ready(LoweredVal),
             Forked {
@@ -1381,7 +1393,7 @@ impl<'a> FnLowerer<'a> {
         args: &[Expr],
         lowered_args: &[LoweredVal],
         types: &[ParamType],
-    ) -> Result<(), String> {
+    ) -> Result<(), CompileError> {
         for (i, ((arg_val, arg_ast), want)) in lowered_args
             .iter()
             .zip(args.iter())
@@ -1392,6 +1404,12 @@ impl<'a> FnLowerer<'a> {
             if arg_val.is_null_sentinel && want.returns_ptr() {
                 continue;
             }
+            let arg_line = self
+                .env
+                .expr_lines
+                .get(&(arg_ast as *const Expr as usize))
+                .copied()
+                .unwrap_or(self.current_line);
             if matches!(want, ParamType::AnyShape) {
                 if !arg_val.ty.is_shape() {
                     eprintln!(
@@ -1400,7 +1418,7 @@ impl<'a> FnLowerer<'a> {
                         name,
                         arg_val.ty.name()
                     );
-                    return Err("E024".to_string());
+                    return Err(CompileError::new("E024", &self.env.filename, arg_line));
                 }
                 continue;
             }
@@ -1444,7 +1462,7 @@ impl<'a> FnLowerer<'a> {
                     ),
                     (ParamType::AnyShape, _) => unreachable!(),
                 }
-                return Err("E024".to_string());
+                return Err(CompileError::new("E024", &self.env.filename, arg_line));
             }
         }
         Ok(())
@@ -1455,7 +1473,7 @@ impl<'a> FnLowerer<'a> {
         params: &[crate::compiler::ast::Param],
         body: &Expr,
         lowered_args: Vec<LoweredVal>,
-    ) -> Result<LoweredVal, String> {
+    ) -> Result<LoweredVal, CompileError> {
         let saved_bindings_len = self.bindings.len();
         let saved_expand = self.expand_map.clone();
         for (param, val) in params.iter().zip(lowered_args.into_iter()) {
@@ -1497,7 +1515,7 @@ impl<'a> FnLowerer<'a> {
         ret_ty: HirType,
         lowered_args: Vec<LoweredVal>,
         param_decls: Option<&[ParamType]>,
-    ) -> Result<LoweredVal, String> {
+    ) -> Result<LoweredVal, CompileError> {
         let mut arg_ids = Vec::with_capacity(lowered_args.len());
         for (i, val) in lowered_args.iter().enumerate() {
             let coerced = if let Some(want) = param_decls.and_then(|v| v.get(i)) {
@@ -1533,11 +1551,11 @@ impl<'a> FnLowerer<'a> {
         Ok(res)
     }
 
-    fn lower_io_read(&mut self, h: &Expr) -> Result<LoweredVal, String> {
+    fn lower_io_read(&mut self, h: &Expr) -> Result<LoweredVal, CompileError> {
         let hv = self.lower_expr(h)?;
         if hv.is_null_sentinel {
             eprintln!("note: ( expects handle, got null 0 (use I io stdin)");
-            return Err("E024".to_string());
+            return Err(self.err("E024"));
         }
         if hv.ty != HirType::Never && !HirType::Handle.accepts(&hv.ty) {
             eprintln!(
@@ -1545,16 +1563,16 @@ impl<'a> FnLowerer<'a> {
                 hv.ty.name(),
                 crate::compiler::ast::display::PrettyExpr::new(h, 0)
             );
-            return Err("E024".to_string());
+            return Err(self.err("E024"));
         }
         self.emit_runtime_owned(RuntimeOp::IoRead, vec![hv], HirType::DynRef)
     }
 
-    fn lower_io_write(&mut self, h: &Expr, s: &Expr) -> Result<LoweredVal, String> {
+    fn lower_io_write(&mut self, h: &Expr, s: &Expr) -> Result<LoweredVal, CompileError> {
         let hv = self.lower_expr(h)?;
         if hv.is_null_sentinel {
             eprintln!("note: ) expects handle, got null 0 (use I io stdout / stderr)");
-            return Err("E024".to_string());
+            return Err(self.err("E024"));
         }
         if hv.ty != HirType::Never && !HirType::Handle.accepts(&hv.ty) {
             eprintln!(
@@ -1562,7 +1580,7 @@ impl<'a> FnLowerer<'a> {
                 hv.ty.name(),
                 crate::compiler::ast::display::PrettyExpr::new(h, 0)
             );
-            return Err("E024".to_string());
+            return Err(self.err("E024"));
         }
         let sv = self.lower_expr(s)?;
         if sv.ty != HirType::Never && !HirType::Str.accepts(&sv.ty) {
@@ -1571,12 +1589,12 @@ impl<'a> FnLowerer<'a> {
                 sv.ty.name(),
                 crate::compiler::ast::display::PrettyExpr::new(s, 0)
             );
-            return Err("E024".to_string());
+            return Err(self.err("E024"));
         }
         self.emit_runtime_scalar(RuntimeOp::IoWrite, vec![hv, sv], HirType::Int)
     }
 
-    fn lower_money_op(&mut self, op: &Token, left: &Expr, right: &Expr) -> Result<LoweredVal, String> {
+    fn lower_money_op(&mut self, op: &Token, left: &Expr, right: &Expr) -> Result<LoweredVal, CompileError> {
         let lv = self.lower_expr(left)?;
         let rv = self.lower_expr(right)?;
         self.expect_not(&lv, &NOT_MONEY, "money arithmetic", left)?;
@@ -1590,7 +1608,7 @@ impl<'a> FnLowerer<'a> {
                     rhs: rv.id,
                 },
             ),
-            _ => return Err("E008".to_string()),
+            _ => return Err(self.err("E008")),
         };
         self.consume_or_drop_temp(&lv);
         self.consume_or_drop_temp(&rv);
@@ -1602,7 +1620,7 @@ impl<'a> FnLowerer<'a> {
         })
     }
 
-    fn lower_time_op(&mut self, op: &Token, left: &Expr, right: &Expr) -> Result<LoweredVal, String> {
+    fn lower_time_op(&mut self, op: &Token, left: &Expr, right: &Expr) -> Result<LoweredVal, CompileError> {
         let lv = self.lower_expr(left)?;
         let rv = self.lower_expr(right)?;
         let res_id = match op {
@@ -1614,7 +1632,7 @@ impl<'a> FnLowerer<'a> {
                     rhs: rv.id,
                 },
             ),
-            _ => return Err("E008".to_string()),
+            _ => return Err(self.err("E008")),
         };
         self.consume_or_drop_temp(&lv);
         self.consume_or_drop_temp(&rv);

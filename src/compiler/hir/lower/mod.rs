@@ -93,8 +93,9 @@ pub fn lower_module(exprs: &[Expr], opts: &LowerOptions) -> Result<HirModule, Co
                 });
             }
             Expr::Define(name, params, body, exported, ret_ty) => {
+                let fn_line = env.fn_lines.get(name).copied().unwrap_or(1);
                 check_param_shapes(name, params, ret_ty, &env.shapes)
-                    .map_err(|code| CompileError::new(&code, &opts.filename, 1))?;
+                    .map_err(|code| CompileError::new(&code, &opts.filename, fn_line))?;
                 if params.iter().any(|p| p.expand) {
                     if *exported {
                         exported_templates.push(HirTemplateSig {
@@ -109,8 +110,7 @@ pub fn lower_module(exprs: &[Expr], opts: &LowerOptions) -> Result<HirModule, Co
                     continue;
                 }
                 let hir_fn =
-                    lower_single_function(name, params, body, *exported, ret_ty, otel_span, &env)
-                        .map_err(|code| CompileError::new(&code, &opts.filename, 1))?;
+                    lower_single_function(name, params, body, *exported, ret_ty, otel_span, &env)?;
                 functions.push(hir_fn);
             }
             _ => {}
@@ -133,12 +133,15 @@ pub fn lower_single_function(
     ret_ty: &ParamType,
     otel_span: Option<String>,
     env: &ModuleLowerEnv,
-) -> Result<HirFunction, String> {
-    check_param_shapes(name, params, ret_ty, &env.shapes)?;
+) -> Result<HirFunction, CompileError> {
+    let fn_line = env.fn_lines.get(name).copied().unwrap_or(1);
+    check_param_shapes(name, params, ret_ty, &env.shapes)
+        .map_err(|code| CompileError::new(&code, &env.filename, fn_line))?;
     let final_name = compute_final_name(&env.module_name, &env.mangle_prefix, name, exported);
     let hir_return_type = HirType::from_param_type(ret_ty);
 
     let mut lowerer = FnLowerer::new(env);
+    lowerer.current_line = fn_line;
     let mut hir_params = Vec::with_capacity(params.len());
 
     for p in params {
@@ -184,7 +187,12 @@ pub fn lower_single_function(
             ret_ty.name(),
             body_val.ty.name()
         );
-        return Err("E024".to_string());
+        let body_line = env
+            .expr_lines
+            .get(&(body as *const Expr as usize))
+            .copied()
+            .unwrap_or(fn_line);
+        return Err(CompileError::new("E024", &env.filename, body_line));
     }
 
     if body_val.ty != HirType::Never {
@@ -229,6 +237,7 @@ pub fn lower_single_function(
         final_name,
         exported,
         is_main: name == "main",
+        line: fn_line,
         params: hir_params,
         return_type: ret_ty.clone(),
         hir_return_type,
@@ -246,8 +255,9 @@ pub fn lower_single_function(
 pub fn verify_single_expr(
     expr: &Expr,
     ctx: &mut crate::compiler::analysis::verify::VerificationContext,
-) -> Result<(), String> {
+) -> Result<(), CompileError> {
     let env = ModuleLowerEnv {
+        filename: "test.llm".to_string(),
         module_name: "test".to_string(),
         mangle_prefix: String::new(),
         parallel_threshold: 50,
@@ -262,6 +272,8 @@ pub fn verify_single_expr(
         ffi_modules: HashSet::new(),
         db_helpers: ctx.db_helpers.clone(),
         templates: HashMap::new(),
+        expr_lines: HashMap::new(),
+        fn_lines: HashMap::new(),
     };
     let mut lowerer = FnLowerer::new(&env);
     lowerer.expand_map = ctx.expand_map.clone();
@@ -304,6 +316,7 @@ pub fn verify_single_expr(
 
 pub(super) struct FnLowerer<'a> {
     pub(super) env: &'a ModuleLowerEnv,
+    pub(super) current_line: usize,
     pub(super) next_local: u32,
     pub(super) stmts: Vec<HirStmt>,
     pub(super) bindings: Vec<Binding>,
@@ -316,6 +329,7 @@ impl<'a> FnLowerer<'a> {
     pub(super) fn new(env: &'a ModuleLowerEnv) -> Self {
         Self {
             env,
+            current_line: 1,
             next_local: 0,
             stmts: Vec::new(),
             bindings: Vec::new(),
@@ -323,6 +337,10 @@ impl<'a> FnLowerer<'a> {
             live_owned: Vec::new(),
             parallel_depth: 0,
         }
+    }
+
+    pub(super) fn err(&self, msg: &str) -> CompileError {
+        CompileError::new(msg, &self.env.filename, self.current_line)
     }
 
     pub(super) fn alloc_local(&mut self) -> LocalId {
@@ -333,7 +351,12 @@ impl<'a> FnLowerer<'a> {
 
     pub(super) fn emit_let(&mut self, ty: HirType, rvalue: HirRvalue) -> LocalId {
         let id = self.alloc_local();
-        self.stmts.push(HirStmt::Let { id, ty, rvalue });
+        self.stmts.push(HirStmt::Let {
+            id,
+            ty,
+            rvalue,
+            line: self.current_line,
+        });
         id
     }
 
@@ -415,7 +438,7 @@ impl<'a> FnLowerer<'a> {
         bad: &[FieldType],
         what: &str,
         ast_expr: &Expr,
-    ) -> Result<(), String> {
+    ) -> Result<(), CompileError> {
         if let Some(ParamType::Kind(k)) = val.ty.to_param_type() {
             if bad.contains(&k) {
                 eprintln!(
@@ -424,7 +447,13 @@ impl<'a> FnLowerer<'a> {
                     k.name(),
                     crate::compiler::ast::display::PrettyExpr::new(ast_expr, 0)
                 );
-                return Err("E024".to_string());
+                let line = self
+                    .env
+                    .expr_lines
+                    .get(&(ast_expr as *const Expr as usize))
+                    .copied()
+                    .unwrap_or(self.current_line);
+                return Err(CompileError::new("E024", &self.env.filename, line));
             }
         }
         Ok(())
@@ -435,7 +464,7 @@ impl<'a> FnLowerer<'a> {
         op: RuntimeOp,
         args: Vec<LoweredVal>,
         ret_ty: HirType,
-    ) -> Result<LoweredVal, String> {
+    ) -> Result<LoweredVal, CompileError> {
         let arg_ids: Vec<LocalId> = args.iter().map(|v| v.id).collect();
         let res_id = self.emit_let(
             ret_ty.clone(),
@@ -459,7 +488,7 @@ impl<'a> FnLowerer<'a> {
         op: RuntimeOp,
         args: Vec<LoweredVal>,
         ret_ty: HirType,
-    ) -> Result<LoweredVal, String> {
+    ) -> Result<LoweredVal, CompileError> {
         let arg_ids: Vec<LocalId> = args.iter().map(|v| v.id).collect();
         let res_id = self.emit_let(
             ret_ty.clone(),
@@ -559,6 +588,7 @@ impl<'a> FnLowerer<'a> {
                     id: t_res,
                     ty: HirType::F64,
                     rvalue: HirRvalue::IntToFloat(then_val.id),
+                    line: self.current_line,
                 });
             }
             if !else_val.ty.is_f64() {
@@ -567,6 +597,7 @@ impl<'a> FnLowerer<'a> {
                     id: e_res,
                     ty: HirType::F64,
                     rvalue: HirRvalue::IntToFloat(else_val.id),
+                    line: self.current_line,
                 });
             }
         }
@@ -590,6 +621,7 @@ impl<'a> FnLowerer<'a> {
                         id: dup,
                         ty: res_ty.clone(),
                         rvalue: HirRvalue::Dup(t_res),
+                        line: self.current_line,
                     });
                     t_res = dup;
                 } else if then_val.own == Ownership::Owned {
@@ -601,6 +633,7 @@ impl<'a> FnLowerer<'a> {
                         id: dup,
                         ty: res_ty.clone(),
                         rvalue: HirRvalue::Dup(e_res),
+                        line: self.current_line,
                     });
                     e_res = dup;
                 } else if else_val.own == Ownership::Owned {
@@ -683,7 +716,13 @@ mod tests {
     fn try_lower_src(src: &str) -> Result<HirModule, CompileError> {
         let mut parser = Parser::new(Lexer::new(src), "unit.llm".to_string())?;
         let exprs = parser.parse_module()?;
-        lower_module(&exprs, &LowerOptions::default())
+        let opts = LowerOptions {
+            filename: "unit.llm".to_string(),
+            expr_lines: parser.expr_lines.clone(),
+            fn_lines: parser.fn_lines(),
+            ..LowerOptions::default()
+        };
+        lower_module(&exprs, &opts)
     }
 
     fn lower_src(src: &str) -> HirModule {
@@ -787,5 +826,37 @@ mod tests {
         // Raw 0 handle rejected in io read (E024)
         let io_err = try_lower_src(": bad:str\n    ( 0\n").unwrap_err();
         assert!(io_err.code.contains("E024"), "{:?}", io_err);
+    }
+
+    #[test]
+    fn reports_accurate_source_lines_across_multiline_functions() {
+        let src = ": sink:int s:str\n\
+                   \x20   0\n\
+                   : helper:int x:int\n\
+                   \x20   + $ x 1\n\
+                   : bad_uaf:int s:str\n\
+                   \x20   . @1 sink > s\n\
+                   \x20   sl $ s\n";
+        let err = try_lower_src(src).unwrap_err();
+        assert_eq!(err.code, "E004");
+        assert_eq!(err.line, 7, "expected UAF on line 7, got {:?}", err);
+
+        let src_call = ": ok:int x:int\n\
+                        \x20   $ x\n\
+                        : caller:int\n\
+                        \x20   L a 1\n\
+                        \x20   L b 2\n\
+                        \x20   @1 missing $ b\n";
+        let err_call = try_lower_src(src_call).unwrap_err();
+        assert_eq!(err_call.code, "E010");
+        assert_eq!(err_call.line, 6, "expected E010 on line 6, got {:?}", err_call);
+
+        let src_ret = ": ok:int\n\
+                       \x20   1\n\
+                       : wrong_ret:int\n\
+                       \x20   \"oops\"\n";
+        let err_ret = try_lower_src(src_ret).unwrap_err();
+        assert_eq!(err_ret.code, "E024");
+        assert_eq!(err_ret.line, 4, "expected E024 on line 4, got {:?}", err_ret);
     }
 }

@@ -57,6 +57,7 @@ pub struct Parser {
     prev_end_byte: usize,
     prev_end_line: usize,
     last_define_body_span: Option<(usize, usize, usize, usize)>,
+    pub expr_lines: std::collections::HashMap<usize, usize>,
 }
 
 impl Parser {
@@ -92,7 +93,33 @@ impl Parser {
             prev_end_byte: 0,
             prev_end_line: 1,
             last_define_body_span: None,
+            expr_lines: std::collections::HashMap::new(),
         })
+    }
+
+    pub fn fn_lines(&self) -> std::collections::HashMap<String, usize> {
+        let mut map = std::collections::HashMap::new();
+        for sp in &self.top_level_spans {
+            if sp.kind == "function" {
+                if let Some(ref name) = sp.name {
+                    map.insert(name.clone(), sp.start_line);
+                    map.insert(format!("{}__guarded", name), sp.start_line);
+                }
+            }
+        }
+        map
+    }
+
+    fn box_with_line(&mut self, expr: Expr, line: usize) -> Box<Expr> {
+        let boxed = Box::new(expr);
+        self.expr_lines.insert(&*boxed as *const Expr as usize, line);
+        boxed
+    }
+
+    fn parse_box(&mut self) -> Result<Box<Expr>, CompileError> {
+        let line = self.cur_start_line;
+        let expr = self.parse_expr()?;
+        Ok(self.box_with_line(expr, line))
     }
 
     fn push_scope(&mut self) {
@@ -241,32 +268,32 @@ impl Parser {
             }
             Token::Move => {
                 self.consume()?;
-                Expr::Move(Box::new(self.parse_expr()?))
+                Expr::Move(self.parse_box()?)
             }
             Token::Borrow => {
                 self.consume()?;
-                Expr::Borrow(Box::new(self.parse_expr()?))
+                Expr::Borrow(self.parse_box()?)
             }
             Token::MutBorrow => {
                 self.consume()?;
-                Expr::MutBorrow(Box::new(self.parse_expr()?))
+                Expr::MutBorrow(self.parse_box()?)
             }
             Token::Len => {
                 self.consume()?;
-                Expr::Len(Box::new(self.parse_expr()?))
+                Expr::Len(self.parse_box()?)
             }
             Token::StrSub => {
                 self.consume()?;
-                let s = self.parse_expr()?;
-                let b = self.parse_expr()?;
-                let l = self.parse_expr()?;
-                Expr::Sub(Box::new(s), Box::new(b), Box::new(l))
+                let s = self.parse_box()?;
+                let b = self.parse_box()?;
+                let l = self.parse_box()?;
+                Expr::Sub(s, b, l)
             }
             Token::Cat => {
                 self.consume()?;
-                let left = self.parse_expr()?;
-                let right = self.parse_expr()?;
-                Expr::Cat(Box::new(left), Box::new(right))
+                let left = self.parse_box()?;
+                let right = self.parse_box()?;
+                Expr::Cat(left, right)
             }
             Token::Let => {
                 self.consume()?;
@@ -275,13 +302,13 @@ impl Parser {
                     return Err(self.error("E022"));
                 }
                 if let Token::Identifier(name) = self.consume()? {
-                    let val = self.parse_expr()?;
+                    let val = self.parse_box()?;
                     self.add_variable(name.clone());
-                    let body = self.parse_expr()?;
+                    let body = self.parse_box()?;
                     if let Some(scope) = self.scopes.last_mut() {
                         scope.pop();
                     }
-                    Expr::Let(name, Box::new(val), Box::new(body))
+                    Expr::Let(name, val, body)
                 } else {
                     return Err(self.error("E002"));
                 }
@@ -340,7 +367,7 @@ impl Parser {
                 let body_start_byte = self.cur_start_byte;
                 let body_start_line = self.cur_start_line;
                 self.body_depth += 1;
-                let body = self.parse_expr();
+                let body = self.parse_box();
                 self.body_depth -= 1;
                 let body = body?;
                 if self.body_depth == 0 {
@@ -352,7 +379,7 @@ impl Parser {
                     ));
                 }
                 self.pop_scope();
-                Expr::Define(name, params, Box::new(body), false, ret_ty)
+                Expr::Define(name, params, body, false, ret_ty)
             }
             Token::Shape => {
                 self.consume()?;
@@ -388,30 +415,30 @@ impl Parser {
                 self.consume()?;
                 let name = if let Token::Identifier(s) = self.consume()? { s } else { return Err(self.error("E002")); };
                 let resolved_name = self.resolve_shape_name(name);
-                let count = self.parse_expr()?;
-                Expr::New(resolved_name, Box::new(count))
+                let count = self.parse_box()?;
+                Expr::New(resolved_name, count)
             }
             Token::Get => {
                 self.consume()?;
-                let inst = self.parse_expr()?;
+                let inst = self.parse_box()?;
                 let field = if let Token::Identifier(s) = self.consume()? { s } else { return Err(self.error("E002")); };
-                let idx = self.parse_expr()?;
-                Expr::Get(Box::new(inst), field, Box::new(idx))
+                let idx = self.parse_box()?;
+                Expr::Get(inst, field, idx)
             }
             Token::Set => {
                 self.consume()?;
-                let inst = self.parse_expr()?;
+                let inst = self.parse_box()?;
                 let field = if let Token::Identifier(s) = self.consume()? { s } else { return Err(self.error("E002")); };
-                let idx = self.parse_expr()?;
-                let val = self.parse_expr()?;
-                Expr::Set(Box::new(inst), field, Box::new(idx), Box::new(val))
+                let idx = self.parse_box()?;
+                let val = self.parse_box()?;
+                Expr::Set(inst, field, idx, val)
             }
             Token::Question => {
                 self.consume()?;
-                let cond = self.parse_expr()?;
-                let t = self.parse_expr()?;
-                let f = self.parse_expr()?;
-                Expr::If(Box::new(cond), Box::new(t), Box::new(f))
+                let cond = self.parse_box()?;
+                let t = self.parse_box()?;
+                let f = self.parse_box()?;
+                Expr::If(cond, t, f)
             }
             Token::Bang => {
                 self.consume()?;
@@ -423,8 +450,11 @@ impl Parser {
             }
             Token::Metadata => {
                 self.consume()?;
+                let tag_line = self.cur_start_line;
                 let tag = self.parse_expr()?;
+                let val_line = self.cur_start_line;
                 let val = self.parse_expr()?;
+                let target_line = self.cur_start_line;
                 let target = self.parse_expr()?;
                 if let Expr::String(tag_str) = &tag {
                     if tag_str == "guard" {
@@ -491,7 +521,11 @@ impl Parser {
                         }
                     }
                 }
-                Expr::Metadata(Box::new(tag), Box::new(val), Box::new(target))
+                Expr::Metadata(
+                    self.box_with_line(tag, tag_line),
+                    self.box_with_line(val, val_line),
+                    self.box_with_line(target, target_line),
+                )
             }
             Token::Export => {
                 self.consume()?;
@@ -508,13 +542,13 @@ impl Parser {
                 match &self.current_token {
                     Token::Str => {
                         self.consume()?;
-                        Expr::MoneyStr(Box::new(self.parse_expr()?))
+                        Expr::MoneyStr(self.parse_box()?)
                     }
                     Token::Add | Token::Sub | Token::Mul | Token::Div => {
                         let op = self.consume()?;
-                        let left = self.parse_expr()?;
-                        let right = self.parse_expr()?;
-                        Expr::MoneyOp(op, Box::new(left), Box::new(right))
+                        let left = self.parse_box()?;
+                        let right = self.parse_box()?;
+                        Expr::MoneyOp(op, left, right)
                     }
                     Token::Integer(i) => {
                         let val = *i;
@@ -542,12 +576,17 @@ impl Parser {
             Token::Apply(arity) => {
                 let arity = *arity;
                 self.consume()?;
-                let func = self.parse_expr()?;
-                let mut args = Vec::new();
+                let func = self.parse_box()?;
+                let mut args = Vec::with_capacity(arity);
+                let mut arg_lines = Vec::with_capacity(arity);
                 for _ in 0..arity {
+                    arg_lines.push(self.cur_start_line);
                     args.push(self.parse_expr()?);
                 }
-                Expr::Apply(Box::new(func), args)
+                for (slot, line) in args.iter().zip(arg_lines) {
+                    self.expr_lines.insert(slot as *const Expr as usize, line);
+                }
+                Expr::Apply(func, args)
             }
             Token::DeBruijn(index) => {
                 let val = *index;
@@ -556,41 +595,41 @@ impl Parser {
             }
             Token::Loc => {
                 self.consume()?;
-                let s = self.parse_expr()?;
-                let p = self.parse_expr()?;
-                Expr::Loc(Box::new(s), Box::new(p))
+                let s = self.parse_box()?;
+                let p = self.parse_box()?;
+                Expr::Loc(s, p)
             }
             Token::Reg => {
                 self.consume()?;
-                let s = self.parse_expr()?;
-                let r = self.parse_expr()?;
-                Expr::Reg(Box::new(s), Box::new(r))
+                let s = self.parse_box()?;
+                let r = self.parse_box()?;
+                Expr::Reg(s, r)
             }
             Token::Read => {
                 self.consume()?;
-                Expr::Read(Box::new(self.parse_expr()?))
+                Expr::Read(self.parse_box()?)
             }
             Token::Write => {
                 self.consume()?;
-                let h = self.parse_expr()?;
-                let s = self.parse_expr()?;
-                Expr::Write(Box::new(h), Box::new(s))
+                let h = self.parse_box()?;
+                let s = self.parse_box()?;
+                Expr::Write(h, s)
             }
             Token::Str => {
                 self.consume()?;
-                Expr::Str(Box::new(self.parse_expr()?))
+                Expr::Str(self.parse_box()?)
             }
             Token::Split => {
                 self.consume()?;
-                let s = self.parse_expr()?;
-                let d = self.parse_expr()?;
-                let i = self.parse_expr()?;
-                Expr::Split(Box::new(s), Box::new(d), Box::new(i))
+                let s = self.parse_box()?;
+                let d = self.parse_box()?;
+                let i = self.parse_box()?;
+                Expr::Split(s, d, i)
             }
             Token::Join => {
                 self.consume()?;
-                let left = self.parse_expr()?;
-                let right = self.parse_expr()?;
+                let left = self.parse_box()?;
+                let right = self.parse_box()?;
                 let key = match self.consume()? {
                     Token::String(k) => k,
                     _ => {
@@ -605,18 +644,18 @@ impl Parser {
                         return Err(self.error("E027"));
                     }
                 };
-                Expr::Join(Box::new(left), Box::new(right), key, out)
+                Expr::Join(left, right, key, out)
             }
             Token::Pack(arity) => {
                 let arity = *arity;
                 self.consume()?;
                 if arity == 1 {
-                    Expr::Pack(Box::new(self.parse_expr()?))
+                    Expr::Pack(self.parse_box()?)
                 } else {
-                    let s = self.parse_expr()?;
+                    let s = self.parse_box()?;
                     if let Token::String(shape_name) = self.consume()? {
                         let resolved_name = self.resolve_shape_name(shape_name);
-                        Expr::Unpack(Box::new(s), resolved_name)
+                        Expr::Unpack(s, resolved_name)
                     } else {
                         return Err(self.error("E002"));
                     }
@@ -624,52 +663,52 @@ impl Parser {
             }
             Token::PackRow => {
                 self.consume()?;
-                let inst = self.parse_expr()?;
-                let idx = self.parse_expr()?;
-                Expr::PackRow(Box::new(inst), Box::new(idx))
+                let inst = self.parse_box()?;
+                let idx = self.parse_box()?;
+                Expr::PackRow(inst, idx)
             }
             Token::PackRows => {
                 self.consume()?;
-                Expr::PackRows(Box::new(self.parse_expr()?))
+                Expr::PackRows(self.parse_box()?)
             }
             Token::OtelEmit(_) => {
                 self.consume()?;
-                let t = self.parse_expr()?;
-                let a1 = self.parse_expr()?;
-                let a2 = self.parse_expr()?;
-                let a3 = self.parse_expr()?;
-                Expr::OtelEmit(Box::new(t), Box::new(a1), Box::new(a2), Box::new(a3))
+                let t = self.parse_box()?;
+                let a1 = self.parse_box()?;
+                let a2 = self.parse_box()?;
+                let a3 = self.parse_box()?;
+                Expr::OtelEmit(t, a1, a2, a3)
             }
             Token::Map => {
                 self.consume()?;
-                let inst = self.parse_expr()?;
+                let inst = self.parse_box()?;
                 let field = if let Token::String(s) = self.consume()? { s } else { return Err(self.error("E002")); };
-                let func = self.parse_expr()?;
-                Expr::Map(Box::new(inst), field, Box::new(func))
+                let func = self.parse_box()?;
+                Expr::Map(inst, field, func)
             }
             Token::Filter => {
                 self.consume()?;
-                let inst = self.parse_expr()?;
-                let func = self.parse_expr()?;
-                Expr::Filter(Box::new(inst), Box::new(func))
+                let inst = self.parse_box()?;
+                let func = self.parse_box()?;
+                Expr::Filter(inst, func)
             }
             Token::Panic => {
                 self.consume()?;
-                Expr::Panic(Box::new(self.parse_expr()?))
+                Expr::Panic(self.parse_box()?)
             }
             Token::Trap => {
                 self.consume()?;
-                let try_expr = self.parse_expr()?;
-                let fallback_expr = self.parse_expr()?;
-                Expr::Trap(Box::new(try_expr), Box::new(fallback_expr))
+                let try_expr = self.parse_box()?;
+                let fallback_expr = self.parse_box()?;
+                Expr::Trap(try_expr, fallback_expr)
             }
             Token::TimeNow => {
                 self.consume()?;
                 if let Token::Add | Token::Sub = self.current_token {
                     let op = self.consume()?;
-                    let left = self.parse_expr()?;
-                    let right = self.parse_expr()?;
-                    Expr::TimeOp(op, Box::new(left), Box::new(right))
+                    let left = self.parse_box()?;
+                    let right = self.parse_box()?;
+                    Expr::TimeOp(op, left, right)
                 } else {
                     Expr::TimeNow
                 }
@@ -684,65 +723,65 @@ impl Parser {
             }
             Token::TimeGet => {
                 self.consume()?;
-                let t = self.parse_expr()?;
-                let i = self.parse_expr()?;
-                Expr::TimeGet(Box::new(t), Box::new(i))
+                let t = self.parse_box()?;
+                let i = self.parse_box()?;
+                Expr::TimeGet(t, i)
             }
             Token::TimeSet => {
                 self.consume()?;
-                let y = self.parse_expr()?;
-                let m = self.parse_expr()?;
-                let d = self.parse_expr()?;
-                let h = self.parse_expr()?;
-                let mn = self.parse_expr()?;
-                let sc = self.parse_expr()?;
-                Expr::TimeSet(Box::new(y), Box::new(m), Box::new(d), Box::new(h), Box::new(mn), Box::new(sc))
+                let y = self.parse_box()?;
+                let m = self.parse_box()?;
+                let d = self.parse_box()?;
+                let h = self.parse_box()?;
+                let mn = self.parse_box()?;
+                let sc = self.parse_box()?;
+                Expr::TimeSet(y, m, d, h, mn, sc)
             }
             Token::Env => {
                 self.consume()?;
-                Expr::Env(Box::new(self.parse_expr()?))
+                Expr::Env(self.parse_box()?)
             }
             Token::FileOpen => {
                 self.consume()?;
-                let path = self.parse_expr()?;
-                let mode = self.parse_expr()?;
-                Expr::FileOpen(Box::new(path), Box::new(mode))
+                let path = self.parse_box()?;
+                let mode = self.parse_box()?;
+                Expr::FileOpen(path, mode)
             }
             Token::HttpClient => {
                 self.consume()?;
-                let method = self.parse_expr()?;
-                let url = self.parse_expr()?;
-                let body = self.parse_expr()?;
-                Expr::HttpClient(Box::new(method), Box::new(url), Box::new(body))
+                let method = self.parse_box()?;
+                let url = self.parse_box()?;
+                let body = self.parse_box()?;
+                Expr::HttpClient(method, url, body)
             }
             Token::HttpServer => {
                 self.consume()?;
-                let op = self.parse_expr()?;
-                let arg = self.parse_expr()?;
-                Expr::HttpServer(Box::new(op), Box::new(arg))
+                let op = self.parse_box()?;
+                let arg = self.parse_box()?;
+                Expr::HttpServer(op, arg)
             }
             Token::HttpHeader => {
                 self.consume()?;
-                let req = self.parse_expr()?;
-                let name = self.parse_expr()?;
-                Expr::HttpHeader(Box::new(req), Box::new(name))
+                let req = self.parse_box()?;
+                let name = self.parse_box()?;
+                Expr::HttpHeader(req, name)
             }
             Token::Router => {
                 self.parse_router()?
             }
             Token::Dot => {
                 self.consume()?;
-                let e1 = self.parse_expr()?;
-                let e2 = self.parse_expr()?;
-                Expr::Seq(Box::new(e1), Box::new(e2))
+                let e1 = self.parse_box()?;
+                let e2 = self.parse_box()?;
+                Expr::Seq(e1, e2)
             }
             Token::Add | Token::Sub | Token::Mul | Token::Div |
             Token::Eq | Token::Lt | Token::Gt | 
             Token::BitAnd | Token::BitOr | Token::BitXor => {
                 let op = self.consume()?;
-                let left = self.parse_expr()?;
-                let right = self.parse_expr()?;
-                Expr::BinaryOp(op, Box::new(left), Box::new(right))
+                let left = self.parse_box()?;
+                let right = self.parse_box()?;
+                Expr::BinaryOp(op, left, right)
             }
             _ => return Err(self.error("E001")),
         };
@@ -752,6 +791,7 @@ impl Parser {
     pub fn parse_module(&mut self) -> Result<Vec<Expr>, CompileError> {
         let mut expressions = Vec::new();
         self.top_level_spans.clear();
+        self.expr_lines.clear();
         while self.current_token != Token::EOF {
             let start_byte = self.cur_start_byte;
             let start_line = self.cur_start_line;

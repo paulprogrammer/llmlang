@@ -513,7 +513,7 @@ mod tests {
         assert_eq!(diag_ok, "No errors found");
 
         let bad_file = dir.join("bad_sem.llm");
-        std::fs::write(&bad_file, ": bad:int s:str\n    $ s\n").unwrap();
+        std::fs::write(&bad_file, ": ok:int\n    1\n: bad:int s:str\n    $ s\n").unwrap();
         let diag_sem = state
             .call_tool(
                 "get_diagnostics",
@@ -521,6 +521,7 @@ mod tests {
             )
             .unwrap();
         assert!(diag_sem.starts_with("Error:"), "{}", diag_sem);
+        assert!(diag_sem.contains(":4)"), "expected line 4 diagnostic, got {}", diag_sem);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
