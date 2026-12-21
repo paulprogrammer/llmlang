@@ -199,7 +199,7 @@ jobs:
         files: |
           llmlang-*.tar.gz
         draft: false
-        prerelease: false
+        prerelease: ${{ contains(inputs.tag || github.ref_name, '-') }}
         generate_release_notes: true
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

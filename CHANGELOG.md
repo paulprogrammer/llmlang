@@ -1,6 +1,22 @@
 # Changelog
 
-All notable changes to llmlang. Versions follow [SemVer](https://semver.org/) (see `RELEASE_GUIDE.md`); entries are grouped by kind, newest release first. Commit hashes point at the change itself.
+All notable changes to llmlang. Versions follow [SemVer](https://semver.org/) (see `docs/design/release-and-soak.md`); entries are grouped by kind, newest release first. Commit hashes point at the change itself.
+
+## [1.0.0-rc.1] - 2026-12-21
+
+Pre-1.0 release candidate freezing the `1.x` language/ABI contract (`STABILITY.md`), adding dynamic 3rd-party DB driver plugins, transparent per-thread regex caching, cross-architecture FP state parity, compiler fuzz/depth hardening, build caching, and consolidated documentation.
+
+### Added
+- **3rd-party dynamic database driver loading (`LlmDriverV1`).** Added the standalone public C SDK header `include/llmlang_driver.h` (packaged under `prebuilt/driver-sdk/`), `dlopen` loader with strict path/permission/ABI/collision validation (`400`/`403`/`404`/`409`), explicit runtime loading (`I db load_driver`), environment autoloading (`LLM_DB_DRIVER_PATH`), `-I` `component.toml` `plugin` auto-implication, shutdown cleanup hook, and positive/negative + sanitizer integration tests. (`f1cf7bd`, `85d1f9c`)
+- **OS-thread-local LRU regex cache (`sr`).** Added a per-OS-thread 64-entry LRU cache inside `src/runtime/strings.c` (`llm_reg`) with `REG_EXTENDED | REG_NOSUB`, `FIFO`/`off` policies, thread-exit/teardown cleanup, `LLM_REGEX_CACHE_SIZE`/`LLM_REGEX_CACHE_POLICY` env overrides, and `I str regex_cache_{config,clear,stats}`. (`86a0ac2`)
+- **Recursion depth guard (`E030`) & deterministic fuzz/property suites.** Added a 128-level expression nesting guard (`E030`) in parser and HIR lowering plus zero-dependency deterministic fuzz and property tests across frontend, `PrettyExpr`, `sql_params`, `lib/http`, `lib/json`, `lib/multipart`, and `lib/jose`. (`0042d85`)
+- **Fingerprint build cache for `llmlang test` & multi-hour soak runbook.** Added SHA-256 content/toolchain/`.llmi` caching (`LLM_TEST_CACHE_DIR`, disable via `off`/`0`, `3d13774`), and upgraded `tests/soak/run_soak.sh` with `--profile quick|medium|overnight`, `--dry-run`, CSV/JSON telemetry, and `/proc/<pid>/fd` leak assertions (`6098a11`).
+- **Formal 1.0 stability contract & SDK documentation.** Added `STABILITY.md` backed by automated freeze tests (`tests/compiler/stability_contract.rs`) and `docs/driver-sdk.md`. (`259859a`)
+
+### Changed
+- **Exact `=` lowering in HTTP router (`rt`).** Lowered HTTP methods and static `rt` paths without `:param` directly to exact equality (`=`, `llm_str_eq`) instead of `sr`, escaping regex metacharacters in dynamic `:param` literals. (`86a0ac2`)
+- **Per-task FP control state on AArch64 and RISC-V.** Saved/restored `FPCR` in `src/runtime/ctx_aarch64.S` and `fcsr` in `src/runtime/ctx_riscv64.S`, matching x86-64 parity. (`6fa85db`)
+- **Non-test `// SAFETY:` audit & doc consolidation.** Documented safety invariants across all remaining non-test `unsafe` sites in `src/` and `lib/` (`3d13774`), and consolidated 25 root `.md` files into 6 root files plus `docs/` and `docs/design/` (`bbbf931`).
 
 ## [0.8.0] - 2026-12-21
 
