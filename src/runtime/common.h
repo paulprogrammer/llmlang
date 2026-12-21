@@ -324,6 +324,8 @@ long llm_otel_get_context();
 
 long llm_emit_async(long type, long arg1, long arg2, long arg3);
 void llm_emit_wait_all();
+void llm_shutdown_pool(long timeout_ms);
+__attribute__((weak)) void llm_runtime_shutdown(void);
 
 long llm_http_client(long method, long url, long body); // core trampoline to the fetch component
 __attribute__((weak)) long llm_http_server(long op, long arg);

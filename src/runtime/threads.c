@@ -1,4 +1,5 @@
 #include "common.h"
+#include <errno.h>
 
 // Defined as global constants in the LLVM module
 extern const long llm_max_threads;
@@ -17,7 +18,9 @@ typedef struct {
     int head, tail, count;
     pthread_mutex_t mutex;
     pthread_cond_t cond;
+    pthread_cond_t done_cond;
     pthread_t* threads;
+    int workers_alive;
     int shutdown;
 } llm_pool_t;
 
@@ -71,12 +74,15 @@ static void llm_do_work() {
 }
 
 void* llm_worker(void* arg) {
+    (void)arg;
     while (1) {
         pthread_mutex_lock(&pool->mutex);
         while (pool->count == 0 && !pool->shutdown) {
             pthread_cond_wait(&pool->cond, &pool->mutex);
         }
-        if (pool->shutdown) {
+        if (pool->count == 0 && pool->shutdown) {
+            pool->workers_alive--;
+            pthread_cond_broadcast(&pool->done_cond);
             pthread_mutex_unlock(&pool->mutex);
             break;
         }
@@ -94,6 +100,8 @@ void llm_init_pool() {
     
     pthread_mutex_init(&pool->mutex, NULL);
     pthread_cond_init(&pool->cond, NULL);
+    pthread_cond_init(&pool->done_cond, NULL);
+    pool->workers_alive = (int)llm_max_threads;
     for (int i = 0; i < llm_max_threads; i++) {
         pthread_create(&pool->threads[i], NULL, llm_worker, NULL);
     }
@@ -107,7 +115,7 @@ long llm_fork(long fn_ptr, long arg_ptr) {
     pthread_cond_init(&handle->cond, NULL);
 
     pthread_mutex_lock(&pool->mutex);
-    if (pool->count < llm_queue_size) {
+    if (!pool->shutdown && pool->count < llm_queue_size) {
         llm_work_item_t* work = &pool->queue[pool->tail];
         work->fn = (void* (*)(void*))fn_ptr;
         work->arg = (void*)arg_ptr;
@@ -184,4 +192,62 @@ long llm_join(long handle_ptr) {
         }
         pthread_mutex_unlock(&handle->mutex);
     }
+}
+
+static long llm_env_shutdown_timeout_ms(void) {
+    const char* raw = getenv("LLM_SHUTDOWN_TIMEOUT_MS");
+    if (!raw || !*raw) return 5000;
+    char* end = NULL;
+    long val = strtol(raw, &end, 10);
+    if (end == raw || *end != '\0' || val < 0) return 5000;
+    if (val > 600000) return 600000;
+    return val;
+}
+
+void llm_shutdown_pool(long timeout_ms) {
+    llm_pool_t* p = pool;
+    if (!p) return;
+    if (timeout_ms < 0) timeout_ms = 0;
+
+    pthread_mutex_lock(&p->mutex);
+    p->shutdown = 1;
+    pthread_cond_broadcast(&p->cond);
+
+    if (timeout_ms > 0 && p->workers_alive > 0) {
+        struct timespec deadline;
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_sec += timeout_ms / 1000;
+        deadline.tv_nsec += (timeout_ms % 1000) * 1000000L;
+        if (deadline.tv_nsec >= 1000000000L) {
+            deadline.tv_sec += 1;
+            deadline.tv_nsec -= 1000000000L;
+        }
+        while (p->workers_alive > 0) {
+            int rc = pthread_cond_timedwait(&p->done_cond, &p->mutex, &deadline);
+            if (rc == ETIMEDOUT) break;
+        }
+    }
+    int still_alive = (p->workers_alive > 0);
+    pthread_mutex_unlock(&p->mutex);
+
+    if (!still_alive) {
+        for (int i = 0; i < llm_max_threads; i++) {
+            pthread_join(p->threads[i], NULL);
+        }
+        pthread_mutex_destroy(&p->mutex);
+        pthread_cond_destroy(&p->cond);
+        pthread_cond_destroy(&p->done_cond);
+        free(p->queue);
+        free(p->threads);
+        free(p);
+        pool = NULL;
+    } else {
+        for (int i = 0; i < llm_max_threads; i++) {
+            pthread_detach(p->threads[i]);
+        }
+    }
+}
+
+__attribute__((weak)) void llm_runtime_shutdown(void) {
+    llm_shutdown_pool(llm_env_shutdown_timeout_ms());
 }

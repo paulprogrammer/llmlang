@@ -9,6 +9,7 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 fn new_rt_string(s: &str) -> c_long {
     let b = s.as_bytes();
@@ -129,15 +130,18 @@ struct EmissionTask {
 struct EmissionState {
     queue: VecDeque<EmissionTask>,
     shutdown: bool,
+    alive: bool,
     worker: Option<JoinHandle<()>>,
 }
 
 static G_EMISSION: Mutex<EmissionState> = Mutex::new(EmissionState {
     queue: VecDeque::new(),
     shutdown: false,
+    alive: false,
     worker: None,
 });
 static G_EMISSION_CV: Condvar = Condvar::new();
+static G_EMISSION_DONE_CV: Condvar = Condvar::new();
 static G_OTEL_HTTP_WARNED: AtomicBool = AtomicBool::new(false);
 
 fn run_emission_task(task: EmissionTask) {
@@ -200,7 +204,11 @@ fn emission_flusher_thread() {
             }
             match st.queue.pop_front() {
                 Some(t) => t,
-                None if st.shutdown => break,
+                None if st.shutdown => {
+                    st.alive = false;
+                    G_EMISSION_DONE_CV.notify_all();
+                    break;
+                }
                 None => continue,
             }
         };
@@ -214,6 +222,7 @@ pub extern "C" fn llm_emit_async(ty: c_long, arg1: c_long, arg2: c_long, arg3: c
     if st.worker.is_none() {
         st.shutdown = false;
         if let Ok(handle) = std::thread::Builder::new().spawn(emission_flusher_thread) {
+            st.alive = true;
             st.worker = Some(handle);
         }
     }
@@ -222,24 +231,56 @@ pub extern "C" fn llm_emit_async(ty: c_long, arg1: c_long, arg2: c_long, arg3: c
     0
 }
 
+pub(crate) fn shutdown_otel(timeout_ms: Option<u64>) -> bool {
+    let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+    let mut st = G_EMISSION.lock().unwrap_or_else(|e| e.into_inner());
+    if st.worker.is_none() && !st.alive {
+        st.shutdown = false;
+        return true;
+    }
+    st.shutdown = true;
+    G_EMISSION_CV.notify_one();
+    while st.alive {
+        match deadline {
+            None => {
+                st = G_EMISSION_DONE_CV.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            Some(dl) => {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (next, res) = G_EMISSION_DONE_CV
+                    .wait_timeout(st, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                st = next;
+                if res.timed_out() && st.alive {
+                    break;
+                }
+            }
+        }
+    }
+    let drained = !st.alive;
+    let handle = st.worker.take();
+    if drained {
+        if st.queue.is_empty() {
+            st.queue = VecDeque::new();
+        }
+        st.shutdown = false;
+    }
+    drop(st);
+
+    if drained {
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
+    drained
+}
+
 #[no_mangle]
 pub extern "C" fn llm_emit_wait_all() {
-    let handle = {
-        let mut st = G_EMISSION.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(h) = st.worker.take() else {
-            return;
-        };
-        st.shutdown = true;
-        G_EMISSION_CV.notify_one();
-        h
-    };
-    let _ = handle.join();
-    // Release VecDeque backing memory so Valgrind sees 0 bytes in use at exit.
-    let mut st = G_EMISSION.lock().unwrap_or_else(|e| e.into_inner());
-    if st.queue.is_empty() {
-        st.queue = VecDeque::new();
-    }
-    st.shutdown = false;
+    let _ = shutdown_otel(None);
 }
 
 #[no_mangle]

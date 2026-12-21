@@ -226,12 +226,12 @@ impl<'ctx> CodeGen<'ctx> {
         }
 
         if func.is_main {
-            let wait_all_fn = self.get_or_add_external_fn(
-                "llm_emit_wait_all",
+            let shutdown_fn = self.get_or_add_external_fn(
+                "llm_runtime_shutdown",
                 self.context.void_type().fn_type(&[], false),
             );
             self.builder
-                .build_call(wait_all_fn, &[], "wait_all")
+                .build_call(shutdown_fn, &[], "runtime_shutdown")
                 .unwrap();
         }
 

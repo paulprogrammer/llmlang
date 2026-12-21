@@ -2,9 +2,10 @@ use std::cell::{Cell, UnsafeCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{c_int, c_long, c_ulong, c_void, CStr};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crate::otel::OtelStack;
 use crate::raw;
@@ -101,6 +102,10 @@ static G_LIVE_TASKS: AtomicI64 = AtomicI64::new(0);
 static G_STACK_SIZE: AtomicUsize = AtomicUsize::new(0);
 static G_PAGE: AtomicUsize = AtomicUsize::new(4096);
 static G_PANIC_HOOK: Mutex<Option<raw::TaskPanicHookFn>> = Mutex::new(None);
+static G_CARRIERS_CANCEL: AtomicBool = AtomicBool::new(false);
+static G_CARRIER_HANDLES: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+static G_CARRIER_ALIVE: Mutex<usize> = Mutex::new(0);
+static G_CARRIER_DONE_CV: Condvar = Condvar::new();
 
 thread_local! {
     static TL_CARRIER: Cell<Option<&'static LlmCarrier>> = const { Cell::new(None) };
@@ -420,13 +425,22 @@ fn carrier_main(c: &'static LlmCarrier) {
     sys::block_async_signals();
 
     loop {
+        if G_CARRIERS_CANCEL.load(Ordering::Acquire) {
+            break;
+        }
         drain_inbox(c);
         loop {
+            if G_CARRIERS_CANCEL.load(Ordering::Acquire) {
+                break;
+            }
             // SAFETY: pops from this carrier's own run queue without switching.
             let next = unsafe { c.with_local(|loc| loc.run_queue.pop_front()) };
             let Some(t) = next else { break };
             // SAFETY: `t` is ready and owned by this carrier.
             unsafe { run_task(c, t) };
+        }
+        if G_CARRIERS_CANCEL.load(Ordering::Acquire) {
+            break;
         }
         // SAFETY: polls reactor and fires expired timers on this carrier's own thread.
         unsafe {
@@ -465,6 +479,58 @@ fn carrier_main(c: &'static LlmCarrier) {
             });
         }
     }
+
+    // Release cached task stacks before carrier exit so Valgrind reports zero leaks.
+    let map_size = G_STACK_SIZE.load(Ordering::Acquire) + G_PAGE.load(Ordering::Acquire);
+    // SAFETY: runs on `c`'s own carrier thread before exit; no further task switches occur.
+    unsafe {
+        c.with_local(|loc| {
+            while let Some(m) = loc.stack_cache.pop() {
+                sys::stack_munmap(m, map_size);
+            }
+        });
+    }
+    TL_CARRIER.with(|cell| cell.set(None));
+    let mut alive = G_CARRIER_ALIVE.lock().unwrap_or_else(|e| e.into_inner());
+    *alive = alive.saturating_sub(1);
+    if *alive == 0 {
+        G_CARRIER_DONE_CV.notify_all();
+    }
+}
+
+pub(crate) fn shutdown_carriers(timeout_ms: u64) -> bool {
+    let Some(carriers) = G_CARRIERS.get() else {
+        return true;
+    };
+    G_CARRIERS_CANCEL.store(true, Ordering::Release);
+    for c in *carriers {
+        c.wake.notify();
+    }
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut alive = G_CARRIER_ALIVE.lock().unwrap_or_else(|e| e.into_inner());
+    while *alive > 0 {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let (next, res) = G_CARRIER_DONE_CV
+            .wait_timeout(alive, rem)
+            .unwrap_or_else(|e| e.into_inner());
+        alive = next;
+        if res.timed_out() && *alive > 0 {
+            break;
+        }
+    }
+    let drained = *alive == 0;
+    drop(alive);
+
+    let handles = std::mem::take(&mut *G_CARRIER_HANDLES.lock().unwrap_or_else(|e| e.into_inner()));
+    if drained {
+        for h in handles {
+            let _ = h.join();
+        }
+    }
+    drained
 }
 
 fn ensure_tasks() -> &'static [LlmCarrier] {
@@ -507,11 +573,17 @@ fn ensure_tasks() -> &'static [LlmCarrier] {
             });
         }
         let leaked: &'static [LlmCarrier] = Box::leak(carriers.into_boxed_slice());
+        let mut handles = Vec::with_capacity(ncar);
         for c in leaked {
-            let _ = std::thread::Builder::new()
+            if let Ok(h) = std::thread::Builder::new()
                 .stack_size(256 * 1024)
-                .spawn(move || carrier_main(c));
+                .spawn(move || carrier_main(c))
+            {
+                handles.push(h);
+            }
         }
+        *G_CARRIER_ALIVE.lock().unwrap_or_else(|e| e.into_inner()) = handles.len();
+        *G_CARRIER_HANDLES.lock().unwrap_or_else(|e| e.into_inner()) = handles;
         leaked
     })
 }

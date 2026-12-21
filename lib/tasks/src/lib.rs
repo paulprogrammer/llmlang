@@ -96,7 +96,7 @@ pub mod raw {
 
 pub(crate) use scheduler::with_current_task_otel_stack;
 
-pub use blocking::{blocking, llm_rt_blocking};
+pub use blocking::{blocking, llm_rt_blocking, shutdown_blocking_pool};
 pub use scheduler::{
     llm_in_task, llm_monotonic_ns, llm_task_carrier_count, llm_task_carrier_index,
     llm_task_current, llm_task_get_data, llm_task_live_count, llm_task_park,
@@ -105,6 +105,35 @@ pub use scheduler::{
     wait_fds, LlmTask,
 };
 pub use sync::{llm_waitq_broadcast, llm_waitq_signal, llm_waitq_wait, TaskMutex, TaskWaitQueue};
+
+#[cfg(not(any(test, feature = "stubs")))]
+extern "C" {
+    fn llm_shutdown_pool(timeout_ms: c_long);
+}
+
+#[cfg(any(test, feature = "stubs"))]
+unsafe extern "C" fn llm_shutdown_pool(_timeout_ms: c_long) {}
+
+fn remaining_ms(deadline: std::time::Instant) -> u64 {
+    deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .as_millis() as u64
+}
+
+/// Bounded graceful shutdown: drains compute and blocking worker pools up to
+/// `LLM_SHUTDOWN_TIMEOUT_MS` (default 5000 ms), flushes pending OTel emissions,
+/// and cancels/terminates service carrier threads.
+#[no_mangle]
+pub extern "C" fn llm_runtime_shutdown() {
+    let timeout_ms = scheduler::env_long("LLM_SHUTDOWN_TIMEOUT_MS", 5000, 0, 600_000) as u64;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+
+    // SAFETY: `llm_shutdown_pool` drains and joins compute workers within timeout.
+    unsafe { llm_shutdown_pool(remaining_ms(deadline) as c_long) };
+    let _ = blocking::shutdown_blocking_pool(remaining_ms(deadline));
+    let _ = otel::shutdown_otel(Some(remaining_ms(deadline)));
+    let _ = scheduler::shutdown_carriers(remaining_ms(deadline).max(50));
+}
 
 #[cfg(feature = "stubs")]
 pub mod stubs {
