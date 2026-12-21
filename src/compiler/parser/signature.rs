@@ -168,9 +168,8 @@ pub struct Signature {
     pub returns: HashMap<String, ParamType>,
 }
 
-/// Parses `.llmi` text. Function lines are `: name arity -> ret_type [param:type ...]`;
-/// shape lines are `# Name field:type ...`; a `@ffi` line marks a C component module.
-pub fn parse_signature(content: &str) -> Result<Signature, String> {
+/// Parses `.llmi` text, returning `(code, explanation)` on failure.
+pub fn parse_signature_detailed(content: &str) -> Result<Signature, (String, String)> {
     let mut funcs = Vec::new();
     let mut shapes = Vec::new();
     let mut params = HashMap::new();
@@ -186,12 +185,16 @@ pub fn parse_signature(content: &str) -> Result<Signature, String> {
         } else if let Some(rest) = line.strip_prefix(':') {
             let parts: Vec<&str> = rest.split_whitespace().collect();
             if parts.len() < 2 {
-                eprintln!("note: malformed interface entry ':{}'", rest);
-                return Err("E022".to_string());
+                return Err((
+                    "E022".to_string(),
+                    format!("malformed interface entry ':{}'", rest),
+                ));
             }
             let Ok(arity) = parts[1].parse::<usize>() else {
-                eprintln!("note: invalid arity in interface entry ':{}'", rest);
-                return Err("E022".to_string());
+                return Err((
+                    "E022".to_string(),
+                    format!("invalid arity in interface entry ':{}'", rest),
+                ));
             };
             let mut ret_ty: Option<ParamType> = None;
             let mut typed: Vec<&str> = Vec::new();
@@ -200,38 +203,48 @@ pub fn parse_signature(content: &str) -> Result<Signature, String> {
                 let tok = parts[k];
                 if tok == "->" && k + 1 < parts.len() {
                     let Some(rt) = ParamType::parse_builtin(parts[k + 1]) else {
-                        eprintln!("note: unknown return type '{}' in interface '{}'", parts[k + 1], parts[0]);
-                        return Err("E022".to_string());
+                        return Err((
+                            "E022".to_string(),
+                            format!("unknown return type '{}' in interface '{}'", parts[k + 1], parts[0]),
+                        ));
                     };
                     ret_ty = Some(rt);
                     k += 1;
                 } else if tok.contains(':') {
                     typed.push(tok);
                 } else {
-                    eprintln!("note: unexpected token '{}' in interface '{}'", tok, parts[0]);
-                    return Err("E022".to_string());
+                    return Err((
+                        "E022".to_string(),
+                        format!("unexpected token '{}' in interface '{}'", tok, parts[0]),
+                    ));
                 }
                 k += 1;
             }
             let Some(rt) = ret_ty else {
-                eprintln!("note: interface function '{}' must declare a return type (-> type)", parts[0]);
-                return Err("E022".to_string());
+                return Err((
+                    "E022".to_string(),
+                    format!("interface function '{}' must declare a return type (-> type)", parts[0]),
+                ));
             };
             if typed.len() != arity {
-                eprintln!(
-                    "note: interface function '{}' (arity {}) must declare param:type for every parameter",
-                    parts[0], arity
-                );
-                return Err("E022".to_string());
+                return Err((
+                    "E022".to_string(),
+                    format!(
+                        "interface function '{}' (arity {}) must declare param:type for every parameter",
+                        parts[0], arity
+                    ),
+                ));
             }
             let mut param_types = Vec::with_capacity(arity);
             for p in &typed {
                 let Some((pname, t)) = p.split_once(':') else {
-                    return Err("E022".to_string());
+                    return Err(("E022".to_string(), format!("malformed parameter '{}' in '{}'", p, parts[0])));
                 };
                 let Some(pt) = ParamType::parse_builtin(t) else {
-                    eprintln!("note: interface parameter '{}:{}' of '{}' has unknown type", pname, t, parts[0]);
-                    return Err("E022".to_string());
+                    return Err((
+                        "E022".to_string(),
+                        format!("interface parameter '{}:{}' of '{}' has unknown type", pname, t, parts[0]),
+                    ));
                 };
                 param_types.push(pt);
             }
@@ -241,31 +254,45 @@ pub fn parse_signature(content: &str) -> Result<Signature, String> {
         } else if line.starts_with('#') {
             let parts: Vec<&str> = line.split_whitespace().collect();
             if parts.len() < 2 {
-                eprintln!("note: malformed shape interface entry '{}'", line);
-                return Err("E022".to_string());
+                return Err((
+                    "E022".to_string(),
+                    format!("malformed shape interface entry '{}'", line),
+                ));
             }
             let name = parts[1].to_string();
             let mut fields = Vec::new();
             let mut types = Vec::new();
             for p in &parts[2..] {
                 let Some((f, t)) = p.split_once(':') else {
-                    eprintln!("note: interface field '{}' on '{}' must declare a type (field:type)", p, name);
-                    return Err("E022".to_string());
+                    return Err((
+                        "E022".to_string(),
+                        format!("interface field '{}' on '{}' must declare a type (field:type)", p, name),
+                    ));
                 };
                 let Some(ft) = FieldType::parse(t) else {
-                    eprintln!("note: interface field '{}:{}' on '{}' has unknown type", f, t, name);
-                    return Err("E022".to_string());
+                    return Err((
+                        "E022".to_string(),
+                        format!("interface field '{}:{}' on '{}' has unknown type", f, t, name),
+                    ));
                 };
                 fields.push(f.to_string());
                 types.push(ft);
             }
             shapes.push((name, fields, types));
         } else {
-            eprintln!("note: unexpected line in interface file: '{}'", line);
-            return Err("E022".to_string());
+            return Err((
+                "E022".to_string(),
+                format!("unexpected line in interface file: '{}'", line),
+            ));
         }
     }
     Ok(Signature { funcs, shapes, ffi, params, returns })
+}
+
+/// Parses `.llmi` text. Function lines are `: name arity -> ret_type [param:type ...]`;
+/// shape lines are `# Name field:type ...`; a `@ffi` line marks a C component module.
+pub fn parse_signature(content: &str) -> Result<Signature, String> {
+    parse_signature_detailed(content).map_err(|(code, _)| code)
 }
 
 #[cfg(test)]

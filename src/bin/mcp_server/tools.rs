@@ -522,6 +522,17 @@ mod tests {
             .unwrap();
         assert!(diag_sem.starts_with("Error:"), "{}", diag_sem);
         assert!(diag_sem.contains(":4)"), "expected line 4 diagnostic, got {}", diag_sem);
+        assert!(diag_sem.contains("expected int") || diag_sem.contains("declares return type"), "expected actionable message in {}", diag_sem);
+
+        let e002_file = dir.join("bad_kw.llm");
+        std::fs::write(&e002_file, "# R id:int\n: main:int 0\n").unwrap();
+        let diag_e002 = state
+            .call_tool(
+                "get_diagnostics",
+                &json!({ "path": e002_file.display().to_string() }),
+            )
+            .unwrap();
+        assert!(diag_e002.contains("E002") && diag_e002.contains("reserved keyword 'R'"), "{}", diag_e002);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

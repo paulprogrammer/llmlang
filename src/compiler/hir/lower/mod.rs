@@ -95,7 +95,7 @@ pub fn lower_module(exprs: &[Expr], opts: &LowerOptions) -> Result<HirModule, Co
             Expr::Define(name, params, body, exported, ret_ty) => {
                 let fn_line = env.fn_lines.get(name).copied().unwrap_or(1);
                 check_param_shapes(name, params, ret_ty, &env.shapes)
-                    .map_err(|code| CompileError::new(&code, &opts.filename, fn_line))?;
+                    .map_err(|(code, msg)| CompileError::with_message(code, msg, &opts.filename, fn_line))?;
                 if params.iter().any(|p| p.expand) {
                     if *exported {
                         exported_templates.push(HirTemplateSig {
@@ -136,7 +136,7 @@ pub fn lower_single_function(
 ) -> Result<HirFunction, CompileError> {
     let fn_line = env.fn_lines.get(name).copied().unwrap_or(1);
     check_param_shapes(name, params, ret_ty, &env.shapes)
-        .map_err(|code| CompileError::new(&code, &env.filename, fn_line))?;
+        .map_err(|(code, msg)| CompileError::with_message(code, msg, &env.filename, fn_line))?;
     let final_name = compute_final_name(&env.module_name, &env.mangle_prefix, name, exported);
     let hir_return_type = HirType::from_param_type(ret_ty);
 
@@ -185,18 +185,22 @@ pub fn lower_single_function(
         && !(body_val.is_null_sentinel && hir_return_type.is_pointer_like())
         && !hir_return_type.accepts(&body_val.ty)
     {
-        eprintln!(
-            "note: function '{}' declares return type {}; its body produces {}",
-            name,
-            ret_ty.name(),
-            body_val.ty.name()
-        );
         let body_line = env
             .expr_lines
             .get(&(body as *const Expr as usize))
             .copied()
             .unwrap_or(fn_line);
-        return Err(CompileError::new("E024", &env.filename, body_line));
+        return Err(CompileError::with_message(
+            "E024",
+            format!(
+                "function '{}' declares return type {}; its body produces {}",
+                name,
+                ret_ty.name(),
+                body_val.ty.name()
+            ),
+            &env.filename,
+            body_line,
+        ));
     }
 
     if body_val.ty != HirType::Never {
@@ -351,8 +355,12 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    pub(super) fn err(&self, msg: &str) -> CompileError {
-        CompileError::new(msg, &self.env.filename, self.current_line)
+    pub(super) fn err(&self, code: &str) -> CompileError {
+        CompileError::new(code, &self.env.filename, self.current_line)
+    }
+
+    pub(super) fn err_msg(&self, code: &str, msg: impl Into<String>) -> CompileError {
+        CompileError::with_message(code, msg, &self.env.filename, self.current_line)
     }
 
     pub(super) fn alloc_local(&mut self) -> LocalId {
@@ -453,19 +461,23 @@ impl<'a> FnLowerer<'a> {
     ) -> Result<(), CompileError> {
         if let Some(ParamType::Kind(k)) = val.ty.to_param_type() {
             if bad.contains(&k) {
-                eprintln!(
-                    "note: {} given a {} value ({})",
-                    what,
-                    k.name(),
-                    crate::compiler::ast::display::PrettyExpr::new(ast_expr, 0)
-                );
                 let line = self
                     .env
                     .expr_lines
                     .get(&(ast_expr as *const Expr as usize))
                     .copied()
                     .unwrap_or(self.current_line);
-                return Err(CompileError::new("E024", &self.env.filename, line));
+                return Err(CompileError::with_message(
+                    "E024",
+                    format!(
+                        "{} expected a compatible value, got {} ({})",
+                        what,
+                        k.name(),
+                        crate::compiler::ast::display::PrettyExpr::new(ast_expr, 0)
+                    ),
+                    &self.env.filename,
+                    line,
+                ));
             }
         }
         Ok(())
@@ -794,10 +806,12 @@ mod tests {
         // Declared return type mismatch (E024)
         let ret_err = try_lower_src(": bad:int\n    \"hello\"\n").unwrap_err();
         assert!(ret_err.code.contains("E024"), "{:?}", ret_err);
+        assert!(ret_err.to_string().contains("expected") || ret_err.to_string().contains("declares return type"), "{}", ret_err);
 
         // Raw 0 handle rejected in io read (E024)
         let io_err = try_lower_src(": bad:str\n    ( 0\n").unwrap_err();
         assert!(io_err.code.contains("E024"), "{:?}", io_err);
+        assert!(io_err.to_string().contains("I io stdin"), "{}", io_err);
     }
 
     #[test]

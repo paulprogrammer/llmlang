@@ -156,7 +156,7 @@ impl<'ctx> CodeGen<'ctx> {
             let function = self
                 .module
                 .get_function(resolved)
-                .ok_or_else(|| self.err(&format!("E010: Unknown function '{}'", resolved)))?;
+                .ok_or_else(|| self.err_msg("E010", format!("unknown function '{}'", resolved)))?;
             let param_types = function.get_type().get_param_types();
             let i64_ty = self.context.i64_type();
             let mut coerced: Vec<BasicValueEnum<'ctx>> = Vec::with_capacity(row_vals.len());

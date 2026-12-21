@@ -141,23 +141,39 @@ pub fn desugar(
         };
         if guards.is_empty() {
             let raw = &denies[0];
-            eprintln!("note: M \"deny\" \"{}\" on '{}' requires at least one M \"guard\"", raw, name);
-            return Err(CompileError::new("E026", filename, deny_line_of(&name, raw)));
+            return Err(CompileError::with_message(
+                "E026",
+                format!("M \"deny\" \"{}\" on '{}' requires at least one M \"guard\"", raw, name),
+                filename,
+                deny_line_of(&name, raw),
+            ));
         }
         if denies.len() > 1 {
             let raw = &denies[1];
-            eprintln!("note: '{}' has more than one M \"deny\" (saw '{}' and '{}')", name, denies[0], raw);
-            return Err(CompileError::new("E026", filename, deny_line_of(&name, raw)));
+            return Err(CompileError::with_message(
+                "E026",
+                format!("'{}' has more than one M \"deny\" (saw '{}' and '{}')", name, denies[0], raw),
+                filename,
+                deny_line_of(&name, raw),
+            ));
         }
         if let Some(deny_fn) = denies.first() {
             match arity.get(deny_fn) {
                 None => {
-                    eprintln!("note: deny handler '{}' on '{}' is not a function defined or imported in this module", deny_fn, name);
-                    return Err(CompileError::new("E026", filename, deny_line_of(&name, deny_fn)));
+                    return Err(CompileError::with_message(
+                        "E026",
+                        format!("deny handler '{}' on '{}' is not defined or imported in this module", deny_fn, name),
+                        filename,
+                        deny_line_of(&name, deny_fn),
+                    ));
                 }
                 Some(&a) if a != 1 => {
-                    eprintln!("note: deny handler '{}' on '{}' takes {} parameter(s); expected 1 (req)", deny_fn, name, a);
-                    return Err(CompileError::new("E026", filename, deny_line_of(&name, deny_fn)));
+                    return Err(CompileError::with_message(
+                        "E026",
+                        format!("deny handler '{}' on '{}' takes {} parameter(s); expected 1 (req)", deny_fn, name, a),
+                        filename,
+                        deny_line_of(&name, deny_fn),
+                    ));
                 }
                 _ => {}
             }
@@ -166,15 +182,28 @@ pub fn desugar(
             let want = if g.arg.is_some() { 2 } else { 1 };
             match arity.get(&g.name) {
                 None => {
-                    eprintln!("note: guard '{}' on '{}' is not a function defined or imported in this module", g.name, name);
-                    return Err(CompileError::new("E026", filename, line_of(&name, raw)));
+                    return Err(CompileError::with_message(
+                        "E026",
+                        format!("guard '{}' on '{}' is not defined or imported in this module", g.name, name),
+                        filename,
+                        line_of(&name, raw),
+                    ));
                 }
                 Some(&a) if a != want => {
-                    eprintln!(
-                        "note: guard '{}' on '{}' takes {} parameter(s); \"{}\" calls it with {} (req{})",
-                        g.name, name, a, raw, want, if want == 2 { " and the text after ':'" } else { "" }
-                    );
-                    return Err(CompileError::new("E026", filename, line_of(&name, raw)));
+                    return Err(CompileError::with_message(
+                        "E026",
+                        format!(
+                            "guard '{}' on '{}' takes {} parameter(s); \"{}\" calls it with {} (req{})",
+                            g.name,
+                            name,
+                            a,
+                            raw,
+                            want,
+                            if want == 2 { " and the text after ':'" } else { "" }
+                        ),
+                        filename,
+                        line_of(&name, raw),
+                    ));
                 }
                 _ => {}
             }

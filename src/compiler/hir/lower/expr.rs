@@ -15,12 +15,10 @@ use crate::compiler::lexer::Token;
 impl<'a> FnLowerer<'a> {
     pub(super) fn shape_fields_csv(&self, inst: &LoweredVal, op_name: &str) -> Result<String, CompileError> {
         let HirType::Shape(ref shape_name) = inst.ty else {
-            eprintln!("note: {} requires a value with a declared shape type", op_name);
-            return Err(self.err("E006"));
+            return Err(self.err_msg("E006", format!("{} requires a value with a declared shape type", op_name)));
         };
         if shape_name.is_empty() {
-            eprintln!("note: {} requires a value with a declared shape type", op_name);
-            return Err(self.err("E006"));
+            return Err(self.err_msg("E006", format!("{} requires a value with a declared shape type", op_name)));
         }
         typed_fields_csv(&self.env.shapes, &self.env.shape_types, shape_name)
             .ok_or_else(|| self.err("E006"))
@@ -78,10 +76,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     pub(super) fn verify_db_helper(&self, name: &str, args: &[Expr]) -> Result<(), CompileError> {
-        let fail = |msg: String| -> Result<(), CompileError> {
-            eprintln!("note: {}", msg);
-            Err(self.err("E027"))
-        };
+        let fail = |msg: String| -> Result<(), CompileError> { Err(self.err_msg("E027", msg)) };
         match args.get(1) {
             Some(Expr::String(t)) if valid_table(t) => {}
             Some(Expr::String(t)) => {
@@ -163,7 +158,13 @@ impl<'a> FnLowerer<'a> {
             }
             Expr::Identifier(name) => {
                 if !self.env.functions.contains_key(name) {
-                    return Err(self.err(&format!("E013: Unknown identifier {}", name)));
+                    return Err(self.err_msg(
+                        "E013",
+                        format!(
+                            "unknown identifier '{}' (use $ {} or > {} for a parameter/local, or define/import it)",
+                            name, name, name
+                        ),
+                    ));
                 }
                 let resolved = self.env.resolve_func_name(name);
                 let ty = HirType::FnRef(name.clone());
@@ -347,12 +348,14 @@ impl<'a> FnLowerer<'a> {
             Expr::Panic(e) => {
                 let msg = self.lower_expr(e)?;
                 if msg.ty != HirType::Never && !HirType::Str.accepts(&msg.ty) {
-                    eprintln!(
-                        "note: ! expects str message, got {} ({})",
-                        msg.ty.name(),
-                        crate::compiler::ast::display::PrettyExpr::new(e, 0)
-                    );
-                    return Err(self.err("E024"));
+                    return Err(self.err_msg(
+                        "E024",
+                        format!(
+                            "! expects str message, got {} ({})",
+                            msg.ty.name(),
+                            crate::compiler::ast::display::PrettyExpr::new(e, 0)
+                        ),
+                    ));
                 }
                 let unwind_drops = self.live_owned.clone();
                 let id = self.emit_let(
@@ -430,12 +433,12 @@ impl<'a> FnLowerer<'a> {
 
     fn lower_debruijn(&self, index: usize) -> Result<LoweredVal, CompileError> {
         if index >= self.bindings.len() {
-            return Err(self.err("E003"));
+            return Err(self.err_msg("E003", format!("De Bruijn index ^{} out of scope (active bindings: {})", index, self.bindings.len())));
         }
         let actual = self.bindings.len() - 1 - index;
         let b = &self.bindings[actual];
         if b.state == VariableState::Moved {
-            return Err(self.err("E004"));
+            return Err(self.err_msg("E004", format!("use of moved binding ^{} of type {}", index, b.ty.name())));
         }
         let own = if b.own == Ownership::Owned {
             Ownership::Borrowed
@@ -452,14 +455,14 @@ impl<'a> FnLowerer<'a> {
 
     fn lower_expand(&self, name: &str) -> Result<LoweredVal, CompileError> {
         let Some(&idx) = self.expand_map.get(name) else {
-            return Err(self.err(&format!("E013: Unknown identifier {}", name)));
+            return Err(self.err_msg("E013", format!("unknown expand parameter '`{}'", name)));
         };
         if idx >= self.bindings.len() {
-            return Err(self.err("E003"));
+            return Err(self.err_msg("E003", format!("expand parameter '`{}' out of scope", name)));
         }
         let b = &self.bindings[idx];
         if b.state == VariableState::Moved {
-            return Err(self.err("E004"));
+            return Err(self.err_msg("E004", format!("use of moved expand parameter '`{}'", name)));
         }
         let own = if b.own == Ownership::Owned {
             Ownership::Borrowed
@@ -478,15 +481,15 @@ impl<'a> FnLowerer<'a> {
         match inner {
             Expr::DeBruijn(index) => {
                 if *index >= self.bindings.len() {
-                    return Err(self.err("E003"));
+                    return Err(self.err_msg("E003", format!("De Bruijn index ^{} out of scope", index)));
                 }
                 let actual = self.bindings.len() - 1 - *index;
                 let b = &mut self.bindings[actual];
                 if b.state == VariableState::Moved {
-                    return Err(self.err("E005"));
+                    return Err(self.err_msg("E005", format!("double move of already-moved binding ^{}", index)));
                 }
                 if b.state == VariableState::Borrowed {
-                    return Err(self.err("E016"));
+                    return Err(self.err_msg("E016", format!("cannot move binding ^{} while borrowed inside this scope", index)));
                 }
                 b.state = VariableState::Moved;
                 Ok(LoweredVal {
@@ -590,12 +593,14 @@ impl<'a> FnLowerer<'a> {
                 return self.emit_runtime_scalar(RuntimeOp::BytesEq, vec![lhs, rhs], HirType::Bool);
             }
             if lhs_str || rhs_str || lhs.ty == HirType::Bytes || rhs.ty == HirType::Bytes {
-                eprintln!(
-                    "note: '=' cannot compare {} and {} (use 0 for null check)",
-                    lhs.ty.name(),
-                    rhs.ty.name()
-                );
-                return Err(self.err("E024"));
+                return Err(self.err_msg(
+                    "E024",
+                    format!(
+                        "'=' cannot compare {} and {} (use 0 for null check)",
+                        lhs.ty.name(),
+                        rhs.ty.name()
+                    ),
+                ));
             }
         }
 
@@ -721,7 +726,7 @@ impl<'a> FnLowerer<'a> {
             && else_val.ty != HirType::Never
             && then_states != else_states
         {
-            return Err(self.err("E009"));
+            return Err(self.err_msg("E009", "branches of '?' move different sets of outer variables (use '$' to borrow or 'R' to return early)"));
         }
 
         let (then_block, else_block, res_ty, res_own, res_null, post_live) =
@@ -765,8 +770,7 @@ impl<'a> FnLowerer<'a> {
 
     fn lower_return(&mut self, val_expr: &Expr) -> Result<LoweredVal, CompileError> {
         if self.in_sub_fn {
-            eprintln!("note: early return 'R' cannot be used inside a trap (^) or parallel task");
-            return Err(self.err("E029"));
+            return Err(self.err_msg("E029", "early return 'R' cannot be used inside a trap (^) or parallel task"));
         }
         let mut val = self.lower_expr(val_expr)?;
         if val.ty == HirType::Never {
@@ -775,19 +779,23 @@ impl<'a> FnLowerer<'a> {
         if !(val.is_null_sentinel && self.hir_return_type.is_pointer_like())
             && !self.hir_return_type.accepts(&val.ty)
         {
-            eprintln!(
-                "note: early return in '{}' has type {}; expected {}",
-                self.fn_name,
-                val.ty.name(),
-                self.return_type.name()
-            );
             let line = self
                 .env
                 .expr_lines
                 .get(&(val_expr as *const Expr as usize))
                 .copied()
                 .unwrap_or(self.current_line);
-            return Err(CompileError::new("E024", &self.env.filename, line));
+            return Err(CompileError::with_message(
+                "E024",
+                format!(
+                    "early return in '{}' has type {}; expected {}",
+                    self.fn_name,
+                    val.ty.name(),
+                    self.return_type.name()
+                ),
+                &self.env.filename,
+                line,
+            ));
         }
         if self.return_type.returns_ptr() && !val.is_null_sentinel {
             val = self.coerce_to_owned(val);
@@ -860,8 +868,7 @@ impl<'a> FnLowerer<'a> {
             let pat_stmts = std::mem::take(&mut self.stmts);
             if pat.ty != HirType::Never && pat_states != saved_states {
                 self.stmts = outer_stmts;
-                eprintln!("note: match pattern cannot consume or move variables");
-                return Err(self.err("E009"));
+                return Err(self.err_msg("E009", "match pattern cannot consume or move variables"));
             }
             let pat_compatible = pat.ty == HirType::Never
                 || (pat.is_null_sentinel && scrut.ty.is_pointer_like())
@@ -879,18 +886,22 @@ impl<'a> FnLowerer<'a> {
                 };
             if !pat_compatible {
                 self.stmts = outer_stmts;
-                eprintln!(
-                    "note: match pattern has type {}; expected {} to match scrutinee",
-                    pat.ty.name(),
-                    scrut.ty.name()
-                );
                 let line = self
                     .env
                     .expr_lines
                     .get(&(pat_expr as *const Expr as usize))
                     .copied()
                     .unwrap_or(self.current_line);
-                return Err(CompileError::new("E024", &self.env.filename, line));
+                return Err(CompileError::with_message(
+                    "E024",
+                    format!(
+                        "match pattern has type {}; expected {} to match scrutinee",
+                        pat.ty.name(),
+                        scrut.ty.name()
+                    ),
+                    &self.env.filename,
+                    line,
+                ));
             }
             let pat_drop = (pat.own == Ownership::Owned && pat.ty.is_refcounted()).then_some(pat.id);
 
@@ -935,7 +946,7 @@ impl<'a> FnLowerer<'a> {
         {
             if let Some(prev) = &ref_states {
                 if prev != states {
-                    return Err(self.err("E009"));
+                    return Err(self.err_msg("E009", "match arms move different sets of outer variables"));
                 }
             } else {
                 ref_states = Some(states.clone());
@@ -967,12 +978,10 @@ impl<'a> FnLowerer<'a> {
                     || ty.accepts(&res_ty)
                     || (res_ty.is_f64() && matches!(ty, HirType::Int | HirType::Money | HirType::Bool));
                 if !ok {
-                    eprintln!(
-                        "note: match arms produce incompatible types: expected {}, got {}",
-                        res_ty.name(),
-                        ty.name()
-                    );
-                    return Err(self.err("E024"));
+                    return Err(self.err_msg(
+                        "E024",
+                        format!("match arms produce incompatible types: expected {}, got {}", res_ty.name(), ty.name()),
+                    ));
                 }
             }
         }
@@ -1047,16 +1056,17 @@ impl<'a> FnLowerer<'a> {
         let inst = self.lower_expr(inst_expr)?;
         let index = self.lower_expr(index_expr)?;
         let HirType::Shape(ref shape_name) = inst.ty else {
-            eprintln!(
-                "note: G on '{}' requires a value with a declared shape type",
-                field_name
-            );
-            return Err(self.err("E024"));
+            return Err(self.err_msg(
+                "E024",
+                format!("G on '{}' requires a shape instance, got {}", field_name, inst.ty.name()),
+            ));
         };
-        let fields = self.env.shapes.get(shape_name).ok_or_else(|| self.err("E006"))?;
+        let fields = self.env.shapes.get(shape_name).ok_or_else(|| self.err_msg("E006", format!("unknown shape '{}'", shape_name)))?;
         let Some(pos) = fields.iter().position(|f| f == field_name) else {
-            eprintln!("note: shape '{}' has no field '{}'", shape_name, field_name);
-            return Err(self.err("E007"));
+            return Err(self.err_msg(
+                "E007",
+                format!("shape '{}' has no field '{}' (available fields: {})", shape_name, field_name, fields.join(", ")),
+            ));
         };
         let ft = self
             .env
@@ -1106,16 +1116,17 @@ impl<'a> FnLowerer<'a> {
         let val = self.lower_expr(val_expr)?;
 
         let HirType::Shape(ref shape_name) = inst.ty else {
-            eprintln!(
-                "note: S on '{}' requires a value with a declared shape type",
-                field_name
-            );
-            return Err(self.err("E024"));
+            return Err(self.err_msg(
+                "E024",
+                format!("S on '{}' requires a shape instance, got {}", field_name, inst.ty.name()),
+            ));
         };
-        let fields = self.env.shapes.get(shape_name).ok_or_else(|| self.err("E006"))?;
+        let fields = self.env.shapes.get(shape_name).ok_or_else(|| self.err_msg("E006", format!("unknown shape '{}'", shape_name)))?;
         let Some(pos) = fields.iter().position(|f| f == field_name) else {
-            eprintln!("note: shape '{}' has no field '{}'", shape_name, field_name);
-            return Err(self.err("E007"));
+            return Err(self.err_msg(
+                "E007",
+                format!("shape '{}' has no field '{}' (available fields: {})", shape_name, field_name, fields.join(", ")),
+            ));
         };
         let ft = self
             .env
@@ -1128,14 +1139,16 @@ impl<'a> FnLowerer<'a> {
         if !(val.is_null_sentinel && is_ptr) {
             if let Some(ParamType::Kind(given)) = val.ty.to_param_type() {
                 if !ft.accepts(given) {
-                    eprintln!(
-                        "note: field '{}' of shape '{}' is {}; the value stored is {}",
-                        field_name,
-                        shape_name,
-                        ft.name(),
-                        given.name()
-                    );
-                    return Err(self.err("E024"));
+                    return Err(self.err_msg(
+                        "E024",
+                        format!(
+                            "field '{}' of shape '{}' is {}; cannot store {}",
+                            field_name,
+                            shape_name,
+                            ft.name(),
+                            given.name()
+                        ),
+                    ));
                 }
             }
         }
@@ -1453,14 +1466,12 @@ impl<'a> FnLowerer<'a> {
                     .unwrap_or_default();
                 let known = shape.as_deref().map(|s| (s, fields.as_slice()));
                 if let Err(e) = sql_params::resolve(sql, known, self.env.shapes.iter()) {
-                    eprintln!("note: {}", e);
-                    return Err(self.err("E025"));
+                    return Err(self.err_msg("E025", e));
                 }
             }
         }
         if !self.env.functions.contains_key(name) {
-            eprintln!("note: unknown function '{}' (not defined or imported)", name);
-            return Err(self.err("E010"));
+            return Err(self.err_msg("E010", format!("unknown function '{}' (not defined or imported)", name)));
         }
 
         // Rewrite DB helper SQL / column-list string args before lowering operands.
@@ -1716,57 +1727,56 @@ impl<'a> FnLowerer<'a> {
                 .unwrap_or(self.current_line);
             if matches!(want, ParamType::AnyShape) {
                 if !arg_val.ty.is_shape() {
-                    eprintln!(
-                        "note: parameter {} of '{}' expects a shape instance; the argument is {}",
-                        i + 1,
-                        name,
-                        arg_val.ty.name()
-                    );
-                    return Err(CompileError::new("E024", &self.env.filename, arg_line));
+                    return Err(CompileError::with_message(
+                        "E024",
+                        format!("parameter {} of '{}' expects a shape instance; got {}", i + 1, name, arg_val.ty.name()),
+                        &self.env.filename,
+                        arg_line,
+                    ));
                 }
                 continue;
             }
             if arg_val.ty != HirType::Never && !want_hir.accepts(&arg_val.ty) {
-                match (want, &arg_val.ty) {
-                    (ParamType::Kind(want_k), HirType::Shape(shape)) => eprintln!(
-                        "note: parameter {} of '{}' is {}; the argument is a {} instance",
+                let msg = match (want, &arg_val.ty) {
+                    (ParamType::Kind(want_k), HirType::Shape(shape)) => format!(
+                        "parameter {} of '{}' expects {}; got {} instance",
                         i + 1,
                         name,
                         want_k.name(),
                         shape
                     ),
-                    (ParamType::Kind(want_k), _) => eprintln!(
-                        "note: parameter {} of '{}' is {}; the argument is {} ({})",
+                    (ParamType::Kind(want_k), _) => format!(
+                        "parameter {} of '{}' expects {}; got {} ({})",
                         i + 1,
                         name,
                         want_k.name(),
                         arg_val.ty.name(),
                         crate::compiler::ast::display::PrettyExpr::new(arg_ast, 0)
                     ),
-                    (ParamType::Handle, _) => eprintln!(
-                        "note: parameter {} of '{}' is handle; the argument is {} ({})",
+                    (ParamType::Handle, _) => format!(
+                        "parameter {} of '{}' expects handle; got {} ({})",
                         i + 1,
                         name,
                         arg_val.ty.name(),
                         crate::compiler::ast::display::PrettyExpr::new(arg_ast, 0)
                     ),
-                    (ParamType::Shape(want_s), HirType::Shape(given_s)) => eprintln!(
-                        "note: parameter {} of '{}' is a {} instance; the argument is a {} instance",
+                    (ParamType::Shape(want_s), HirType::Shape(given_s)) => format!(
+                        "parameter {} of '{}' expects {} instance; got {} instance",
                         i + 1,
                         name,
                         want_s,
                         given_s
                     ),
-                    (ParamType::Shape(want_s), _) => eprintln!(
-                        "note: parameter {} of '{}' is a {} instance; the argument is {}",
+                    (ParamType::Shape(want_s), _) => format!(
+                        "parameter {} of '{}' expects {} instance; got {}",
                         i + 1,
                         name,
                         want_s,
                         arg_val.ty.name()
                     ),
                     (ParamType::AnyShape, _) => unreachable!(),
-                }
-                return Err(CompileError::new("E024", &self.env.filename, arg_line));
+                };
+                return Err(CompileError::with_message("E024", msg, &self.env.filename, arg_line));
             }
         }
         Ok(())
@@ -1858,16 +1868,17 @@ impl<'a> FnLowerer<'a> {
     fn lower_io_read(&mut self, h: &Expr) -> Result<LoweredVal, CompileError> {
         let hv = self.lower_expr(h)?;
         if hv.is_null_sentinel {
-            eprintln!("note: ( expects handle, got null 0 (use I io stdin)");
-            return Err(self.err("E024"));
+            return Err(self.err_msg("E024", "( expects handle, got null 0 (use I io stdin)"));
         }
         if hv.ty != HirType::Never && !HirType::Handle.accepts(&hv.ty) {
-            eprintln!(
-                "note: ( expects handle, got {} ({})",
-                hv.ty.name(),
-                crate::compiler::ast::display::PrettyExpr::new(h, 0)
-            );
-            return Err(self.err("E024"));
+            return Err(self.err_msg(
+                "E024",
+                format!(
+                    "( expects handle, got {} ({})",
+                    hv.ty.name(),
+                    crate::compiler::ast::display::PrettyExpr::new(h, 0)
+                ),
+            ));
         }
         self.emit_runtime_owned(RuntimeOp::IoRead, vec![hv], HirType::DynRef)
     }
@@ -1875,25 +1886,28 @@ impl<'a> FnLowerer<'a> {
     fn lower_io_write(&mut self, h: &Expr, s: &Expr) -> Result<LoweredVal, CompileError> {
         let hv = self.lower_expr(h)?;
         if hv.is_null_sentinel {
-            eprintln!("note: ) expects handle, got null 0 (use I io stdout / stderr)");
-            return Err(self.err("E024"));
+            return Err(self.err_msg("E024", ") expects handle, got null 0 (use I io stdout / stderr)"));
         }
         if hv.ty != HirType::Never && !HirType::Handle.accepts(&hv.ty) {
-            eprintln!(
-                "note: ) expects handle, got {} ({})",
-                hv.ty.name(),
-                crate::compiler::ast::display::PrettyExpr::new(h, 0)
-            );
-            return Err(self.err("E024"));
+            return Err(self.err_msg(
+                "E024",
+                format!(
+                    ") expects handle, got {} ({})",
+                    hv.ty.name(),
+                    crate::compiler::ast::display::PrettyExpr::new(h, 0)
+                ),
+            ));
         }
         let sv = self.lower_expr(s)?;
         if sv.ty != HirType::Never && !HirType::Str.accepts(&sv.ty) {
-            eprintln!(
-                "note: ) expects str data, got {} ({})",
-                sv.ty.name(),
-                crate::compiler::ast::display::PrettyExpr::new(s, 0)
-            );
-            return Err(self.err("E024"));
+            return Err(self.err_msg(
+                "E024",
+                format!(
+                    ") expects str data, got {} ({})",
+                    sv.ty.name(),
+                    crate::compiler::ast::display::PrettyExpr::new(s, 0)
+                ),
+            ));
         }
         self.emit_runtime_scalar(RuntimeOp::IoWrite, vec![hv, sv], HirType::Int)
     }

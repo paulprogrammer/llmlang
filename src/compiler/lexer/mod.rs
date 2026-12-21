@@ -146,7 +146,7 @@ impl Lexer {
             '"' => self.lex_string()?,
             '0'..='9' => self.lex_number(ch),
             'a'..='z' | 'A'..='Z' | '_' => self.lex_identifier(ch),
-            _ => return Err(CompileError::new(&format!("E001: Invalid char '{}' (0x{:x})", ch, ch as u32), &self.filename, self.line)),
+            _ => return Err(CompileError::with_message("E001", format!("unexpected character '{}' (0x{:x})", ch, ch as u32), &self.filename, self.line)),
         };
         self.token_end = self.byte_offset(self.pos);
         Ok(tok)
@@ -360,11 +360,12 @@ impl Lexer {
             s.push(ch);
             self.pos += 1;
         }
-        eprintln!(
-            "note: unterminated raw multiline string literal (started at line {})",
-            start_line
-        );
-        Err(CompileError::new("E000", &self.filename, start_line))
+        Err(CompileError::with_message(
+            "E000",
+            format!("unterminated raw multiline string literal (started at line {})", start_line),
+            &self.filename,
+            start_line,
+        ))
     }
 
 }

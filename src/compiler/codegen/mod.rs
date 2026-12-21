@@ -296,8 +296,12 @@ impl<'ctx> CodeGen<'ctx> {
         }
     }
 
-    pub(crate) fn err(&self, msg: &str) -> CompileError {
-        CompileError::new(msg, &self.input_path, self.current_line.get())
+    pub(crate) fn err(&self, code: &str) -> CompileError {
+        CompileError::new(code, &self.input_path, self.current_line.get())
+    }
+
+    pub(crate) fn err_msg(&self, code: &str, msg: impl Into<String>) -> CompileError {
+        CompileError::with_message(code, msg, &self.input_path, self.current_line.get())
     }
 
     /// The cleanup-only personality from libgcc / compiler-rt / libunwind.

@@ -26,8 +26,16 @@ impl Parser {
         let port_expr = self.parse_expr()?;
 
         let num_routes = match self.consume()? {
-            Token::Integer(n) => n,
-            _ => return Err(self.error("E001")), // expected integer for route count
+            Token::Integer(n) if n >= 0 => n,
+            tok => {
+                return Err(self.error_msg(
+                    "E001",
+                    format!(
+                        "rt expected non-negative integer route count, got {}",
+                        Self::describe_token(&tok)
+                    ),
+                ))
+            }
         };
 
         let mut routes = Vec::new();
@@ -53,13 +61,23 @@ impl Parser {
         for (method_expr, path_expr, handler_expr) in routes.into_iter().rev() {
             let method_pattern = match method_expr {
                 Expr::String(s) => format!("^{}$", s),
-                _ => return Err(self.error("E001")),
+                _ => {
+                    return Err(self.error_msg(
+                        "E001",
+                        "rt route HTTP method must be a string literal (e.g. \"GET\")",
+                    ))
+                }
             };
 
             // Analyze path template and extract dynamic parameter segment indices
             let (path_pattern, param_segment_indices) = match path_expr {
                 Expr::String(s) => compile_route_template(&s),
-                _ => return Err(self.error("E001")),
+                _ => {
+                    return Err(self.error_msg(
+                        "E001",
+                        "rt route path pattern must be a string literal (e.g. \"/users/:id\")",
+                    ))
+                }
             };
 
             let method_eq = Expr::Reg(

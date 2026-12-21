@@ -162,25 +162,23 @@ pub fn check_param_shapes(
     params: &[Param],
     ret_ty: &ParamType,
     shapes: &HashMap<String, Vec<String>>,
-) -> Result<(), String> {
+) -> Result<(), (&'static str, String)> {
     for p in params {
         if let Some(shape) = p.shape() {
             if !shapes.contains_key(shape) {
-                eprintln!(
-                    "note: parameter '{}:{}' of '{}': no shape named '{}'",
-                    p.name, shape, fn_name, shape
-                );
-                return Err("E006".to_string());
+                return Err((
+                    "E006",
+                    format!("parameter '{}:{}' of '{}': no shape named '{}'", p.name, shape, fn_name, shape),
+                ));
             }
         }
     }
     if let ParamType::Shape(shape) = ret_ty {
         if !shapes.contains_key(shape) {
-            eprintln!(
-                "note: return type '{}:{}': no shape named '{}'",
-                fn_name, shape, shape
-            );
-            return Err("E006".to_string());
+            return Err((
+                "E006",
+                format!("return type '{}:{}': no shape named '{}'", fn_name, shape, shape),
+            ));
         }
     }
     Ok(())
@@ -232,12 +230,12 @@ mod tests {
             ty: ParamType::Shape("Missing".to_string()),
         }];
         assert_eq!(
-            check_param_shapes("bad", &bad_param, &ParamType::Kind(FieldType::Int), &shapes),
-            Err("E006".to_string())
+            check_param_shapes("bad", &bad_param, &ParamType::Kind(FieldType::Int), &shapes).map_err(|(c, _)| c),
+            Err("E006")
         );
         assert_eq!(
-            check_param_shapes("bad_ret", &[], &ParamType::Shape("Missing".to_string()), &shapes),
-            Err("E006".to_string())
+            check_param_shapes("bad_ret", &[], &ParamType::Shape("Missing".to_string()), &shapes).map_err(|(c, _)| c),
+            Err("E006")
         );
     }
 

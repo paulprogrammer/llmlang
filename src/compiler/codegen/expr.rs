@@ -141,7 +141,7 @@ impl<'ctx> CodeGen<'ctx> {
                 let func = self
                     .module
                     .get_function(callee)
-                    .ok_or_else(|| self.err(&format!("E013: Unknown identifier {}", callee)))?;
+                    .ok_or_else(|| self.err_msg("E013", format!("unknown identifier '{}'", callee)))?;
                 Ok(Some(self
                     .builder
                     .build_ptr_to_int(func.as_global_value().as_pointer_value(), i64_ty, "fn_ptr")
