@@ -12,7 +12,7 @@ pub struct SoaView {
 
 impl SoaView {
     /// # Safety
-    /// If non-zero, `inst` must point to a live `RT_TYPE_SOA` instance
+    /// SAFETY: If non-zero, `inst` must point to a live `RT_TYPE_SOA` instance
     /// allocated by `llm_soa_alloc` for the duration of any column reads.
     #[inline]
     pub unsafe fn from_raw(inst: i64) -> Option<Self> {
@@ -57,7 +57,7 @@ impl SoaView {
     }
 
     /// # Safety
-    /// `col` must be within the SoA instance's field count.
+    /// SAFETY: `col` must be within the SoA instance's field count and the backing allocation must stay live.
     #[inline]
     pub unsafe fn col(&self, col: usize) -> &[c_long] {
         if self.count == 0 || col >= self.nfields {
@@ -72,7 +72,7 @@ impl SoaView {
     }
 
     /// # Safety
-    /// `col` must be within the SoA instance's field count and `row < self.len()`.
+    /// SAFETY: `col` must be within the SoA instance's field count and `row < self.len()`.
     #[inline]
     pub unsafe fn cell(&self, col: usize, row: usize) -> c_long {
         if col >= self.nfields || row >= self.count {

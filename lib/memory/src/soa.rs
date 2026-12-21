@@ -24,6 +24,7 @@ const _: () = {
     assert!(LLM_SOA_PREFIX - std::mem::offset_of!(LlmSoaPrefix, header) == size_of::<LlmRtHeader>());
 };
 
+// SAFETY: caller guarantees `col_types` is null or readable for `nfields` bytes.
 unsafe fn alloc_soa_inner(count: c_long, nfields: usize, col_types: *const u8) -> *mut c_long {
     let nrows = count.max(0) as usize;
     let Some(desc_bytes) = nfields
@@ -124,6 +125,7 @@ pub extern "C" fn llm_soa_alloc(
     ptr
 }
 
+// SAFETY: `addr` must be a live `RT_TYPE_SOA` payload whose refcount reached 0.
 pub(crate) unsafe fn drop_soa_payload(addr: usize) {
     let prefix = (addr - LLM_SOA_PREFIX) as *const LlmSoaPrefix;
     let nfields = (*prefix).field_count as usize;

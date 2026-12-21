@@ -109,6 +109,24 @@ EOF
 )
 check "failures mapped to 64-char AST fingerprints with exact messages" test "$MCP_OK" = "OK"
 
+echo "== Build cache =="
+CACHE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/llmtest-cache-check.XXXXXX")
+trap 'rm -rf "$CACHE_DIR"' EXIT
+check "cold test run populates fingerprint cache" \
+    env LLM_TEST_CACHE_DIR="$CACHE_DIR" $LLMLANG test tests/harness/pass_suite.llm --test-data-dir tests/harness/data
+BIN_CACHED=$(find "$CACHE_DIR" -name llmtest_harness_bin -type f | head -n 1)
+check "exactly one cached harness binary created" test -n "$BIN_CACHED"
+STAMP1=$(python3 -c 'import os,sys; st=os.stat(sys.argv[1]); print(f"{st.st_ino}:{st.st_mtime_ns}")' "$BIN_CACHED")
+check "warm test run reuses cached harness binary" \
+    env LLM_TEST_CACHE_DIR="$CACHE_DIR" $LLMLANG test tests/harness/pass_suite.llm --test-data-dir tests/harness/data
+STAMP2=$(python3 -c 'import os,sys; st=os.stat(sys.argv[1]); print(f"{st.st_ino}:{st.st_mtime_ns}")' "$BIN_CACHED")
+check "cached harness binary inode/mtime unchanged on cache hit" test "$STAMP1" = "$STAMP2"
+BEFORE_CNT=$(find "$CACHE_DIR" -type f | wc -l)
+check "LLM_TEST_CACHE_DIR=off bypasses cache" \
+    env LLM_TEST_CACHE_DIR=off $LLMLANG test tests/harness/pass_suite.llm --test-data-dir tests/harness/data
+AFTER_CNT=$(find "$CACHE_DIR" -type f | wc -l)
+check "disabled cache writes no entries into cache dir" test "$BEFORE_CNT" = "$AFTER_CNT"
+
 echo "------------------------------------"
 echo -e "Summary: ${GREEN}$PASSED passed${NC}, ${RED}$FAILED failed${NC}"
 [ $FAILED -eq 0 ]

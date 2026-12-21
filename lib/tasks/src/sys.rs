@@ -67,7 +67,7 @@ pub(crate) fn stack_mmap(map_size: usize, page: usize) -> *mut c_void {
 }
 
 /// # Safety
-/// `m` must be a live mapping of `map_size` bytes returned by `stack_mmap`.
+/// SAFETY: `m` must be a live mapping of `map_size` bytes returned by `stack_mmap`.
 pub(crate) unsafe fn stack_munmap(m: *mut c_void, map_size: usize) {
     libc::munmap(m, map_size);
 }
@@ -145,7 +145,7 @@ impl Reactor {
     }
 
     /// # Safety
-    /// `src` and `(*src).pfd` must remain valid until `del(src)` is called.
+    /// SAFETY: `src` and `(*src).pfd` must remain valid until `del(src)` is called.
     pub(crate) unsafe fn add(&mut self, src: *mut PollSrc) {
         #[cfg(target_os = "linux")]
         {
@@ -173,7 +173,7 @@ impl Reactor {
     }
 
     /// # Safety
-    /// `src` must have been registered with `add` and `(*src).pfd` must still be valid.
+    /// SAFETY: `src` must have been registered with `add` and `(*src).pfd` must still be valid.
     pub(crate) unsafe fn del(&mut self, src: *mut PollSrc) {
         #[cfg(target_os = "linux")]
         {

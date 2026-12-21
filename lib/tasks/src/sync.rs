@@ -166,6 +166,7 @@ struct LlmWaiter {
     next: *mut LlmWaiter,
 }
 
+// SAFETY: caller holds `(*q).mu` and `target` points to a stack/heap `LlmWaiter`.
 unsafe fn waitq_remove(q: *mut raw::LlmWaitQueue, target: *mut LlmWaiter) {
     let mut prev: *mut LlmWaiter = null_mut();
     let mut it = (*q).head as *mut LlmWaiter;

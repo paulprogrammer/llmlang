@@ -94,6 +94,7 @@ pub use llm_tasks::{LLM_WAIT_READ, LLM_WAIT_WRITE};
 
 #[inline]
 pub fn is_db_null(v: i64) -> bool {
+    // SAFETY: `llm_db_is_null` inspects only the bit-pattern / TLS null sentinel.
     unsafe { raw::llm_db_is_null(v as c_long) != 0 }
 }
 
@@ -114,7 +115,7 @@ const BYTES_HDR_SIZE: usize = std::mem::size_of::<usize>();
 /// Borrow a NUL-terminated C string as bytes, returning `None` for null.
 ///
 /// # Safety
-/// If non-null, `p` must point to a valid NUL-terminated C string alive for `'a`.
+/// SAFETY: If non-null, `p` must point to a valid NUL-terminated C string alive for `'a`.
 #[inline]
 pub unsafe fn cstr_bytes<'a>(p: *const c_char) -> Option<&'a [u8]> {
     if p.is_null() {
@@ -127,7 +128,7 @@ pub unsafe fn cstr_bytes<'a>(p: *const c_char) -> Option<&'a [u8]> {
 /// Convert a possibly-null C string to an owned `String` (empty for null).
 ///
 /// # Safety
-/// If non-null, `p` must point to a valid NUL-terminated C string.
+/// SAFETY: If non-null, `p` must point to a valid NUL-terminated C string.
 #[inline]
 pub unsafe fn cstr_lossy(p: *const c_char) -> String {
     if p.is_null() {
@@ -298,6 +299,7 @@ pub fn fill_random(buf: &mut [u8]) -> bool {
 }
 
 pub fn error_code() -> i32 {
+    // SAFETY: `llm_error_code` reads the task/thread-local last error code.
     unsafe { raw::llm_error_code() as i32 }
 }
 
@@ -311,10 +313,12 @@ pub fn error_msg() -> String {
 /// Sets the per-task last error read by `I err code` / `I err msg`.
 pub fn set_error(code: i32, msg: &str) {
     let c = CString::new(msg.replace('\0', " ")).unwrap();
+    // SAFETY: format literal `"%s\0"` matches the single NUL-terminated `c.as_ptr()` argument.
     unsafe { raw::llm_set_error(code as c_int, b"%s\0".as_ptr() as *const c_char, c.as_ptr()) }
 }
 
 pub fn clear_error() {
+    // SAFETY: resets task/thread-local last error state.
     unsafe { raw::llm_clear_error() }
 }
 
@@ -428,6 +432,7 @@ pub mod stubs {
 
     #[no_mangle]
     pub extern "C" fn llm_set_error(code: c_int, fmt: *const c_char, arg: *const c_char) {
+        // SAFETY: test stub only receives valid C strings from `set_error` or literal formats.
         let msg = unsafe {
             if fmt.is_null() {
                 ""

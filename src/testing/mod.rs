@@ -8,13 +8,15 @@
 
 use crate::compiler::ast::Expr;
 use crate::compiler::lexer::Lexer;
-use crate::compiler::parser::Parser;
+use crate::compiler::parser::{FsSignatureResolver, Parser, SignatureResolver};
 use crate::Config;
 use inkwell::context::Context;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::UNIX_EPOCH;
 
 /// Marker prefix for the result protocol line emitted by the generated harness main.
 const RESULT_MARKER: &str = "__LLMTEST__:";
@@ -161,6 +163,8 @@ fn find_llm_clang(source_path: &Path) -> Result<PathBuf, String> {
 }
 
 struct ParsedImports {
+    source_bytes: Vec<u8>,
+    import_sigs: Vec<(String, String)>,
     ffi_modules: std::collections::HashSet<String>,
     imported_params: std::collections::HashMap<String, (String, Vec<crate::compiler::ast::ParamType>)>,
     imported_returns: std::collections::HashMap<String, (String, crate::compiler::ast::ParamType)>,
@@ -168,9 +172,49 @@ struct ParsedImports {
     fn_lines: std::collections::HashMap<String, usize>,
 }
 
+fn collect_import_signatures(
+    expressions: &[Expr],
+    source_path: &str,
+    import_paths: &[String],
+) -> Vec<(String, String)> {
+    let mut modules = BTreeSet::new();
+    for expr in expressions {
+        let mut inner = expr;
+        while let Expr::Metadata(_, _, t) = inner {
+            inner = t;
+        }
+        if let Expr::Import(m, _, _) = inner {
+            modules.insert(m.clone());
+        }
+    }
+    let resolver = FsSignatureResolver;
+    let mut search_roots: Vec<PathBuf> = import_paths.iter().map(PathBuf::from).collect();
+    if let Some(parent) = Path::new(source_path).parent() {
+        search_roots.push(parent.to_path_buf());
+    }
+    modules
+        .into_iter()
+        .map(|module| {
+            let mut sig = resolver
+                .resolve(&module, import_paths, source_path)
+                .unwrap_or_else(|e| format!("<unresolved:{}>", e));
+            for root in &search_roots {
+                let manifest = root.join(&module).join("component.toml");
+                if let Ok(toml) = std::fs::read_to_string(&manifest) {
+                    sig.push_str("\n--component.toml--\n");
+                    sig.push_str(&toml);
+                    break;
+                }
+            }
+            (module, sig)
+        })
+        .collect()
+}
+
 fn parse_module_with_imports(source_path: &str, import_paths: &[String]) -> Result<(Vec<Expr>, ParsedImports), String> {
     let input = std::fs::read_to_string(source_path)
         .map_err(|e| format!("E999: Could not read file {}: {}", source_path, e))?;
+    let source_bytes = input.as_bytes().to_vec();
     let lexer = Lexer::new(&input);
     let mut parser = Parser::new(lexer, source_path.to_string()).map_err(|e| e.to_string())?;
     parser.import_paths = import_paths.to_vec();
@@ -178,8 +222,11 @@ fn parse_module_with_imports(source_path: &str, import_paths: &[String]) -> Resu
         parser.import_paths.push(parent.display().to_string());
     }
     let exprs = parser.parse_module().map_err(|e| e.to_string())?;
+    let import_sigs = collect_import_signatures(&exprs, source_path, import_paths);
     let fn_lines = parser.fn_lines();
     let imports = ParsedImports {
+        source_bytes,
+        import_sigs,
         ffi_modules: parser.ffi_modules,
         imported_params: parser.imported_params,
         imported_returns: parser.imported_returns,
@@ -187,6 +234,203 @@ fn parse_module_with_imports(source_path: &str, import_paths: &[String]) -> Resu
         fn_lines,
     };
     Ok((exprs, imports))
+}
+
+fn resolve_cache_dir_from(env_val: Option<&str>, user: Option<&str>) -> Option<PathBuf> {
+    if let Some(val) = env_val {
+        let trimmed = val.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("0")
+            || trimmed.eq_ignore_ascii_case("off")
+            || trimmed.eq_ignore_ascii_case("false")
+        {
+            return None;
+        }
+        return Some(PathBuf::from(trimmed));
+    }
+    let raw_user = user.unwrap_or("default");
+    let sanitized: String = raw_user
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let suffix = if sanitized.is_empty() { "default" } else { &sanitized };
+    Some(std::env::temp_dir().join(format!("llmlang-test-cache-{}", suffix)))
+}
+
+fn resolve_cache_dir() -> Option<PathBuf> {
+    let env_val = std::env::var("LLM_TEST_CACHE_DIR").ok();
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .ok();
+    resolve_cache_dir_from(env_val.as_deref(), user.as_deref())
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), mtime))
+}
+
+fn hash_stamped_field(hasher: &mut Sha256, tag: &[u8], val: &[u8]) {
+    hasher.update(tag);
+    hasher.update((val.len() as u64).to_le_bytes());
+    hasher.update(val);
+}
+
+fn compute_harness_cache_key(
+    source_path: &str,
+    source_bytes: &[u8],
+    tests: &[DiscoveredTest],
+    import_sigs: &[(String, String)],
+    llm_clang: &Path,
+    import_paths: &[String],
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"llmlang-test-cache-v1\0");
+    hash_stamped_field(&mut hasher, b"pkg", env!("CARGO_PKG_VERSION").as_bytes());
+    hash_stamped_field(&mut hasher, b"arch", std::env::consts::ARCH.as_bytes());
+    hash_stamped_field(&mut hasher, b"os", std::env::consts::OS.as_bytes());
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some((len, ns)) = file_stamp(&exe) {
+            hasher.update(b"exe");
+            hasher.update(len.to_le_bytes());
+            hasher.update(ns.to_le_bytes());
+        }
+    }
+    hash_stamped_field(&mut hasher, b"clang_path", llm_clang.as_os_str().as_encoded_bytes());
+    if let Some((len, ns)) = file_stamp(llm_clang) {
+        hasher.update(b"clang_stamp");
+        hasher.update(len.to_le_bytes());
+        hasher.update(ns.to_le_bytes());
+    }
+    if let Some(root) = llm_clang.parent() {
+        for rel in [
+            "lib/target/release/libllm_rt_bundle.a",
+            "target/release/libllmlang_rt.a",
+            "prebuilt/lib/libllm_rt_bundle.a",
+            "prebuilt/lib/libllmlang_rt.a",
+        ] {
+            let p = root.join(rel);
+            if let Some((len, ns)) = file_stamp(&p) {
+                hash_stamped_field(&mut hasher, b"rt_archive", rel.as_bytes());
+                hasher.update(len.to_le_bytes());
+                hasher.update(ns.to_le_bytes());
+            }
+        }
+    }
+
+    for var in ["LLM_CPU", "LLM_SANITIZE", "LLM_RT_CFLAGS", "LLM_CC", "LLM_CLANG"] {
+        hash_stamped_field(&mut hasher, b"env_k", var.as_bytes());
+        let v = std::env::var(var).unwrap_or_default();
+        hash_stamped_field(&mut hasher, b"env_v", v.as_bytes());
+    }
+
+    let parent_dir = Path::new(source_path)
+        .parent()
+        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+        .unwrap_or_default();
+    hash_stamped_field(
+        &mut hasher,
+        b"src_dir",
+        parent_dir.as_os_str().as_encoded_bytes(),
+    );
+
+    for p in import_paths {
+        let norm = std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+        hash_stamped_field(&mut hasher, b"imp_path", norm.as_os_str().as_encoded_bytes());
+    }
+
+    hash_stamped_field(&mut hasher, b"src", source_bytes);
+
+    for t in tests {
+        hash_stamped_field(&mut hasher, b"tname", t.name.as_bytes());
+        hash_stamped_field(&mut hasher, b"tfp", t.fingerprint.as_bytes());
+    }
+
+    for (module, sig) in import_sigs {
+        hash_stamped_field(&mut hasher, b"sig_mod", module.as_bytes());
+        hash_stamped_field(&mut hasher, b"sig_txt", sig.as_bytes());
+    }
+
+    hex::encode(hasher.finalize())
+}
+
+fn get_or_compile_harness(
+    source_path: &str,
+    production: &[Expr],
+    tests: &[DiscoveredTest],
+    imports: &ParsedImports,
+    import_paths: &[String],
+) -> Result<(PathBuf, Option<PathBuf>), String> {
+    let llm_clang = find_llm_clang(Path::new(source_path))?;
+    if let Some(cache_dir) = resolve_cache_dir() {
+        let key = compute_harness_cache_key(
+            source_path,
+            &imports.source_bytes,
+            tests,
+            &imports.import_sigs,
+            &llm_clang,
+            import_paths,
+        );
+        let entry_dir = cache_dir.join(&key);
+        let cached_bin = entry_dir.join("llmtest_harness_bin");
+        if cached_bin.is_file() {
+            return Ok((cached_bin, None));
+        }
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let staging_dir = cache_dir.join(format!(".staging-{}-{}", std::process::id(), nonce));
+        std::fs::create_dir_all(&staging_dir)
+            .map_err(|e| format!("cannot create cache staging dir: {}", e))?;
+        let build_res = compile_harness(
+            source_path,
+            production,
+            tests,
+            imports,
+            import_paths,
+            &staging_dir,
+        );
+        let res = match build_res {
+            Ok(built_bin) => {
+                if let Err(e) = std::fs::create_dir_all(&entry_dir) {
+                    let _ = std::fs::remove_dir_all(&staging_dir);
+                    return Err(format!("cannot create cache entry dir: {}", e));
+                }
+                match std::fs::rename(&built_bin, &cached_bin) {
+                    Ok(()) => Ok((cached_bin, None)),
+                    Err(rename_err) => {
+                        if cached_bin.is_file() {
+                            Ok((cached_bin, None))
+                        } else {
+                            Err(format!("cannot finalize cached test binary: {}", rename_err))
+                        }
+                    }
+                }
+            }
+            Err(e) => Err(e),
+        };
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        res
+    } else {
+        let work_dir = std::env::temp_dir().join(format!("llmtest_{}", std::process::id()));
+        std::fs::create_dir_all(&work_dir).map_err(|e| format!("cannot create work dir: {}", e))?;
+        match compile_harness(source_path, production, tests, imports, import_paths, &work_dir) {
+            Ok(bin) => Ok((bin, Some(work_dir))),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&work_dir);
+                Err(e)
+            }
+        }
+    }
 }
 
 /// Compiles the isolated test tree plus its module context into a runnable
@@ -368,25 +612,21 @@ pub fn run_tests(
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| data_dir.to_string());
 
-    let work_dir = std::env::temp_dir().join(format!("llmtest_{}", std::process::id()));
-    std::fs::create_dir_all(&work_dir).map_err(|e| format!("cannot create work dir: {}", e))?;
-
-    let result = (|| {
-        let bin = compile_harness(source_path, &production, &tests, &imports, import_paths, &work_dir)?;
-        for test in &tests {
-            let res = run_single_test(&bin, test, &data_dir);
-            if res.passed {
-                report.passed += 1;
-            } else {
-                report.failed += 1;
-            }
-            report.results.push(res);
+    let (bin, cleanup_dir) =
+        get_or_compile_harness(source_path, &production, &tests, &imports, import_paths)?;
+    for test in &tests {
+        let res = run_single_test(&bin, test, &data_dir);
+        if res.passed {
+            report.passed += 1;
+        } else {
+            report.failed += 1;
         }
-        Ok(report)
-    })();
-
-    let _ = std::fs::remove_dir_all(&work_dir);
-    result
+        report.results.push(res);
+    }
+    if let Some(dir) = cleanup_dir {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -453,5 +693,54 @@ mod tests {
             }
             other => panic!("expected main define, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn cache_key_is_deterministic_and_sensitive_to_inputs() {
+        let tests = vec![DiscoveredTest {
+            name: "test_a".to_string(),
+            fingerprint: "fp1".to_string(),
+            define: Expr::Integer(0),
+        }];
+        let sigs = vec![("str".to_string(), "@ffi\n: eq 2 -> bool a:str b:str\n".to_string())];
+        let paths = vec!["lib".to_string()];
+        let lc = Path::new("./llm-clang");
+
+        let k1 = compute_harness_cache_key("tests/a.llm", b"src1", &tests, &sigs, lc, &paths);
+        let k2 = compute_harness_cache_key("tests/a.llm", b"src1", &tests, &sigs, lc, &paths);
+        assert_eq!(k1, k2);
+        assert_eq!(k1.len(), 64);
+
+        let k_src = compute_harness_cache_key("tests/a.llm", b"src2", &tests, &sigs, lc, &paths);
+        assert_ne!(k1, k_src);
+
+        let tests2 = vec![DiscoveredTest {
+            name: "test_a".to_string(),
+            fingerprint: "fp2".to_string(),
+            define: Expr::Integer(0),
+        }];
+        let k_fp = compute_harness_cache_key("tests/a.llm", b"src1", &tests2, &sigs, lc, &paths);
+        assert_ne!(k1, k_fp);
+
+        let sigs2 = vec![("str".to_string(), "@ffi\n: eq 2 -> bool a:str b:str // v2\n".to_string())];
+        let k_sig = compute_harness_cache_key("tests/a.llm", b"src1", &tests, &sigs2, lc, &paths);
+        assert_ne!(k1, k_sig);
+    }
+
+    #[test]
+    fn resolve_cache_dir_respects_disable_values() {
+        for off in ["off", "0", "false", "OFF", ""] {
+            assert!(
+                resolve_cache_dir_from(Some(off), Some("alice")).is_none(),
+                "expected None for '{}'",
+                off
+            );
+        }
+        assert_eq!(
+            resolve_cache_dir_from(Some("/tmp/custom-cache-dir"), Some("alice")),
+            Some(PathBuf::from("/tmp/custom-cache-dir"))
+        );
+        let dflt = resolve_cache_dir_from(None, Some("alice.dev")).unwrap();
+        assert!(dflt.ends_with("llmlang-test-cache-alice_dev"), "{}", dflt.display());
     }
 }

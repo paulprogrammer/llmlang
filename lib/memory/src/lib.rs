@@ -40,6 +40,7 @@ pub const RT_TYPE_CRYPTO_KEY: u32 = 8;
 pub const RT_TYPE_BYTES: u32 = 9;
 pub const RT_TYPE_SOA: u32 = 10;
 
+// SAFETY: if non-null, `p` must point to a valid NUL-terminated C string alive for `'a`.
 #[inline]
 pub(crate) unsafe fn cstr_bytes<'a>(p: *const c_char) -> Option<&'a [u8]> {
     if p.is_null() {
@@ -91,6 +92,7 @@ fn header_ptr(v: c_long) -> Option<*mut LlmRtHeader> {
 }
 
 pub fn rt_probe(v: c_long) -> Option<u32> {
+    // SAFETY: `header_ptr` verified `v` has a valid aligned `LlmRtHeader` with `LLM_RT_MAGIC`.
     header_ptr(v).map(|h| unsafe { (*h).ty })
 }
 
@@ -221,6 +223,7 @@ pub fn drop_val(s: c_long) {
         return;
     };
     let addr = s as usize;
+    // SAFETY: `header` points to a valid `LlmRtHeader`; atomic `fetch_sub` ensures exclusive drop on ref_cnt 1 -> 0.
     let ty = unsafe {
         if (*header).ref_cnt.load(Ordering::Relaxed) == LLM_RT_IMMORTAL {
             return;
@@ -241,6 +244,7 @@ pub fn drop_val(s: c_long) {
 
     match ty {
         RT_TYPE_JSON => {
+            // SAFETY: `s` has ref_cnt 0 and type `RT_TYPE_JSON`.
             #[cfg(not(any(test, feature = "stubs")))]
             unsafe {
                 llm_drop_json(s);
@@ -251,6 +255,7 @@ pub fn drop_val(s: c_long) {
             }
         }
         RT_TYPE_SOCKET => {
+            // SAFETY: `s` has ref_cnt 0 and type `RT_TYPE_SOCKET`.
             #[cfg(not(any(test, feature = "stubs")))]
             unsafe {
                 llm_drop_socket(s);
@@ -260,6 +265,7 @@ pub fn drop_val(s: c_long) {
                 f(s);
             }
         }
+        // SAFETY: `addr` points to an `RT_TYPE_FILE` payload holding a nullable `FILE*`.
         RT_TYPE_FILE => unsafe {
             let fp_slot = addr as *mut *mut libc::FILE;
             if !(*fp_slot).is_null() {
@@ -273,6 +279,7 @@ pub fn drop_val(s: c_long) {
             }
         }
         RT_TYPE_DB => {
+            // SAFETY: `s` has ref_cnt 0 and type `RT_TYPE_DB`.
             #[cfg(not(any(test, feature = "stubs")))]
             unsafe {
                 llm_drop_db(s);
@@ -292,6 +299,7 @@ pub fn drop_val(s: c_long) {
         }
     }
 
+    // SAFETY: `addr - LLM_RT_PREFIX` is the original allocation base from `rt_alloc`.
     unsafe {
         libc::free((addr - LLM_RT_PREFIX) as *mut c_void);
     }

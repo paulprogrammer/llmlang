@@ -25,6 +25,7 @@ pub const MONEY_SCALE: u64 = 10000;
 
 fn get_stack_info() -> (usize, usize) {
     #[cfg(target_os = "macos")]
+    // SAFETY: queries the current pthread's stack bounds via POSIX/Darwin APIs.
     unsafe {
         let thread = libc::pthread_self();
         let stackaddr = libc::pthread_get_stackaddr_np(thread) as usize;
@@ -33,6 +34,7 @@ fn get_stack_info() -> (usize, usize) {
         return (stack_bottom, stacksize);
     }
     #[cfg(target_os = "linux")]
+    // SAFETY: `attr` is initialized by `pthread_getattr_np` and always destroyed before returning.
     unsafe {
         let mut attr: libc::pthread_attr_t = std::mem::zeroed();
         let mut stackaddr: *mut libc::c_void = std::ptr::null_mut();

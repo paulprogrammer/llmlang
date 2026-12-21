@@ -92,6 +92,7 @@ impl<'ctx> CodeGen<'ctx> {
     ) -> Result<Option<BasicValueEnum<'ctx>>, CompileError> {
         if incomings.is_empty() {
             // Every arm diverged via `R`; no edge reaches `merge_bb`.
+            // SAFETY: `merge_bb` has no predecessors or users inside the function.
             unsafe {
                 let _ = merge_bb.delete();
             }

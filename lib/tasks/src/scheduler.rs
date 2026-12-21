@@ -90,6 +90,7 @@ unsafe impl Sync for LlmCarrier {}
 impl LlmCarrier {
     /// Runs `f` on this carrier's thread-local state. Caller must be on this
     /// carrier's thread and must NOT context-switch (`llm_ctx_swap`) inside `f`.
+    // SAFETY: exclusive carrier-thread access without re-entrant context switches.
     #[inline]
     unsafe fn with_local<R>(&self, f: impl FnOnce(&mut CarrierLocal) -> R) -> R {
         f(&mut *self.local.get())
@@ -194,11 +195,13 @@ pub(crate) fn env_long(name: &str, dflt: i64, lo: i64, hi: i64) -> i64 {
 // ---------------------------------------------------------------------------
 
 impl CarrierLocal {
+    // SAFETY: `t` is a valid carrier-owned `LlmTask` not currently on `run_queue`.
     unsafe fn enqueue(&mut self, t: *mut LlmTask) {
         (*t).state = T_READY;
         self.run_queue.push_back(t);
     }
 
+    // SAFETY: `t` points to a valid `LlmTask` owned by this carrier thread.
     unsafe fn resume_parked(&mut self, t: *mut LlmTask, token: c_ulong, reason: c_int) {
         if (*t).state != T_PARKED || (*t).park_token != token {
             return; // stale
@@ -208,6 +211,7 @@ impl CarrierLocal {
         self.enqueue(t);
     }
 
+    // SAFETY: `t` points to a valid `LlmTask` owned by this carrier thread.
     unsafe fn timer_push(&mut self, deadline: c_long, t: *mut LlmTask, token: c_ulong) {
         self.timer_cancel(t);
         let seq = self.timer_seq;
@@ -217,12 +221,14 @@ impl CarrierLocal {
         (*t).timer_key = Some(key);
     }
 
+    // SAFETY: `t` points to a valid `LlmTask` owned by this carrier thread.
     unsafe fn timer_cancel(&mut self, t: *mut LlmTask) {
         if let Some(key) = (*t).timer_key.take() {
             self.timers.remove(&key);
         }
     }
 
+    // SAFETY: invoked only on this carrier's thread; cached stacks belong exclusively to this carrier.
     unsafe fn stack_alloc(&mut self) -> (*mut c_void, usize) {
         let page = G_PAGE.load(Ordering::Acquire);
         let map_size = G_STACK_SIZE.load(Ordering::Acquire) + page;
@@ -234,6 +240,7 @@ impl CarrierLocal {
         stack_alloc_fresh()
     }
 
+    // SAFETY: `t` must have finished executing (`T_DONE`) and no longer be referenced by any timer/waiter.
     unsafe fn task_free(&mut self, t: *mut LlmTask) {
         self.timer_cancel(t);
         if !(*t).stack_map.is_null() {
@@ -268,12 +275,14 @@ fn stack_alloc_fresh() -> (*mut c_void, usize) {
 // Task lifecycle
 // ---------------------------------------------------------------------------
 
+// SAFETY: `loc` and `t` are valid carrier/task pointers on this carrier thread.
 #[inline]
 unsafe fn san_to_scheduler(loc: *mut CarrierLocal, t: *mut LlmTask, dying: bool) {
     let save = if dying { null_mut() } else { &mut (*t).san_fake as *mut *mut c_void };
     raw::llm_san_start_switch_fiber(save, (*loc).sched_stack_bottom, (*loc).sched_stack_size);
 }
 
+// SAFETY: `loc` and `t` are valid carrier/task pointers resumed on this carrier thread.
 #[inline]
 unsafe fn san_back_in_task(loc: *mut CarrierLocal, t: *mut LlmTask) {
     raw::llm_san_finish_switch_fiber(
@@ -328,6 +337,7 @@ extern "C" fn task_trampoline() {
     }
 }
 
+// SAFETY: if `reuse_local` is true, caller must run on `carrier`'s thread.
 unsafe fn task_new(
     carrier: &'static LlmCarrier,
     reuse_local: bool,
@@ -368,6 +378,7 @@ unsafe fn task_new(
     t
 }
 
+// SAFETY: must run on carrier `c`'s OS thread; `t` must be `T_READY` and owned by `c`.
 unsafe fn run_task(c: &'static LlmCarrier, t: *mut LlmTask) {
     let loc = c.local.get();
     (*loc).current = t;

@@ -92,6 +92,7 @@ impl Default for LlmDriverV1 {
     }
 }
 
+// SAFETY: plugin entrypoint adheres to the `LlmDriverV1` C ABI (`include/llmlang_driver.h`).
 type LlmDriverInitV1Fn = unsafe extern "C" fn(*const LlmHostApiV1, *mut LlmDriverV1) -> i32;
 
 // ------------------------------------------------------------ Host trampolines
@@ -462,6 +463,7 @@ impl PluginConn {
         let msg = self
             .vtable
             .get_error
+            // SAFETY: driver `get_error` returns null or a valid NUL-terminated error string.
             .map(|f| unsafe { rt::cstr_lossy(f(self.raw)) })
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| {
@@ -729,6 +731,7 @@ pub fn load_driver_path(path: &str) -> Result<(), (i32, String)> {
     let sym = unsafe { libc::dlsym(handle, sym_name.as_ptr()) };
     if sym.is_null() {
         let err = dlerror_string();
+        // SAFETY: `handle` is a valid non-null `dlopen` handle not registered in `PLUGIN_REGISTRY`.
         unsafe { libc::dlclose(handle) };
         return Err((
             400,
@@ -747,6 +750,7 @@ pub fn load_driver_path(path: &str) -> Result<(), (i32, String)> {
     if rc != 0 {
         let ec = rt::error_code();
         let em = rt::error_msg();
+        // SAFETY: `handle` is a valid non-null `dlopen` handle; init failed so unload it.
         unsafe { libc::dlclose(handle) };
         let code = if ec != 0 {
             ec
@@ -769,6 +773,7 @@ pub fn load_driver_path(path: &str) -> Result<(), (i32, String)> {
             if let Some(sh) = desc.shutdown {
                 sh();
             }
+            // SAFETY: `handle` is valid and `validate_driver_vtable` rejected registration.
             unsafe { libc::dlclose(handle) };
             return Err(e);
         }
@@ -779,6 +784,7 @@ pub fn load_driver_path(path: &str) -> Result<(), (i32, String)> {
             if let Some(sh) = desc.shutdown {
                 sh();
             }
+            // SAFETY: `handle` is valid and registration was rejected due to name conflict.
             unsafe { libc::dlclose(handle) };
             return Err((
                 409,
