@@ -8,7 +8,7 @@ use crate::compiler::analysis::{sql_params, VariableState};
 use crate::compiler::ast::{Expr, FieldType, ParamType};
 use crate::compiler::error::CompileError;
 use crate::compiler::hir::{
-    field_type_to_soa_col, HirRvalue, HirType, LocalId, Ownership, RuntimeOp,
+    field_type_to_soa_col, HirRvalue, HirStmt, HirType, LocalId, Ownership, RuntimeOp,
 };
 use crate::compiler::lexer::Token;
 
@@ -40,7 +40,10 @@ impl<'a> FnLowerer<'a> {
             | Expr::Move(e)
             | Expr::Borrow(e)
             | Expr::MutBorrow(e) => self.peek_ast_shape(e),
-            Expr::Metadata(_, _, t) | Expr::Seq(_, t) => self.peek_ast_shape(t),
+            Expr::Metadata(_, _, t) | Expr::Seq(_, t) | Expr::Return(t) => self.peek_ast_shape(t),
+            Expr::Match(_, arms, def) => self
+                .peek_ast_shape(def)
+                .or_else(|| arms.iter().find_map(|(_, b)| self.peek_ast_shape(b))),
             Expr::Expand(name) => self
                 .expand_map
                 .get(name)
@@ -181,6 +184,10 @@ impl<'a> FnLowerer<'a> {
             Expr::Seq(e1, e2) => self.lower_seq(e1, e2),
             Expr::If(cond_expr, then_expr, else_expr) => {
                 self.lower_if(cond_expr, then_expr, else_expr)
+            }
+            Expr::Return(val_expr) => self.lower_return(val_expr),
+            Expr::Match(scrut_expr, arms, default_expr) => {
+                self.lower_match(scrut_expr, arms, default_expr)
             }
             Expr::New(shape_name, count_expr) => self.lower_soa_new(shape_name, count_expr),
             Expr::Get(inst_expr, field_name, index_expr) => {
@@ -629,6 +636,9 @@ impl<'a> FnLowerer<'a> {
 
     fn lower_let(&mut self, val_expr: &Expr, body_expr: &Expr) -> Result<LoweredVal, CompileError> {
         let val = self.lower_expr(val_expr)?;
+        if val.ty == HirType::Never {
+            return Ok(val);
+        }
         self.bindings.push(Binding {
             id: val.id,
             ty: val.ty.clone(),
@@ -672,6 +682,9 @@ impl<'a> FnLowerer<'a> {
             return self.lower_expr(e2);
         }
         let v1 = self.lower_expr(e1)?;
+        if v1.ty == HirType::Never {
+            return Ok(v1);
+        }
         self.consume_or_drop_temp(&v1);
         self.lower_expr(e2)
     }
@@ -704,19 +717,32 @@ impl<'a> FnLowerer<'a> {
 
         self.stmts = outer_stmts;
 
-        if then_states != else_states {
+        if then_val.ty != HirType::Never
+            && else_val.ty != HirType::Never
+            && then_states != else_states
+        {
             return Err(self.err("E009"));
         }
 
         let (then_block, else_block, res_ty, res_own, res_null, post_live) =
             self.unify_if_branches(
-                then_val,
+                then_val.clone(),
                 &mut then_stmts,
                 &mut then_live,
-                else_val,
+                else_val.clone(),
                 &mut else_stmts,
                 &mut else_live,
             );
+
+        if then_val.ty != HirType::Never {
+            for (b, st) in self.bindings.iter_mut().zip(then_states.iter()) {
+                b.state = *st;
+            }
+        } else if else_val.ty != HirType::Never {
+            for (b, st) in self.bindings.iter_mut().zip(else_states.iter()) {
+                b.state = *st;
+            }
+        }
 
         let res_id = self.emit_let(
             res_ty.clone(),
@@ -724,6 +750,262 @@ impl<'a> FnLowerer<'a> {
                 cond: cond.id,
                 then_block,
                 else_block,
+            },
+        );
+        self.live_owned = post_live;
+        let res = LoweredVal {
+            id: res_id,
+            ty: res_ty,
+            own: res_own,
+            is_null_sentinel: res_null,
+        };
+        self.push_live_owned_if_needed(&res);
+        Ok(res)
+    }
+
+    fn lower_return(&mut self, val_expr: &Expr) -> Result<LoweredVal, CompileError> {
+        if self.in_sub_fn {
+            eprintln!("note: early return 'R' cannot be used inside a trap (^) or parallel task");
+            return Err(self.err("E029"));
+        }
+        let mut val = self.lower_expr(val_expr)?;
+        if val.ty == HirType::Never {
+            return Ok(val);
+        }
+        if !(val.is_null_sentinel && self.hir_return_type.is_pointer_like())
+            && !self.hir_return_type.accepts(&val.ty)
+        {
+            eprintln!(
+                "note: early return in '{}' has type {}; expected {}",
+                self.fn_name,
+                val.ty.name(),
+                self.return_type.name()
+            );
+            let line = self
+                .env
+                .expr_lines
+                .get(&(val_expr as *const Expr as usize))
+                .copied()
+                .unwrap_or(self.current_line);
+            return Err(CompileError::new("E024", &self.env.filename, line));
+        }
+        if self.return_type.returns_ptr() && !val.is_null_sentinel {
+            val = self.coerce_to_owned(val);
+        }
+        if val.own == Ownership::Owned {
+            self.remove_live_owned(val.id);
+        }
+        if self.return_type.is_f64() && !val.ty.is_f64() {
+            let conv = self.emit_let(HirType::F64, HirRvalue::IntToFloat(val.id));
+            val = LoweredVal {
+                id: conv,
+                ty: HirType::F64,
+                own: Ownership::Scalar,
+                is_null_sentinel: false,
+            };
+        }
+        let drops: Vec<LocalId> = self.live_owned.drain(..).collect();
+        for local in drops.into_iter().rev() {
+            self.emit_drop(local);
+        }
+        self.stmts.push(HirStmt::Return { val: val.id });
+        Ok(LoweredVal {
+            id: val.id,
+            ty: HirType::Never,
+            own: Ownership::Scalar,
+            is_null_sentinel: false,
+        })
+    }
+
+    fn lower_match(
+        &mut self,
+        scrut_expr: &Expr,
+        arms: &[(Expr, Expr)],
+        default_expr: &Expr,
+    ) -> Result<LoweredVal, CompileError> {
+        let scrut = self.lower_expr(scrut_expr)?;
+        if scrut.ty == HirType::Never {
+            return Ok(scrut);
+        }
+        let drop_scrutinee = scrut.own == Ownership::Owned && scrut.ty.is_refcounted();
+        let saved_states: Vec<VariableState> = self.bindings.iter().map(|b| b.state).collect();
+        let pat_base_live = self.live_owned.clone();
+        let mut arm_base_live = pat_base_live.clone();
+        if drop_scrutinee {
+            if let Some(pos) = arm_base_live.iter().rposition(|&d| d == scrut.id) {
+                arm_base_live.remove(pos);
+            }
+        }
+        let outer_stmts = std::mem::take(&mut self.stmts);
+
+        struct RawArm {
+            pat_stmts: Vec<HirStmt>,
+            pat_val: LocalId,
+            pat_is_null: bool,
+            pat_drop: Option<LocalId>,
+            body_val: LoweredVal,
+            body_stmts: Vec<HirStmt>,
+            body_states: Vec<VariableState>,
+            body_live: Vec<LocalId>,
+        }
+
+        let mut raw_arms = Vec::with_capacity(arms.len());
+        for (pat_expr, body_expr) in arms {
+            for (b, st) in self.bindings.iter_mut().zip(saved_states.iter()) {
+                b.state = *st;
+            }
+            self.live_owned = pat_base_live.clone();
+            let pat = self.lower_expr(pat_expr)?;
+            let pat_states: Vec<VariableState> = self.bindings.iter().map(|b| b.state).collect();
+            let pat_stmts = std::mem::take(&mut self.stmts);
+            if pat.ty != HirType::Never && pat_states != saved_states {
+                self.stmts = outer_stmts;
+                eprintln!("note: match pattern cannot consume or move variables");
+                return Err(self.err("E009"));
+            }
+            let pat_compatible = pat.ty == HirType::Never
+                || (pat.is_null_sentinel && scrut.ty.is_pointer_like())
+                || match (&scrut.ty, &pat.ty) {
+                    (HirType::Str | HirType::Json, HirType::Str | HirType::Json | HirType::DynRef)
+                    | (HirType::DynRef, HirType::Str | HirType::Json)
+                    | (HirType::Bytes, HirType::Bytes)
+                    | (
+                        HirType::Int | HirType::Money | HirType::Bool | HirType::F64,
+                        HirType::Int | HirType::Money | HirType::Bool | HirType::F64,
+                    )
+                    | (HirType::Handle, HirType::Handle) => true,
+                    (HirType::Shape(a), HirType::Shape(b)) => a == b,
+                    _ => false,
+                };
+            if !pat_compatible {
+                self.stmts = outer_stmts;
+                eprintln!(
+                    "note: match pattern has type {}; expected {} to match scrutinee",
+                    pat.ty.name(),
+                    scrut.ty.name()
+                );
+                let line = self
+                    .env
+                    .expr_lines
+                    .get(&(pat_expr as *const Expr as usize))
+                    .copied()
+                    .unwrap_or(self.current_line);
+                return Err(CompileError::new("E024", &self.env.filename, line));
+            }
+            let pat_drop = (pat.own == Ownership::Owned && pat.ty.is_refcounted()).then_some(pat.id);
+
+            for (b, st) in self.bindings.iter_mut().zip(saved_states.iter()) {
+                b.state = *st;
+            }
+            self.live_owned = arm_base_live.clone();
+            let body_val = self.lower_expr(body_expr)?;
+            let body_states: Vec<VariableState> = self.bindings.iter().map(|b| b.state).collect();
+            let body_live = self.live_owned.clone();
+            let body_stmts = std::mem::take(&mut self.stmts);
+
+            raw_arms.push(RawArm {
+                pat_stmts,
+                pat_val: pat.id,
+                pat_is_null: pat.is_null_sentinel,
+                pat_drop,
+                body_val,
+                body_stmts,
+                body_states,
+                body_live,
+            });
+        }
+
+        for (b, st) in self.bindings.iter_mut().zip(saved_states.iter()) {
+            b.state = *st;
+        }
+        self.live_owned = arm_base_live;
+        let def_val = self.lower_expr(default_expr)?;
+        let def_states: Vec<VariableState> = self.bindings.iter().map(|b| b.state).collect();
+        let def_live = self.live_owned.clone();
+        let def_stmts = std::mem::take(&mut self.stmts);
+        self.stmts = outer_stmts;
+
+        // Check move consistency and branch type compatibility across all non-diverging branches.
+        let mut ref_states: Option<Vec<VariableState>> = None;
+        for states in raw_arms
+            .iter()
+            .filter(|a| a.body_val.ty != HirType::Never)
+            .map(|a| &a.body_states)
+            .chain((def_val.ty != HirType::Never).then_some(&def_states))
+        {
+            if let Some(prev) = &ref_states {
+                if prev != states {
+                    return Err(self.err("E009"));
+                }
+            } else {
+                ref_states = Some(states.clone());
+            }
+        }
+
+        let orig_branch_types: Vec<(HirType, bool)> = raw_arms
+            .iter()
+            .map(|a| (a.body_val.ty.clone(), a.body_val.is_null_sentinel))
+            .chain(std::iter::once((def_val.ty.clone(), def_val.is_null_sentinel)))
+            .collect();
+
+        let mut branches = Vec::with_capacity(raw_arms.len() + 1);
+        let mut pat_meta = Vec::with_capacity(raw_arms.len());
+        for a in raw_arms {
+            pat_meta.push((a.pat_stmts, a.pat_val, a.pat_is_null, a.pat_drop));
+            branches.push((a.body_val, a.body_stmts, a.body_live));
+        }
+        branches.push((def_val, def_stmts, def_live));
+
+        let (mut blocks, res_ty, res_own, res_null, post_live) = self.unify_branches(branches);
+        if res_ty != HirType::Never {
+            for (ty, is_null) in orig_branch_types {
+                if ty == HirType::Never {
+                    continue;
+                }
+                let ok = (is_null && res_ty.is_pointer_like())
+                    || res_ty.accepts(&ty)
+                    || ty.accepts(&res_ty)
+                    || (res_ty.is_f64() && matches!(ty, HirType::Int | HirType::Money | HirType::Bool));
+                if !ok {
+                    eprintln!(
+                        "note: match arms produce incompatible types: expected {}, got {}",
+                        res_ty.name(),
+                        ty.name()
+                    );
+                    return Err(self.err("E024"));
+                }
+            }
+        }
+
+        if let Some(states) = ref_states {
+            for (b, st) in self.bindings.iter_mut().zip(states.iter()) {
+                b.state = *st;
+            }
+        }
+
+        let default_block = blocks.pop().unwrap();
+        let hir_arms = pat_meta
+            .into_iter()
+            .zip(blocks.into_iter())
+            .map(|((pat_stmts, pat_val, pat_is_null, pat_drop), body)| {
+                crate::compiler::hir::HirMatchArm {
+                    pat_stmts,
+                    pat_val,
+                    pat_is_null,
+                    pat_drop,
+                    body,
+                }
+            })
+            .collect();
+
+        let res_id = self.emit_let(
+            res_ty.clone(),
+            HirRvalue::Match {
+                scrutinee: scrut.id,
+                scrut_ty: scrut.ty,
+                drop_scrutinee,
+                arms: hir_arms,
+                default_block,
             },
         );
         self.live_owned = post_live;

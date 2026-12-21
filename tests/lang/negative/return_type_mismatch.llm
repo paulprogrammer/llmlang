@@ -1,0 +1,7 @@
+// expect: E024
+: bad:int x:int
+    . ? = $ x 0 R "oops" 0
+    1
+
+: main:int
+    @1 bad 0

@@ -142,6 +142,10 @@ pub fn lower_single_function(
 
     let mut lowerer = FnLowerer::new(env);
     lowerer.current_line = fn_line;
+    lowerer.fn_name = name.to_string();
+    lowerer.return_type = ret_ty.clone();
+    lowerer.hir_return_type = hir_return_type.clone();
+    lowerer.in_sub_fn = false;
     let mut hir_params = Vec::with_capacity(params.len());
 
     for p in params {
@@ -317,6 +321,10 @@ pub fn verify_single_expr(
 pub(super) struct FnLowerer<'a> {
     pub(super) env: &'a ModuleLowerEnv,
     pub(super) current_line: usize,
+    pub(super) fn_name: String,
+    pub(super) return_type: ParamType,
+    pub(super) hir_return_type: HirType,
+    pub(super) in_sub_fn: bool,
     pub(super) next_local: u32,
     pub(super) stmts: Vec<HirStmt>,
     pub(super) bindings: Vec<Binding>,
@@ -330,6 +338,10 @@ impl<'a> FnLowerer<'a> {
         Self {
             env,
             current_line: 1,
+            fn_name: String::new(),
+            return_type: ParamType::Kind(FieldType::Int),
+            hir_return_type: HirType::Int,
+            in_sub_fn: false,
             next_local: 0,
             stmts: Vec::new(),
             bindings: Vec::new(),
@@ -505,6 +517,110 @@ impl<'a> FnLowerer<'a> {
         })
     }
 
+    pub(super) fn unify_branches(
+        &mut self,
+        branches: Vec<(LoweredVal, Vec<HirStmt>, Vec<LocalId>)>,
+    ) -> (Vec<HirBlock>, HirType, Ownership, bool, Vec<LocalId>) {
+        let non_never: Vec<&LoweredVal> = branches
+            .iter()
+            .map(|(v, _, _)| v)
+            .filter(|v| v.ty != HirType::Never)
+            .collect();
+        if non_never.is_empty() {
+            let blocks = branches
+                .into_iter()
+                .map(|(val, stmts, _)| HirBlock {
+                    stmts,
+                    result: val.id,
+                    result_ty: HirType::Never,
+                })
+                .collect();
+            return (blocks, HirType::Never, Ownership::Scalar, false, Vec::new());
+        }
+
+        let mut merged = non_never[0].clone();
+        for v in &non_never[1..] {
+            let (nt, nn, _, _) = merge_types(&merged, v);
+            merged.ty = nt;
+            merged.is_null_sentinel = nn;
+        }
+        let res_ty = merged.ty;
+        let res_null = merged.is_null_sentinel;
+
+        let eff_own_of = |v: &LoweredVal| -> Ownership {
+            if res_ty.is_pointer_like() && v.is_null_sentinel {
+                Ownership::Static
+            } else {
+                v.own
+            }
+        };
+        let res_own = if res_ty.is_refcounted() {
+            if non_never.iter().any(|v| eff_own_of(v) == Ownership::Owned) {
+                Ownership::Owned
+            } else if non_never.iter().any(|v| eff_own_of(v) == Ownership::Borrowed) {
+                Ownership::Borrowed
+            } else {
+                Ownership::Static
+            }
+        } else {
+            Ownership::Scalar
+        };
+
+        let mut blocks = Vec::with_capacity(branches.len());
+        let mut post_live: Option<Vec<LocalId>> = None;
+        for (val, mut stmts, mut live) in branches {
+            if val.ty == HirType::Never {
+                blocks.push(HirBlock {
+                    stmts,
+                    result: val.id,
+                    result_ty: HirType::Never,
+                });
+                continue;
+            }
+            let mut res_id = val.id;
+            if res_ty.is_f64() && !val.ty.is_f64() {
+                res_id = self.alloc_local();
+                stmts.push(HirStmt::Let {
+                    id: res_id,
+                    ty: HirType::F64,
+                    rvalue: HirRvalue::IntToFloat(val.id),
+                    line: self.current_line,
+                });
+            }
+            if res_own == Ownership::Owned {
+                let eff = eff_own_of(&val);
+                if eff == Ownership::Borrowed {
+                    let dup = self.alloc_local();
+                    stmts.push(HirStmt::Let {
+                        id: dup,
+                        ty: res_ty.clone(),
+                        rvalue: HirRvalue::Dup(res_id),
+                        line: self.current_line,
+                    });
+                    res_id = dup;
+                } else if val.own == Ownership::Owned {
+                    remove_from(&mut live, val.id);
+                }
+            }
+            if post_live.is_none() {
+                post_live = Some(live);
+            }
+            blocks.push(HirBlock {
+                stmts,
+                result: res_id,
+                result_ty: res_ty.clone(),
+            });
+        }
+
+        (
+            blocks,
+            res_ty,
+            res_own,
+            res_null,
+            post_live.unwrap_or_default(),
+        )
+    }
+
     pub(super) fn unify_if_branches(
         &mut self,
         then_val: LoweredVal,
@@ -514,157 +630,13 @@ impl<'a> FnLowerer<'a> {
         else_stmts: &mut Vec<HirStmt>,
         else_live: &mut Vec<LocalId>,
     ) -> (HirBlock, HirBlock, HirType, Ownership, bool, Vec<LocalId>) {
-        if then_val.ty == HirType::Never && else_val.ty == HirType::Never {
-            return (
-                HirBlock {
-                    stmts: std::mem::take(then_stmts),
-                    result: then_val.id,
-                    result_ty: HirType::Never,
-                },
-                HirBlock {
-                    stmts: std::mem::take(else_stmts),
-                    result: else_val.id,
-                    result_ty: HirType::Never,
-                },
-                HirType::Never,
-                Ownership::Scalar,
-                false,
-                std::mem::take(then_live),
-            );
-        }
-        if then_val.ty == HirType::Never {
-            if else_val.own == Ownership::Owned {
-                remove_from(else_live, else_val.id);
-            }
-            return (
-                HirBlock {
-                    stmts: std::mem::take(then_stmts),
-                    result: then_val.id,
-                    result_ty: HirType::Never,
-                },
-                HirBlock {
-                    stmts: std::mem::take(else_stmts),
-                    result: else_val.id,
-                    result_ty: else_val.ty.clone(),
-                },
-                else_val.ty,
-                else_val.own,
-                else_val.is_null_sentinel,
-                std::mem::take(else_live),
-            );
-        }
-        if else_val.ty == HirType::Never {
-            if then_val.own == Ownership::Owned {
-                remove_from(then_live, then_val.id);
-            }
-            return (
-                HirBlock {
-                    stmts: std::mem::take(then_stmts),
-                    result: then_val.id,
-                    result_ty: then_val.ty.clone(),
-                },
-                HirBlock {
-                    stmts: std::mem::take(else_stmts),
-                    result: else_val.id,
-                    result_ty: HirType::Never,
-                },
-                then_val.ty,
-                then_val.own,
-                then_val.is_null_sentinel,
-                std::mem::take(then_live),
-            );
-        }
-
-        let (res_ty, res_null, then_is_null_for_ptr, else_is_null_for_ptr) =
-            merge_types(&then_val, &else_val);
-
-        let mut t_res = then_val.id;
-        let mut e_res = else_val.id;
-
-        if res_ty.is_f64() {
-            if !then_val.ty.is_f64() {
-                t_res = self.alloc_local();
-                then_stmts.push(HirStmt::Let {
-                    id: t_res,
-                    ty: HirType::F64,
-                    rvalue: HirRvalue::IntToFloat(then_val.id),
-                    line: self.current_line,
-                });
-            }
-            if !else_val.ty.is_f64() {
-                e_res = self.alloc_local();
-                else_stmts.push(HirStmt::Let {
-                    id: e_res,
-                    ty: HirType::F64,
-                    rvalue: HirRvalue::IntToFloat(else_val.id),
-                    line: self.current_line,
-                });
-            }
-        }
-
-        let t_eff_own = if then_is_null_for_ptr {
-            Ownership::Static
-        } else {
-            then_val.own
-        };
-        let e_eff_own = if else_is_null_for_ptr {
-            Ownership::Static
-        } else {
-            else_val.own
-        };
-
-        let res_own = if res_ty.is_refcounted() {
-            if t_eff_own == Ownership::Owned || e_eff_own == Ownership::Owned {
-                if t_eff_own == Ownership::Borrowed {
-                    let dup = self.alloc_local();
-                    then_stmts.push(HirStmt::Let {
-                        id: dup,
-                        ty: res_ty.clone(),
-                        rvalue: HirRvalue::Dup(t_res),
-                        line: self.current_line,
-                    });
-                    t_res = dup;
-                } else if then_val.own == Ownership::Owned {
-                    remove_from(then_live, then_val.id);
-                }
-                if e_eff_own == Ownership::Borrowed {
-                    let dup = self.alloc_local();
-                    else_stmts.push(HirStmt::Let {
-                        id: dup,
-                        ty: res_ty.clone(),
-                        rvalue: HirRvalue::Dup(e_res),
-                        line: self.current_line,
-                    });
-                    e_res = dup;
-                } else if else_val.own == Ownership::Owned {
-                    remove_from(else_live, else_val.id);
-                }
-                Ownership::Owned
-            } else if t_eff_own == Ownership::Borrowed || e_eff_own == Ownership::Borrowed {
-                Ownership::Borrowed
-            } else {
-                Ownership::Static
-            }
-        } else {
-            Ownership::Scalar
-        };
-
-        (
-            HirBlock {
-                stmts: std::mem::take(then_stmts),
-                result: t_res,
-                result_ty: res_ty.clone(),
-            },
-            HirBlock {
-                stmts: std::mem::take(else_stmts),
-                result: e_res,
-                result_ty: res_ty.clone(),
-            },
-            res_ty,
-            res_own,
-            res_null,
-            std::mem::take(then_live),
-        )
+        let (mut blocks, res_ty, res_own, res_null, post_live) = self.unify_branches(vec![
+            (then_val, std::mem::take(then_stmts), std::mem::take(then_live)),
+            (else_val, std::mem::take(else_stmts), std::mem::take(else_live)),
+        ]);
+        let else_block = blocks.pop().unwrap();
+        let then_block = blocks.pop().unwrap();
+        (then_block, else_block, res_ty, res_own, res_null, post_live)
     }
 }
 

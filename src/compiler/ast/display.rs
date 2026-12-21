@@ -141,6 +141,20 @@ impl<'a> fmt::Display for PrettyExpr<'a> {
             Expr::TimeZone => write!(f, "tz"),
             Expr::Panic(expr) => write!(f, "! {}", PrettyExpr::new(expr, self.depth)),
             Expr::Trap(try_b, fall_b) => write!(f, "^ {} {}", PrettyExpr::new(try_b, self.depth), PrettyExpr::new(fall_b, self.depth)),
+            Expr::Return(expr) => write!(f, "R {}", PrettyExpr::new(expr, self.depth)),
+            Expr::Match(scrut, arms, default) => {
+                write!(f, "match {} {}", PrettyExpr::new(scrut, self.depth), arms.len())?;
+                for (pat, body) in arms {
+                    write!(
+                        f,
+                        "\n    {}{} {}",
+                        ind,
+                        PrettyExpr::new(pat, self.depth + 1),
+                        PrettyExpr::new(body, self.depth + 1)
+                    )?;
+                }
+                write!(f, "\n    {}{}", ind, PrettyExpr::new(default, self.depth + 1))
+            }
             Expr::HttpClient(m, u, b) => write!(f, "http {} {} {}", PrettyExpr::new(m, self.depth), PrettyExpr::new(u, self.depth), PrettyExpr::new(b, self.depth)),
             Expr::HttpServer(op, arg) => write!(f, "srv {} {}", PrettyExpr::new(op, self.depth), PrettyExpr::new(arg, self.depth)),
             Expr::HttpHeader(req, name) => write!(f, "hdr {} {}", PrettyExpr::new(req, self.depth), PrettyExpr::new(name, self.depth)),
@@ -198,6 +212,9 @@ mod tests {
         assert_roundtrip("= 1 2");
         assert_roundtrip("gt 2 1");
         assert_roundtrip("lt 1 2");
+        assert_roundtrip("match $ x 2\n    1 \"one\"\n    2 \"two\"\n    \"other\"");
+        assert_roundtrip(": early:int x:int\n    . ? = $ x 0 R -1 0\n    $ x");
+        assert_roundtrip("# StoredFile id:int name:str\n# Ledger total:money");
         assert_roundtrip("& 1 0");
         assert_roundtrip("| 1 0");
         assert_roundtrip("xor 1 0");

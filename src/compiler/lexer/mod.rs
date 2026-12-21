@@ -19,6 +19,8 @@ pub enum Token {
     Export,    // X
     Let,       // L
     Import,    // I
+    Return,    // R
+    Match,     // match
     Eq,        // =
     Lt,        // lt
     Gt,        // gt
@@ -140,13 +142,6 @@ impl Lexer {
             '(' => Token::Read,
             ')' => Token::Write,
             '%' => Token::Money,
-            'N' => Token::New,
-            'G' => Token::Get,
-            'S' => Token::Set,
-            'M' => Token::Metadata,
-            'X' => Token::Export,
-            'L' => Token::Let,
-            'I' => Token::Import,
             '^' => self.lex_trap_or_debruijn(),
             '"' => self.lex_string()?,
             '0'..='9' => self.lex_number(ch),
@@ -230,6 +225,15 @@ impl Lexer {
             return Token::TypedName(id_str, ty);
         }
         match id_str.as_str() {
+            "N" => Token::New,
+            "G" => Token::Get,
+            "S" => Token::Set,
+            "M" => Token::Metadata,
+            "X" => Token::Export,
+            "L" => Token::Let,
+            "I" => Token::Import,
+            "R" => Token::Return,
+            "match" => Token::Match,
             "map" => Token::Map,
             "flt" => Token::Filter,
             "http" => Token::HttpClient,

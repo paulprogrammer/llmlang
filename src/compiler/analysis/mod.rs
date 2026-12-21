@@ -25,7 +25,8 @@ impl Expr {
             Expr::Let(_, v, b) => v.is_pure() && b.is_pure(),
             Expr::New(_, c) => c.is_pure(),
             Expr::Get(i, _, idx) => i.is_pure() && idx.is_pure(),
-            Expr::Set(_, _, _, _) | Expr::Write(_, _) | Expr::Read(_) | Expr::TimeNow | Expr::TimeNano | Expr::Env(_) | Expr::Panic(_) | Expr::Trap(_, _) | Expr::HttpClient(_, _, _) | Expr::HttpServer(_, _) | Expr::HttpHeader(_, _) | Expr::FileOpen(_, _) => false,
+            Expr::Set(_, _, _, _) | Expr::Write(_, _) | Expr::Read(_) | Expr::TimeNow | Expr::TimeNano | Expr::Env(_) | Expr::Panic(_) | Expr::Trap(_, _) | Expr::Return(_) | Expr::HttpClient(_, _, _) | Expr::HttpServer(_, _) | Expr::HttpHeader(_, _) | Expr::FileOpen(_, _) => false,
+            Expr::Match(s, arms, d) => s.is_pure() && arms.iter().all(|(p, b)| p.is_pure() && b.is_pure()) && d.is_pure(),
             Expr::TimeGet(t, i) => t.is_pure() && i.is_pure(),
             Expr::TimeSet(y, m, d, h, mn, s) => y.is_pure() && m.is_pure() && d.is_pure() && h.is_pure() && mn.is_pure() && s.is_pure(),
             Expr::Pack(e) | Expr::PackRows(e) => e.is_pure(),
@@ -87,6 +88,14 @@ impl Expr {
             Expr::TimeZone => 5,
             Expr::Panic(e) => 10 + e.complexity(),
             Expr::Trap(t, f) => 20 + t.complexity() + f.complexity(),
+            Expr::Return(e) => 1 + e.complexity(),
+            Expr::Match(s, arms, d) => {
+                let mut total = 2 + s.complexity() + d.complexity();
+                for (p, b) in arms {
+                    total += 1 + p.complexity() + b.complexity();
+                }
+                total
+            }
             Expr::HttpClient(method, url, body) => 10 + method.complexity() + url.complexity() + body.complexity(),
             Expr::HttpServer(op, arg) => 10 + op.complexity() + arg.complexity(),
             Expr::HttpHeader(req, name) => 10 + req.complexity() + name.complexity(),
@@ -152,6 +161,15 @@ impl Expr {
                 count.collect_calls(calls);
             }
             Expr::Trap(t, f) => { t.collect_calls(calls); f.collect_calls(calls); }
+            Expr::Return(e) => e.collect_calls(calls),
+            Expr::Match(s, arms, d) => {
+                s.collect_calls(calls);
+                for (p, b) in arms {
+                    p.collect_calls(calls);
+                    b.collect_calls(calls);
+                }
+                d.collect_calls(calls);
+            }
             Expr::Get(inst, _, idx) => {
                 inst.collect_calls(calls);
                 idx.collect_calls(calls);
@@ -222,6 +240,19 @@ impl Expr {
                 c.collect_fingerprint(s);
                 t.collect_fingerprint(s);
                 f.collect_fingerprint(s);
+            }
+            Expr::Return(e) => {
+                s.push_str("R");
+                e.collect_fingerprint(s);
+            }
+            Expr::Match(scrut, arms, d) => {
+                s.push_str("match");
+                scrut.collect_fingerprint(s);
+                for (p, b) in arms {
+                    p.collect_fingerprint(s);
+                    b.collect_fingerprint(s);
+                }
+                d.collect_fingerprint(s);
             }
             Expr::Apply(_, args) => {
                 s.push_str(&format!("@{}", args.len()));

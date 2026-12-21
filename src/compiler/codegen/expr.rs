@@ -6,26 +6,70 @@ use inkwell::types::{BasicMetadataTypeEnum, BasicTypeEnum};
 use inkwell::values::BasicValueEnum;
 
 impl<'ctx> CodeGen<'ctx> {
-    pub fn emit_hir_block(
+    pub(crate) fn coerce_value_for_type(
         &self,
-        block: &HirBlock,
-        locals: &mut [Option<BasicValueEnum<'ctx>>],
+        val: BasicValueEnum<'ctx>,
+        target_ty: BasicTypeEnum<'ctx>,
     ) -> Result<BasicValueEnum<'ctx>, CompileError> {
-        for stmt in &block.stmts {
+        match target_ty {
+            BasicTypeEnum::FloatType(_) if !val.is_float_value() => {
+                let i = self.as_int(val)?;
+                Ok(self
+                    .builder
+                    .build_signed_int_to_float(i, self.context.f64_type(), "ret_f64")
+                    .unwrap()
+                    .into())
+            }
+            BasicTypeEnum::IntType(_) if !val.is_int_value() => Ok(self.as_int(val)?.into()),
+            _ => Ok(val),
+        }
+    }
+
+    pub fn emit_hir_stmts(
+        &self,
+        stmts: &[HirStmt],
+        locals: &mut [Option<BasicValueEnum<'ctx>>],
+    ) -> Result<bool, CompileError> {
+        for stmt in stmts {
             match stmt {
                 HirStmt::Let { id, ty: _, rvalue, line } => {
                     self.current_line.set(*line);
-                    let val = self.emit_hir_rvalue(rvalue, locals)?;
-                    locals[id.0 as usize] = Some(val);
+                    match self.emit_hir_rvalue(rvalue, locals)? {
+                        Some(val) => locals[id.0 as usize] = Some(val),
+                        None => return Ok(false),
+                    }
                 }
                 HirStmt::Drop { local } => {
                     if let Some(val) = locals[local.0 as usize] {
                         self.emit_drop(val);
                     }
                 }
+                HirStmt::Return { val } => {
+                    let target = *self.fn_return_target.borrow();
+                    let Some((ret_slot, ret_llvm_ty, fn_exit)) = target else {
+                        return Err(self.err("E029: early return outside function body"));
+                    };
+                    let raw = self.local_val(locals, *val)?;
+                    let coerced = self.coerce_value_for_type(raw, ret_llvm_ty)?;
+                    self.builder.build_store(ret_slot, coerced).unwrap();
+                    self.builder.build_unconditional_branch(fn_exit).unwrap();
+                    return Ok(false);
+                }
             }
         }
+        Ok(true)
+    }
+
+    pub fn emit_hir_block(
+        &self,
+        block: &HirBlock,
+        locals: &mut [Option<BasicValueEnum<'ctx>>],
+    ) -> Result<Option<BasicValueEnum<'ctx>>, CompileError> {
+        if !self.emit_hir_stmts(&block.stmts, locals)? {
+            return Ok(None);
+        }
         locals[block.result.0 as usize]
+            .map(Some)
             .ok_or_else(|| self.err("E999: Missing block result local during codegen"))
     }
 
@@ -40,77 +84,119 @@ impl<'ctx> CodeGen<'ctx> {
             .ok_or_else(|| self.err(&format!("E999: Uninitialized HIR local %{}", id.0)))
     }
 
+    fn merge_branch_values(
+        &self,
+        mut incomings: Vec<(BasicValueEnum<'ctx>, inkwell::basic_block::BasicBlock<'ctx>, bool)>,
+        merge_bb: inkwell::basic_block::BasicBlock<'ctx>,
+        phi_name: &str,
+    ) -> Result<Option<BasicValueEnum<'ctx>>, CompileError> {
+        if incomings.is_empty() {
+            // Every arm diverged via `R`; no edge reaches `merge_bb`.
+            unsafe {
+                let _ = merge_bb.delete();
+            }
+            return Ok(None);
+        }
+        let any_float = incomings
+            .iter()
+            .any(|(v, _, is_never)| !*is_never && v.is_float_value());
+        let f64_ty = self.context.f64_type();
+        let all_same_ty = incomings.windows(2).all(|w| w[0].0.get_type() == w[1].0.get_type());
+        let need_int_coerce = !any_float && !all_same_ty;
+        for (val, bb, is_never) in &mut incomings {
+            if any_float && *is_never && !val.is_float_value() {
+                *val = f64_ty.const_float(0.0).into();
+            } else if need_int_coerce && val.is_pointer_value() {
+                let term = bb.get_terminator().unwrap();
+                self.builder.position_before(&term);
+                *val = self.as_int(*val)?.into();
+            }
+        }
+        self.builder.position_at_end(merge_bb);
+        if incomings.len() == 1 {
+            return Ok(Some(incomings[0].0));
+        }
+        let phi = self
+            .builder
+            .build_phi(incomings[0].0.get_type(), phi_name)
+            .unwrap();
+        let pairs: Vec<(&dyn inkwell::values::BasicValue<'ctx>, inkwell::basic_block::BasicBlock<'ctx>)> =
+            incomings.iter().map(|(v, bb, _)| (v as &dyn inkwell::values::BasicValue<'ctx>, *bb)).collect();
+        phi.add_incoming(&pairs);
+        Ok(Some(phi.as_basic_value()))
+    }
+
     fn emit_hir_rvalue(
         &self,
         rvalue: &HirRvalue,
         locals: &mut [Option<BasicValueEnum<'ctx>>],
-    ) -> Result<BasicValueEnum<'ctx>, CompileError> {
+    ) -> Result<Option<BasicValueEnum<'ctx>>, CompileError> {
         let i64_ty = self.context.i64_type();
         let f64_ty = self.context.f64_type();
         match rvalue {
-            HirRvalue::IntConst(i) => Ok(i64_ty.const_int(*i as u64, false).into()),
-            HirRvalue::FloatConst(f) => Ok(f64_ty.const_float(*f).into()),
-            HirRvalue::StrConst(s) => Ok(self.gen_string_constant(s)),
+            HirRvalue::IntConst(i) => Ok(Some(i64_ty.const_int(*i as u64, false).into())),
+            HirRvalue::FloatConst(f) => Ok(Some(f64_ty.const_float(*f).into())),
+            HirRvalue::StrConst(s) => Ok(Some(self.gen_string_constant(s))),
             HirRvalue::FnRef(callee) => {
                 let func = self
                     .module
                     .get_function(callee)
                     .ok_or_else(|| self.err(&format!("E013: Unknown identifier {}", callee)))?;
-                Ok(self
+                Ok(Some(self
                     .builder
                     .build_ptr_to_int(func.as_global_value().as_pointer_value(), i64_ty, "fn_ptr")
                     .unwrap()
-                    .into())
+                    .into()))
             }
-            HirRvalue::Use(id) => self.local_val(locals, *id),
+            HirRvalue::Use(id) => Ok(Some(self.local_val(locals, *id)?)),
             HirRvalue::Dup(id) => {
                 let v = self.local_val(locals, *id)?;
                 let fn_ty = i64_ty.fn_type(&[i64_ty.into()], false);
                 let dup_fn = self.get_or_add_external_fn("llm_dup", fn_ty);
                 let call = self.builder.build_call(dup_fn, &[v.into()], "dup").unwrap();
-                self.get_call_res(call)
+                Ok(Some(self.get_call_res(call)?))
             }
             HirRvalue::IntToFloat(id) => {
                 let iv = self.as_int(self.local_val(locals, *id)?)?;
-                Ok(self
+                Ok(Some(self
                     .builder
                     .build_signed_int_to_float(iv, f64_ty, "to_f64")
                     .unwrap()
-                    .into())
+                    .into()))
             }
-            HirRvalue::ToInt(id) => Ok(self.as_int(self.local_val(locals, *id)?)?.into()),
+            HirRvalue::ToInt(id) => Ok(Some(self.as_int(self.local_val(locals, *id)?)?.into())),
             HirRvalue::IntBinOp { op, lhs, rhs } => {
                 let l = self.as_int(self.local_val(locals, *lhs)?)?;
                 let r = self.as_int(self.local_val(locals, *rhs)?)?;
                 match op {
-                    Token::Add => Ok(self.builder.build_int_add(l, r, "add").unwrap().into()),
-                    Token::Sub => Ok(self.builder.build_int_sub(l, r, "sub").unwrap().into()),
-                    Token::Mul => Ok(self.builder.build_int_mul(l, r, "mul").unwrap().into()),
-                    Token::Div => Ok(self.builder.build_int_signed_div(l, r, "div").unwrap().into()),
+                    Token::Add => Ok(Some(self.builder.build_int_add(l, r, "add").unwrap().into())),
+                    Token::Sub => Ok(Some(self.builder.build_int_sub(l, r, "sub").unwrap().into())),
+                    Token::Mul => Ok(Some(self.builder.build_int_mul(l, r, "mul").unwrap().into())),
+                    Token::Div => Ok(Some(self.builder.build_int_signed_div(l, r, "div").unwrap().into())),
                     Token::Eq => {
                         let cmp = self
                             .builder
                             .build_int_compare(inkwell::IntPredicate::EQ, l, r, "eq")
                             .unwrap();
-                        Ok(self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into())
+                        Ok(Some(self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into()))
                     }
                     Token::Lt => {
                         let cmp = self
                             .builder
                             .build_int_compare(inkwell::IntPredicate::SLT, l, r, "lt")
                             .unwrap();
-                        Ok(self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into())
+                        Ok(Some(self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into()))
                     }
                     Token::Gt => {
                         let cmp = self
                             .builder
                             .build_int_compare(inkwell::IntPredicate::SGT, l, r, "gt")
                             .unwrap();
-                        Ok(self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into())
+                        Ok(Some(self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into()))
                     }
-                    Token::BitAnd => Ok(self.builder.build_and(l, r, "and").unwrap().into()),
-                    Token::BitOr => Ok(self.builder.build_or(l, r, "or").unwrap().into()),
-                    Token::BitXor => Ok(self.builder.build_xor(l, r, "xor").unwrap().into()),
+                    Token::BitAnd => Ok(Some(self.builder.build_and(l, r, "and").unwrap().into())),
+                    Token::BitOr => Ok(Some(self.builder.build_or(l, r, "or").unwrap().into())),
+                    Token::BitXor => Ok(Some(self.builder.build_xor(l, r, "xor").unwrap().into())),
                     _ => Err(self.err("E008")),
                 }
             }
@@ -118,30 +204,30 @@ impl<'ctx> CodeGen<'ctx> {
                 let l = self.local_val(locals, *lhs)?.into_float_value();
                 let r = self.local_val(locals, *rhs)?.into_float_value();
                 match op {
-                    Token::Add => Ok(self.builder.build_float_add(l, r, "fadd").unwrap().into()),
-                    Token::Sub => Ok(self.builder.build_float_sub(l, r, "fsub").unwrap().into()),
-                    Token::Mul => Ok(self.builder.build_float_mul(l, r, "fmul").unwrap().into()),
-                    Token::Div => Ok(self.builder.build_float_div(l, r, "fdiv").unwrap().into()),
+                    Token::Add => Ok(Some(self.builder.build_float_add(l, r, "fadd").unwrap().into())),
+                    Token::Sub => Ok(Some(self.builder.build_float_sub(l, r, "fsub").unwrap().into())),
+                    Token::Mul => Ok(Some(self.builder.build_float_mul(l, r, "fmul").unwrap().into())),
+                    Token::Div => Ok(Some(self.builder.build_float_div(l, r, "fdiv").unwrap().into())),
                     Token::Eq => {
                         let cmp = self
                             .builder
                             .build_float_compare(inkwell::FloatPredicate::OEQ, l, r, "feq")
                             .unwrap();
-                        Ok(self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into())
+                        Ok(Some(self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into()))
                     }
                     Token::Lt => {
                         let cmp = self
                             .builder
                             .build_float_compare(inkwell::FloatPredicate::OLT, l, r, "flt")
                             .unwrap();
-                        Ok(self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into())
+                        Ok(Some(self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into()))
                     }
                     Token::Gt => {
                         let cmp = self
                             .builder
                             .build_float_compare(inkwell::FloatPredicate::OGT, l, r, "fgt")
                             .unwrap();
-                        Ok(self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into())
+                        Ok(Some(self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into()))
                     }
                     _ => Err(self.err("E008")),
                 }
@@ -151,23 +237,23 @@ impl<'ctx> CodeGen<'ctx> {
                 let r = self.as_int(self.local_val(locals, *rhs)?)?;
                 let scale = i64_ty.const_int(crate::compiler::codegen::MONEY_SCALE, false);
                 match op {
-                    Token::Add => Ok(self.builder.build_int_add(l, r, "money_add").unwrap().into()),
-                    Token::Sub => Ok(self.builder.build_int_sub(l, r, "money_sub").unwrap().into()),
+                    Token::Add => Ok(Some(self.builder.build_int_add(l, r, "money_add").unwrap().into())),
+                    Token::Sub => Ok(Some(self.builder.build_int_sub(l, r, "money_sub").unwrap().into())),
                     Token::Mul => {
                         let mul = self.builder.build_int_mul(l, r, "mul_raw").unwrap();
-                        Ok(self
+                        Ok(Some(self
                             .builder
                             .build_int_signed_div(mul, scale, "money_mul")
                             .unwrap()
-                            .into())
+                            .into()))
                     }
                     Token::Div => {
                         let scaled = self.builder.build_int_mul(l, scale, "lhs_scaled").unwrap();
-                        Ok(self
+                        Ok(Some(self
                             .builder
                             .build_int_signed_div(scaled, r, "money_div")
                             .unwrap()
-                            .into())
+                            .into()))
                     }
                     _ => Err(self.err("E008")),
                 }
@@ -176,15 +262,15 @@ impl<'ctx> CodeGen<'ctx> {
                 let l = self.as_int(self.local_val(locals, *lhs)?)?;
                 let r = self.as_int(self.local_val(locals, *rhs)?)?;
                 match op {
-                    Token::Add => Ok(self.builder.build_int_add(l, r, "time_add").unwrap().into()),
-                    Token::Sub => Ok(self.builder.build_int_sub(l, r, "time_sub").unwrap().into()),
+                    Token::Add => Ok(Some(self.builder.build_int_add(l, r, "time_add").unwrap().into())),
+                    Token::Sub => Ok(Some(self.builder.build_int_sub(l, r, "time_sub").unwrap().into())),
                     _ => Err(self.err("E008")),
                 }
             }
-            HirRvalue::RuntimeCall { op, args } => self.emit_runtime_call(*op, args, locals),
+            HirRvalue::RuntimeCall { op, args } => Ok(Some(self.emit_runtime_call(*op, args, locals)?)),
             HirRvalue::SoaNew { col_types, count } => {
                 let cnt = self.as_int(self.local_val(locals, *count)?)?;
-                Ok(self.gen_soa_alloc(cnt, col_types)?.1.into())
+                Ok(Some(self.gen_soa_alloc(cnt, col_types)?.1.into()))
             }
             HirRvalue::SoaLen { inst } => {
                 let ptr_int = self.as_int(self.local_val(locals, *inst)?)?;
@@ -196,7 +282,7 @@ impl<'ctx> CodeGen<'ctx> {
                         "soa_ptr",
                     )
                     .unwrap();
-                Ok(self.builder.build_load(i64_ty, ptr, "count").unwrap())
+                Ok(Some(self.builder.build_load(i64_ty, ptr, "count").unwrap()))
             }
             HirRvalue::SoaGet {
                 inst,
@@ -216,7 +302,7 @@ impl<'ctx> CodeGen<'ctx> {
                 let idx = self.as_int(self.local_val(locals, *index)?)?;
                 let elem_ty: BasicTypeEnum = if *is_f64 { f64_ty.into() } else { i64_ty.into() };
                 let (col_ptr, _) = self.gen_soa_col_ptr(struct_ptr, *field_idx)?;
-                Ok(self.gen_soa_elem_load(elem_ty, col_ptr, idx))
+                Ok(Some(self.gen_soa_elem_load(elem_ty, col_ptr, idx)))
             }
             HirRvalue::SoaSet {
                 inst,
@@ -246,7 +332,7 @@ impl<'ctx> CodeGen<'ctx> {
                 } else {
                     self.gen_soa_elem_store(elem_ty, col_ptr, idx, v);
                 }
-                Ok(v)
+                Ok(Some(v))
             }
             HirRvalue::SoaMap {
                 inst,
@@ -254,26 +340,26 @@ impl<'ctx> CodeGen<'ctx> {
                 field_idx,
                 func_name,
                 unwind_drops,
-            } => self.emit_soa_map(
+            } => Ok(Some(self.emit_soa_map(
                 *inst,
                 col_types,
                 *field_idx,
                 func_name.as_deref(),
                 unwind_drops,
                 locals,
-            ),
+            )?)),
             HirRvalue::SoaFilter {
                 inst,
                 col_types,
                 pred_name,
                 unwind_drops,
-            } => self.emit_soa_filter(
+            } => Ok(Some(self.emit_soa_filter(
                 *inst,
                 col_types,
                 pred_name.as_deref(),
                 unwind_drops,
                 locals,
-            ),
+            )?)),
             HirRvalue::Call {
                 callee,
                 args,
@@ -306,7 +392,7 @@ impl<'ctx> CodeGen<'ctx> {
                         &[],
                     )
                 };
-                self.get_call_res(call)
+                Ok(Some(self.get_call_res(call)?))
             }
             HirRvalue::If {
                 cond,
@@ -331,39 +417,164 @@ impl<'ctx> CodeGen<'ctx> {
                     .build_conditional_branch(cond_bool, true_bb, false_bb)
                     .unwrap();
 
+                let mut incomings = Vec::with_capacity(2);
                 self.builder.position_at_end(true_bb);
-                let mut true_val = self.emit_hir_block(then_block, locals)?;
-                self.builder.build_unconditional_branch(merge_bb).unwrap();
-                let true_bb_final = self.builder.get_insert_block().unwrap();
+                if let Some(true_val) = self.emit_hir_block(then_block, locals)? {
+                    self.builder.build_unconditional_branch(merge_bb).unwrap();
+                    let final_bb = self.builder.get_insert_block().unwrap();
+                    incomings.push((true_val, final_bb, then_block.result_ty == HirType::Never));
+                }
 
                 self.builder.position_at_end(false_bb);
-                let mut false_val = self.emit_hir_block(else_block, locals)?;
-                self.builder.build_unconditional_branch(merge_bb).unwrap();
-                let false_bb_final = self.builder.get_insert_block().unwrap();
+                if let Some(false_val) = self.emit_hir_block(else_block, locals)? {
+                    self.builder.build_unconditional_branch(merge_bb).unwrap();
+                    let final_bb = self.builder.get_insert_block().unwrap();
+                    incomings.push((false_val, final_bb, else_block.result_ty == HirType::Never));
+                }
 
-                self.builder.position_at_end(merge_bb);
-                if then_block.result_ty == HirType::Never && false_val.is_float_value() {
-                    true_val = f64_ty.const_float(0.0).into();
-                } else if else_block.result_ty == HirType::Never && true_val.is_float_value() {
-                    false_val = f64_ty.const_float(0.0).into();
-                }
-                if true_val.get_type() != false_val.get_type() {
-                    if true_val.is_pointer_value() {
-                        let term = true_bb_final.get_terminator().unwrap();
-                        self.builder.position_before(&term);
-                        true_val = self.as_int(true_val)?.into();
-                        self.builder.position_at_end(merge_bb);
+                self.merge_branch_values(incomings, merge_bb, "iftmp")
+            }
+            HirRvalue::Match {
+                scrutinee,
+                scrut_ty,
+                drop_scrutinee,
+                arms,
+                default_block,
+            } => {
+                let scrut_val = self.local_val(locals, *scrutinee)?;
+                let parent_func = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                let merge_bb = self.context.append_basic_block(parent_func, "match_cont");
+                let mut reachable_arms = Vec::with_capacity(arms.len());
+                let mut default_reachable = true;
+
+                for (arm_idx, arm) in arms.iter().enumerate() {
+                    if !self.emit_hir_stmts(&arm.pat_stmts, locals)? {
+                        default_reachable = false;
+                        break;
                     }
-                    if false_val.is_pointer_value() {
-                        let term = false_bb_final.get_terminator().unwrap();
-                        self.builder.position_before(&term);
-                        false_val = self.as_int(false_val)?.into();
-                        self.builder.position_at_end(merge_bb);
+                    let pat_val = self.local_val(locals, arm.pat_val)?;
+                    let cond_bool = if arm.pat_is_null {
+                        let s_int = self.as_int(scrut_val)?;
+                        self.builder
+                            .build_int_compare(
+                                inkwell::IntPredicate::EQ,
+                                s_int,
+                                i64_ty.const_int(0, false),
+                                "match_null",
+                            )
+                            .unwrap()
+                    } else if matches!(scrut_ty, HirType::Str | HirType::Json | HirType::DynRef) {
+                        let eq_fn = self.get_or_add_external_fn(
+                            "llm_str_eq",
+                            i64_ty.fn_type(&[i64_ty.into(), i64_ty.into()], false),
+                        );
+                        let s_int = self.as_int(scrut_val)?;
+                        let p_int = self.as_int(pat_val)?;
+                        let call = self
+                            .builder
+                            .build_call(eq_fn, &[s_int.into(), p_int.into()], "str_eq")
+                            .unwrap();
+                        let res = self.as_int(self.get_call_res(call)?)?;
+                        self.builder
+                            .build_int_compare(
+                                inkwell::IntPredicate::NE,
+                                res,
+                                i64_ty.const_int(0, false),
+                                "str_eq_b",
+                            )
+                            .unwrap()
+                    } else if *scrut_ty == HirType::Bytes {
+                        let eq_fn = self.get_or_add_external_fn(
+                            "llm_bytes_eq",
+                            i64_ty.fn_type(&[i64_ty.into(), i64_ty.into()], false),
+                        );
+                        let s_int = self.as_int(scrut_val)?;
+                        let p_int = self.as_int(pat_val)?;
+                        let call = self
+                            .builder
+                            .build_call(eq_fn, &[s_int.into(), p_int.into()], "bytes_eq")
+                            .unwrap();
+                        let res = self.as_int(self.get_call_res(call)?)?;
+                        self.builder
+                            .build_int_compare(
+                                inkwell::IntPredicate::NE,
+                                res,
+                                i64_ty.const_int(0, false),
+                                "bytes_eq_b",
+                            )
+                            .unwrap()
+                    } else if scrut_ty.is_f64() || pat_val.is_float_value() {
+                        let sf = if scrut_val.is_float_value() {
+                            scrut_val.into_float_value()
+                        } else {
+                            self.builder
+                                .build_signed_int_to_float(self.as_int(scrut_val)?, f64_ty, "sf")
+                                .unwrap()
+                        };
+                        let pf = if pat_val.is_float_value() {
+                            pat_val.into_float_value()
+                        } else {
+                            self.builder
+                                .build_signed_int_to_float(self.as_int(pat_val)?, f64_ty, "pf")
+                                .unwrap()
+                        };
+                        self.builder
+                            .build_float_compare(inkwell::FloatPredicate::OEQ, sf, pf, "feq")
+                            .unwrap()
+                    } else {
+                        let s_int = self.as_int(scrut_val)?;
+                        let p_int = self.as_int(pat_val)?;
+                        self.builder
+                            .build_int_compare(inkwell::IntPredicate::EQ, s_int, p_int, "match_eq")
+                            .unwrap()
+                    };
+                    if let Some(drop_id) = arm.pat_drop {
+                        if let Some(pv) = locals[drop_id.0 as usize] {
+                            self.emit_drop(pv);
+                        }
+                    }
+                    let arm_bb = self
+                        .context
+                        .append_basic_block(parent_func, &format!("match_arm_{}", arm_idx));
+                    let next_bb = self
+                        .context
+                        .append_basic_block(parent_func, &format!("match_next_{}", arm_idx));
+                    self.builder
+                        .build_conditional_branch(cond_bool, arm_bb, next_bb)
+                        .unwrap();
+                    reachable_arms.push((arm_bb, &arm.body));
+                    self.builder.position_at_end(next_bb);
+                }
+
+                let mut incomings = Vec::with_capacity(reachable_arms.len() + 1);
+                if default_reachable {
+                    if *drop_scrutinee {
+                        self.emit_drop(scrut_val);
+                    }
+                    if let Some(def_val) = self.emit_hir_block(default_block, locals)? {
+                        self.builder.build_unconditional_branch(merge_bb).unwrap();
+                        let final_bb = self.builder.get_insert_block().unwrap();
+                        incomings.push((
+                            def_val,
+                            final_bb,
+                            default_block.result_ty == HirType::Never,
+                        ));
                     }
                 }
-                let phi = self.builder.build_phi(true_val.get_type(), "iftmp").unwrap();
-                phi.add_incoming(&[(&true_val, true_bb_final), (&false_val, false_bb_final)]);
-                Ok(phi.as_basic_value())
+
+                for (arm_bb, body) in reachable_arms {
+                    self.builder.position_at_end(arm_bb);
+                    if *drop_scrutinee {
+                        self.emit_drop(scrut_val);
+                    }
+                    if let Some(arm_val) = self.emit_hir_block(body, locals)? {
+                        self.builder.build_unconditional_branch(merge_bb).unwrap();
+                        let final_bb = self.builder.get_insert_block().unwrap();
+                        incomings.push((arm_val, final_bb, body.result_ty == HirType::Never));
+                    }
+                }
+
+                self.merge_branch_values(incomings, merge_bb, "matchtmp")
             }
             HirRvalue::Panic { msg, unwind_drops } => {
                 let msg_val = self.local_val(locals, *msg)?;
@@ -372,7 +583,7 @@ impl<'ctx> CodeGen<'ctx> {
                     self.context.void_type().fn_type(&[i64_ty.into()], false),
                 );
                 self.build_unwinding_call(panic_fn, &[msg_val], "", unwind_drops, locals, &[]);
-                Ok(i64_ty.const_int(0, false).into())
+                Ok(Some(i64_ty.const_int(0, false).into()))
             }
             HirRvalue::Trap {
                 captures,
@@ -435,9 +646,9 @@ impl<'ctx> CodeGen<'ctx> {
                 );
                 let raw = self.get_call_res(call)?;
                 if *result_is_f64 {
-                    Ok(self.builder.build_bit_cast(raw, f64_ty, "try_f64").unwrap())
+                    Ok(Some(self.builder.build_bit_cast(raw, f64_ty, "try_f64").unwrap()))
                 } else {
-                    Ok(raw)
+                    Ok(Some(raw))
                 }
             }
             HirRvalue::ParallelFork {
@@ -469,7 +680,7 @@ impl<'ctx> CodeGen<'ctx> {
                     .builder
                     .build_call(fork_fn, &[fn_int.into(), env_int.into()], "handle")
                     .unwrap();
-                self.get_call_res(call)
+                Ok(Some(self.get_call_res(call)?))
             }
             HirRvalue::ParallelJoin {
                 handle,
@@ -489,9 +700,9 @@ impl<'ctx> CodeGen<'ctx> {
                 );
                 let raw = self.get_call_res(call)?;
                 if *result_is_f64 {
-                    Ok(self.builder.build_bit_cast(raw, f64_ty, "join_f64").unwrap())
+                    Ok(Some(self.builder.build_bit_cast(raw, f64_ty, "join_f64").unwrap()))
                 } else {
-                    Ok(raw)
+                    Ok(Some(raw))
                 }
             }
         }

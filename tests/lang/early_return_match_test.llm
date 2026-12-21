@@ -1,0 +1,91 @@
+I bytes from_str
+
+// Shapes starting with previously reserved single letters N, G, S, M, X, L, I.
+# StoredFile key:str size:int
+# Ledger ref:str cents:money
+
+: take_owned:int s:str
+    sl $ s
+
+M "otel" "flat_check"
+: flat_validate:str s:str code:int
+    L tag sc "prefix:" $ s
+    . ? = $ code 0
+        R sc "zero:" $ tag
+        0
+    . ? lt $ code 0
+        R sc "neg:" > tag
+        0
+    . ? = @1 take_owned > tag 0
+        R "empty-consumed"
+        0
+    L files N StoredFile 1
+    . S $ files key 0 "ok"
+    . S $ files size 0 $ code
+    G $ files key 0
+
+: status_text:str status:int
+    match $ status 4
+        200 "ok"
+        400 "bad-request"
+        404 "not-found"
+        409 "conflict"
+        "internal-error"
+
+: role_level:int role:str
+    L b @1 from_str $ role
+    L blevel match $ b 2
+        @1 from_str "reader" 1
+        @1 from_str "admin" 9
+        0
+    match $ role 3
+        "viewer" $ blevel
+        "editor" 5
+        sc "ad" "min" + 1 $ blevel
+        0
+
+: all_return:int x:int
+    match $ x 2
+        1 R 10
+        2 R 20
+        R 99
+
+: to_f64_early:f64 flag:int
+    . ? = $ flag 1 R + 3.5 3.5 0
+    2.5
+
+: ledger_ref:str l:Ledger
+    G $ l ref 0
+
+: main:int
+    . ? = @2 flat_validate "alpha" 0 "zero:prefix:alpha"
+        0
+        ! "flat_validate zero failed"
+    . ? = @2 flat_validate "beta" -3 "neg:prefix:beta"
+        0
+        ! "flat_validate negative failed"
+    . ? = @2 flat_validate "gamma" 42 "ok"
+        0
+        ! "flat_validate ok failed"
+    . ? = @1 status_text 404 "not-found"
+        0
+        ! "status_text match failed"
+    . ? = @1 status_text 503 "internal-error"
+        0
+        ! "status_text default failed"
+    . ? = @1 role_level "admin" 10
+        0
+        ! "role_level str+bytes match failed"
+    . ? = @1 all_return 2 20
+        0
+        ! "all_return match failed"
+    L f @1 to_f64_early 1
+    . ? = $ f 7.0
+        0
+        ! "f64 early return coercion failed"
+    L led N Ledger 1
+    . S $ led ref 0 "LED-1"
+    . ? = @1 ledger_ref $ led "LED-1"
+        0
+        ! "Ledger shape failed"
+    0

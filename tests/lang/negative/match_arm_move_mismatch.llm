@@ -1,0 +1,11 @@
+// expect: E009
+: take:int s:str
+    sl > s
+
+: bad:int x:int s:str
+    match $ x 1
+        1 @1 take > s
+        0
+
+: main:int
+    @2 bad 1 "hello"

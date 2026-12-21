@@ -16,6 +16,7 @@ impl<'a> FnLowerer<'a> {
     ) -> Result<(u32, HirBlock, LoweredVal), CompileError> {
         let mut sub = FnLowerer::new(self.env);
         sub.current_line = self.current_line;
+        sub.in_sub_fn = true;
         sub.parallel_depth = parallel_depth;
         sub.expand_map = self.expand_map.clone();
         for (cap, (state, own, _null)) in captures.iter().zip(captured_meta.iter()) {

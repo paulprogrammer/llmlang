@@ -1,0 +1,34 @@
+I json parse
+I json get_str
+I bytes from_str
+
+# StoredFile key:str payload:bytes
+
+: step:str i:int
+    L f N StoredFile 1
+    L txt sc "item-" str $ i
+    L b @1 from_str $ txt
+    L doc @1 parse "{\"k\":\"v\"}"
+    . S $ f key 0 $ txt
+    . S $ f payload 0 $ b
+    . ? = $ i 0
+        R "done"
+        0
+    L kind match sc "k-" str - $ i * / $ i 2 2 2
+        "k-0" sc "zero:" @2 get_str $ doc "k"
+        sc "k-" str 1 sc "one:" G $ f key 0
+        "other"
+    R > kind
+
+: run_n:int n:int
+    ? = $ n 0
+        1
+        L s @1 step $ n
+        ? = > s ""
+            0
+            @1 run_n - $ n 1
+
+: main:int
+    ? = @1 run_n 100 1
+        0
+        ! "early return / match leak check failed"

@@ -38,15 +38,24 @@ impl<'ctx> CodeGen<'ctx> {
             sub_locals[cap.inner.0 as usize] = Some(loaded);
         }
 
-        let res = self.emit_hir_block(body, &mut sub_locals)?;
-        let ret_i64: BasicValueEnum<'ctx> = if result_is_f64 && res.is_float_value() {
-            self.builder
-                .build_bit_cast(res, self.context.i64_type(), "sub_f2i")
-                .unwrap()
-        } else {
-            self.as_int(res)?.into()
-        };
-        self.builder.build_return(Some(&ret_i64)).unwrap();
+        let prev_ret_target = self.fn_return_target.borrow_mut().take();
+        let res_opt = self.emit_hir_block(body, &mut sub_locals);
+        *self.fn_return_target.borrow_mut() = prev_ret_target;
+        match res_opt? {
+            Some(res) => {
+                let ret_i64: BasicValueEnum<'ctx> = if result_is_f64 && res.is_float_value() {
+                    self.builder
+                        .build_bit_cast(res, self.context.i64_type(), "sub_f2i")
+                        .unwrap()
+                } else {
+                    self.as_int(res)?.into()
+                };
+                self.builder.build_return(Some(&ret_i64)).unwrap();
+            }
+            None => {
+                self.builder.build_unreachable().unwrap();
+            }
+        }
         self.builder.position_at_end(current_bb);
         Ok(task_fn)
     }

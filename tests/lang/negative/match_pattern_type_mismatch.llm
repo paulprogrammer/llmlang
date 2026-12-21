@@ -1,0 +1,5 @@
+// expect: E024
+: main:int
+    match "abc" 1
+        42 1
+        0

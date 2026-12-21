@@ -770,6 +770,37 @@ impl Parser {
             Token::Router => {
                 self.parse_router()?
             }
+            Token::Return => {
+                self.consume()?;
+                Expr::Return(self.parse_box()?)
+            }
+            Token::Match => {
+                self.consume()?;
+                let scrutinee = self.parse_box()?;
+                let num_arms = match self.consume()? {
+                    Token::Integer(n) if n >= 0 => n as usize,
+                    _ => {
+                        eprintln!("note: match expects a non-negative integer arm count: match <scrutinee> <N> [pat body]... <default>");
+                        return Err(self.error("E001"));
+                    }
+                };
+                let mut arms = Vec::with_capacity(num_arms);
+                let mut arm_lines = Vec::with_capacity(num_arms);
+                for _ in 0..num_arms {
+                    let pat_line = self.cur_start_line;
+                    let pat = self.parse_expr()?;
+                    let body_line = self.cur_start_line;
+                    let body = self.parse_expr()?;
+                    arms.push((pat, body));
+                    arm_lines.push((pat_line, body_line));
+                }
+                for ((pat, body), (pl, bl)) in arms.iter().zip(arm_lines) {
+                    self.expr_lines.insert(pat as *const Expr as usize, pl);
+                    self.expr_lines.insert(body as *const Expr as usize, bl);
+                }
+                let default = self.parse_box()?;
+                Expr::Match(scrutinee, arms, default)
+            }
             Token::Dot => {
                 self.consume()?;
                 let e1 = self.parse_box()?;

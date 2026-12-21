@@ -244,6 +244,8 @@ pub enum Expr {
     TimeZone,                               // tz
     Panic(Box<Expr>),                       // ! message
     Trap(Box<Expr>, Box<Expr>),             // ^ try fallback
+    Return(Box<Expr>),                      // R expr
+    Match(Box<Expr>, Vec<(Expr, Expr)>, Box<Expr>), // match scrutinee n [pat body]... default
     HttpClient(Box<Expr>, Box<Expr>, Box<Expr>), // http method url body
     HttpServer(Box<Expr>, Box<Expr>),       // srv op_code arg
     HttpHeader(Box<Expr>, Box<Expr>),       // hdr req header_name

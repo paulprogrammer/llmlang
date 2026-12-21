@@ -1,0 +1,6 @@
+// expect: E029
+: check:int x:int
+    ^ R $ x 0
+
+: main:int
+    @1 check 1

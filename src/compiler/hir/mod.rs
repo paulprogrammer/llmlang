@@ -212,6 +212,44 @@ pub struct HirBlock {
     pub result_ty: HirType,
 }
 
+impl HirBlock {
+    pub fn has_early_return(&self) -> bool {
+        self.stmts.iter().any(|stmt| match stmt {
+            HirStmt::Return { .. } => true,
+            HirStmt::Let { rvalue, .. } => rvalue.has_early_return(),
+            HirStmt::Drop { .. } => false,
+        })
+    }
+}
+
+impl HirRvalue {
+    pub fn has_early_return(&self) -> bool {
+        match self {
+            HirRvalue::If {
+                then_block,
+                else_block,
+                ..
+            } => then_block.has_early_return() || else_block.has_early_return(),
+            HirRvalue::Match {
+                arms,
+                default_block,
+                ..
+            } => {
+                default_block.has_early_return()
+                    || arms.iter().any(|arm| {
+                        arm.body.has_early_return()
+                            || arm.pat_stmts.iter().any(|s| match s {
+                                HirStmt::Return { .. } => true,
+                                HirStmt::Let { rvalue, .. } => rvalue.has_early_return(),
+                                HirStmt::Drop { .. } => false,
+                            })
+                    })
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum HirStmt {
     Let {
@@ -222,6 +260,9 @@ pub enum HirStmt {
     },
     Drop {
         local: LocalId,
+    },
+    Return {
+        val: LocalId,
     },
 }
 
@@ -257,6 +298,15 @@ pub enum RuntimeOp {
     JsonPackRows,
     JsonUnpack,
     ShapeJoin,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirMatchArm {
+    pub pat_stmts: Vec<HirStmt>,
+    pub pat_val: LocalId,
+    pub pat_is_null: bool,
+    pub pat_drop: Option<LocalId>,
+    pub body: HirBlock,
 }
 
 #[derive(Debug, Clone)]
@@ -337,6 +387,13 @@ pub enum HirRvalue {
         cond: LocalId,
         then_block: HirBlock,
         else_block: HirBlock,
+    },
+    Match {
+        scrutinee: LocalId,
+        scrut_ty: HirType,
+        drop_scrutinee: bool,
+        arms: Vec<HirMatchArm>,
+        default_block: HirBlock,
     },
     Panic {
         msg: LocalId,

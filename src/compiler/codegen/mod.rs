@@ -90,6 +90,14 @@ pub struct CodeGen<'ctx> {
     /// Monotonic counter for naming synthesized trap/parallel functions.
     pub synth_id: std::cell::Cell<usize>,
     pub current_line: std::cell::Cell<usize>,
+    /// Active `(ret_slot, ret_llvm_ty, fn_exit_bb)` for early return (`R`).
+    pub fn_return_target: std::cell::RefCell<
+        Option<(
+            inkwell::values::PointerValue<'ctx>,
+            inkwell::types::BasicTypeEnum<'ctx>,
+            inkwell::basic_block::BasicBlock<'ctx>,
+        )>,
+    >,
 }
 
 impl<'ctx> CodeGen<'ctx> {
@@ -284,6 +292,7 @@ impl<'ctx> CodeGen<'ctx> {
             stack_bottom,
             synth_id: std::cell::Cell::new(0),
             current_line: std::cell::Cell::new(1),
+            fn_return_target: std::cell::RefCell::new(None),
         }
     }
 

@@ -157,7 +157,19 @@ impl<'ctx> CodeGen<'ctx> {
         }
 
         let entry = self.context.append_basic_block(llvm_fn, "entry");
+        let use_early_exit = func.body.has_early_return();
+        let ret_llvm_ty: inkwell::types::BasicTypeEnum<'ctx> = llvm_fn
+            .get_type()
+            .get_return_type()
+            .unwrap_or_else(|| self.context.i64_type().into());
         self.builder.position_at_end(entry);
+        let early_exit = if use_early_exit {
+            let fn_exit = self.context.append_basic_block(llvm_fn, "fn_exit");
+            let ret_slot = self.builder.build_alloca(ret_llvm_ty, "ret_slot").unwrap();
+            Some((ret_slot, ret_llvm_ty, fn_exit))
+        } else {
+            None
+        };
 
         let mut locals: Vec<Option<BasicValueEnum<'ctx>>> =
             vec![None; func.num_locals.max(func.params.len() as u32) as usize];
@@ -185,7 +197,23 @@ impl<'ctx> CodeGen<'ctx> {
                 .unwrap();
         }
 
-        let ret_val = self.emit_hir_block(&func.body, &mut locals)?;
+        let prev_ret_target = *self.fn_return_target.borrow();
+        *self.fn_return_target.borrow_mut() = early_exit;
+        let body_res = self.emit_hir_block(&func.body, &mut locals);
+        *self.fn_return_target.borrow_mut() = prev_ret_target;
+        let ret_val_opt = body_res?;
+
+        let direct_ret_val = if let Some((ret_slot, _, fn_exit)) = early_exit {
+            if let Some(ret_val) = ret_val_opt {
+                let coerced = self.coerce_value_for_type(ret_val, ret_llvm_ty)?;
+                self.builder.build_store(ret_slot, coerced).unwrap();
+                self.builder.build_unconditional_branch(fn_exit).unwrap();
+            }
+            self.builder.position_at_end(fn_exit);
+            None
+        } else {
+            ret_val_opt
+        };
 
         if let (Some(span_name), Some(start)) = (func.otel_span.as_deref(), start_time) {
             let get_time_fn = self.get_or_add_external_fn(
@@ -235,18 +263,13 @@ impl<'ctx> CodeGen<'ctx> {
                 .unwrap();
         }
 
-        let ret_val = match llvm_fn.get_type().get_return_type() {
-            Some(inkwell::types::BasicTypeEnum::FloatType(_)) if !ret_val.is_float_value() => {
-                let i = self.as_int(ret_val)?;
-                self.builder
-                    .build_signed_int_to_float(i, self.context.f64_type(), "ret_f64")
-                    .unwrap()
-                    .into()
-            }
-            Some(inkwell::types::BasicTypeEnum::IntType(_)) if !ret_val.is_int_value() => {
-                self.as_int(ret_val)?.into()
-            }
-            _ => ret_val,
+        let ret_val = match (early_exit, direct_ret_val) {
+            (Some((ret_slot, _, _)), _) => self
+                .builder
+                .build_load(ret_llvm_ty, ret_slot, "ret_val")
+                .unwrap(),
+            (None, Some(v)) => self.coerce_value_for_type(v, ret_llvm_ty)?,
+            (None, None) => return Err(self.err("E029: missing return value on non-exit block")),
         };
         self.builder.build_return(Some(&ret_val)).unwrap();
         Ok(llvm_fn)
