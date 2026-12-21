@@ -30,13 +30,13 @@ T_COMPILE=40      # allows parallel workers waiting on a cold component archive
 T_RUN=10
 T_NEGATIVE=10
 T_VALGRIND=15         # compile + run under valgrind
-T_SERVER_SCRIPT=20 # run_https_test.sh runs its server under valgrind
-T_LINK=45             # builds component staticlibs (pg/fetch/sqlite) when cold
+T_SERVER_SCRIPT=60 # includes cold Rust tls archive build wait + Valgrind
+T_LINK=90          # builds component staticlibs (pg/fetch/sqlite/tls/crypto) when cold
 T_MCP=90                   # cargo build without codegen + symbol tests
 T_STDIN=10
 T_RACE=10
 T_CTESTS=25             # builds the test runtime, then every C test
-T_CTESTS_PORTABLE=20    # rebuilds it with the ucontext context switch
+T_CTESTS_PORTABLE=25    # rebuilds it with the ucontext context switch
 T_SAN_COMPILE_COLD=30 # also builds the sanitized runtime
 T_SAN_COMPILE=30
 T_SAN_RUN=15
@@ -375,11 +375,12 @@ run_one_server_script() {
 }
 
 run_link_closure() {
-    local out=""
-    if out=$(LLM_TEST_JOBS=4 timed link tests/link/run_link_tests.sh "$T_LINK" tests/link/run_link_tests.sh 2>&1); then
+    local out="" rc=0
+    out=$(LLM_TEST_JOBS=4 timed link tests/link/run_link_tests.sh "$T_LINK" tests/link/run_link_tests.sh 2>&1) || rc=$?
+    if [ $rc -eq 0 ]; then
         echo "[PASS] link closure ($(echo "$out" | grep -c '^ok') checks; $(echo "$out" | sed -n 's/^info pg_only shared-library closure: //p'))"
     else
-        echo "[FAIL] link closure"
+        echo "[FAIL] link closure ($(why_failed $rc "$T_LINK" "exit $rc"))"
         echo "$out" | grep FAIL || true
     fi
 }

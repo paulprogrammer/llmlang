@@ -491,6 +491,14 @@ if [ ${#rust_feats[@]} -gt 0 ]; then
         rust_root="$RUST_OBJ_ROOT/rust"
         rust_out="$rust_root/${feats//,/+}"
         mkdir -p "$rust_out"
+        rust_lib_dir="$(dirname "$rust_manifest")/.."
+        need_rust=0
+        if [ ! -f "$rust_out/libllm_components.a" ] || [ ! -f "$rust_out/native-libs" ]; then
+            need_rust=1
+        elif [ -n "$(find "$rust_lib_dir" -name target -prune -o \( -name 'Cargo.toml' -o -name 'Cargo.lock' -o -name '*.rs' \) -newer "$rust_out/libllm_components.a" -print 2>/dev/null)" ]; then
+            need_rust=1
+        fi
+        if [ "$need_rust" = "1" ]; then
         (
             if command -v flock >/dev/null 2>&1; then
                 flock 9
@@ -499,7 +507,6 @@ if [ ${#rust_feats[@]} -gt 0 ]; then
                 while ! mkdir "$lock_dir" 2>/dev/null; do sleep 0.1; done
                 trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
             fi
-            rust_lib_dir="$(dirname "$rust_manifest")/.."
             need_rust=0
             if [ ! -f "$rust_out/libllm_components.a" ] || [ ! -f "$rust_out/native-libs" ]; then
                 need_rust=1
@@ -521,6 +528,7 @@ if [ ${#rust_feats[@]} -gt 0 ]; then
                 mv -f "$rust_out/libllm_components.a.$$" "$rust_out/libllm_components.a"
             fi
         ) 9> "$rust_root.lock" || { echo "Error: building Rust components (${feats}) failed"; exit 1; }
+        fi
         [ -f "$rust_out/native-libs" ] && native_libs="$(cat "$rust_out/native-libs")"
         rust_link=("$rust_out/libllm_components.a")
         comp_ldflags+=($native_libs)

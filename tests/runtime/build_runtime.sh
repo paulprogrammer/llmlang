@@ -61,6 +61,13 @@ RUST_ROOT="$ROOT/target/components/rust"
 RUST_OUT="$RUST_ROOT/bytes+db+http+join+json+memory+tasks"
 RUST_MANIFEST="$ROOT/lib/llm-components/Cargo.toml"
 mkdir -p "$RUST_OUT"
+need_rust=0
+if [ ! -f "$RUST_OUT/libllm_components.a" ] || [ ! -f "$RUST_OUT/native-libs" ]; then
+    need_rust=1
+elif [ -n "$(find "$ROOT/lib" -name target -prune -o \( -name 'Cargo.toml' -o -name 'Cargo.lock' -o -name '*.rs' \) -newer "$RUST_OUT/libllm_components.a" -print 2>/dev/null)" ]; then
+    need_rust=1
+fi
+if [ "$need_rust" = "1" ]; then
 (
     if command -v flock >/dev/null 2>&1; then
         flock 9
@@ -90,6 +97,7 @@ mkdir -p "$RUST_OUT"
         mv -f "$RUST_OUT/libllm_components.a.$$" "$RUST_OUT/libllm_components.a"
     fi
 ) 9> "$RUST_ROOT.lock"
+fi
 cp "$RUST_OUT/libllm_components.a" "$OUT/libllm_components.a.$$"
 mv -f "$OUT/libllm_components.a.$$" "$OUT/libllm_components.a"
 cp "$RUST_OUT/native-libs" "$OUT/native-libs.$$"
