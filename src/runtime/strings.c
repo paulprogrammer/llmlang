@@ -77,22 +77,22 @@ long llm_strdup(long s) {
 long llm_split(long s, long d, long index) {
     const char* src = (const char*)s;
     const char* delim = (const char*)d;
-    if (!src || !delim || !*delim) return (long)llm_rt_strdup("");
+    if (!src || !delim || !*delim || index < 0) return (long)llm_rt_strdup("");
     size_t delim_len = strlen(delim);
     const char* cursor = src;
     long current = 0;
     for (;;) {
         const char* found = strstr(cursor, delim);
         size_t tok_len = found ? (size_t)(found - cursor) : strlen(cursor);
-        if (tok_len > 0) {
-            if (current == index) {
-                char* res = llm_rt_alloc(tok_len + 1, RT_TYPE_STRING);
+        if (current == index) {
+            char* res = llm_rt_alloc(tok_len + 1, RT_TYPE_STRING);
+            if (tok_len > 0) {
                 memcpy(res, cursor, tok_len);
-                res[tok_len] = '\0';
-                return (long)res;
             }
-            current++;
+            res[tok_len] = '\0';
+            return (long)res;
         }
+        current++;
         if (!found) break;
         cursor = found + delim_len;
     }

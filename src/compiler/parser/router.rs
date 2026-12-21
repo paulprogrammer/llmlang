@@ -8,18 +8,12 @@ use crate::compiler::lexer::Token;
 pub(super) fn compile_route_template(template: &str) -> (String, Vec<usize>) {
     let mut pattern_segments = Vec::new();
     let mut indices = Vec::new();
-    let mut strtok_idx = 0;
-    for seg in template.split('/') {
-        if seg.is_empty() {
-            pattern_segments.push(String::new());
+    for (idx, seg) in template.split('/').enumerate() {
+        if seg.starts_with(':') && seg.len() > 1 {
+            pattern_segments.push("[^/]+".to_string());
+            indices.push(idx);
         } else {
-            if seg.starts_with(':') && seg.len() > 1 {
-                pattern_segments.push("[^/]+".to_string());
-                indices.push(strtok_idx);
-            } else {
-                pattern_segments.push(seg.to_string());
-            }
-            strtok_idx += 1;
+            pattern_segments.push(seg.to_string());
         }
     }
     (format!("^{}$", pattern_segments.join("/")), indices)
@@ -185,7 +179,7 @@ mod tests {
     fn route_template_compiles_params_and_indices() {
         let (pat, idx) = compile_route_template("/users/:id/items/:item");
         assert_eq!(pat, "^/users/[^/]+/items/[^/]+$");
-        assert_eq!(idx, vec![1, 3]);
+        assert_eq!(idx, vec![2, 4]);
     }
 
     #[test]

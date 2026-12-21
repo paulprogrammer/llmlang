@@ -115,7 +115,11 @@ I num int
                 L numb @3 slice $ tail $ start $ take
                 L numtxt @1 to_str $ numb
                 // The offset ends at the next line break, LF, CRLF or CR.
-                L off @1 int sp sp $ numtxt "\r" 0 "\n" 0
+                L c0 sp $ numtxt "\r" 0
+                L after_cr ? = sl $ c0 0 sp $ numtxt "\r" 1 $ c0
+                L n0 sp $ after_cr "\n" 0
+                L num_str ? = sl $ n0 0 sp $ after_cr "\n" 1 $ n0
+                L off @1 int > num_str
                 ? @0 code
                     @1 deny > req
                     L head @3 read_at $ r $ off 4
