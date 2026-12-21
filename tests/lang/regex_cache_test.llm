@@ -1,0 +1,56 @@
+I str regex_cache_config
+I str regex_cache_clear
+I str regex_cache_stats
+I err code
+
+: fill_64:int i:int
+    ? lt $ i 64
+        . sr sc "v" str $ i sc "^v" sc str $ i "$"
+          @1 fill_64 + $ i 1
+        0
+
+: main:int
+    . ? @0 regex_cache_clear 0 ! "clear failed"
+    . @1 fill_64 0
+    // Touch v0 so v0 becomes MRU, then insert v64 (evicts v1).
+    . ? sr "v0" "^v0$" 0 ! "v0 miss"
+    . ? sr "v64" "^v64$" 0 ! "v64 miss"
+    L s1 @0 regex_cache_stats
+    . ? gt sf $ s1 "\"entries\":64,\"hits\":1,\"misses\":65,\"evictions\":1" -1
+        0
+        ! sc "unexpected LRU stats: " $ s1
+    // v0 must still be a cache hit -> hits=2, misses=65
+    . ? sr "v0" "^v0$" 0 ! "v0 evicted"
+    L s2 @0 regex_cache_stats
+    . ? gt sf $ s2 "\"hits\":2,\"misses\":65" -1
+        0
+        ! sc "v0 was not kept by LRU: " $ s2
+
+    // FIFO with capacity 2
+    . ? @2 regex_cache_config 2 "fifo" 0 ! "fifo config failed"
+    . sr "a" "^(a|b)+$"
+    . sr "b" "^([a-z])$"
+    // Touching oldest does not refresh in FIFO
+    . sr "b" "^(a|b)+$"
+    . sr "c" "^c$"
+    . sr "a" "^(a|b)+$"
+    L s3 @0 regex_cache_stats
+    . ? gt sf $ s3 "\"policy\":\"fifo\",\"entries\":2,\"hits\":1,\"misses\":4,\"evictions\":2" -1
+        0
+        ! sc "unexpected FIFO stats: " $ s3
+
+    // Invalid config returns 0 and sets error 400
+    . ? = @2 regex_cache_config -5 "lru" 0 0 ! "negative capacity accepted"
+    . ? = @0 code 400 0 ! "expected 400 on negative capacity"
+    . ? = @2 regex_cache_config 16 "random" 0 0 ! "bad policy accepted"
+    . ? = @0 code 400 0 ! "expected 400 on bad policy"
+
+    // OFF policy bypass
+    . ? @2 regex_cache_config 64 "off" 0 ! "off config failed"
+    . sr "xyz" "^x(y)z$"
+    . sr "xyz" "^x(y)z$"
+    L s4 @0 regex_cache_stats
+    . ? gt sf $ s4 "\"policy\":\"off\",\"entries\":0,\"hits\":0,\"misses\":2" -1
+        0
+        ! sc "unexpected OFF stats: " $ s4
+    0

@@ -1,0 +1,17 @@
+I str regex_cache_config
+I str regex_cache_clear
+I str regex_cache_stats
+
+: churn:int i:int
+    ? lt $ i 150
+        . sr "match-42" sc "^match-" str $ i
+          @1 churn + $ i 1
+        0
+
+: main:int
+    . ? @2 regex_cache_config 32 "lru" 0 ! "cfg"
+    . @1 churn 0
+    L st @0 regex_cache_stats
+    . ? gt sl $ st 10 0 ! "stats empty"
+    . ? @0 regex_cache_clear 0 ! "clear"
+    0

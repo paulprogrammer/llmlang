@@ -118,7 +118,7 @@ fn generate_harness_main(test_names: &[String]) -> String {
         "I io stdout\nI io stderr\n: main:int\nL tname env \"LLM_TEST_NAME\"\n",
     );
     for name in test_names {
-        src.push_str(&format!("? sr $ tname \"^{}$\"\n", name));
+        src.push_str(&format!("? = $ tname \"{}\"\n", name));
         src.push_str(&format!(
             "L t0 tns\n\
              L ok ^ . @0 {} 1 0\n\

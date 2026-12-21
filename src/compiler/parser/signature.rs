@@ -89,7 +89,10 @@ impl SignatureResolver for FsSignatureResolver {
 : eq_ci 2 -> bool a:str b:str\n\
 : eq_flat 2 -> bool a:str b:str\n\
 : eq_opts 3 -> bool a:str b:str flags:int\n\
-: fold 2 -> str s:str flags:int\n".to_string());
+: fold 2 -> str s:str flags:int\n\
+: regex_cache_config 2 -> int cap:int policy:str\n\
+: regex_cache_clear 0 -> int\n\
+: regex_cache_stats 0 -> str\n".to_string());
         }
         if module == "bytes" {
             // core-bytes. Return types determine ownership deterministically via returns_ptr().

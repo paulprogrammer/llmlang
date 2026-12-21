@@ -3,6 +3,20 @@ use crate::compiler::ast::{Expr, FieldType, Param, ParamType};
 use crate::compiler::error::CompileError;
 use crate::compiler::lexer::Token;
 
+fn escape_regex_literal(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for ch in seg.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Converts a route path template such as `"/users/:id/posts"` into its match
 /// regex and the `/`-segment indices to extract for `:param` bindings.
 pub(super) fn compile_route_template(template: &str) -> (String, Vec<usize>) {
@@ -13,7 +27,7 @@ pub(super) fn compile_route_template(template: &str) -> (String, Vec<usize>) {
             pattern_segments.push("[^/]+".to_string());
             indices.push(idx);
         } else {
-            pattern_segments.push(seg.to_string());
+            pattern_segments.push(escape_regex_literal(seg));
         }
     }
     (format!("^{}$", pattern_segments.join("/")), indices)
@@ -59,8 +73,8 @@ impl Parser {
         let mut dispatch_tree = Expr::Apply(Box::new(fallback), vec![Expr::Move(Box::new(Expr::DeBruijn(3)))]);
 
         for (method_expr, path_expr, handler_expr) in routes.into_iter().rev() {
-            let method_pattern = match method_expr {
-                Expr::String(s) => format!("^{}$", s),
+            let method_literal = match method_expr {
+                Expr::String(s) => s,
                 _ => {
                     return Err(self.error_msg(
                         "E001",
@@ -69,9 +83,14 @@ impl Parser {
                 }
             };
 
-            // Analyze path template and extract dynamic parameter segment indices
-            let (path_pattern, param_segment_indices) = match path_expr {
-                Expr::String(s) => compile_route_template(&s),
+            // Analyze path template and extract dynamic parameter segment indices.
+            // Static paths without :param match with exact `=`; dynamic templates
+            // use anchored regexes so literal routes never consume regex cache slots.
+            let (path_literal, path_pattern, param_segment_indices) = match path_expr {
+                Expr::String(s) => {
+                    let (pat, idxs) = compile_route_template(&s);
+                    (s, pat, idxs)
+                }
                 _ => {
                     return Err(self.error_msg(
                         "E001",
@@ -80,14 +99,23 @@ impl Parser {
                 }
             };
 
-            let method_eq = Expr::Reg(
+            let method_eq = Expr::BinaryOp(
+                Token::Eq,
                 Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(0)))), // method is DeBruijn(0)
-                Box::new(Expr::String(method_pattern)),
+                Box::new(Expr::String(method_literal)),
             );
-            let path_eq = Expr::Reg(
-                Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(1)))), // path is DeBruijn(1)
-                Box::new(Expr::String(path_pattern)),
-            );
+            let path_eq = if param_segment_indices.is_empty() {
+                Expr::BinaryOp(
+                    Token::Eq,
+                    Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(1)))), // path is DeBruijn(1)
+                    Box::new(Expr::String(path_literal)),
+                )
+            } else {
+                Expr::Reg(
+                    Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(1)))), // path is DeBruijn(1)
+                    Box::new(Expr::String(path_pattern)),
+                )
+            };
             let cond = Expr::BinaryOp(
                 Token::BitAnd,
                 Box::new(method_eq),
@@ -198,6 +226,44 @@ mod tests {
         let (pat, idx) = compile_route_template("/users/:id/items/:item");
         assert_eq!(pat, "^/users/[^/]+/items/[^/]+$");
         assert_eq!(idx, vec![2, 4]);
+
+        let (escaped, esc_idx) = compile_route_template("/api/v1.0/users/:id");
+        assert_eq!(escaped, r"^/api/v1\.0/users/[^/]+$");
+        assert_eq!(esc_idx, vec![4]);
+    }
+
+    fn count_reg_exprs(e: &Expr) -> usize {
+        match e {
+            Expr::Reg(a, b) => 1 + count_reg_exprs(a) + count_reg_exprs(b),
+            Expr::Define(_, _, body, _, _) => count_reg_exprs(body),
+            Expr::If(c, a, b) => count_reg_exprs(c) + count_reg_exprs(a) + count_reg_exprs(b),
+            Expr::BinaryOp(_, a, b) | Expr::Let(_, a, b) | Expr::Seq(a, b) => {
+                count_reg_exprs(a) + count_reg_exprs(b)
+            }
+            Expr::Apply(f, args) => count_reg_exprs(f) + args.iter().map(count_reg_exprs).sum::<usize>(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn parses_router_uses_exact_eq_for_static_routes_and_methods() {
+        let static_src = ": h:int r:handle\n    0\n: nf:int r:handle\n    0\n: main:int\n    rt \"8080\" 1 \"GET\" \"/health\" h nf\n";
+        let mut parser = Parser::new(Lexer::new(static_src), "rt_static.llm".to_string()).unwrap();
+        let exprs = parser.parse_module().unwrap();
+        let dispatch = exprs
+            .iter()
+            .find(|e| matches!(e, Expr::Define(n, ..) if n == "_rt_dispatch_1"))
+            .unwrap();
+        assert_eq!(count_reg_exprs(dispatch), 0, "static routes must not emit regexes");
+
+        let dyn_src = ": h:int r:handle i:str\n    0\n: nf:int r:handle\n    0\n: main:int\n    rt \"8080\" 1 \"GET\" \"/u/:id\" h nf\n";
+        let mut p_dyn = Parser::new(Lexer::new(dyn_src), "rt_dyn.llm".to_string()).unwrap();
+        let dyn_exprs = p_dyn.parse_module().unwrap();
+        let dyn_dispatch = dyn_exprs
+            .iter()
+            .find(|e| matches!(e, Expr::Define(n, ..) if n == "_rt_dispatch_1"))
+            .unwrap();
+        assert_eq!(count_reg_exprs(dyn_dispatch), 1, "only dynamic path pattern uses regex, method uses =");
     }
 
     #[test]

@@ -296,6 +296,12 @@ const char* llm_error_msg(void); // "" when none
 void llm_drop(long s);
 long llm_dup(long s);
 long llm_str_eq(long a, long b);
+long llm_regex_cache_configure(long capacity, const char* policy);
+long llm_regex_cache_clear(void);
+long llm_regex_cache_stats(void);
+long str_regex_cache_config(long capacity, long policy_ptr);
+long str_regex_cache_clear(void);
+long str_regex_cache_stats(void);
 long io_stdin(void);
 long io_stdout(void);
 long io_stderr(void);
