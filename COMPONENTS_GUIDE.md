@@ -18,11 +18,21 @@ A component is a directory `lib/<id>/` with a `component.toml` manifest and a `<
 | `pkg_config` | System libraries resolved with `pkg-config` (for example `openssl`, `sqlite3`, `duckdb`). |
 | `rust = true` | The component is a Rust crate. All selected Rust components build into one staticlib (`lib/llm-components`, one copy of `std`). Requires cargo. |
 | `init = "symbol"` | Registration function called from a generated constructor at startup. Used by plugins (`pg`, `sqlite`, `duckdb`, `store_gcs`) that nothing calls directly. |
-| `implies_drivers` | Driver string literals passed to `db connect` / `connect_binding` (e.g. `["postgresql", "postgres"]`) that auto-link this component. |
-| `implies_prefixes` | URL prefix literals (e.g. `["gs://"]`) that auto-link this component. |
-| `implies_imports` | Built-in `mod.sym` tokens or expression forms (e.g. `"http.get"`, `"http_expr"`, `"crypto.*"`) that auto-link this component. |
+| `implies_drivers` | Driver string literals passed immediately after `connect` or `connect_binding` (e.g. `["postgresql", "postgres"]`) that auto-link this component. |
+| `implies_prefixes` | String literal prefixes (such as URI schemes like `["gs://"]`) that auto-link this component. |
+| `implies_imports` | Module/symbol patterns (`"module:symbol"` or `"module:*"`, e.g. `["http:get", "http:post", "http:fetch", "otel:*"]`, `["http:https_serve"]`, `["cms:*"]`) that auto-link this component. The `http method url body` expression maps internally to `http:fetch`, and `oe` maps to `otel:*`. |
 
-Because implied discovery is driven directly by `component.toml` manifests across `-I` directories (earlier `-I` wins), external driver components can be dropped onto `-I` and auto-linked without modifying compiler source code. Some components exist only to register a plugin; when selecting a driver or backend dynamically from `env`, import their `enabled` symbol explicitly (`I pg enabled`, `I sqlite enabled`, `I duckdb enabled`, `I store_gcs enabled`).
+#### External Driver Registration (`-I`)
+To add a custom component or database driver without recompiling `llmlang`, place `<id>/component.toml` + `<id>.llmi` (and Rust/C artifacts or source) in any directory passed via `-I`:
+
+```toml
+name = "valkey"
+rust = true
+init = "valkey_component_register"
+implies_drivers = ["valkey", "redis"]
+```
+
+When compiling, `llmlang components` scans manifests across `-I` paths in order (earlier `-I` wins when two directories define the same `name` or driver trigger) and links matching components automatically whenever `connect "valkey" ...` or `connect_binding "valkey" ...` appears. Some components exist only to register a plugin; when selecting a driver or backend dynamically from `env`, import their `enabled` symbol explicitly (`I pg enabled`, `I sqlite enabled`, `I duckdb enabled`, `I store_gcs enabled`).
 
 ### Builtin and implied components
 
@@ -40,7 +50,7 @@ The core runtime links only libc (and libdl, libpthread where separate), plus th
 
 The core reaches them through hooks the components set at startup. A program that selects a driver or storage URL from a runtime value (`connect env "DB_DRIVER" ...`) must import `I <driver> enabled`; otherwise `connect` fails with 501 and a message naming that import. `@4 fetch method url headers body` returns `"<status>\n<body>"` (or `""` on transport error, up to 32 `\n`-separated `"Name: value"` request headers). Otel spans with no `fetch` linked are printed to stdout with a one-time warning. `llm-clang` always searches this checkout's `lib/` for components, and the build plan fails with E019 if one cannot be found.
 
-Effect on a server that uses only PostgreSQL (`tests/integration/pg/ap_ledger.llm`): because `pg` is pure Rust over OpenSSL 3 (no `libpq` or `libcurl`), its shared-library closure on Linux is just OpenSSL + libc (**7 libraries, ~10.6 MiB** — down from 40 libraries / 24.1 MB in v0.5.0). `tests/link/run_link_tests.sh`, run by `llm-test`, verifies these closures for each component.
+Effect on a server that uses only PostgreSQL (`tests/integration/pg/ap_ledger.llm`): because `pg` is pure Rust over OpenSSL 3 (no `libpq` or `libcurl`), its shared-library closure on Linux is just OpenSSL + libc (**7 libraries, ~10.6 MiB** — down from 40 libraries / 24.1 MB in v0.5.0). `tests/link/run_link_tests.sh`, run by `llm-test`, runs 11 closure and auto-implication checks across components (including `pg_auto` without `I pg enabled`).
 
 Build requirements: OpenSSL 3 development files (`libssl-dev` on Debian/Ubuntu, `openssl-devel` on Fedora/RHEL, `openssl-dev` on Alpine, `brew install openssl@3` on macOS) for `tls`, `crypto`, `fetch`, `pg`, `jose`, and `store_gcs`; `libsqlite3` for `sqlite`; and `lib/duckdb/fetch_libduckdb.sh` for `duckdb`. Neither `libcurl`, `libpq`, nor `mbedtls` is required.
 
@@ -71,9 +81,32 @@ I err msg
 | 503 | Dependency unavailable: database down, pool exhausted, GCS outage, JWKS unreachable. Retryable. |
 | 504 | Upstream timeout (PostgreSQL statement timeout). |
 
-The last error is per task, like `errno`. Success paths do not clear it, with one exception: the `I num` parsers and converters (`int`, `float`, `money`, `to_money`, `to_float`) clear it on success so that `? @0 code` works immediately after a parse or conversion.
+The last error is per task, like `errno`. Core runtime and component operations (`file`, `io`, `sr`, `num`, `json`, `db`, `pg`, `crypto`, `tls`, `jose`, `store`, `multipart`) clear the per-task error on success (or reset it explicitly with `I err clear`), so `? @0 code` checks the outcome of the immediately preceding operation reliably.
 
 `I num int` parses a decimal integer strictly (optional sign, digits only, no whitespace, range-checked); `I num float` parses a finite IEEE 754 `f64`; `I num money` parses an exact decimal string (up to 4 decimal places) directly to `money`; `I num to_money` / `to_float` convert explicitly between `f64` and `money`. Bad input returns `0` / `0.0` and sets error 400 (see [USER_GUIDE.md](./USER_GUIDE.md#money-and-floating-point-conversions)).
+
+### 2a. `fetch`: Outbound HTTP/1.1 Client (Rust, `ureq` + OpenSSL 3)
+
+Linked automatically by `I http get`, `I http post`, `I http fetch`, the `http method url body` expression, `oe`/`I otel`, or as a dependency of `jose`/`store_gcs`:
+
+```llm
+I http get             // url -> body string ("" on error)
+I http post            // url body -> body string ("" on error)
+I http fetch           // method url headers body -> "<status>\n<body>" ("" on transport error)
+```
+
+* **`http fetch` wire format:** Accepts up to 32 `\n`-separated `"Name: value"` headers and returns `"<status>\n<body>"` (e.g. `"200\n{\"ok\":true}"`), or `""` on transport error. Extract the HTTP status via `sp $ res "\n" 0` and multi-line response bodies via `sf` + `ss`:
+  ```llm
+  L res @4 fetch "POST" $ url "Content-Type: application/json\nX-Req: 1" $ payload
+  L nl sf $ res "\n"
+  L status ss $ res 0 $ nl
+  L body ss $ res + $ nl 1 - sl $ res + $ nl 1
+  ```
+* **Nonblocking Keep-Alive Pooling:** Each carrier thread owns a thread-local `ureq::Agent` over `TaskTcpStream` + OpenSSL 3 with configured idle pool limits (`32` total idle connections, `8` per host, `60s` max idle age) and `HEAD` response draining so TCP/TLS connections are reused across sequential requests without cross-carrier lock contention. Default response body cap is `64 MiB` (`DEFAULT_MAX_RESPONSE`).
+
+### 2b. `tls` and `crypto`: Server TLS & EVP Cryptography (Rust, OpenSSL 3)
+
+Both `lib/tls` (`I http https_serve`) and `lib/crypto` (`I crypto {sign, verify, encrypt, decrypt}`, `I cms unwrap`) are Rust crates built directly on system OpenSSL 3 EVP inside `lib/llm-components` (replacing legacy `mbedtls`): TLS 1.2/1.3 server handshakes yield on `WantRead`/`WantWrite` over the task reactor, and all symmetric/asymmetric/CMS primitives obey OpenSSL 3 FIPS provider rules.
 
 ## 3. `jose`: Token Verification and Signing (Rust)
 
@@ -179,7 +212,7 @@ Keys are relative paths of at most 1024 bytes: no leading or trailing `/`, no em
 
 ## 7. `pg`: PostgreSQL (Rust over OpenSSL)
 
-Used through the `db` module (see [DB_CONNECTORS_GUIDE.md](./DB_CONNECTORS_GUIDE.md)) with the driver name `postgresql` or `postgres`:
+Used through the `db` module (see [DB_CONNECTORS_GUIDE.md](./DB_CONNECTORS_GUIDE.md)) with the driver name `postgresql` or `postgres`. Passing literal `"postgresql"` or `"postgres"` to `connect`/`connect_binding` auto-links `pg` via `component.toml`; import `I pg enabled` when the driver string comes from runtime configuration, or import transaction/stats helpers directly:
 
 ```llm
 I pg enabled
@@ -208,7 +241,7 @@ Errors carry the SQLSTATE in the message (`pg: 23505: duplicate key value ...`).
 
 ## 8. `duckdb`: Analytics (Rust over the DuckDB C API)
 
-Used through the `db` module with the driver name `duckdb` (see [DB_CONNECTORS_GUIDE.md](./DB_CONNECTORS_GUIDE.md#8a-duckdb)):
+Used through the `db` module with the driver name `duckdb` (see [DB_CONNECTORS_GUIDE.md](./DB_CONNECTORS_GUIDE.md#8a-duckdb)). Passing literal `"duckdb"` to `connect`/`connect_binding` auto-links `duckdb` via `component.toml`; import `I duckdb enabled` if selecting the driver dynamically from `env`:
 
 ```llm
 I duckdb enabled

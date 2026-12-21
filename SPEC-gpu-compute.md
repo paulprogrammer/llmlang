@@ -1,6 +1,6 @@
 # Spec: GPU compute as a component library
 
-Status: proposed for a future iteration. Nothing here is built.
+Status: proposed for a future iteration. The broken OpenCL prototype (`opencl_dispatch.c`, `opencl_driver.c`) described below was removed in v0.8.0 (`8c15219`); future automatic vector/matrix hoisting (CPU SIMD, CUDA, Vulkan) is tracked in GitHub issue #27.
 
 ## 1. Problem
 

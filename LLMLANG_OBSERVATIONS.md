@@ -18,6 +18,16 @@ This document serves as a living registry of observations, language behaviors, d
   L first_name S $ results name 0
   ```
 
+### Exact-Word Keywords
+* **Discovery**: Standalone keywords (`N`, `G`, `S`, `M`, `X`, `L`, `I`, `R`, and lowercase `match`, `map`, `flt`, etc.) are reserved exact words (`E002`), while multi-character identifiers beginning with uppercase letters (`InvoiceRow`, `StoredFile`, `Ledger`, `Node`) lex as normal identifiers.
+
+### Early Return (`R`) & Non-Moving `match` Patterns
+* **Discovery**: `R <expr>` drops all live owned locals cleanly in LIFO order and closes active `M "otel"` spans, and a `?` branch ending in `R` may move outer variables without causing `E009` against surviving branches. However, `R` is forbidden inside `^` traps and parallel tasks (`E029`).
+* **Match patterns**: `match scrutinee N [pat body]... default` checks pattern expressions without letting them move/consume outer bindings (`E009`), and verifies pattern/arm types against the scrutinee (`E024`).
+
+### `http fetch` Wire Format
+* **Discovery**: `@4 fetch method url headers body` returns `"<status>\n<body>"` (or `""` on transport error). Do not use `sp $ res "\n" 1` for bodies that contain newlines — locate the first `\n` with `sf` and slice the remainder with `ss`.
+
 ---
 
 ## 2. Compiler & Codegen Rules
@@ -29,8 +39,8 @@ This document serves as a living registry of observations, language behaviors, d
 ### Pointer-returning and Typed FFI Registration
 * **Discovery**: If an FFI or component function returns a heap-managed resource (connection handles, parsed JSON nodes, strings, `Bytes`, etc.) or uses IEEE 754 `f64`, the compiler must know its ABI and ownership contract so it inserts drops and uses the right calling convention.
 * **Mechanism**:
-  - Component `.llmi` files declare `@ffi` plus `owned`, `-> ret_type`, and `name:type` per parameter (e.g. `: from_str 1 owned -> bytes s:str`, `: get_float 2 -> f64 doc:handle key:str`).
-  - Built-in modules (`http`, `db`, `json`, `file`, `crypto`, `cms`, `num`, `err`, `bytes`) declare the same inline signatures in `FsSignatureResolver::resolve` (`src/compiler/parser/signature.rs`).
+  - Component `.llmi` files declare `@ffi` plus `-> ret_type` and `name:type` per parameter (e.g. `: from_str 1 -> bytes s:str`, `: get_float 2 -> f64 h:handle key:str`).
+  - Built-in modules (`io`, `http`, `db`, `json`, `file`, `crypto`, `cms`, `num`, `err`, `str`, `bytes`) declare the same inline signatures in `FsSignatureResolver::resolve` (`src/compiler/parser/signature.rs`).
 * **Impact**: `.llmi` parameter and return types are mandatory (`-> ret_type` and `name:type`), driving deterministic HIR ownership checks and `f64`/`i64` ABI matching.
 
 ---

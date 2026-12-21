@@ -32,7 +32,11 @@ echo $?
 
 `llmlang` supports external configuration via command-line flags or a JSON configuration file.
 
-### CLI Options
+### Subcommands & CLI Options
+
+In addition to compiling `.llm` files directly (`llmlang <INPUT> [OPTIONS]`), the compiler exposes two subcommands:
+- `llmlang test <PATH> [--test-data-dir <DIR>] [--format <text|json>] [-I <PATH>]` — runs colocated `M "test"` unit test functions (see §7).
+- `llmlang components <FILE>... [-I <PATH>]...` — resolves imported and manifest-implied components (`component.toml` `implies_drivers`, `implies_prefixes`, `implies_imports`) into link order for `llm-clang`.
 
 | Flag | Description | Default |
 | :--- | :--- | :--- |
@@ -55,7 +59,7 @@ echo $?
 
 **Code generation backends.** LLVM is linked into `llmlang` statically, and each backend adds its whole code generator to the binary, so backends are Cargo features: `target-x86` and `target-aarch64` by default, `target-riscv` on request (`cargo build --release --features target-riscv`). `llmlang --version` lists the backends a build contains; asking for a target whose backend is missing fails with E021 and names the feature to enable. Only 64-bit targets are accepted (the runtime assumes 64-bit integers and pointers); WebAssembly is not offered because the runtime needs threads and sockets.
 
-**Runtime architectures.** The runtime switches between tasks with a few dozen lines of assembly per architecture (`src/runtime/ctx_x86_64.S`, `ctx_aarch64.S`, `ctx_riscv64.S`), so all three backends produce programs that run. Each fresh task starts in `llm_task_entry`, which marks the bottom of the task's stack for debuggers and unwinders. On any other architecture the runtime falls back to `ucontext` (glibc or macOS only; musl is refused at build time because its usual stand-in, libucontext, loses floating-point registers on some architectures). The fallback makes a system call on every switch, about 7 times slower; `LLM_RT_CFLAGS=-DLLM_CTX_PORTABLE ./llm-clang ...` forces it for testing. `tests/runtime/run_cross_arch.sh` runs the runtime's task and panic tests on aarch64 and riscv64 under qemu.
+**Runtime architectures.** The runtime switches between tasks with a few dozen lines of assembly per architecture (`src/runtime/ctx_x86_64.S`, `ctx_aarch64.S` with `hint #34` `bti c` landing pads and ELF `BTI, PAC` GNU property note, `ctx_riscv64.S`), so all three backends produce programs that run (including hardened `-mbranch-protection=standard` builds on AArch64). Each fresh task starts in `llm_task_entry`, which marks the bottom of the task's stack for debuggers and unwinders. On any other architecture the runtime falls back to `ucontext` (glibc or macOS only; musl is refused at build time because its usual stand-in, libucontext, loses floating-point registers on some architectures). The fallback makes a system call on every switch, about 7 times slower; `LLM_RT_CFLAGS=-DLLM_CTX_PORTABLE ./llm-clang ...` forces it for testing. `tests/runtime/run_cross_arch.sh` runs the runtime's task and panic tests on aarch64 and riscv64 under qemu.
 
 | Backends | `llmlang` size (stripped, LLVM 22) |
 |---|---|
@@ -184,6 +188,46 @@ Passing an `f64` to a `money` parameter, storing an `f64` in a `money` field, or
 3. **Accumulate totals in `money`, not `f64`.** Convert to `f64` only for non-decimal math (FX multiplication, ratios, compound interest) and round back to `money` once via `num to_money`. `f64` represents integers exactly up to ±2⁵³ (~$900 billion at 4 decimals before sub-cent rounding); always check `I err code` after `num to_money` on untrusted float inputs.
 4. **Formatting:** use `% str` for `money` (always 4 decimal places, e.g. `"-0.5000"`) and `str` for `int` or `f64` (e.g. `str 1.25` → `"1.25"`).
 
+### Control Flow: Early Return (`R`) and Multi-Way `match`
+Deeply nested `?` validation chains can be flattened with `R` (early return) and `match`:
+* **`R <expr>` (Early Return):** Exits the current function immediately with `<expr>`, automatically dropping all remaining live owned bindings in LIFO order and closing any active `M "otel"` span via a shared exit block. When one branch of `?` (or an arm of `match`) ends in `R`, outer moves inside that diverging branch do not cause `E009` stack mismatches against surviving branches. `R` is disallowed inside `^` trap bodies/fallbacks or parallel tasks (`E029`), and type-checked against the function's declared return type (`E024`).
+* **`match <scrutinee> <N> [pat body]... <default>`:** Evaluates `<scrutinee>` once and compares sequentially against `N` pattern expressions (`N` must be a non-negative integer literal). Supports `int`, `money`, `bool`, `f64`, `str`, `json`, `bytes`, `handle`, and `<Shape>` (including `0` null checks for pointer-like scrutinees). Patterns cannot consume/move variables (`E009`), pattern and arm types are checked (`E024`), and arm ownership moves are reconciled (`E009`, excluding `R` arms):
+  ```llm
+  : handle_code:str code:int
+      . ? lt $ code 0
+          R "invalid"
+          0
+      match $ code 3
+          200 "ok"
+          404 "not-found"
+          409 "conflict"
+          "other"
+  ```
+
+### String & Bytes Equality (`=`) and Unicode Folding (`I str`)
+`=` performs **value equality** on `int`/`money`/`f64`/`bool`, **`str`/`json`** (UTF-8 contents via `llm_str_eq`), and **`bytes`** (byte contents via `llm_bytes_eq`), while keeping `= $ ref 0` as a null-pointer check (comparing `str` or `bytes` against a non-zero integer fails with `E024`).
+
+For case-insensitive or accent/diacritic-insensitive comparisons, import from the built-in `str` module:
+
+| Function (`I str ...`) | Signature | Behavior |
+| :--- | :--- | :--- |
+| `str eq` | `str str -> bool` | Exact UTF-8 equality (`flags = 0`). |
+| `str eq_ci` | `str str -> bool` | Case-insensitive Unicode equality (`flags = 1`, handles e.g. `Straße` == `STRASSE`). Diacritics stay significant. |
+| `str eq_flat` | `str str -> bool` | Case-insensitive AND diacritic-flattened (`flags = 3`, e.g. `São Paulo` == `sao paulo`, `CAFÉ` == `cafe`). |
+| `str eq_opts` | `str str int -> bool` | Explicit flag bitmask: `0` exact, `1` case-fold (`STR_EQ_CASE`), `2` diacritic-flatten preserving case (`STR_EQ_DIACRITICS`), `3` both. |
+| `str fold` | `str int -> str` | Returns an owned folded `str` applying the same flag bitmask (`0`–`3`). |
+
+```llm
+I str eq_ci
+I str eq_flat
+I str fold
+
+: check_city:int city:str
+    . ? = $ city 0 R 0 0
+    . ? @2 eq_ci "Straße" "STRASSE" 0 ! "case-fold failed"
+    ? @2 eq_flat $ city "sao paulo" 1 0
+```
+
 ### Standard Libraries
 For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://github.com/paulprogrammer/llmlang-math) implementation. It serves as a reference for creating and importing portable modules.
 
@@ -206,7 +250,7 @@ For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://
 | **Set** | `S instance f idx v`| Store value to SoA column (drops any replaced `str`/`bytes` cell). |
 | **Let** | `L name val body` | Create a local binding (type inferred from `val`; do not write `:type`). |
 | **Import** | `I mod symbol` | Import external symbol (resolved via built-in modules or `<mod>.llmi`). |
-| **Compare** | `=`, `lt`, `gt` | Compare values (`1`/`0`). `<` aliases `lt`. `=` checks value equality on numbers, `str`/`json`, and `bytes`, and `= $ ref 0` checks null (`I str` provides case/diacritic folding). |
+| **Compare** | `=`, `lt`, `gt` | Compare values (`1`/`0`). `<` aliases `lt`. `=` checks value equality on numbers, `str`/`json`, and `bytes`, and `= $ ref 0` checks null (see §4 *String & Bytes Equality* and `I str`). |
 | **Bitwise** | `&`, `\|`, `xor` | Bitwise AND, OR, XOR. |
 | **String** | `"text"` / `"""..."""` | Escaped single-line string (`\n`, `\t`, `\r`, `\\`, `\"`) or raw multiline string (no backslash escaping; strips one leading newline). |
 | **Len** | `sl str\|inst` | Byte length of `str`, or row count of `<Shape>` (use `I bytes len` for `bytes`). |
@@ -215,7 +259,7 @@ For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://
 | **Loc** | `sf s pat` | Find index of pattern in string. |
 | **Regex** | `sr s regex` | Match string against regex. |
 | **FileOpen** | `fo path mode` | Open a file `handle` (same as `I file open`). |
-| **System** | `( h`, `) h s` | Read/Write using a `handle` (`I io stdin`/`stdout`/`stderr`, `fo`, HTTP handles; raw fds fail with E024). |
+| **System** | `( h`, `) h s` | Read/Write using a `handle` (`I io stdin`/`stdout`/`stderr`, `fo`, HTTP handles; raw fds fail with E024; `(` uses dynamic `getline` with no 4 KiB cap). |
 | **Stringify**| `str int\|f64` | Convert integer or `f64` to string. |
 | **Split** | `sp s d idx` | Field `idx` of `s` split on literal delimiter `d`; empty fields are preserved (`sp "a,,b" "," 1 == ""`). |
 | **JSON** | `jp inst`, `jpo inst idx`, `jpa inst`, `ju json "Shape"` | Columnar SoA JSON (`jp`), row object (`jpo`), row array (`jpa`), and validating JSON unpack (`ju`). |
@@ -323,11 +367,11 @@ found") and `1` on any failure. The same engine backs the `run_symbol_tests`
 MCP tool, which maps failures to AST fingerprints for diagnostic loops (see
 [MCP_GUIDE.md](./MCP_GUIDE.md)).
 
-The harness's own validation suite lives at `tests/harness/run_harness_tests.sh`. Sustained keep-alive HTTP + SQLite + panic-unwind soak and RSS verification lives at `tests/soak/run_soak.sh` (supports `SOAK_DURATION_S` for multi-hour runs), and panic-unwind lock/ABI checks run in `tests/runtime/check_unwind_locks.sh`.
+The harness's own validation suite lives at `tests/harness/run_harness_tests.sh`. Sustained keep-alive HTTP + SQLite + panic-unwind soak and RSS verification lives at `tests/soak/run_soak.sh` (configurable via `SOAK_WARMUP`, `SOAK_REQUESTS`, `SOAK_CONCURRENCY`, `SOAK_DURATION_S`, `SOAK_MAX_RSS_PCT` for multi-hour runs), and panic-unwind lock/ABI checks run in `tests/runtime/check_unwind_locks.sh`.
 
 ## 8. Understanding Diagnostics
 
-If the compiler outputs a code like `E005` or `E024`, refer to [DIAGNOSTICS.md](./DIAGNOSTICS.md) for the human-readable mapping. These codes are optimized to save LLM tokens.
+Compiler and MCP `get_diagnostics` diagnostics emit structured messages of the form `CODE (file:line): <actionable explanation>` (for example `E024` type mismatches or `E002` reserved keyword hints). Refer to [DIAGNOSTICS.md](./DIAGNOSTICS.md) for the complete `E000`–`E029` mapping.
 
 ## 9. OpenTelemetry Auto-Instrumentation
 

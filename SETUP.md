@@ -89,11 +89,17 @@ cargo test --manifest-path lib/Cargo.toml --workspace
 
 # 4. Run colocated M "test" unit tests in a single .llm file or directory
 target/release/llmlang test tests/harness/pass_suite.llm
+
+# 5. Harness, soak, and unwind lock checks
+bash tests/harness/run_harness_tests.sh
+bash tests/soak/run_soak.sh
+bash tests/runtime/check_unwind_locks.sh
 ```
 
-To include the DuckDB integration suite, fetch `libduckdb` once before running `./llm-test`:
+To include the DuckDB integration suite, fetch `libduckdb` once and export `PKG_CONFIG_PATH` before running `./llm-test`:
 ```bash
 lib/duckdb/fetch_libduckdb.sh
+export PKG_CONFIG_PATH="$PWD/target/deps/libduckdb-2.0.1/lib/pkgconfig"
 ```
 
 ## 4. Installation

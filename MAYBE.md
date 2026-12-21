@@ -7,7 +7,7 @@ If real-world usage produces Abstract Syntax Trees (ASTs) that are deep enough t
 Convert the parser and code generation phases from relying on OS call-stack recursion to a heap-allocated trampoline (tail-call elimination) or an iterative stack machine. This ensures the compiler can theoretically process ASTs of unlimited depth, constrained only by available system RAM rather than fixed OS thread boundaries.
 
 ## ~~First-Class AST Manipulation API (Semantic Patching)~~ ✅ Implemented
-**Status:** Shipped via `llm-mcp`'s `patch_symbol` tool (see [MCP_GUIDE.md](./MCP_GUIDE.md)). Accepts a JSON AST body, pretty-prints it back into deterministic prefix syntax, and rewrites the target `.llm` file.
+**Status:** Shipped via `llm-mcp`'s `patch_symbol` tool (see [MCP_GUIDE.md](./MCP_GUIDE.md)). Span-splices `.llm` definitions cleanly via `new_source` / `new_body_llm` / `create: true` (plus legacy `new_body_ast`), pre-validating before writing and preserving surrounding comments.
 
 ## Intent & Contract Metadata Nodes
 Currently, comments are ignored by the compiler, leaving a disconnect between the PO's plain English requirements and the compiled binary. Furthermore, LLM hallucinations can sometimes violate intended business rules if they stray from these unenforced constraints.

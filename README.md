@@ -14,19 +14,19 @@ It compiles directly to highly-optimized LLVM IR via its native Rust backend, ac
 
 ## Key Features
 
-- **Memory Safety via Affine Ownership & Panic Unwinding:** Deterministic resource management using move/consume semantics, compile-time auto-drop via a typed ownership HIR pass, mandatory static types (`int`, `money`, `f64`, `bool`, `str`, `bytes`, `handle`, or `<Shape>`) on shape fields, function parameters, and return types, and reference-counted SoA instances (`RT_TYPE_SOA`). Panics unwind cleanly (`_Unwind_ForcedUnwind`), releasing all locals and temporaries across skipped frames with zero garbage collection overhead.
-- **Rust-First Runtime & Opt-In Components:** Core runtime services (`tasks`, `http`, `memory`, `json` over `serde_json`, `db`, `bytes`, `join`, OTel) and opt-in components (`pg`, `fetch`, `sqlite`, `duckdb`, `jose`, `multipart`, `spool`, `store`, `store_gcs`) compile into a single Rust staticlib (`lib/llm-components`), paired with minimal C/assembly platform shims (`src/runtime/ctx_*.S`, `io.c`, etc.). Programs link only what they import (`pg` and `fetch` are pure Rust over OpenSSL 3 — no `libpq` or `libcurl`).
+- **Memory Safety via Affine Ownership & Panic Unwinding:** Deterministic resource management using move/consume semantics, compile-time auto-drop via a typed ownership HIR pass, mandatory static types (`int`, `money`, `f64`, `bool`, `str`, `bytes`, `json`, `handle`, or `<Shape>`) on shape fields, function parameters, and return types, reference-counted SoA instances (`RT_TYPE_SOA`), early return (`R`) and multi-way `match` control flow, exact-word keyword lexing, and actionable diagnostics (`E000`–`E029`). Panics unwind cleanly (`_Unwind_ForcedUnwind`), releasing all locals and temporaries across skipped frames with zero garbage collection overhead.
+- **Rust-First Runtime & Opt-In Components:** Core runtime services (`tasks`, `http`, `memory`, `json` over `serde_json`, `db`, `bytes`/`str`, `join`, OTel) and opt-in components (`tls`, `crypto`, `pg`, `fetch`, `sqlite`, `duckdb`, `jose`, `multipart`, `spool`, `store`, `store_gcs`) compile into a single Rust staticlib (`lib/llm-components`), paired with minimal C/assembly platform shims (`src/runtime/ctx_*.S`, `io.c`, etc.). Manifest-driven auto-implication (`component.toml` `implies_drivers`, `implies_prefixes`, `implies_imports`) links bundled and `-I` external drivers automatically while ensuring unused components add zero overhead (`pg`, `tls`, `crypto`, and `fetch` are pure Rust over OpenSSL 3 — no `libpq`, `libcurl`, or `mbedtls`).
 - **SIMD-Ready Data Layout & Portable CPU Baselines:** Struct-of-Arrays (SoA) 64-byte-aligned columnar memory layout built for LLVM auto-vectorization:
   - **Portable Defaults:** `x86_64` builds default to `x86-64-v3` (AVX2/FMA/BMI2, avoiding AVX-512 SIGILL on servers without AVX-512) and `aarch64`/`riscv64` default to `generic`, with `--cpu native` and `--target <triple>` available on demand.
   - **Modular LLVM Backends:** `target-x86` and `target-aarch64` are enabled by default (~55 MB stripped binary), with `target-riscv` opt-in via Cargo features.
 - **Nonblocking Web & Networking Stack:**
-  - **Coroutine Task Runtime:** Each accepted HTTP/HTTPS connection runs on its own stackful coroutine task over a per-carrier `epoll`/`kqueue` reactor with keep-alive, header/body/idle deadlines, connection caps, panic containment (500 without crashing), and graceful `SIGTERM` drain.
-  - **Strict HTTP/1.1 & TLS:** RFC 9112 HTTP parser in Rust, OpenSSL 3 server TLS (`https_serve`), `ureq` + OpenSSL 3 outbound HTTP (`fetch`), and FIPS-capable ES256/RS256 JWT/JWKS verification (`jose`).
+  - **Coroutine Task Runtime:** Each accepted HTTP/HTTPS connection runs on its own stackful coroutine task over a per-carrier `epoll`/`kqueue` reactor with keep-alive, header/body/idle deadlines, connection caps, panic containment (500 without crashing), bounded worker/service drain (`LLM_SHUTDOWN_TIMEOUT_MS`), and AArch64 BTI/PAC property support.
+  - **Strict HTTP/1.1 & TLS:** RFC 9112 HTTP parser in Rust, OpenSSL 3 server TLS (`https_serve`), `ureq` + OpenSSL 3 outbound HTTP with per-carrier keep-alive connection pooling (`fetch`), dynamic `getline` stream reading, and FIPS-capable ES256/RS256 JWT/JWKS verification (`jose`).
   - **Declarative Routing & Guards:** `rt` routers support dynamic `:param` segments and opt-in request tracing (`--debug-router`); `M "guard"` / `M "deny"` middleware enforces auth/policy checks with RFC 9457 `application/problem+json` denials and typed request/connection `ctx_*` (`conn.*`).
 - **Pluggable Database Stack & Kubernetes Service Bindings:**
-  - **Opt-In Drivers:** Pure-Rust async PostgreSQL (`pg` with verify-full TLS, connection pooling, and pinned transactions), SQLite (`sqlite`), and DuckDB analytics (`duckdb`), plus Kubernetes Service Bindings (`connect_binding`).
-  - **Ergonomic Data Operations:** Named SQL parameters (`:name`), row helpers (`db insert`, `db get`), and in-memory inner hash joins (`jn`), with raw SQL always available as the escape hatch.
-- **Business-First Primitives:** Exact 4-decimal fixed-point `money` arithmetic (`%+`, `%-`, `%*`, `%/`) kept strictly separate from IEEE 754 `f64` (with true `f64` FFI and explicit `I num to_money` / `to_float` conversions), functional pipelines (`map`, `flt`, `jn`), and TAI64 temporal logic.
+  - **Opt-In Drivers:** Pure-Rust async PostgreSQL (`pg` with verify-full TLS, connection pooling, and pinned transactions), SQLite (`sqlite`), and DuckDB analytics (`duckdb`) — all auto-linked from literal `connect` / `connect_binding` driver names — plus Kubernetes Service Bindings (`connect_binding`).
+  - **Ergonomic Data Operations:** Named SQL parameters (`:name`), raw multiline SQL literals (`"""..."""`), row helpers (`db insert`, `db get`), row JSON (`jpo`/`jpa`, `:json` fields), and in-memory inner hash joins (`jn`), with raw SQL always available as the escape hatch.
+- **Business-First Primitives:** Exact 4-decimal fixed-point `money` arithmetic (`%+`, `%-`, `%*`, `%/`) kept strictly separate from IEEE 754 `f64` (with true `f64` FFI and explicit `I num to_money` / `to_float` conversions), value equality (`=`) on `str`/`bytes` plus `I str` Unicode case/diacritic folding (`eq_ci`, `eq_flat`, `eq_opts`, `fold`), functional pipelines (`map`, `flt`, `jn`), and TAI64 temporal logic.
 - **Native OpenTelemetry Auto-Instrumentation:** Tag any function with `M "otel" "span_name"` for automatic span entry/exit, timing, trace context propagation, and lock-free async MPSC emission to stdout or `OTEL_EXPORTER_OTLP_ENDPOINT`.
 - **AI-Agentic Ecosystem & Built-In Test Harness:** Ships a lightweight ~1 MB `llm-mcp` Model Context Protocol server (`--no-default-features`, no LLVM dependency) for structural AST search and deterministic semantic patching, plus colocated `M "test"` unit tests via `llmlang test`.
 
@@ -93,6 +93,25 @@ Precision math types (`money`) and automatic Struct-of-Arrays (SoA) layout mappi
     // Apply functional map and consume the original memory linearly
     L doubled map > p "price" double_price
     0
+```
+
+### Early Return (`R`), Multi-Way `match`, and String Equality
+Flatten guard checks with `R`, dispatch values cleanly with `match`, and compare strings by content (or Unicode folded):
+
+```llm
+I str eq_flat
+
+: classify_region:str city:str
+    . ? = $ city 0
+        R "missing"
+        0
+    . ? @2 eq_flat $ city "sao paulo"
+        R "br-se"
+        0
+    match $ city 2
+        "nyc" "us-east"
+        "lon" "eu-west"
+        "global"
 ```
 
 ## Documentation

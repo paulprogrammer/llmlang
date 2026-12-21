@@ -279,3 +279,8 @@ http_server suite's timing is unchanged (7.6 s sanitized before and after).
   cleaned. All generated code, the runtime and C components have tables;
   third-party C libraries never call back into llmlang code.
 - Rust components must keep never calling generated code (section 6).
+
+**v0.8.0 updates:**
+- `opencl_dispatch.c` was removed (`8c15219`).
+- Core callback frames (`connection_task`, `http_guard_deny`, `task_run_body`) were migrated to Rust (`lib/http`, `lib/tasks`) using `extern "C-unwind"` with no held locks or `Drop` locals across generated-code calls.
+- The lock and `C-unwind` verification script (`tests/runtime/check_unwind_locks.sh`) is implemented and wired into `llm-test`.

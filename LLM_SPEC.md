@@ -17,7 +17,7 @@
   * `#` : Shape (SoA). `# Name f1:type1 f2:type2 ...`; every shape field must declare its type (`# Bill vendor:str cents:money`, §3a).
   * `?` : Branch. `? cond t f` (branches on non-zero). When a branch diverges via `R`, outer moves in the diverging branch do not trigger `E009`.
   * `R` : Return. `R expr` early-returns from the current function, dropping any remaining live owned bindings in LIFO order and closing active OTEL spans. Disallowed inside `^` trap bodies/fallbacks or parallel tasks (`E029`).
-  * `match` : Multi-way value match. `match scrutinee N [pat body]... default`, where `N` is a non-negative integer literal, evaluating `scrutinee` once (supports `int`/`money`/`bool`/`str`/`json`/`bytes`; patterns and arm types checked with `E024`, arm ownership moves reconciled with `E009`).
+  * `match` : Multi-way value match. `match scrutinee N [pat body]... default`, where `N` is a non-negative integer literal, evaluating `scrutinee` once (supports `int`/`money`/`bool`/`f64`/`str`/`json`/`bytes`/`handle`/`<Shape>`, plus `0` null sentinel for pointer-like scrutinees; patterns cannot move/consume variables (`E009`), pattern/arm types are checked (`E024`), and arm ownership moves are reconciled (`E009`, excluding diverging arms ending in `R`)).
   * `` ` `` : Expand (Template). `` ` name ``
   * `N` : New (SoA). `N Shape count`
   * `G` : Get (SoA). `G inst field idx`
@@ -32,7 +32,7 @@
   * `sf` : Loc (String location/find). `sf s pat`
   * `sr` : Reg (Regex match). `sr s regex`
   * `fo` : File Open. `fo path mode` -> `handle` (same as `I file open`).
-  * `(` : Read. `( handle` (takes a `handle`: `I io stdin`, `fo`, `I file open`, or HTTP server; raw fds `0`/`1`/`2` are rejected with E024).
+  * `(` : Read. `( handle` (takes a `handle`: `I io stdin`, `fo`, `I file open`, or HTTP server; reads an arbitrarily long line dynamically via `getline` with no 4 KiB truncation; raw fds `0`/`1`/`2` are rejected with E024).
   * `)` : Write. `) handle string` (takes a `handle`: `I io stdout`, `I io stderr`, `fo`, `I file open`, or HTTP request, plus a `str`).
   * `str` : Stringify. `str int|f64` -> string.
   * `sp` : Split. `sp str delim idx` returns field `idx` (from 0) of `str` split on `delim`, matched as a literal string. Empty fields are preserved (`sp "/orders/7" "/" 0` is `""`, `2` is `"7"`; `sp "a,,b" "," 1` is `""`, `2` is `"b"`); an index past the last field gives `""`.
@@ -73,9 +73,9 @@
 2. **Move (`>`):** Transfer ownership.
 3. **Borrow (`$`):** Read-only access.
 4. **MutBorrow (`~`):** Mutable access.
-5. **Calling user functions:** ownership of parameters is determined strictly by declared types (§3e): `str`, `bytes`, and `handle` parameters are owned by the callee and dropped on return; `int`, `money`, `f64`, and `bool` are plain values; shapes are borrowed (the caller keeps and frees them). `$ x` keeps `x` with the caller (the callee gets its own reference); `> x` transfers ownership; a `G` cell stays owned by its instance (unless returned past its owner's scope, which auto-dups it).
+5. **Calling user functions:** ownership of parameters is determined strictly by declared types (§3e): `str`, `bytes`, `json`, and `handle` parameters are owned by the callee and dropped on return; `int`, `money`, `f64`, and `bool` are plain values; shapes are borrowed (the caller keeps and frees them). `$ x` keeps `x` with the caller (the callee gets its own reference); `> x` transfers ownership; a `G` cell stays owned by its instance (unless returned past its owner's scope, which auto-dups it).
 6. **Returning an instance parameter:** shapes are reference-counted (`RT_TYPE_SOA`). A function that modifies an instance it was given and returns it (`: fill:Row rows:Row i:int n:int` ending in `$ rows`) duplicates the handle (`llm_dup`) and returns a new independent owned reference to the caller.
-7. **Storing in a shape (`S`):** the instance owns the strings and buffers (`str` and `bytes` fields) stored in it and releases them when dropped. A fresh or moved value (`sc ...`, `> x`) is handed over; a borrowed one (`$ x`, a `G` cell) gets a reference of its own. Overwriting a `str`/`bytes` cell via `S` stores the new value and **immediately drops the replaced cell** (`llm_drop`) — do not keep a borrowed `G` reference across an overwriting `S` on the same slot. Returning a `G` cell past its owner's scope (from a function or `L` block) automatically emits `llm_dup`. Numeric fields (`int`, `money`, `f64`, `bool`) store plain values.
+7. **Storing in a shape (`S`):** the instance owns the strings and buffers (`str`, `json`, and `bytes` fields) stored in it and releases them when dropped. A fresh or moved value (`sc ...`, `> x`) is handed over; a borrowed one (`$ x`, a `G` cell) gets a reference of its own. Overwriting a `str`/`json`/`bytes` cell via `S` stores the new value and **immediately drops the replaced cell** (`llm_drop`) — do not keep a borrowed `G` reference across an overwriting `S` on the same slot. Returning a `G` cell past its owner's scope (from a function or `L` block) automatically emits `llm_dup`. Numeric fields (`int`, `money`, `f64`, `bool`) store plain values.
 
 ## 3. Data Layout (SoA)
 * **Principle:** Struct of Arrays for SIMD-readiness, backed by unified `RT_TYPE_SOA` reference-counted headers (`LlmSoaPrefix` = 32 bytes ending in the 12-byte `LlmRtHeader` immediately before payload; direct lock-free atomic refcounting with no side tables or global registries; compiler static strings, stdio handles, and `db null` carry `LLM_RT_IMMORTAL` headers).
@@ -141,7 +141,7 @@ Import symbols by module and name (`I mod sym`), then call them by bare symbol n
 | `cms` | `unwrap 2 -> str data:str key:str` |
 | `str` | `eq 2 -> bool a:str b:str`, `eq_ci 2 -> bool a:str b:str`, `eq_flat 2 -> bool a:str b:str`, `eq_opts 3 -> bool a:str b:str flags:int` (`0`=exact, `1`=Unicode case-fold, `2`=diacritic-flatten, `3`=both), `fold 2 -> str s:str flags:int` |
 
-* **`http fetch` wire format & manifest auto-implication:** `@4 fetch method url headers body` returns `"<status>\n<body>"` (or `""` on transport error), accepting up to 32 `\n`-separated `"Name: value"` request headers. Component manifests (`component.toml`) declare `implies_drivers`, `implies_prefixes`, and `implies_imports` so passing literal `"sqlite"`, `"postgresql"`/`"postgres"`, or `"duckdb"` to `connect`/`connect_binding` or `"gs://..."` automatically links `sqlite`, `pg`, `duckdb`, or `store_gcs`; dynamic driver/URL values require `I <driver> enabled`.
+* **`http fetch` wire format & manifest auto-implication:** `@4 fetch method url headers body` returns `"<status>\n<body>"` (or `""` on transport error), accepting up to 32 `\n`-separated `"Name: value"` request headers. Extract the status with `sp $ res "\n" 0`; for bodies that may contain newlines, slice past the first newline (`L nl sf $ res "\n" ss $ res + $ nl 1 - sl $ res + $ nl 1`, since `sp $ res "\n" 1` stops at the first body newline). Component manifests (`component.toml`) declare `implies_drivers`, `implies_prefixes`, and `implies_imports` (`"module:symbol"` or `"module:*"`) so passing literal `"sqlite"`, `"postgresql"`/`"postgres"`, or `"duckdb"` to `connect`/`connect_binding` or `"gs://..."` automatically links `sqlite`, `pg`, `duckdb`, or `store_gcs`; dynamic driver/URL values require `I <driver> enabled`.
 
 ## 4. Examples (Dense)
 - Add: `+ 10 20`
@@ -150,6 +150,9 @@ Import symbols by module and name (`I mod sym`), then call them by bare symbol n
 - Factorial (Recursion): `: fact:int n:int ? $ n * $ n @ fact - > n 1 > n`
 - JSON Roundtrip: `: trip:User L u N User 1 . S $ u id 0 1 L j jp $ u ju > j "User"`
 - Env Access: `: config:str env "API_KEY"`
+- Value Equality & Folding: `= $ s "ok"`, `= $ s 0` (null check), `I str eq_ci` → `@2 eq_ci "Straße" "STRASSE"`, `I str eq_flat` → `@2 eq_flat "CAFÉ" "cafe"`
+- Early Return: `: check:int n:int . ? = $ n 0 R -1 0 + $ n 1`
+- Multi-way Match: `: code_msg:str code:int match $ code 2 200 "ok" 404 "missing" "err"`
 - Sequence:
   ```llm
   I io stdout
@@ -171,7 +174,7 @@ Always prefer columnar access. Instead of an array of objects, use a single inst
 ## 7. Error Handling
 *   **Fatal:** Use `! "msg"` for unrecoverable errors.
 *   **Recoverable:** Wrap risky code in trap (`^`).
-*   **Panics unwind:** a panic runs back to the nearest trap (or the task's root, which ends the task), and every frame on the way releases what it owns: bound values, values passed in, and temporaries of the expression being evaluated (an earlier argument, the left side of `sc`, a `map` or `flt` result under construction). In an HTTP handler the server answers 500 and nothing the request touched leaks. A panic with no trap on the main thread prints its message and exits 1 without unwinding. C components release through cleanup handlers compiled with `-fexceptions`; Rust components never call back into llmlang code, so no Rust frame is ever unwound.
+*   **Panics unwind:** a panic runs back to the nearest trap (or the task's root, which ends the task), and every frame on the way releases what it owns: bound values, values passed in, and temporaries of the expression being evaluated (an earlier argument, the left side of `sc`, a `map` or `flt` result under construction). In an HTTP handler the server answers 500 and nothing the request touched leaks. A panic with no trap on the main thread prints its message and exits 1 without unwinding. C shims release through cleanup handlers compiled with `-fexceptions`; core Rust callback frames in `lib/http` and `lib/tasks` are declared `extern "C-unwind"` with no held locks or `Drop` locals across generated-code calls (verified by `tests/runtime/check_unwind_locks.sh`), and opt-in Rust components never call back into llmlang code.
 *   **Result Pattern:** Return `0` (null) for soft failures (common in `ju` JSON unpack).
 *   **Last Error:** Runtime and component calls (`file open`, `io`, `sr` regex compilation, `json parse`, `db`, `num`, `crypto`, `cms`, `tls`, `fetch`) that fail set a per-task error (`I err code` with HTTP-style codes 400, 401, 403, 404, 409, 413, 501, 503..., `I err msg`, `I err clear`) and clear it on success.
 *   **Graceful Bounded Shutdown:** Before `main` returns, `llm_runtime_shutdown` drains queued compute (`llm_fork`) and blocking worker tasks up to `LLM_SHUTDOWN_TIMEOUT_MS` (default `5000` ms), flushes pending OTel emissions, and cancels/terminates coroutine service carriers.
@@ -200,4 +203,19 @@ Always prefer columnar access. Instead of an array of objects, use a single inst
 M "otel" "process_order" : process_order:int req:int
     // Compiler auto-wraps with span entry/exit and timing
     + $ req 1
+```
+
+**Early-Return Guard Flattening (`R`) & Multi-Way `match`:**
+```llm
+I http reply
+
+: route_status:int req:handle kind:str
+    . ? = $ kind 0
+        R @4 reply > req 400 "Content-Type: text/plain" "missing kind"
+        0
+    L msg match $ kind 2
+        "paid" "200 paid"
+        "pending" "202 pending"
+        "404 unknown"
+    @4 reply > req 200 "Content-Type: text/plain" > msg
 ```
