@@ -30,6 +30,8 @@ duckdb = ["dep:llm-duckdb"]
 jose = ["dep:llm-jose"]
 multipart = ["dep:llm-multipart"]
 store_gcs = ["dep:llm-store-gcs"]
+tls = ["dep:llm-tls"]
+crypto = ["dep:llm-crypto"]
 
 [dependencies]
 llm-bytes = { path = "../bytes", optional = true }
@@ -48,3 +50,5 @@ llm-duckdb = { path = "../duckdb", optional = true }
 llm-jose = { path = "../jose", optional = true }
 llm-multipart = { path = "../multipart", optional = true }
 llm-store-gcs = { path = "../store_gcs", optional = true }
+llm-tls = { path = "../tls", optional = true }
+llm-crypto = { path = "../crypto", optional = true }

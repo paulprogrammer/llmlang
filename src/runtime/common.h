@@ -361,7 +361,7 @@ __attribute__((weak)) long http_accept(long server_ptr);
 __attribute__((weak)) long http_respond(long req_ptr, long data_ptr);
 
 // --- Opt-in component hooks ----------------------------------------------
-// libcurl (fetch), mbedtls (tls, crypto) and libsqlite3 (sqlite) live in
+// OpenSSL 3 (fetch, tls, crypto, pg, jose) and libsqlite3 (sqlite) live in
 // components linked only when a program uses them (see lib/<name>). The core
 // reaches them through these hooks, which the components set from their
 // init functions; a hook left NULL means the component is not linked.

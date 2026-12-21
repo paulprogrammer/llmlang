@@ -19,8 +19,7 @@ llm-clang app.llm -o app
 1. **Rust Toolchain:** Stable Rust and Cargo (Rust edition 2024). Install via [rustup.rs](https://rustup.rs/).
 2. **LLVM 22 & Clang:** The compiler targets LLVM 22 (`inkwell` `llvm22-1`) and `llm-clang` uses `clang` to link generated objects with the runtime and component libraries.
 3. **System Libraries (for opt-in components):**
-   - **OpenSSL 3** (`libssl-dev` / `openssl-devel` / `openssl@3`): used by `fetch`, `pg`, `jose`, and `store_gcs`.
-   - **mbedTLS** (`libmbedtls-dev` / `mbedtls-devel` / `mbedtls@3`): used by `tls` (`https_serve`) and `crypto`/`cms`.
+   - **OpenSSL 3** (`libssl-dev` / `openssl-devel` / `openssl@3`): used by `tls` (`https_serve`), `crypto`/`cms`, `fetch`, `pg`, `jose`, and `store_gcs`.
    - **SQLite 3** (`libsqlite3-dev` / `sqlite-devel`): used by `sqlite`.
    - **pkg-config** (`pkg-config` / `pkgconf`).
    - *(Optional)* **DuckDB C API**: fetched on demand via `lib/duckdb/fetch_libduckdb.sh` (pinned release, SHA-256 verified).
@@ -36,15 +35,15 @@ llm-clang app.llm -o app
 
   # Runtime & component dependencies (add valgrind and libclang-rt-22-dev for full test stages)
   sudo apt-get install -y libclang-common-22-dev libpolly-22-dev \
-      libmbedtls-dev libssl-dev libsqlite3-dev pkg-config
+      libssl-dev libsqlite3-dev pkg-config
   ```
 * **Fedora / RHEL:**
   ```bash
-  sudo dnf install llvm-devel clang mbedtls-devel openssl-devel sqlite-devel pkgconf-pkg-config
+  sudo dnf install llvm-devel clang openssl-devel sqlite-devel pkgconf-pkg-config
   ```
 * **macOS (Apple Silicon / Homebrew):**
   ```bash
-  brew install llvm mbedtls@3 openssl@3 postgresql@17 pkg-config
+  brew install llvm openssl@3 postgresql@17 pkg-config
   export LLVM_SYS_221_PREFIX="$(brew --prefix llvm)"
   export PATH="$(brew --prefix llvm)/bin:$(brew --prefix postgresql@17)/bin:$(brew --prefix openssl@3)/bin:$PATH"
   export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig"
@@ -54,7 +53,7 @@ llm-clang app.llm -o app
 * **Alpine Linux (`edge`):**
   ```bash
   apk add --no-cache rust cargo llvm22-dev clang-dev clang musl-dev \
-      openssl openssl-dev pkgconf mbedtls2-dev sqlite-dev bash zstd-dev libffi-dev gcc g++ make
+      openssl openssl-dev pkgconf sqlite-dev bash zstd-dev libffi-dev gcc g++ make
   export LLVM_SYS_221_PREFIX=/usr/lib/llvm22
   export PATH="/usr/lib/llvm22/bin:$PATH"
   ```

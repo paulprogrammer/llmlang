@@ -1,4 +1,4 @@
-// An HTTPS listener: links tls (mbedtls), nothing else.
+// An HTTPS listener: links tls (OpenSSL 3), nothing else.
 I http https_serve
 
 : main:int

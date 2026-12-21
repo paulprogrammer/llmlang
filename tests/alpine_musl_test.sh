@@ -24,7 +24,6 @@ RUN apk add --no-cache \
     openssl-dev \
     pkgconf \
     curl \
-    mbedtls2-dev \
     sqlite-dev \
     bash \
     zstd-dev \

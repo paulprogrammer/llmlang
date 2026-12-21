@@ -103,7 +103,7 @@ jobs:
           export PATH="/opt/homebrew/bin:$PATH"
           echo "/opt/homebrew/bin" >> $GITHUB_PATH
         fi
-        brew install llvm mbedtls@3 openssl@3 postgresql@17 pkg-config
+        brew install llvm openssl@3 postgresql@17 pkg-config
         PG_PREFIX="$(brew --prefix postgresql@17)"
         echo "LLVM_SYS_221_PREFIX=$(brew --prefix llvm)" >> $GITHUB_ENV
         echo "$(brew --prefix llvm)/bin" >> $GITHUB_PATH
@@ -115,7 +115,7 @@ jobs:
     - name: Install Linux Dependencies
       if: matrix.os == 'linux'
       run: |
-        PKGS="libclang-common-22-dev libpolly-22-dev libmbedtls-dev libssl-dev libsqlite3-dev pkg-config"
+        PKGS="libclang-common-22-dev libpolly-22-dev libssl-dev libsqlite3-dev pkg-config"
         for attempt in 1 2 3; do
           if timeout 60 sudo apt-get -o Acquire::ForceIPv4=true update && \
              timeout 90 sudo apt-get -o Acquire::ForceIPv4=true install -y --download-only --no-install-recommends $PKGS; then
@@ -146,7 +146,7 @@ jobs:
       if: matrix.os == 'alpine'
       run: |
         docker run --rm -v ${{ github.workspace }}:/workspace -w /workspace alpine:edge sh -c "
-          apk add --no-cache rust cargo llvm22-dev clang-dev clang musl-dev openssl-dev pkgconf mbedtls2-dev sqlite-dev bash zstd-dev libffi-dev gcc g++ make git &&
+          apk add --no-cache rust cargo llvm22-dev clang-dev clang musl-dev openssl-dev pkgconf sqlite-dev bash zstd-dev libffi-dev gcc g++ make git &&
           export PATH=\"/usr/lib/llvm22/bin:\$PATH\" &&
           export LLVM_SYS_221_PREFIX=\"/usr/lib/llvm22\" &&
           cargo build --release --verbose --bin llmlang &&
@@ -178,7 +178,7 @@ jobs:
       if: matrix.os == 'alpine'
       run: |
         docker run --rm -v ${{ github.workspace }}:/workspace -w /workspace alpine:edge sh -c "
-          apk add --no-cache rust cargo llvm22-dev clang-dev clang musl-dev openssl openssl-dev pkgconf curl mbedtls2-dev sqlite-dev bash zstd-dev libffi-dev gcc g++ make git python3 postgresql17 postgresql17-client &&
+          apk add --no-cache rust cargo llvm22-dev clang-dev clang musl-dev openssl openssl-dev pkgconf curl sqlite-dev bash zstd-dev libffi-dev gcc g++ make git python3 postgresql17 postgresql17-client &&
           export PATH=\"/usr/lib/llvm22/bin:\$PATH\" &&
           export LLVM_SYS_221_PREFIX=\"/usr/lib/llvm22\" &&
           export LLM_TEST_TIME_SCALE=3 &&

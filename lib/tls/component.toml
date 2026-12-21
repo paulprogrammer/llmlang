@@ -1,6 +1,6 @@
-# Server-side TLS for the core HTTP server (mbedtls). Linked by
+# Server-side TLS for the core HTTP server (OpenSSL 3). Linked by
 # I http https_serve.
 name = "tls"
-sources = ["tls.c"]
-ldflags = ["-lmbedtls", "-lmbedx509", "-lmbedcrypto"]
+rust = true
+pkg_config = ["openssl"]
 init = "llm_tls_component_init"

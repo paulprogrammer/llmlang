@@ -265,6 +265,7 @@ name = "llm-components"
 version = "0.1.0"
 dependencies = [
  "llm-bytes",
+ "llm-crypto",
  "llm-db",
  "llm-duckdb",
  "llm-fetch",
@@ -280,6 +281,16 @@ dependencies = [
  "llm-store",
  "llm-store-gcs",
  "llm-tasks",
+ "llm-tls",
+]
+
+[[package]]
+name = "llm-crypto"
+version = "0.1.0"
+dependencies = [
+ "llm-memory",
+ "llm-rt-sys",
+ "openssl",
 ]
 
 [[package]]
@@ -456,6 +467,17 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "llm-memory",
+]
+
+[[package]]
+name = "llm-tls"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "llm-http",
+ "llm-memory",
+ "llm-rt-sys",
+ "openssl",
 ]
 
 [[package]]

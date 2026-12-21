@@ -1,5 +1,5 @@
 // A JSON-free health/echo API: core runtime only. Its binary must load no
-// libcurl, libsqlite3, mbedtls or OpenSSL.
+// libcurl, libsqlite3, or OpenSSL.
 I http reply
 
 : h_health:int req:handle

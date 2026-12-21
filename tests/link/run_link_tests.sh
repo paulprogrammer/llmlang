@@ -51,8 +51,8 @@ llm_pool_init
 llm_pool_spawn on_link_done "$OUT/api_only.out" check_one api_only tests/link/api_only.llm "" "$UNWANTED_ALL"
 llm_pool_spawn on_link_done "$OUT/sqlite_ledger.out" check_one sqlite_ledger tests/link/sqlite_ledger.llm "libsqlite3" 'libcurl|libpq|libmbed|libssl|libcrypto'
 llm_pool_spawn on_link_done "$OUT/rate_feed.out" check_one rate_feed tests/link/rate_feed.llm "libssl|libcrypto" 'libcurl|libpq|libsqlite3|libmbed'
-llm_pool_spawn on_link_done "$OUT/tls_api.out" check_one tls_api tests/link/tls_api.llm "libmbedtls" 'libcurl|libpq|libsqlite3|libssl|libcrypto'
-llm_pool_spawn on_link_done "$OUT/sign_remittance.out" check_one sign_remittance tests/link/sign_remittance.llm "libmbedcrypto" 'libmbedtls|libcurl|libpq|libsqlite3|libssl|libcrypto'
+llm_pool_spawn on_link_done "$OUT/tls_api.out" check_one tls_api tests/link/tls_api.llm "libssl" 'libmbed|libcurl|libpq|libsqlite3|libduckdb'
+llm_pool_spawn on_link_done "$OUT/sign_remittance.out" check_one sign_remittance tests/link/sign_remittance.llm "libcrypto" 'libmbed|libcurl|libpq|libsqlite3|libduckdb'
 llm_pool_spawn on_link_done "$OUT/runtime_driver.out" check_one runtime_driver tests/link/runtime_driver.llm "" "$UNWANTED_ALL"
 if pkg-config --exists openssl 2>/dev/null; then
     llm_pool_spawn on_link_done "$OUT/pg_only.out" check_one pg_only tests/integration/pg/ap_ledger.llm "libssl|libcrypto" 'libpq|libcurl|libsqlite3|libmbed'

@@ -127,10 +127,10 @@ fi
 
 # 5. Prebuilt C components: tls & crypto
 run_in_work "$SYM_BIN/llm-clang" "$ROOT/tests/link/tls_api.llm" -o "$WORK/tls_api"
-check_closure "tls" "$WORK/tls_api" "libmbedtls" 'libssl|libcrypto|libsqlite3|libduckdb|libpq|libcurl'
+check_closure "tls" "$WORK/tls_api" "libssl" 'libmbed|libsqlite3|libduckdb|libpq|libcurl'
 
 run_in_work "$SYM_BIN/llm-clang" "$ROOT/tests/link/sign_remittance.llm" -o "$WORK/sign_remittance"
-check_closure "crypto" "$WORK/sign_remittance" "libmbedcrypto" 'libmbedtls|libssl|libcrypto|libsqlite3|libduckdb|libpq|libcurl'
+check_closure "crypto" "$WORK/sign_remittance" "libcrypto" 'libmbed|libsqlite3|libduckdb|libpq|libcurl'
 
 # 6. duckdb component (auto-discover duckdb.pc when fetched in target/deps)
 DUCK_PC="$ROOT/target/deps/libduckdb-2.0.1/lib/pkgconfig"

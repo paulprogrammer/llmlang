@@ -50,16 +50,15 @@ cp -f "$MCP_BIN" "$OUT/llm-mcp"
 cp -f "./llm-clang" "$OUT/llm-clang"
 chmod +x "$OUT/llmlang" "$OUT/llm-mcp" "$OUT/llm-clang"
 
-# Extra include paths for macOS Homebrew (mbedtls@3, openssl@3)
+# Extra include paths for macOS Homebrew (openssl@3)
 EXTRA_CFLAGS=""
 if [ "$(uname -s)" = "Darwin" ]; then
     if command -v brew >/dev/null 2>&1; then
         BREW_PREFIX="$(brew --prefix)"
-        MBEDTLS_PREFIX="$(brew --prefix mbedtls@3 2>/dev/null || echo "$BREW_PREFIX/opt/mbedtls@3")"
         OPENSSL_PREFIX="${OPENSSL_DIR:-$(brew --prefix openssl@3 2>/dev/null || echo "$BREW_PREFIX/opt/openssl@3")}"
-        EXTRA_CFLAGS="-I$MBEDTLS_PREFIX/include -I$OPENSSL_PREFIX/include -I$BREW_PREFIX/include"
+        EXTRA_CFLAGS="-I$OPENSSL_PREFIX/include -I$BREW_PREFIX/include"
     else
-        EXTRA_CFLAGS="-I/opt/homebrew/opt/mbedtls@3/include -I/usr/local/opt/mbedtls@3/include -I/opt/homebrew/opt/openssl@3/include -I/usr/local/opt/openssl@3/include -I/opt/homebrew/include -I/usr/local/include"
+        EXTRA_CFLAGS="-I/opt/homebrew/opt/openssl@3/include -I/usr/local/opt/openssl@3/include -I/opt/homebrew/include -I/usr/local/include"
     fi
 fi
 
@@ -88,22 +87,7 @@ for src in "${rt_srcs[@]}"; do
 done
 ar rcs "$OUT/runtime/libllm_rt.a" "${rt_objs[@]}"
 
-echo "2. Building prebuilt C components (crypto, tls)..."
-mkdir -p "$OUT/runtime/components"
-for comp in crypto tls; do
-    comp_dir="$ROOT/lib/$comp"
-    mkdir -p "$OBJ_WORK/$comp"
-    comp_objs=()
-    for src in "$comp_dir"/*.c; do
-        [ -f "$src" ] || continue
-        obj="$OBJ_WORK/$comp/$(basename "${src%.c}").o"
-        "$CC_BIN" -O2 $UNWIND_FLAGS -fPIC -c "$src" -o "$obj" -I"$RT_DIR" -I"$comp_dir" -I"$ROOT/lib" $EXTRA_CFLAGS
-        comp_objs+=("$obj")
-    done
-    ar rcs "$OUT/runtime/components/lib${comp}.a" "${comp_objs[@]}"
-done
-
-echo "3. Determining core Rust native-static-libs..."
+echo "2. Determining core Rust native-static-libs..."
 CORE_FEATS="bytes,join,json,db,memory,http,tasks"
 CORE_LOG="$OBJ_WORK/core-rust.log"
 if ! CARGO_TERM_COLOR=never cargo rustc --color never --release --quiet --lib \
@@ -123,8 +107,8 @@ if [ -z "$NATIVE_LIBS" ]; then
 fi
 printf '%s\n' "$NATIVE_LIBS" > "$OUT/runtime/native-libs"
 
-echo "4. Building prebuilt all-components Rust archive (libllm_components.a)..."
-ALL_FEATS="bytes,join,json,db,memory,http,tasks,spool,store,sqlite,fetch,pg,duckdb,jose,multipart,store_gcs"
+echo "3. Building prebuilt all-components Rust archive (libllm_components.a)..."
+ALL_FEATS="bytes,join,json,db,memory,http,tasks,spool,store,sqlite,fetch,pg,duckdb,jose,multipart,store_gcs,tls,crypto"
 ALL_LOG="$OBJ_WORK/all-rust.log"
 if ! CARGO_TERM_COLOR=never cargo rustc --color never --release --quiet --lib \
         --manifest-path "$ROOT/lib/llm-components/Cargo.toml" \
@@ -136,12 +120,10 @@ fi
 cp -f "$CARGO_TARGET_DIR/release/libllm_components.a" "$OUT/runtime/libllm_components.a"
 
 if command -v strip >/dev/null 2>&1; then
-    echo "4b. Stripping debug symbols from prebuilt runtime archives (preserving .symtab and .eh_frame)..."
+    echo "3b. Stripping debug symbols from prebuilt runtime archives (preserving .symtab and .eh_frame)..."
     for ar_file in \
         "$OUT/runtime/libllm_rt.a" \
-        "$OUT/runtime/libllm_components.a" \
-        "$OUT/runtime/components/libcrypto.a" \
-        "$OUT/runtime/components/libtls.a"; do
+        "$OUT/runtime/libllm_components.a"; do
         [ -f "$ar_file" ] || continue
         if [ "$(uname -s)" = "Darwin" ]; then
             strip -S "$ar_file"
@@ -152,7 +134,7 @@ if command -v strip >/dev/null 2>&1; then
     done
 fi
 
-echo "5. Copying client library interfaces and stdlib modules..."
+echo "4. Copying client library interfaces and stdlib modules..."
 for f in "$ROOT"/lib/*.llm "$ROOT"/lib/*.llmi; do
     [ -f "$f" ] && cp -f "$f" "$OUT/lib/"
 done

@@ -21,7 +21,7 @@ It compiles directly to highly-optimized LLVM IR via its native Rust backend, ac
   - **Modular LLVM Backends:** `target-x86` and `target-aarch64` are enabled by default (~55 MB stripped binary), with `target-riscv` opt-in via Cargo features.
 - **Nonblocking Web & Networking Stack:**
   - **Coroutine Task Runtime:** Each accepted HTTP/HTTPS connection runs on its own stackful coroutine task over a per-carrier `epoll`/`kqueue` reactor with keep-alive, header/body/idle deadlines, connection caps, panic containment (500 without crashing), and graceful `SIGTERM` drain.
-  - **Strict HTTP/1.1 & TLS:** RFC 9112 HTTP parser in Rust, `mbedtls` server TLS (`https_serve`), `ureq` + OpenSSL 3 outbound HTTP (`fetch`), and FIPS-capable ES256/RS256 JWT/JWKS verification (`jose`).
+  - **Strict HTTP/1.1 & TLS:** RFC 9112 HTTP parser in Rust, OpenSSL 3 server TLS (`https_serve`), `ureq` + OpenSSL 3 outbound HTTP (`fetch`), and FIPS-capable ES256/RS256 JWT/JWKS verification (`jose`).
   - **Declarative Routing & Guards:** `rt` routers support dynamic `:param` segments and opt-in request tracing (`--debug-router`); `M "guard"` / `M "deny"` middleware enforces auth/policy checks with RFC 9457 `application/problem+json` denials and typed request/connection `ctx_*` (`conn.*`).
 - **Pluggable Database Stack & Kubernetes Service Bindings:**
   - **Opt-In Drivers:** Pure-Rust async PostgreSQL (`pg` with verify-full TLS, connection pooling, and pinned transactions), SQLite (`sqlite`), and DuckDB analytics (`duckdb`), plus Kubernetes Service Bindings (`connect_binding`).

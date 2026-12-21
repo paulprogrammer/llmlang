@@ -74,8 +74,17 @@ pub const RT_TYPE_STRING: c_uint = 1;
 pub const RT_TYPE_JSON: c_uint = 2;
 pub const RT_TYPE_SOCKET: c_uint = 3;
 pub const RT_TYPE_DB: c_uint = 4;
+pub const RT_TYPE_FILE: c_uint = 5;
+pub const RT_TYPE_TLS_CONFIG: c_uint = 6;
+pub const RT_TYPE_TLS_CTX: c_uint = 7;
+pub const RT_TYPE_CRYPTO_KEY: c_uint = 8;
 pub const RT_TYPE_BYTES: c_uint = 9;
 pub const RT_TYPE_SOA: c_uint = llm_memory::RT_TYPE_SOA;
+
+/// Register a custom drop handler for a reserved builtin `RT_TYPE_*` slot.
+pub fn set_builtin_drop(ty: c_uint, name: &std::ffi::CStr, drop_fn: Option<raw::DropFn>) {
+    llm_memory::llm_rt_set_builtin_drop(ty, name.as_ptr(), drop_fn);
+}
 pub use llm_memory::{
     LlmSoaPrefix, LLM_SOA_PREFIX, SOA_COL_BYTES, SOA_COL_F64, SOA_COL_INT, SOA_COL_STR,
 };
@@ -407,20 +416,53 @@ pub fn call_http_client(method: i64, url: i64, body: i64) -> i64 {
     }
 }
 
-/// Link-only stand-ins for unit tests (feature `stubs`). Any call panics:
-/// tests must exercise pure logic and never reach the runtime.
+/// Thread-local error and link-only stand-ins for unit tests (feature `stubs`).
 #[cfg(feature = "stubs")]
 pub mod stubs {
-    use std::ffi::{c_char, c_int};
-    macro_rules! stub {
-        ($($name:ident ( $($a:ident : $t:ty),* ) -> $r:ty;)*) => {
-            $(#[no_mangle] pub extern "C" fn $name($(_: $t),*) -> $r { panic!(concat!("C runtime stub called: ", stringify!($name))) })*
-        };
+    use std::cell::RefCell;
+    use std::ffi::{c_char, c_int, CStr, CString};
+
+    thread_local! {
+        static LAST_ERR: RefCell<(c_int, CString)> = RefCell::new((0, CString::default()));
     }
-    stub! {
-        llm_set_error(a: c_int, b: *const c_char, c: *const c_char) -> ();
-        llm_clear_error() -> ();
-        llm_error_code() -> c_int;
-        llm_error_msg() -> *const c_char;
+
+    #[no_mangle]
+    pub extern "C" fn llm_set_error(code: c_int, fmt: *const c_char, arg: *const c_char) {
+        let msg = unsafe {
+            if fmt.is_null() {
+                ""
+            } else {
+                let f = CStr::from_ptr(fmt).to_str().unwrap_or("");
+                if f == "%s" && !arg.is_null() {
+                    CStr::from_ptr(arg).to_str().unwrap_or("")
+                } else {
+                    f
+                }
+            }
+        };
+        let cs = CString::new(msg.replace('\0', " ")).unwrap_or_default();
+        LAST_ERR.with(|cell| *cell.borrow_mut() = (code, cs));
+    }
+
+    #[no_mangle]
+    pub extern "C" fn llm_clear_error() {
+        LAST_ERR.with(|cell| *cell.borrow_mut() = (0, CString::default()));
+    }
+
+    #[no_mangle]
+    pub extern "C" fn llm_error_code() -> c_int {
+        LAST_ERR.with(|cell| cell.borrow().0)
+    }
+
+    #[no_mangle]
+    pub extern "C" fn llm_error_msg() -> *const c_char {
+        thread_local! {
+            static BUF: RefCell<CString> = RefCell::new(CString::default());
+        }
+        let copy = LAST_ERR.with(|cell| cell.borrow().1.clone());
+        BUF.with(|b| {
+            *b.borrow_mut() = copy;
+            b.borrow().as_ptr()
+        })
     }
 }

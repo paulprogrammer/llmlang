@@ -35,3 +35,7 @@ pub use llm_jose;
 pub use llm_multipart;
 #[cfg(feature = "store_gcs")]
 pub use llm_store_gcs;
+#[cfg(feature = "tls")]
+pub use llm_tls;
+#[cfg(feature = "crypto")]
+pub use llm_crypto;
