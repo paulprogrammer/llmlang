@@ -381,13 +381,13 @@ existing `fo`/`(` (read) and `ju` (JSON unpack) operators from
 `env "TEST_DATA_DIR"`. Exit code is `0` on total success (including "0 tests
 found") and `1` on any failure. The same engine backs the `run_symbol_tests`
 MCP tool, which maps failures to AST fingerprints for diagnostic loops (see
-[MCP_GUIDE.md](./MCP_GUIDE.md)).
+[mcp-guide.md](./mcp-guide.md)).
 
-The harness's own validation suite lives at `tests/harness/run_harness_tests.sh`. Compiled test harness binaries are cached by content/toolchain/`.llmi` SHA-256 fingerprint under `LLM_TEST_CACHE_DIR` (defaults to `$TMPDIR/llmlang-test-cache-<user>`; set `LLM_TEST_CACHE_DIR=off` or `0` to disable caching). Sustained keep-alive HTTP + SQLite + panic-unwind soak and RSS/FD verification lives at `tests/soak/run_soak.sh` (profiles `--profile quick|medium|overnight`, `--dry-run`, CSV/JSON telemetry; see [SOAK_RUNBOOK.md](./SOAK_RUNBOOK.md)), and panic-unwind lock/ABI checks run in `tests/runtime/check_unwind_locks.sh`.
+The harness's own validation suite lives at `tests/harness/run_harness_tests.sh`. Compiled test harness binaries are cached by content/toolchain/`.llmi` SHA-256 fingerprint under `LLM_TEST_CACHE_DIR` (defaults to `$TMPDIR/llmlang-test-cache-<user>`; set `LLM_TEST_CACHE_DIR=off` or `0` to disable caching). Sustained keep-alive HTTP + SQLite + panic-unwind soak and RSS/FD verification lives at `tests/soak/run_soak.sh` (profiles `--profile quick|medium|overnight`, `--dry-run`, CSV/JSON telemetry; see [design/release-and-soak.md](./design/release-and-soak.md)), and panic-unwind lock/ABI checks run in `tests/runtime/check_unwind_locks.sh`.
 
 ## 8. Understanding Diagnostics
 
-Compiler and MCP `get_diagnostics` diagnostics emit structured messages of the form `CODE (file:line): <actionable explanation>` (for example `E024` type mismatches or `E002` reserved keyword hints). Refer to [DIAGNOSTICS.md](./DIAGNOSTICS.md) for the complete `E000`–`E030` mapping, [STABILITY.md](./STABILITY.md) for 1.0 SemVer compatibility guarantees, and [DRIVER_SDK_GUIDE.md](./DRIVER_SDK_GUIDE.md) for building 3rd-party `LlmDriverV1` database drivers.
+Compiler and MCP `get_diagnostics` diagnostics emit structured messages of the form `CODE (file:line): <actionable explanation>` (for example `E024` type mismatches or `E002` reserved keyword hints). Refer to [diagnostics.md](./diagnostics.md) for the complete `E000`–`E030` mapping, [STABILITY.md](../STABILITY.md) for 1.0 SemVer compatibility guarantees, and [driver-sdk.md](./driver-sdk.md) for building 3rd-party `LlmDriverV1` database drivers.
 
 ## 9. OpenTelemetry Auto-Instrumentation
 

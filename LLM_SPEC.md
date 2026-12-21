@@ -94,7 +94,7 @@
 * **`jp` (columnar), `jpo` (single row object), `jpa` (array of row objects) on shape fields:** `str` → JSON string (0 → null), `json` → raw JSON text spliced verbatim (`0`/unset/invalid JSON → `null`), `money` → exact decimal number (`612345` → `61.2345`, at least 2 places), `int` → exact integer, `bool` → true/false, `f64` → number, `bytes` → base64 string. `jp` outputs `{"field":[v0,v1,...]}`; `jpo inst idx` outputs `{"field":v_idx,...}` (`"null"` if empty/out-of-bounds); `jpa inst` outputs `[{...},...]` (`"[]"` if empty).
 * **`ju` on shape fields** validates: a value of the wrong JSON type returns 0 with error 400 naming the field (`ju: field 'cents' must be money, got a string`). `money` accepts a number or a decimal string (`"1250.00"`, at most 4 places); `bytes` accepts base64 or base64url; `json` accepts any JSON value and preserves it as serialized JSON text; null reads as 0 for every type.
 * **f64 fields** store IEEE bits: `G` yields a float, `S` of an integer converts it.
-* **Named parameters:** in a literal SQL string (`"..."` or raw `"""..."""`) passed to `db query`/`db exec`, `:name` binds the params field `name` (repeatable, any order). Checked at compile time (E025). Details: DB_CONNECTORS_GUIDE.md §5 B2.
+* **Named parameters:** in a literal SQL string (`"..."` or raw `"""..."""`) passed to `db query`/`db exec`, `:name` binds the params field `name` (repeatable, any order). Checked at compile time (E025). Details: [docs/databases.md](./docs/databases.md#b2-named-parameters-name).
 * **Batch:** `db exec` binds row 0 of its params instance; one statement per row.
 
 ## 3c. Route Guards and Request Context
@@ -103,7 +103,7 @@
 * **Denial response:** default `guard_deny` replies with RFC 9457 `application/problem+json` (`type`, `title`, `status`, `detail`, `instance`). Override per handler with `M "deny" "fn"` (`fn` takes `req` and replies), or process-wide with `@1 set_guard_deny fn` (`I http set_guard_deny`; `0` resets).
 * **Context:** typed accessors `@3 set_ctx_{int,str,bytes,handle} $ req "key" value` (`I http set_ctx_*`, returns 1; the request keeps its own reference for owned types) and `@2 ctx_{int,str,bytes,handle} $ req "key"` (`I http ctx_*`, returns owned value or 0 when unset). Typical guard tail: `@3 set_ctx_str $ req "email" $ email` (allows and records). Read-only connection details are exposed lazily under the reserved `conn.` prefix (`"conn.peer_ip"`, `"conn.peer_port"`, `"conn.local_port"`, `"conn.protocol"`, `"conn.scheme"`, `"conn.tls"`); `set_ctx_*` rejects `"conn."` keys.
 * Read `ctx_*` before replying: `L who @2 ctx_str $ req "email"` then `@4 reply > req ...` (or `@4 reply_bytes > req ...` for `bytes` response bodies).
-* **Errors:** E026 (see DIAGNOSTICS.md). Full design: SPEC-guards.md.
+* **Errors:** E026 (see [docs/diagnostics.md](./docs/diagnostics.md)). Full design: [docs/design/SPEC-guards.md](./docs/design/SPEC-guards.md).
 
 ## 3d. Row Helpers and Joins
 * **Insert:** `@3 insert $ db "table" $ rows` (`I db insert`) inserts every row; columns are the shape's field names. Returns rows inserted, or -1 with the error set ("row N: ..."). Not atomic: wrap in `pg begin`/`commit` (or `exec "BEGIN"`/`"COMMIT"`).
@@ -111,7 +111,7 @@
 * **Join:** `jn $ left $ right "key" "Out"` (or `"lkey=rkey"`): in-memory inner equi-join, one `Out` row per matching pair; fields filled by name, left first. Text keys compare by content; 0/NULL never matches. Left order, then right order.
 * The row, key and join inputs need a known shape: from `N`, `ju`, `db query`/`get`, `jn`, a function result, or a shape-typed parameter (`: archive:int db:handle b:Bill`). A non-shape parameter's shape is unknown (E027). Table names are literal identifiers.
 * **Escape hatch:** ordering, ranges, `OR`/`IN`, aggregates, outer joins, upserts, `RETURNING`: use `db query`/`db exec` with `:name` parameters.
-* **Errors:** E027, E028 (see DIAGNOSTICS.md). Full design: SPEC-db-helpers.md.
+* **Errors:** E027, E028 (see [docs/diagnostics.md](./docs/diagnostics.md)). Full design: [docs/design/SPEC-db-helpers.md](./docs/design/SPEC-db-helpers.md).
 
 ## 3e. Typed Parameters, Return Types, and `handle`
 * **Syntax:** `name:type` is mandatory on every function definition's return type and every parameter, no spaces: `: late_fee:money b:Bill days:int memo:str` or `: archive:int db:handle b:Bill`. Types are the field types (`int`, `money`, `f64`, `bool`, `str`, `bytes`, `json`), `handle` (managed component/runtime handles including `I io stdin`/`stdout`/`stderr`), or a shape name. A backtick follows the type: `n:int\``.
@@ -125,7 +125,7 @@
 * Example: `: post:money ref:str cents:money` then `@2 post "PAY-1001" 12.50` fails with E024 (use `@1 to_money 12.50`).
 
 ## 3f. Built-in Modules (`I mod sym`)
-Import symbols by module and name (`I mod sym`), then call them by bare symbol name (`@N sym ...`). Optional components under `lib/<name>/` are listed in `COMPONENTS_GUIDE.md`.
+Import symbols by module and name (`I mod sym`), then call them by bare symbol name (`@N sym ...`). Optional components under `lib/<name>/` are listed in [docs/components.md](./docs/components.md).
 
 | Module | Signatures (`: sym arity -> ret params...`) |
 | :--- | :--- |
@@ -141,7 +141,19 @@ Import symbols by module and name (`I mod sym`), then call them by bare symbol n
 | `cms` | `unwrap 2 -> str data:str key:str` |
 | `str` | `eq 2 -> bool a:str b:str`, `eq_ci 2 -> bool a:str b:str`, `eq_flat 2 -> bool a:str b:str`, `eq_opts 3 -> bool a:str b:str flags:int` (`0`=exact, `1`=Unicode case-fold, `2`=diacritic-flatten, `3`=both), `fold 2 -> str s:str flags:int`, `regex_cache_config 2 -> int cap:int policy:str` (`"lru"`, `"fifo"`, `"off"`, `cap` `0..4096`), `regex_cache_clear 0 -> int`, `regex_cache_stats 0 -> str` (`"hits=... misses=... evictions=... entries=... cap=... policy=..."`) |
 
-* **`http fetch` wire format & manifest auto-implication:** `@4 fetch method url headers body` returns `"<status>\n<body>"` (or `""` on transport error), accepting up to 32 `\n`-separated `"Name: value"` request headers. Extract the status with `sp $ res "\n" 0`; for bodies that may contain newlines, slice past the first newline (`L nl sf $ res "\n" ss $ res + $ nl 1 - sl $ res + $ nl 1`, since `sp $ res "\n" 1` stops at the first body newline). Component manifests (`component.toml`) declare `implies_drivers`, `implies_prefixes`, and `implies_imports` (`"module:symbol"` or `"module:*"`) so passing literal `"sqlite"`, `"postgresql"`/`"postgres"`, or `"duckdb"` to `connect`/`connect_binding` or `"gs://..."` automatically links `sqlite`, `pg`, `duckdb`, or `store_gcs`; dynamic driver/URL values require `I <driver> enabled`.
+* **`http fetch` wire format & manifest auto-implication:** `@4 fetch method url headers body` returns `"<status>\n<body>"` (or `""` on transport error), accepting up to 32 `\n`-separated `"Name: value"` request headers. Extract the status with `sp $ res "\n" 0`; for bodies that may contain newlines, slice past the first newline (`L nl sf $ res "\n" ss $ res + $ nl 1 - sl $ res + $ nl 1`, since `sp $ res "\n" 1` stops at the first body newline). Component manifests (`component.toml`) declare `implies_drivers`, `implies_prefixes`, and `implies_imports` (`"module:symbol"` or `"module:*"`) so passing literal `"sqlite"`, `"postgresql"`/`"postgres"`, or `"duckdb"` to `connect`/`connect_binding` or `"gs://..."` automatically links `sqlite`, `pg`, `duckdb`, or `store_gcs`; dynamic driver/URL values require `I <driver> enabled` (or `I db load_driver` / `LLM_DB_DRIVER_PATH` / `plugin` for 3rd-party drivers).
+
+## 3g. HTTP Router (`rt`)
+* **Form & Arity:** `rt port num_routes [method path handler]... fallback` (`3 + 3 * N` args, where `num_routes` is a non-negative integer literal).
+* **Arguments:**
+  * `port`: Expression evaluating to `str` (e.g. `"8080"` or `env "PORT"` — not an integer).
+  * `method` / `path`: Compile-time string literals. Segments starting with `:` match `[^/]+` and are passed as trailing `str` arguments to `handler`.
+  * `handler`: Function of arity `1 + P` (`P` = `:param` count in `path`), consuming `req:handle` first.
+  * `fallback`: Arity-1 function consuming `req:handle` when no route matches.
+* **AST Expansion (`_rt_dispatch_N` & `serve_rt`):**
+  * At parse time `rt` expands to `L s srv 0 port @2 serve_rt > s _rt_dispatch_N`, defining `: _rt_dispatch_N:int req:handle` with `L raw_path srv 2 $ req`, `L path sp $ raw_path "?" 0`, `L method srv 1 $ req`.
+  * Nested `?` / `&` checks lower HTTP methods and static paths without `:param` directly to exact equality `=` (`llm_str_eq`), while dynamic `:param` paths lower to `sr` (`REG_NOSUB` + 64-entry per-OS-thread LRU cache) with literal segments regex-escaped and `:param` compiled to `[^/]+`, passing `sp $ path "/" idx` (`idx` = 0-based `/`-segment index) for each captured parameter.
+  * Optional `--debug-router` / `LLM_DEBUG_ROUTER=1` logs `raw_path:`, `path:`, `method:` to stdout. Composable with `M "guard"` / `M "deny"` (§3c); `raw_path`, `path`, `method`, and `:param` values auto-drop on return or panic unwind.
 
 ## 4. Examples (Dense)
 - Add: `+ 10 20`

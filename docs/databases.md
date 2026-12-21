@@ -70,7 +70,7 @@ X # DummyParams val:int
 
 ### A. Direct Connection (`connect`)
 * **Syntax**: `L conn @2 connect <driver: string> <connection_string: string>`
-* **Supported Drivers**: `"sqlite"`, `"postgresql"` / `"postgres"`, `"duckdb"`, plus any dynamically loaded 3rd-party driver plugin (`LlmDriverV1`) via `I db load_driver`, `LLM_DB_DRIVER_PATH`, or `-I <dir>/<drv>/component.toml` `plugin` (see [DRIVER_SDK_GUIDE.md](./DRIVER_SDK_GUIDE.md)); unlinked/unsupported drivers such as `"redis"` or `"mongodb"` return `0` with error code `501` — tracked in issue #28).
+* **Supported Drivers**: `"sqlite"`, `"postgresql"` / `"postgres"`, `"duckdb"`, plus any dynamically loaded 3rd-party driver plugin (`LlmDriverV1`) via `I db load_driver`, `LLM_DB_DRIVER_PATH`, or `-I <dir>/<drv>/component.toml` `plugin` (see [driver-sdk.md](./driver-sdk.md)); unlinked/unsupported drivers such as `"redis"` or `"mongodb"` return `0` with error code `501` — tracked in issue #28).
 * **Auto-linking database drivers:** passing the literal driver name (`"sqlite"`, `"postgresql"`, `"postgres"`, or `"duckdb"`) to `connect` or `connect_binding` links that driver automatically via its `component.toml` manifest (`implies_drivers`). When the driver name comes from runtime configuration (`connect env "DB_DRIVER" ...`), add `I <driver> enabled` (`sqlite`, `pg`, or `duckdb`); without it, `connect` fails with 501.
 * **Example**:
   ```llm
@@ -133,7 +133,7 @@ L rows @4 query $ db "SELECT number FROM bills WHERE vendor = :vendor AND cents 
 
 ### B3. Typed Rows, Row JSON (`jpo`/`jpa`), and Raw Multiline SQL (`"""..."""`)
 Typed row shapes (`# BillRow number:str cents:money approved:bool meta:json`) drive:
-* **`jp` / `jpo` / `jpa` / `ju`**: `jp` serializes columnar JSON (`{"number":[...],...}`), `jpo $ rows 0` serializes a single row object (`{"number":...}`), and `jpa $ rows` serializes a JSON array of objects (`[{...},...]`, `"[]"` if empty). `:json` fields splice valid JSON strings verbatim (or `null` when `0`/unset/invalid JSON), enabling nested DTOs from `jpo`/`jpa` without SQL `json_build_object(...)`. `ju` validates JSON inputs (400 naming the field). See LLM_SPEC.md §3b. A typed numeric field receiving text from the driver (pg `numeric`, `CAST(... AS VARCHAR)`) is parsed according to its declared type.
+* **`jp` / `jpo` / `jpa` / `ju`**: `jp` serializes columnar JSON (`{"number":[...],...}`), `jpo $ rows 0` serializes a single row object (`{"number":...}`), and `jpa $ rows` serializes a JSON array of objects (`[{...},...]`, `"[]"` if empty). `:json` fields splice valid JSON strings verbatim (or `null` when `0`/unset/invalid JSON), enabling nested DTOs from `jpo`/`jpa` without SQL `json_build_object(...)`. `ju` validates JSON inputs (400 naming the field). See [LLM_SPEC.md §3b](../LLM_SPEC.md#3b-typed-json-and-named-parameters). A typed numeric field receiving text from the driver (pg `numeric`, `CAST(... AS VARCHAR)`) is parsed according to its declared type.
 * **Raw multiline SQL (`"""..."""`)**: Write multi-line SQL queries with unescaped quoted identifiers (`"Ticket"."id"`) verbatim inside triple double-quotes (`"""..."""`). Because it produces a compile-time constant string, `:name` named-parameter rewriting and `E025` checking work directly inside `"""..."""` blocks.
 
 ### B4. Row Helpers (`insert`, `get`) and `jn`
@@ -147,7 +147,7 @@ I db get
 L n @3 insert $ tx "remittances" $ rows          // INSERT INTO remittances (vendor_id, number, paid_cents, ref) VALUES (?1..?4), once per row
 L got @4 get $ db "remittances" "RemitView" $ k  // SELECT number, paid_cents FROM remittances WHERE vendor_id = ?1 AND ref = ?2
 ```
-`insert` returns the rows inserted or -1 at the first failing row ("row N" in `I err msg`); pass a `pg begin` handle to make the batch atomic. `jn $ lines $ bills "number" "Remittance"` joins rows that do not share a database (a JSON payload against query results). Everything else (ordering, ranges, aggregates, joins inside one database, upserts) stays raw SQL through `query`/`exec`. Details and the assumptions behind them: SPEC-db-helpers.md.
+`insert` returns the rows inserted or -1 at the first failing row ("row N" in `I err msg`); pass a `pg begin` handle to make the batch atomic. `jn $ lines $ bills "number" "Remittance"` joins rows that do not share a database (a JSON payload against query results). Everything else (ordering, ranges, aggregates, joins inside one database, upserts) stays raw SQL through `query`/`exec`. Details and the assumptions behind them: [design/SPEC-db-helpers.md](./design/SPEC-db-helpers.md).
 
 ### C. Error Checking (`error`)
 * **Syntax**: `L err_msg @1 error $ conn`
@@ -201,17 +201,24 @@ L n @3 exec $ db "INSERT ..." $ p
 
 Failed `query` and `exec` calls also set the per-task last error (`I err code`, `I err msg`), which carries an HTTP-style code. `I db error` still returns the connection's last message.
 
-## 8. PostgreSQL
+## 8. PostgreSQL (`pg`: Pure Rust over OpenSSL 3)
 
-Passing literal `"postgresql"` or `"postgres"` to `connect`/`connect_binding` auto-links `pg` (or import `I pg enabled` for dynamic URLs/drivers), then connect with a URL:
+Passing literal `"postgresql"` or `"postgres"` to `connect`/`connect_binding` auto-links `pg` (or import `I pg enabled` for dynamic URLs/drivers, plus transaction/stats helpers below), then connect with a URL:
 
 ```llm
+I pg enabled
+I pg begin             // db -> transaction handle (use with db query / db exec)
+I pg commit            // tx -> 1, or 0 with 409 when the transaction had failed
+I pg rollback          // tx -> 1
+I pg stats             // db -> JSON {max, open, idle, in_use, waiting, created, timeouts}
+
 L db @2 connect "postgresql" "postgresql://ap:secret@db.internal:5432/ledger?sslmode=verify-full&sslrootcert=/etc/ssl/db-ca.pem"
 ```
 
+* **Nonblocking reactor I/O & OpenSSL 3 FIPS:** Implemented in pure Rust (`postgres-protocol` v3 wire protocol + SCRAM-SHA-256 + OpenSSL 3 TLS directly over `TaskTcpStream` — no `libpq` dependency). Socket waits park the calling task so the server keeps serving other requests; hostname lookup runs on the blocking pool and TLS verifies the certificate against the hostname. Under OpenSSL's FIPS provider, SCRAM-SHA-256 and TLS use FIPS-approved algorithms (legacy `md5` password auth is not FIPS-capable).
 * **Placeholders:** `?` works as in SQLite and is rewritten to `$1, $2, ...` outside string literals, quoted identifiers, comments and dollar quotes. SQL that already uses `$n` is passed through unchanged; use that form when a query needs a jsonb `?` operator.
-* **Pooling:** `connect` is cheap and lazy. Connections come from a process-wide pool per URL, and `PG_POOL_SIZE` (default 10) is the database concurrency limit. Configuration errors (bad URL, wrong password, untrusted certificate) surface on the first `query` or `exec`.
-* **Transactions:** autocommit by default. For several statements that must succeed together, take a transaction handle and use it in place of the connection:
+* **Pooling:** `connect` is cheap and lazy. Pools are process-wide, one per URL, and `PG_POOL_SIZE` (default 10) is the database concurrency limit: request number `PG_POOL_SIZE + 1` parks waiting for a free connection and returns `503` after `PG_ACQUIRE_TIMEOUT_MS`. Dead/closed idle connections are detected before reuse and replaced automatically; configuration errors surface on first `query`/`exec`.
+* **Transactions:** autocommit by default. For multi-statement atomicity, check out a transaction handle (`pg begin`) and use it instead of `db`; dropping `tx` without `commit` rolls back:
 
 ```llm
 L tx @1 begin $ db
@@ -225,24 +232,47 @@ L tx @1 begin $ db
             @1 deny > req
 ```
 
-`BEGIN`, `COMMIT` and `ROLLBACK` sent through `exec` on a pooled connection are rejected. Service Bindings with `type: postgresql` resolve through `connect_binding "postgresql" name`; credentials are percent-encoded into the URL.
+`BEGIN`, `COMMIT` and `ROLLBACK` sent through `exec` on a pooled connection are rejected with `400` and rolled back so connections never return to the pool mid-transaction. Service Bindings with `type: postgresql` resolve through `connect_binding "postgresql" name` with percent-encoded credentials.
 
-The full set of `PG_*` settings and error mappings is in [COMPONENTS_GUIDE.md](./COMPONENTS_GUIDE.md#7-pg-postgresql-rust-over-openssl).
+| Variable | Default | Purpose |
+|---|---|---|
+| `PG_POOL_SIZE` | 10 | Connections per URL (the concurrency limit). |
+| `PG_ACQUIRE_TIMEOUT_MS` | 5000 | Wait for a free connection before 503. |
+| `PG_CONNECT_TIMEOUT_MS` | 5000 | TCP, TLS and authentication. |
+| `PG_STATEMENT_TIMEOUT_MS` | 30000 | Server-side `statement_timeout` (0 disables); expiry returns 504. |
+| `PG_IDLE_TIMEOUT_S` | 300 | Idle connections older than this are closed. |
+| `PG_MAX_ROWS` | 100000 | Larger result sets return 413; paginate instead. |
 
-## 8a. DuckDB
+Errors carry SQLSTATE in the message (`pg: 23505: duplicate key value ...`): Class `23` maps to `409`, serialization failures/deadlocks to `503` (retryable), statement timeout to `504`, and syntax/data errors to `400`.
+
+## 8a. DuckDB (`duckdb`: Analytics over the DuckDB C API)
 
 Passing literal `"duckdb"` to `connect`/`connect_binding` auto-links `duckdb` (or import `I duckdb enabled` for dynamic drivers), then connect with a file path (or `:memory:`) and optional DuckDB settings:
 
 ```llm
+I duckdb enabled
 L db @2 connect "duckdb" "/srv/analytics/ap.duckdb?threads=4&memory_limit=2GB"
 ```
 
-* **Use it for analytics,** not as the system of record: DuckDB allows one writing process per file, and a second process opening the same file gets 503. Read-only replicas open with `?access_mode=READ_ONLY`.
-* **Placeholders** are `?`, as in SQLite. Files are queried in place (`read_csv(?, ...)`, `read_parquet(?)`), with the path bound as a parameter.
-* **Cells:** DECIMAL, DOUBLE, DATE, TIMESTAMP, UUID and nested types arrive as DuckDB's own text form (`sum(amount)` over `DECIMAL(14,2)` is `"1250.29"`).
-* **Transactions:** `BEGIN TRANSACTION` / `COMMIT` through `exec` on the same handle. A handle dropped mid-transaction rolls back.
+* **Use it for analytics,** not as the system of record: DuckDB allows one writing process per file, and a second process opening the same file gets `503`. Read-only replicas open with `?access_mode=READ_ONLY`. One database object opens per connection string (shared process-wide), with one DuckDB connection per handle.
+* **Blocking offload & timeout:** Each statement runs on the blocking pool so long aggregations park only their own task while the server keeps answering other requests; a watchdog interrupts long queries at `DUCKDB_STATEMENT_TIMEOUT_MS` (`504`).
+* **Placeholders & Cells:** Placeholders are `?` (with `:name` rewritten via positional binding). Files are queried in place (`read_csv(?, ...)`, `read_parquet(?)`). Types other than integers, text, and BLOB are wrapped as `SELECT #1, CAST(#2 AS VARCHAR), ... FROM (<sql>)` so `DECIMAL`, `DOUBLE`, `DATE`, `TIMESTAMP`, `UUID`, and nested types stay exact (`sum(amount)` over `DECIMAL(14,2)` stays `"1250.29"`). Statements that cannot be wrapped (`INSERT ... RETURNING` a `DECIMAL` column) return `400` asking for an explicit `CAST(... AS VARCHAR)`.
+* **Transactions:** `BEGIN TRANSACTION` / `COMMIT` through `exec` on the same handle; dropping a handle mid-transaction rolls back.
 
-Settings and error mappings are in [COMPONENTS_GUIDE.md](./COMPONENTS_GUIDE.md#8-duckdb-analytics-rust-over-the-duckdb-c-api).
+| Variable | Default | Purpose |
+|---|---|---|
+| `DUCKDB_STATEMENT_TIMEOUT_MS` | 30000 | Interrupts a running statement (0 disables); expiry returns 504. |
+| `DUCKDB_MAX_ROWS` | 100000 | Larger result sets return 413; aggregate or paginate instead. |
+
+| DuckDB error | Code |
+|---|---|
+| Constraint (primary key, `CHECK`, `NOT NULL`) | 409 |
+| Parser, binder, catalog, conversion, out of range, read-only database | 400 |
+| `read_csv`/`read_parquet` path with no files | 404 |
+| Write-write conflict, out of memory, I/O, database locked by another process | 503 |
+| Interrupted by the statement timeout | 504 |
+
+**Getting `libduckdb`:** Linux distributions do not package `libduckdb`. `lib/duckdb/fetch_libduckdb.sh` downloads the pinned release (`2.0.1`) for Linux x86_64, Linux aarch64, or macOS, verifies its SHA-256, and writes `duckdb.pc` with an rpath into `target/deps/libduckdb-2.0.1`. Deploy with `libduckdb.so` alongside your binary or on the library path. For non-DB components (`fetch`, `tls`, `crypto`, `jose`, `spool`, `multipart`, `store`), see [components.md](./components.md).
 
 ## 9. Complete Reference Example
 

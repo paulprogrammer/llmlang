@@ -115,20 +115,17 @@ I str eq_flat
 ```
 
 ## Documentation
-- **[LLM Specification](./LLM_SPEC.md):** High-density language rules designed specifically for AI consumption.
-- **[Design Guide](./DESIGN.md):** Philosophy, SoA memory layout, affine ownership, and Rust-first runtime architecture.
-- **[User Guide](./USER_GUIDE.md):** End-to-end build-to-binary pipeline, CLI options, typed parameters, `money` ↔ `f64` conversions, and syntax quick reference.
-- **[Setup Guide](./SETUP.md):** Building from source on Linux, macOS, and Alpine, installation, and troubleshooting.
-- **[Component Libraries](./COMPONENTS_GUIDE.md):** `pg`, `duckdb`, `jose` (IAP and OIDC tokens), `multipart`, `spool`, `store` (`file://` and GCS), and builtin opt-in components (`fetch`, `tls`, `crypto`, `sqlite`).
-- **[Database Connectors](./DB_CONNECTORS_GUIDE.md):** SQLite, PostgreSQL, and DuckDB drivers, named parameters, row helpers (`insert`, `get`, `jn`), and Kubernetes Service Bindings.
-- **[HTTP Router Specification](./RT_SPEC.md):** `rt` expansion, dynamic `:param` routes, coroutine dispatch, and `--debug-router`.
-- **[Route Guards & Context](./SPEC-guards.md):** `M "guard"`, `M "deny"`, RFC 9457 `problem+json` denials, and request/connection `ctx`.
-- **[Row Helpers & Joins](./SPEC-db-helpers.md):** `db insert`, `db get`, and `jn` in-memory hash join specification.
-- **[Panic Unwinding](./SPEC-panic-unwinding.md):** Forced unwinding and cleanup semantics for `!` panics and `^` traps.
-- **[MCP Server Guide](./MCP_GUIDE.md):** Using the `llm-mcp` binary for structural codebase traversal and semantic patching.
-- **Diagnostics & Guides:** See [DIAGNOSTICS.md](./DIAGNOSTICS.md) (`E000`–`E030`), [STABILITY.md](./STABILITY.md) (1.0 compatibility contract), [DRIVER_SDK_GUIDE.md](./DRIVER_SDK_GUIDE.md) (3rd-party DB driver SDK), and [SOAK_RUNBOOK.md](./SOAK_RUNBOOK.md) (multi-hour soak qualification).
-- **[Changelog](./CHANGELOG.md):** Release notes and history.
-- **[Release Guide](./RELEASE_GUIDE.md):** Versioning strategy and automated release process.
+- **[LLM Specification](./LLM_SPEC.md):** High-density language rules, syntax, ownership, HTTP `rt` router, and module signatures.
+- **[Stability Contract](./STABILITY.md):** `1.x` SemVer guarantees across grammar, `.llmi`/`component.toml`, `E000`–`E030`, `LlmDriverV1`, and `llm-mcp`.
+- **[User Guide](./docs/user-guide.md):** CLI workflow, CPU/sanitizer flags, regex cache + companion wins, `money` ↔ `f64`, and testing.
+- **[Setup Guide](./docs/setup.md):** Installing release tarballs or building from source on Linux, macOS, and Alpine.
+- **[Component Libraries](./docs/components.md):** Opt-in components (`fetch`, `tls`, `crypto`, `jose`, `multipart`, `spool`, `store`, `store_gcs`) and `-I` discovery.
+- **[Database Connectors](./docs/databases.md):** SQLite, PostgreSQL, DuckDB, named parameters, row helpers (`insert`, `get`, `jn`), and Service Bindings.
+- **[3P Driver SDK Guide](./docs/driver-sdk.md):** Building and loading dynamic `LlmDriverV1` C ABI database plugins (`include/llmlang_driver.h`).
+- **[MCP Server Guide](./docs/mcp-guide.md):** Using the `llm-mcp` binary for structural codebase traversal and semantic patching.
+- **[Diagnostics Reference](./docs/diagnostics.md):** Complete compiler diagnostic codes (`E000`–`E030`).
+- **Design & Operations (`docs/design/`):** [architecture.md](./docs/design/architecture.md), [SPEC-guards.md](./docs/design/SPEC-guards.md), [SPEC-db-helpers.md](./docs/design/SPEC-db-helpers.md), [SPEC-panic-unwinding.md](./docs/design/SPEC-panic-unwinding.md), and [release-and-soak.md](./docs/design/release-and-soak.md).
+- **[Changelog](./CHANGELOG.md):** Release notes and history (see [TODO.md](./TODO.md) for tracked enhancements).
 - **[License](./LICENSE):** GPLv3 with the `llmlang` Runtime Exception (Free to use, unrestricted output).
 
 ## Versioning

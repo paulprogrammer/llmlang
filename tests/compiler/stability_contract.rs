@@ -76,12 +76,12 @@ fn builtin_and_core_component_llmi_signatures_are_stable() {
 
 #[test]
 fn diagnostics_e000_through_e030_are_documented() {
-    let diag = fs::read_to_string("DIAGNOSTICS.md").expect("DIAGNOSTICS.md must exist");
+    let diag = fs::read_to_string("docs/diagnostics.md").expect("docs/diagnostics.md must exist");
     for code in 0..=30 {
         let tag = format!("E{:03}", code);
         assert!(
             diag.contains(&tag),
-            "DIAGNOSTICS.md is missing documentation for {}",
+            "docs/diagnostics.md is missing documentation for {}",
             tag
         );
     }
@@ -128,7 +128,14 @@ X : handler:int req:handle\n\
     opts.imported_returns = imp_returns;
     lower_module(&exprs, &opts).expect("contract grammar must typecheck and lower");
 
-    for doc in ["STABILITY.md", "DRIVER_SDK_GUIDE.md", "SOAK_RUNBOOK.md"] {
+    for doc in [
+        "STABILITY.md",
+        "docs/driver-sdk.md",
+        "docs/design/release-and-soak.md",
+        "docs/databases.md",
+        "docs/components.md",
+        "docs/design/architecture.md",
+    ] {
         let meta = fs::metadata(doc).unwrap_or_else(|e| panic!("missing {}: {}", doc, e));
         assert!(meta.len() > 200, "doc {} unexpectedly empty", doc);
     }

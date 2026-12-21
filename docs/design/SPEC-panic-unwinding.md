@@ -141,7 +141,7 @@ undefined behavior. Today it cannot happen, because Rust components never
 call generated code. If a component ever needs to (a callback API, an
 iterator over user functions), its entry points must be `extern
 "C-unwind"` and catch nothing, so the forced unwind passes through with
-`Drop` running. Recorded in `COMPONENTS_GUIDE.md` and in the rust-first
+`Drop` running. Recorded in `docs/components.md` and `docs/design/architecture.md`.
 runtime rule.
 
 ## 7. Testing

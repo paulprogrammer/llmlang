@@ -1,6 +1,6 @@
 # llmlang Component Libraries Reference
 
-Services built in llmlang need PostgreSQL, IAP and OIDC token verification, file uploads and object storage. None of these belong in the core language. They ship as component libraries under `lib/`, and a program pays for one only when it imports it. This guide is the reference for those components: what each one exports, how it is configured, and how it fails. Design rationale and trade-offs live in [COMPONENTS_CAPABILITY_MAP.md](./COMPONENTS_CAPABILITY_MAP.md).
+Services built in llmlang need object storage, IAP and OIDC token verification, multipart uploads, TLS, and pluggable database drivers. They ship as component libraries under `lib/`, and a program pays for one only when it imports it. This guide covers component linking and non-database components (`fetch`, `tls`, `crypto`, `jose`, `spool`, `multipart`, `store`, `store_gcs`); database connectors live in [databases.md](./databases.md), 3rd-party C ABI driver plugins in [driver-sdk.md](./driver-sdk.md), and architecture rationale in [architecture.md](./design/architecture.md).
 
 A complete service that uses every component is in `tests/integration/e2e/payables.llm`.
 
@@ -26,13 +26,13 @@ A component is a directory `lib/<id>/` with a `component.toml` manifest and a `<
 #### External Driver Registration (`-I`) & 3rd-Party Dynamic Plugins (`LlmDriverV1`)
 To add a custom component or database driver without recompiling `llmlang`, place `<id>/component.toml` + `<id>.llmi` in any directory passed via `-I`. Two mechanisms are supported:
 
-1. **Dynamic C ABI Shared Library (`plugin`):** Implement `LlmDriverV1` against [include/llmlang_driver.h](./include/llmlang_driver.h) and declare `plugin` in `component.toml`:
+1. **Dynamic C ABI Shared Library (`plugin`):** Implement `LlmDriverV1` against [include/llmlang_driver.h](../include/llmlang_driver.h) and declare `plugin` in `component.toml`:
    ```toml
    name = "custom"
    plugin = "libllm_driver_custom.so"
    implies_drivers = ["custom"]
    ```
-   Plugins can also be loaded via `LLM_DB_DRIVER_PATH` (env var) or `I db load_driver` at runtime; see [DRIVER_SDK_GUIDE.md](./DRIVER_SDK_GUIDE.md) for the complete ABI, security checks, and build instructions.
+   Plugins can also be loaded via `LLM_DB_DRIVER_PATH` (env var) or `I db load_driver` at runtime; see [driver-sdk.md](./driver-sdk.md) for the complete ABI, security checks, and build instructions.
 2. **Source/Static Component (`rust = true` or `sources`):**
    ```toml
    name = "valkey"
@@ -41,7 +41,7 @@ To add a custom component or database driver without recompiling `llmlang`, plac
    implies_drivers = ["valkey", "redis"]
    ```
 
-When compiling, `llmlang components` scans manifests across `-I` paths in order (earlier `-I` wins when two directories define the same `name` or driver trigger) and links or auto-loads matching components whenever `connect "<driver>" ...` or `connect_binding "<driver>" ...` appears. Static plugin components exist only to register a driver; when selecting a driver or backend dynamically from `env`, import their `enabled` symbol explicitly (`I pg enabled`, `I sqlite enabled`, `I duckdb enabled`, `I store_gcs enabled`), or use `I db load_driver` / `LLM_DB_DRIVER_PATH` for dynamic 3P plugins.
+When compiling, `llmlang components` scans manifests across `-I` paths in order (earlier `-I` wins when two directories define the same `name` or driver trigger) and links or auto-loads matching components whenever `connect "<driver>" ...` or `connect_binding "<driver>" ...` appears. Core runtime symbols are preserved against linker dead-code stripping via whole-archive flags in [llm-clang](../llm-clang) (`-Wl,--whole-archive` on Linux, `-Wl,-force_load` on macOS), while opt-in static plugin components register through generated constructors from `component.toml`'s `init` key; when selecting a static driver dynamically from `env`, import its `enabled` symbol explicitly (`I pg enabled`, `I sqlite enabled`, `I duckdb enabled`, `I store_gcs enabled`), or use `I db load_driver` / `LLM_DB_DRIVER_PATH` for dynamic 3P plugins.
 
 ### Builtin and implied components
 
@@ -92,7 +92,7 @@ I err msg
 
 The last error is per task, like `errno`. Core runtime and component operations (`file`, `io`, `sr`, `num`, `json`, `db`, `pg`, `crypto`, `tls`, `jose`, `store`, `multipart`) clear the per-task error on success (or reset it explicitly with `I err clear`), so `? @0 code` checks the outcome of the immediately preceding operation reliably.
 
-`I num int` parses a decimal integer strictly (optional sign, digits only, no whitespace, range-checked); `I num float` parses a finite IEEE 754 `f64`; `I num money` parses an exact decimal string (up to 4 decimal places) directly to `money`; `I num to_money` / `to_float` convert explicitly between `f64` and `money`. Bad input returns `0` / `0.0` and sets error 400 (see [USER_GUIDE.md](./USER_GUIDE.md#money-and-floating-point-conversions)).
+`I num int` parses a decimal integer strictly (optional sign, digits only, no whitespace, range-checked); `I num float` parses a finite IEEE 754 `f64`; `I num money` parses an exact decimal string (up to 4 decimal places) directly to `money`; `I num to_money` / `to_float` convert explicitly between `f64` and `money`. Bad input returns `0` / `0.0` and sets error 400 (see [user-guide.md](./user-guide.md#money-and-floating-point-conversions)).
 
 ### 2a. `fetch`: Outbound HTTP/1.1 Client (Rust, `ureq` + OpenSSL 3)
 
@@ -219,64 +219,11 @@ Keys are relative paths of at most 1024 bytes: no leading or trailing `/`, no em
 | `STORE_GCS_RETRY_BASE_MS` | 100 | Exponential backoff base. |
 | `STORE_GCS_ENDPOINT` | `https://storage.googleapis.com` | API endpoint (emulators, tests). |
 
-## 7. `pg`: PostgreSQL (Rust over OpenSSL)
+## 7. Database Connectors (`sqlite`, `pg`, `duckdb`, 3P Plugins)
 
-Used through the `db` module (see [DB_CONNECTORS_GUIDE.md](./DB_CONNECTORS_GUIDE.md)) with the driver name `postgresql` or `postgres`. Passing literal `"postgresql"` or `"postgres"` to `connect`/`connect_binding` auto-links `pg` via `component.toml`; import `I pg enabled` when the driver string comes from runtime configuration, or import transaction/stats helpers directly:
+SQLite, PostgreSQL (`pg` — pure Rust over OpenSSL 3, connection pooling, `PG_*` settings, SQLSTATE mapping, pinned transactions), DuckDB analytics (`duckdb` — blocking pool offload, `DUCKDB_*` settings, `lib/duckdb/fetch_libduckdb.sh`), Kubernetes Service Bindings, named SQL parameters (`:name`), and row helpers (`db insert`, `db get`, `jn`) are documented in the canonical database guide: [databases.md](./databases.md). For 3rd-party `dlopen` plugins (`LlmDriverV1`), see [driver-sdk.md](./driver-sdk.md).
 
-```llm
-I pg enabled
-I pg begin             // db -> transaction handle (use with db query / db exec)
-I pg commit            // tx -> 1, or 0 with 409 when the transaction had failed
-I pg rollback          // tx -> 1
-I pg stats             // db -> JSON {max, open, idle, in_use, waiting, created, timeouts}
-```
-
-Implemented in pure Rust (`postgres-protocol` v3 wire protocol + SCRAM-SHA-256 + OpenSSL 3 TLS directly over the task reactor's nonblocking `TaskTcpStream` — no `libpq` dependency). All socket waits park the calling task, so the server keeps serving other requests while a query runs. Hostname lookup runs on the blocking pool, and TLS verifies the certificate against the hostname. Use `sslmode=verify-full&sslrootcert=<ca.pem>` in the URL; with OpenSSL's FIPS provider enabled, SCRAM-SHA-256 and TLS use FIPS-approved algorithms (legacy `md5` password auth is not FIPS-capable).
-
-Pools are process-wide, one per URL. `PG_POOL_SIZE` is therefore the database concurrency limit for the process: request number `PG_POOL_SIZE + 1` waits for a free connection and gets 503 after `PG_ACQUIRE_TIMEOUT_MS`. Idle connections the server has closed (restart, failover) are detected before reuse and replaced, without resending any statement.
-
-Outside a transaction, each statement runs alone on a leased connection. `BEGIN` sent through `db exec` is rejected with 400 and rolled back, so a connection never returns to the pool mid-transaction. A transaction handle dropped without `commit` rolls back.
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `PG_POOL_SIZE` | 10 | Connections per URL (the concurrency limit). |
-| `PG_ACQUIRE_TIMEOUT_MS` | 5000 | Wait for a free connection before 503. |
-| `PG_CONNECT_TIMEOUT_MS` | 5000 | TCP, TLS and authentication. |
-| `PG_STATEMENT_TIMEOUT_MS` | 30000 | Server-side `statement_timeout` (0 disables); expiry returns 504. |
-| `PG_IDLE_TIMEOUT_S` | 300 | Idle connections older than this are closed. |
-| `PG_MAX_ROWS` | 100000 | Larger result sets return 413; paginate instead. |
-
-Errors carry the SQLSTATE in the message (`pg: 23505: duplicate key value ...`). Class 23 maps to 409, serialization failures and deadlocks to 503 (retry), syntax and data errors to 400.
-
-## 8. `duckdb`: Analytics (Rust over the DuckDB C API)
-
-Used through the `db` module with the driver name `duckdb` (see [DB_CONNECTORS_GUIDE.md](./DB_CONNECTORS_GUIDE.md#8a-duckdb)). Passing literal `"duckdb"` to `connect`/`connect_binding` auto-links `duckdb` via `component.toml`; import `I duckdb enabled` if selecting the driver dynamically from `env`:
-
-```llm
-I duckdb enabled
-L db @2 connect "duckdb" "/srv/analytics/ap.duckdb?threads=4"
-```
-
-DuckDB runs inside the process, so a query is CPU and disk work with no socket to wait on. Each statement runs on the blocking pool: a long aggregation parks only its own task, and the server keeps answering other requests. One database object is opened per connection string and shared by the process; each handle gets its own DuckDB connection, so transactions are per handle.
-
-Cells follow the driver v2 conventions. Types other than integers, text and BLOB are converted to text by DuckDB itself: the driver wraps the query as `SELECT #1, CAST(#2 AS VARCHAR), ... FROM (<sql>)`, so DECIMAL stays exact. Statements that cannot be wrapped (`INSERT ... RETURNING` a DECIMAL column) return 400 asking for an explicit `CAST(... AS VARCHAR)`.
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `DUCKDB_STATEMENT_TIMEOUT_MS` | 30000 | Interrupts a running statement (0 disables); expiry returns 504. |
-| `DUCKDB_MAX_ROWS` | 100000 | Larger result sets return 413; aggregate or paginate instead. |
-
-| DuckDB error | Code |
-|---|---|
-| Constraint (primary key, `CHECK`, `NOT NULL`) | 409 |
-| Parser, binder, catalog, conversion, out of range, read-only database | 400 |
-| `read_csv`/`read_parquet` path with no files | 404 |
-| Write-write conflict, out of memory, I/O, database locked by another process | 503 |
-| Interrupted by the statement timeout | 504 |
-
-**Getting the library.** Linux distributions do not package libduckdb. `lib/duckdb/fetch_libduckdb.sh` downloads the pinned release (2.0.1) for Linux x86_64, Linux aarch64 or macOS, checks its SHA-256 and writes a `duckdb.pc` with an rpath into `target/deps/libduckdb-2.0.1`; the integration runner finds it there. For deployment, install `libduckdb.so` (about 90 MB) next to the binary or system-wide.
-
-## 9. Language Pitfalls Found While Building These
+## 8. Language Pitfalls Found While Building Components
 
 These apply to all llmlang code, and most often surface when using components.
 

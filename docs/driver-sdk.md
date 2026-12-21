@@ -1,6 +1,6 @@
 # 3rd-Party Database Driver SDK Guide (`LlmDriverV1`)
 
-`llmlang` supports dynamically loaded (`dlopen`) database drivers without recompiling the `llmlang` compiler or runtime. Any shared library (`.so` on Linux, `.dylib` on macOS) implementing the standalone C ABI declared in [include/llmlang_driver.h](./include/llmlang_driver.h) can register primary driver names and aliases usable directly from `I db connect` and `I db connect_binding`.
+`llmlang` supports dynamically loaded (`dlopen`) database drivers without recompiling the `llmlang` compiler or runtime. Any shared library (`.so` on Linux, `.dylib` on macOS) implementing the standalone C ABI declared in [include/llmlang_driver.h](../include/llmlang_driver.h) can register primary driver names and aliases usable directly from `I db connect` and `I db connect_binding`.
 
 ---
 

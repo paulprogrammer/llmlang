@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
 pub const LLM_SPEC: &str = include_str!("../../../LLM_SPEC.md");
-pub const MCP_GUIDE: &str = include_str!("../../../MCP_GUIDE.md");
+pub const MCP_GUIDE: &str = include_str!("../../../docs/mcp-guide.md");
 
 pub const ERR_PARSE: i64 = -32700;
 pub const ERR_INVALID_REQUEST: i64 = -32600;
