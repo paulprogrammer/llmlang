@@ -1,0 +1,52 @@
+# llmlang 1.0 Stability Contract
+
+This document defines the Semantic Versioning (SemVer) compatibility promises guaranteed across the `1.x` release line of `llmlang` (compiler, runtime, 3rd-party Driver SDK, and `llm-mcp` tooling). Minor (`1.y.0`) and patch (`1.y.z`) releases preserve backward compatibility for every surface listed as **Frozen** below.
+
+---
+
+## 1. Frozen Surfaces (SemVer Guaranteed in `1.x`)
+
+### 1.1 Language Grammar, Types, & Built-in Modules
+- **Prefix-arity syntax** and exact-word uppercase keywords (`N`, `G`, `S`, `M`, `X`, `L`, `I`, `R`) plus reserved lowercase keywords (`match`, `map`, `flt`, `http`, `srv`, `rt`, `hdr`, `env`, `fo`, `jp`, `jpo`, `jpa`, `ju`, `jn`, `oe`, `sl`, `sc`, `ss`, `sf`, `sr`, `sp`, `tn`, `tns`, `tz`, `tg`, `ts`, `str`, `gt`, `lt`, `xor`).
+- **Mandatory static types**: `int`, `f64`, `money` (4-decimal fixed point scaled by `10000`), `bool`, `str`, `bytes`, `json`, `handle`, and declared Shapes (`# Name f1:t1 ...`).
+- **Control flow & ownership**: affine consume-once (`>` move, `$` borrow), `R` early return, `match`, `?`, `^` trap / `!` panic, `"""..."""` raw multiline strings, `=` value equality on `str`/`json`/`bytes`, and `rt` HTTP router lowering.
+- **Built-in modules (`I mod sym`)**: `io`, `err`, `num`, `file`, `http` (including typed `ctx_*`/`set_ctx_*` and `reply_bytes`), `db` (including `load_driver`), `json`, `bytes`, `crypto`, `cms`, `str` (`eq`, `eq_ci`, `eq_flat`, `eq_opts`, `fold`, `regex_cache_config`, `regex_cache_clear`, `regex_cache_stats`).
+
+### 1.2 Module & Component Interfaces
+- **`.llmi` interface format**: `@ffi` directive, exported typed shapes (`X # Name field:type ...`), and exported typed function signatures (`: sym arity -> ret_type p1:type ...`).
+- **`component.toml` manifest schema**: `name`, `sources`, `depends`, `pkg_config`, `rust`, `init`, `implies_drivers`, `implies_prefixes`, `implies_imports`, and `plugin` (with `llmlang components` JSON/line resolution across `-I` paths).
+
+### 1.3 Compiler Diagnostics (`E000`–`E030`)
+- Diagnostic format: `CODE (file:line): <actionable explanation>`.
+- Assigned codes `E000` through `E030` keep their semantic meaning across `1.x` releases and are never repurposed or reassigned. Retired codes (such as `E020`) remain reserved. New minor releases may only add new codes (`E031+`).
+
+### 1.4 3rd-Party Database Driver C ABI (`include/llmlang_driver.h`)
+- Public header [include/llmlang_driver.h](./include/llmlang_driver.h) (shipped in release bundles at `prebuilt/driver-sdk/llmlang_driver.h`).
+- Entry symbol `llm_db_driver_init_v1`, magic `LLM_DRIVER_ABI_MAGIC` (`0x4C445256`), `LLM_DRIVER_ABI_VERSION` (`1`), `LlmHostApiV1`, `LlmDriverV1`, `LlmParamsHandle`, `LlmRowsHandle`, and `LLM_SOA_COL_*` constants.
+- Binary compatibility within `abi_version = 1` relies on `struct_size` checks and append-only evolution. Additive fields would bump `abi_version` only while preserving `llm_db_driver_init_v1` compatibility.
+
+### 1.5 `llm-mcp` JSON-RPC 2.0 Surface
+- Transport: newline-delimited JSON-RPC 2.0 over stdio.
+- Resource URIs: `llm://spec`, `llm://fundamentals`, `llm://agent-workflow`.
+- Frozen tool names and required parameter schemas (`8` tools):
+  1. `analyze_codebase` (`path`, optional `include_paths`)
+  2. `search_symbols` (`query`)
+  3. `get_definition` (`name`, optional `path`)
+  4. `get_diagnostics` (`path`, optional `include_paths`)
+  5. `find_callers` (`symbol`)
+  6. `structural_search` (`function_name`)
+  7. `run_symbol_tests` (`path`, optional `test_data_dir`, `include_paths`)
+  8. `patch_symbol` (`symbol_name` / `function_name`, optional `new_source`/`new_body_llm`/`new_body_ast`/`path`/`create`/`include_paths`)
+
+---
+
+## 2. Explicitly Unfrozen / Non-Contractual Internals
+
+The following surfaces may change in any patch or minor release without breaking `1.x` compatibility:
+- Internal compiler IR (`HIR`, generated LLVM IR instructions, internal helper names such as `_rt_dispatch_N`, or `--dump-ir` formatting).
+- Unexported C/Rust runtime symbol names outside `include/llmlang_driver.h`.
+- Debug symbol layout, release archive filenames/partitioning under `prebuilt/`, and internal build cache layout (`LLM_TEST_CACHE_DIR`).
+- Exact wordings inside diagnostic explanations (as long as the `E0XX` code and structured prefix hold).
+- Experimental or post-1.0 enhancements tracked in `TODO.md` (e.g., key-value/document drivers #28, automatic compute hoisting #27, enum/AST boxing #33).
+
+Automated contract checks enforcing these invariants live in [tests/compiler/stability_contract.rs](./tests/compiler/stability_contract.rs).

@@ -33,6 +33,7 @@ This document maps the token-efficient diagnostic codes emitted by the compiler 
 - **E027**: Row helper or join error: `db insert` / `db get` with a table that is not a literal identifier (`name` or `schema.name`), a row or key value whose shape is unknown (e.g. a non-shape `int` parameter), or an undeclared result shape; `jn` with a non-literal key or output shape, an input whose shape is unknown, a key field missing on one side, or an output field on neither input. See [SPEC-db-helpers.md](./SPEC-db-helpers.md).
 - **E028**: The same name imported from two modules (`I http get` and `I db get`); keep one and use the other module's longer form.
 - **E029**: Early return (`R`) used inside a `^` trap body/fallback or parallel task sub-function. Move control flow outside the trap/parallel block or return a status value instead.
+- **E030**: Expression nesting depth exceeds the compiler maximum (`128`) during parsing or HIR lowering. Flatten deeply chained expressions into helper functions or `L` bindings.
 
 ## Warnings (W)
 - *(No warnings are currently emitted; `W001` unconsumed bindings are auto-dropped cleanly and `W002` untyped declarations are now `E022` hard errors.)*

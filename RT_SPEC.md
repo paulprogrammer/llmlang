@@ -25,7 +25,9 @@ The parser expands `rt` at parse time into a generated per-request dispatcher fu
   * Disabled by default (zero runtime overhead on the hot path).
   * When compiled with `--debug-router` (or `LLM_DEBUG_ROUTER=1`), `_rt_dispatch_N` logs `raw_path: ...`, `path: ...`, and `method: ...` to stdout before dispatch.
 * **Dispatch Tree:**
-  * Nested `If` (`?`) and Bitwise And (`&`) checks using anchored regex matches (`sr`) against `^METHOD$` and the compiled path regex (`:param` segments become `[^/]+`).
+  * Nested `If` (`?`) and Bitwise And (`&`) checks comparing `method` and `path`.
+  * **Exact matching for static routes and methods:** Both HTTP methods (`"GET"`, `"POST"`, etc.) and static paths without `:param` segments lower directly to `=` (`llm_str_eq`), eliminating router regex overhead and preserving per-thread regex cache slots.
+  * **Dynamic `:param` routes:** Paths containing `:param` segments lower to `sr` (`llm_reg`, backed by `REG_NOSUB` and a 64-entry per-OS-thread LRU cache) with regex metacharacters in literal segments escaped and `:param` compiled to `[^/]+`.
   * For each `:param` at segment index `idx` (0-based across `/`-separated segments including the leading empty segment before `/`), the dispatcher passes `sp $ path "/" idx` as an additional argument after `> req`.
   * Falls through to `@1 fallback > req` when no route matches.
 

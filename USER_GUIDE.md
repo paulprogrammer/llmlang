@@ -59,7 +59,7 @@ In addition to compiling `.llm` files directly (`llmlang <INPUT> [OPTIONS]`), th
 
 **Code generation backends.** LLVM is linked into `llmlang` statically, and each backend adds its whole code generator to the binary, so backends are Cargo features: `target-x86` and `target-aarch64` by default, `target-riscv` on request (`cargo build --release --features target-riscv`). `llmlang --version` lists the backends a build contains; asking for a target whose backend is missing fails with E021 and names the feature to enable. Only 64-bit targets are accepted (the runtime assumes 64-bit integers and pointers); WebAssembly is not offered because the runtime needs threads and sockets.
 
-**Runtime architectures.** The runtime switches between tasks with a few dozen lines of assembly per architecture (`src/runtime/ctx_x86_64.S`, `ctx_aarch64.S` with `hint #34` `bti c` landing pads and ELF `BTI, PAC` GNU property note, `ctx_riscv64.S`), so all three backends produce programs that run (including hardened `-mbranch-protection=standard` builds on AArch64). Each fresh task starts in `llm_task_entry`, which marks the bottom of the task's stack for debuggers and unwinders. On any other architecture the runtime falls back to `ucontext` (glibc or macOS only; musl is refused at build time because its usual stand-in, libucontext, loses floating-point registers on some architectures). The fallback makes a system call on every switch, about 7 times slower; `LLM_RT_CFLAGS=-DLLM_CTX_PORTABLE ./llm-clang ...` forces it for testing. `tests/runtime/run_cross_arch.sh` runs the runtime's task and panic tests on aarch64 and riscv64 under qemu.
+**Runtime architectures.** The runtime switches between tasks with a few dozen lines of assembly per architecture (`src/runtime/ctx_x86_64.S`, `ctx_aarch64.S` with `hint #34` `bti c` landing pads and ELF `BTI, PAC` GNU property note, `ctx_riscv64.S`), saving and restoring per-task floating-point control state on all three (`MXCSR`/x87 on x86-64, `FPCR` on AArch64, and `fcsr` on RISC-V LP64D) so all three backends produce programs that run (including hardened `-mbranch-protection=standard` builds on AArch64). Each fresh task starts in `llm_task_entry`, which marks the bottom of the task's stack for debuggers and unwinders. On any other architecture the runtime falls back to `ucontext` (glibc or macOS only; musl is refused at build time because its usual stand-in, libucontext, loses floating-point registers on some architectures). The fallback makes a system call on every switch, about 7 times slower; `LLM_RT_CFLAGS=-DLLM_CTX_PORTABLE ./llm-clang ...` forces it for testing. `tests/runtime/run_cross_arch.sh` runs the runtime's task and panic tests on aarch64 and riscv64 under qemu.
 
 | Backends | `llmlang` size (stripped, LLVM 22) |
 |---|---|
@@ -228,6 +228,22 @@ I str fold
     ? @2 eq_flat $ city "sao paulo" 1 0
 ```
 
+### Regex Performance, Cache Configuration, & Companion Wins
+
+The regex operator (`sr`) is automatically backed by a transparent **per-OS-thread 64-entry LRU cache** inside `src/runtime/strings.c` (`llm_reg`). Callers do **not** manage compiled regex handles: the runtime caches `regex_t` per OS worker/carrier thread and evicts safely on thread exit and process teardown.
+
+* **Environment configuration** (applied at startup or when configuring threads):
+  * `LLM_REGEX_CACHE_SIZE`: per-thread capacity (`0..4096`, default `64`; `0` disables caching).
+  * `LLM_REGEX_CACHE_POLICY`: eviction policy — `"lru"` (default), `"fifo"`, or `"off"`.
+* **Runtime reconfiguration & introspection (`I str`)**:
+  * `@2 regex_cache_config <cap:int> <policy:str>`: dynamically updates capacity and policy globally across threads (bumps an atomic generation counter so existing thread caches reset cleanly).
+  * `@0 regex_cache_clear`: flushes all thread caches safely.
+  * `@0 regex_cache_stats`: returns `"hits=<H> misses=<M> evictions=<E> entries=<N> cap=<C> policy=<P>"` for the calling thread.
+
+**Two High-Leverage Companion Wins:**
+1. **`REG_NOSUB` in `src/runtime/strings.c` (`llm_reg`):** Because `sr` calls `regexec(..., 0, NULL, 0)` and only returns a boolean match, `llm_reg` compiles patterns with `REG_EXTENDED | REG_NOSUB`. Skipping submatch capture tracking makes both `regcomp` and `regexec` faster and shrinks every cached `regex_t`.
+2. **Use `=` instead of `sr` for exact matches (in `rt` and user code):** In `src/compiler/parser/router.rs`, HTTP methods (`"GET"`, `"POST"`, etc.) and static paths without `:param` lower directly to `=` (`llm_str_eq`) rather than `sr`, eliminating router regex traffic and keeping per-thread cache slots free for dynamic `:param` routes and user `sr` calls. **Guidance for llmlang authors:** always use `=` when comparing strings for exact equality (`= $ method "POST"`) and reserve `sr` for true regular-expression matching.
+
 ### Standard Libraries
 For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://github.com/paulprogrammer/llmlang-math) implementation. It serves as a reference for creating and importing portable modules.
 
@@ -257,7 +273,7 @@ For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://
 | **Concat** | `sc s1 s2` | Concatenate two strings. |
 | **Sub** | `ss s start len` | Extract substring. |
 | **Loc** | `sf s pat` | Find index of pattern in string. |
-| **Regex** | `sr s regex` | Match string against regex. |
+| **Regex** | `sr s regex` | Match string against regex (`REG_EXTENDED \| REG_NOSUB`, cached per OS thread via 64-entry LRU; prefer `=` for exact matches). |
 | **FileOpen** | `fo path mode` | Open a file `handle` (same as `I file open`). |
 | **System** | `( h`, `) h s` | Read/Write using a `handle` (`I io stdin`/`stdout`/`stderr`, `fo`, HTTP handles; raw fds fail with E024; `(` uses dynamic `getline` with no 4 KiB cap). |
 | **Stringify**| `str int\|f64` | Convert integer or `f64` to string. |
@@ -367,11 +383,11 @@ found") and `1` on any failure. The same engine backs the `run_symbol_tests`
 MCP tool, which maps failures to AST fingerprints for diagnostic loops (see
 [MCP_GUIDE.md](./MCP_GUIDE.md)).
 
-The harness's own validation suite lives at `tests/harness/run_harness_tests.sh`. Sustained keep-alive HTTP + SQLite + panic-unwind soak and RSS verification lives at `tests/soak/run_soak.sh` (configurable via `SOAK_WARMUP`, `SOAK_REQUESTS`, `SOAK_CONCURRENCY`, `SOAK_DURATION_S`, `SOAK_MAX_RSS_PCT` for multi-hour runs), and panic-unwind lock/ABI checks run in `tests/runtime/check_unwind_locks.sh`.
+The harness's own validation suite lives at `tests/harness/run_harness_tests.sh`. Compiled test harness binaries are cached by content/toolchain/`.llmi` SHA-256 fingerprint under `LLM_TEST_CACHE_DIR` (defaults to `$TMPDIR/llmlang-test-cache-<user>`; set `LLM_TEST_CACHE_DIR=off` or `0` to disable caching). Sustained keep-alive HTTP + SQLite + panic-unwind soak and RSS/FD verification lives at `tests/soak/run_soak.sh` (profiles `--profile quick|medium|overnight`, `--dry-run`, CSV/JSON telemetry; see [SOAK_RUNBOOK.md](./SOAK_RUNBOOK.md)), and panic-unwind lock/ABI checks run in `tests/runtime/check_unwind_locks.sh`.
 
 ## 8. Understanding Diagnostics
 
-Compiler and MCP `get_diagnostics` diagnostics emit structured messages of the form `CODE (file:line): <actionable explanation>` (for example `E024` type mismatches or `E002` reserved keyword hints). Refer to [DIAGNOSTICS.md](./DIAGNOSTICS.md) for the complete `E000`–`E029` mapping.
+Compiler and MCP `get_diagnostics` diagnostics emit structured messages of the form `CODE (file:line): <actionable explanation>` (for example `E024` type mismatches or `E002` reserved keyword hints). Refer to [DIAGNOSTICS.md](./DIAGNOSTICS.md) for the complete `E000`–`E030` mapping, [STABILITY.md](./STABILITY.md) for 1.0 SemVer compatibility guarantees, and [DRIVER_SDK_GUIDE.md](./DRIVER_SDK_GUIDE.md) for building 3rd-party `LlmDriverV1` database drivers.
 
 ## 9. OpenTelemetry Auto-Instrumentation
 

@@ -19,20 +19,29 @@ A component is a directory `lib/<id>/` with a `component.toml` manifest and a `<
 | `rust = true` | The component is a Rust crate. All selected Rust components build into one staticlib (`lib/llm-components`, one copy of `std`). Requires cargo. |
 | `init = "symbol"` | Registration function called from a generated constructor at startup. Used by plugins (`pg`, `sqlite`, `duckdb`, `store_gcs`) that nothing calls directly. |
 | `implies_drivers` | Driver string literals passed immediately after `connect` or `connect_binding` (e.g. `["postgresql", "postgres"]`) that auto-link this component. |
+| `plugin` | Path (relative to the component directory, or absolute) to a 3rd-party shared database driver plugin (`.so`/`.dylib`) implementing `LlmDriverV1` (`include/llmlang_driver.h`), auto-loaded at startup before `main()`. |
 | `implies_prefixes` | String literal prefixes (such as URI schemes like `["gs://"]`) that auto-link this component. |
 | `implies_imports` | Module/symbol patterns (`"module:symbol"` or `"module:*"`, e.g. `["http:get", "http:post", "http:fetch", "otel:*"]`, `["http:https_serve"]`, `["cms:*"]`) that auto-link this component. The `http method url body` expression maps internally to `http:fetch`, and `oe` maps to `otel:*`. |
 
-#### External Driver Registration (`-I`)
-To add a custom component or database driver without recompiling `llmlang`, place `<id>/component.toml` + `<id>.llmi` (and Rust/C artifacts or source) in any directory passed via `-I`:
+#### External Driver Registration (`-I`) & 3rd-Party Dynamic Plugins (`LlmDriverV1`)
+To add a custom component or database driver without recompiling `llmlang`, place `<id>/component.toml` + `<id>.llmi` in any directory passed via `-I`. Two mechanisms are supported:
 
-```toml
-name = "valkey"
-rust = true
-init = "valkey_component_register"
-implies_drivers = ["valkey", "redis"]
-```
+1. **Dynamic C ABI Shared Library (`plugin`):** Implement `LlmDriverV1` against [include/llmlang_driver.h](./include/llmlang_driver.h) and declare `plugin` in `component.toml`:
+   ```toml
+   name = "custom"
+   plugin = "libllm_driver_custom.so"
+   implies_drivers = ["custom"]
+   ```
+   Plugins can also be loaded via `LLM_DB_DRIVER_PATH` (env var) or `I db load_driver` at runtime; see [DRIVER_SDK_GUIDE.md](./DRIVER_SDK_GUIDE.md) for the complete ABI, security checks, and build instructions.
+2. **Source/Static Component (`rust = true` or `sources`):**
+   ```toml
+   name = "valkey"
+   rust = true
+   init = "valkey_component_register"
+   implies_drivers = ["valkey", "redis"]
+   ```
 
-When compiling, `llmlang components` scans manifests across `-I` paths in order (earlier `-I` wins when two directories define the same `name` or driver trigger) and links matching components automatically whenever `connect "valkey" ...` or `connect_binding "valkey" ...` appears. Some components exist only to register a plugin; when selecting a driver or backend dynamically from `env`, import their `enabled` symbol explicitly (`I pg enabled`, `I sqlite enabled`, `I duckdb enabled`, `I store_gcs enabled`).
+When compiling, `llmlang components` scans manifests across `-I` paths in order (earlier `-I` wins when two directories define the same `name` or driver trigger) and links or auto-loads matching components whenever `connect "<driver>" ...` or `connect_binding "<driver>" ...` appears. Static plugin components exist only to register a driver; when selecting a driver or backend dynamically from `env`, import their `enabled` symbol explicitly (`I pg enabled`, `I sqlite enabled`, `I duckdb enabled`, `I store_gcs enabled`), or use `I db load_driver` / `LLM_DB_DRIVER_PATH` for dynamic 3P plugins.
 
 ### Builtin and implied components
 

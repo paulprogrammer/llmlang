@@ -16,3 +16,5 @@ mod soa_json;
 mod types_shapes;
 #[path = "compiler/fuzz_property.rs"]
 mod fuzz_property;
+#[path = "compiler/stability_contract.rs"]
+mod stability_contract;

@@ -16,6 +16,7 @@ I db exec
 I db insert
 I db get
 I db error
+I db load_driver
 I db null
 I db is_null
 ```
@@ -26,6 +27,7 @@ I db is_null
 * **`exec` (arity 3)**: Runs mutating SQL statements (`INSERT`, `UPDATE`, `DELETE`, `CREATE`).
 * **`insert` (arity 3)** / **`get` (arity 4)**: Shape-driven row helpers (see §5 B4).
 * **`error` (arity 1)**: Retrieves the last error message from the connection handle.
+* **`load_driver` (arity 1)**: Dynamically loads a 3rd-party `LlmDriverV1` shared-library driver at runtime from an absolute `.so`/`.dylib` path (`1` on success, `0` with `I err code` on failure).
 * **`null` (arity 0)** / **`is_null` (arity 1)**: SQL `NULL` sentinel constructor and predicate.
 
 ---
@@ -68,7 +70,7 @@ X # DummyParams val:int
 
 ### A. Direct Connection (`connect`)
 * **Syntax**: `L conn @2 connect <driver: string> <connection_string: string>`
-* **Supported Drivers**: `"sqlite"`, `"postgresql"` / `"postgres"`, `"duckdb"` (see sections 8 and 8a; unlinked/unsupported drivers such as `"redis"` or `"mongodb"` return the null sentinel `0` with error code `501` — tracked in issue #28).
+* **Supported Drivers**: `"sqlite"`, `"postgresql"` / `"postgres"`, `"duckdb"`, plus any dynamically loaded 3rd-party driver plugin (`LlmDriverV1`) via `I db load_driver`, `LLM_DB_DRIVER_PATH`, or `-I <dir>/<drv>/component.toml` `plugin` (see [DRIVER_SDK_GUIDE.md](./DRIVER_SDK_GUIDE.md)); unlinked/unsupported drivers such as `"redis"` or `"mongodb"` return `0` with error code `501` — tracked in issue #28).
 * **Auto-linking database drivers:** passing the literal driver name (`"sqlite"`, `"postgresql"`, `"postgres"`, or `"duckdb"`) to `connect` or `connect_binding` links that driver automatically via its `component.toml` manifest (`implies_drivers`). When the driver name comes from runtime configuration (`connect env "DB_DRIVER" ...`), add `I <driver> enabled` (`sqlite`, `pg`, or `duckdb`); without it, `connect` fails with 501.
 * **Example**:
   ```llm
