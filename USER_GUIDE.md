@@ -215,7 +215,7 @@ For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://
 | **FileOpen** | `fo path mode` | Open a file `handle` (same as `I file open`). |
 | **System** | `( h`, `) h s` | Read/Write using a `handle` (`I io stdin`/`stdout`/`stderr`, `fo`, HTTP handles; raw fds fail with E024). |
 | **Stringify**| `str int\|f64` | Convert integer or `f64` to string. |
-| **Split** | `sp s d idx` | Field `idx` of `s` split on the literal delimiter `d`; empty fields are skipped. |
+| **Split** | `sp s d idx` | Field `idx` of `s` split on literal delimiter `d`; empty fields are preserved (`sp "a,,b" "," 1 == ""`). |
 | **JSON** | `jp inst`, `jpo inst idx`, `jpa inst`, `ju json "Shape"` | Columnar SoA JSON (`jp`), row object (`jpo`), row array (`jpa`), and validating JSON unpack (`ju`). |
 | **Map** | `map inst "f" func` | Map 1-arg function over SoA column `"f"`. |
 | **Filter** | `flt inst func` | Filter SoA instance by predicate taking all shape fields in declared order. |
@@ -375,3 +375,7 @@ oe 2 > payload "" ""
 ```
 
 The standard library `lib/otel.llm` provides the `OtelLog` shape and `emit_span` wrapper for structured manual telemetry.
+
+## 10. Runtime Shutdown & Error Reporting
+* **Last Error (`I err`):** Core runtime calls (`fo`/`I file open`, `(`, `)`, `sr`, `I json parse`, `I num`, `I db`, `I crypto`, `I cms`) set a per-task error (`I err code` / `I err msg`, cleared via `I err clear` or on subsequent success).
+* **Bounded Shutdown (`LLM_SHUTDOWN_TIMEOUT_MS`):** At process exit, `llm_runtime_shutdown` drains compute (`llm_fork`) and blocking pool workers up to `LLM_SHUTDOWN_TIMEOUT_MS` (default `5000` ms), flushes OTel spans, and cancels/terminates service carrier threads cleanly.

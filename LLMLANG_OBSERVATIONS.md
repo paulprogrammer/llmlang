@@ -30,23 +30,23 @@ This document serves as a living registry of observations, language behaviors, d
 * **Discovery**: If an FFI or component function returns a heap-managed resource (connection handles, parsed JSON nodes, strings, `Bytes`, etc.) or uses IEEE 754 `f64`, the compiler must know its ABI and ownership contract so it inserts drops and uses the right calling convention.
 * **Mechanism**:
   - Component `.llmi` files declare `@ffi` plus `owned`, `-> ret_type`, and `name:type` per parameter (e.g. `: from_str 1 owned -> bytes s:str`, `: get_float 2 -> f64 doc:handle key:str`).
-  - Built-in modules (`http`, `db`, `json`, `file`, `crypto`, `cms`, `num`, `err`, `bytes`) declare the same inline signatures in `FsSignatureResolver::resolve` (`src/compiler/parser/mod.rs`).
-* **Impact**: Missing `owned` or `-> ret_type` markers cause leaks (missing `llm_drop`), double frees, or mismatched `i64`/`double` FFI calls.
+  - Built-in modules (`http`, `db`, `json`, `file`, `crypto`, `cms`, `num`, `err`, `bytes`) declare the same inline signatures in `FsSignatureResolver::resolve` (`src/compiler/parser/signature.rs`).
+* **Impact**: `.llmi` parameter and return types are mandatory (`-> ret_type` and `name:type`), driving deterministic HIR ownership checks and `f64`/`i64` ABI matching.
 
 ---
 
 ## 3. Runtime & Memory Semantics
 
 ### Exact Value Tracking (`lib/memory`)
-* **Discovery**: Managed objects (strings, `Bytes`, SoA shapes, JSON values, handles) are tracked in a sharded Rust registry (`lib/memory`) with atomic reference counts.
-* **Static Strings**: Compiler-generated string literals are registered at startup via `@llvm.global_ctors` so the runtime recognizes them as immortal static strings without raw pointer probing or pointer-floor guessing.
-* **Parameter Classification**: Database drivers and runtime helpers classify incoming values directly through `llm-memory` (`classify_value` / `with_arg_*`), cleanly separating raw integers, static string literals, heap strings, `Bytes`, and SQL `NULL` sentinels.
+* **Discovery**: Managed objects (strings, `Bytes`, SoA shapes, JSON values, handles) carry an inline `LlmRtHeader` directly before their payload (`lib/memory`) with atomic reference counts and schema-driven SoA cleanup (`RT_TYPE_SOA`).
+* **Static & Immortal Values**: Compiler-generated string literals, `I io stdin`/`stdout`/`stderr`, and `I db null` emit inline headers with `ref_cnt = LLM_RT_IMMORTAL` (`0xFFFF_FFFF`), so `llm_dup`/`llm_drop` inspect the header directly in constant time with no global table or startup constructor registration.
+* **Parameter Classification**: Database drivers and runtime helpers classify incoming values directly through `llm-memory` (`rt_probe_and_dup` / `with_arg_*`) and mandatory compile-time SoA schema column types (`SOA_COL_*`), without pointer-floor heuristics.
 
 ### Zero-Parameter Dummy Structures
 * **Discovery**: FFI parameter passing expects an active SoA pointer. You cannot pass raw integer `0` or null pointers to indicate "no parameters."
 * **Solution**: Define a dummy shape and pass its reference:
   ```llm
-  X # DummyParams val
+  X # DummyParams val:int
   ...
   L dummy N DummyParams 1
   . S $ dummy val 0 0

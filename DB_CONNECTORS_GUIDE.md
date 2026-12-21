@@ -68,7 +68,7 @@ X # DummyParams val:int
 
 ### A. Direct Connection (`connect`)
 * **Syntax**: `L conn @2 connect <driver: string> <connection_string: string>`
-* **Supported Drivers**: `"sqlite"`, `"postgresql"` / `"postgres"`, `"duckdb"` (plus legacy `"redis"` / `"mongodb"` stubs); see sections 8 and 8a.
+* **Supported Drivers**: `"sqlite"`, `"postgresql"` / `"postgres"`, `"duckdb"` (see sections 8 and 8a; unlinked/unsupported drivers such as `"redis"` or `"mongodb"` return the null sentinel `0` with error code `501` — tracked in issue #28).
 * **Linking the SQLite driver**: writing the literal `"sqlite"` in the program links it automatically. When the driver name comes from configuration (`connect env "DB_DRIVER" ...`), add `I sqlite enabled`; without it, `connect` fails with 501.
 * **Example**:
   ```llm

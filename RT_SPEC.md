@@ -26,7 +26,7 @@ The parser expands `rt` at parse time into a generated per-request dispatcher fu
   * When compiled with `--debug-router` (or `LLM_DEBUG_ROUTER=1`), `_rt_dispatch_N` logs `raw_path: ...`, `path: ...`, and `method: ...` to stdout before dispatch.
 * **Dispatch Tree:**
   * Nested `If` (`?`) and Bitwise And (`&`) checks using anchored regex matches (`sr`) against `^METHOD$` and the compiled path regex (`:param` segments become `[^/]+`).
-  * For each `:param` at segment index `idx`, the dispatcher passes `sp $ path "/" idx` as an additional argument after `> req`.
+  * For each `:param` at segment index `idx` (0-based across `/`-separated segments including the leading empty segment before `/`), the dispatcher passes `sp $ path "/" idx` as an additional argument after `> req`.
   * Falls through to `@1 fallback > req` when no route matches.
 
 ### 2.2 Entry Point & Concurrency

@@ -50,6 +50,7 @@ long io_stderr(void) {
 
 long llm_read(long handle) {
     if (!handle) {
+        llm_set_error(400, "io read: null handle");
         return 0;
     }
     LlmRtHeader* header = (LlmRtHeader*)(handle - sizeof(LlmRtHeader));
@@ -60,25 +61,35 @@ long llm_read(long handle) {
                 return llm_http_server_accept((HttpServer*)handle);
             }
         }
+        llm_set_error(400, "io read: unsupported socket handle");
         return 0;
     }
     if (header->magic == LLM_RT_MAGIC && header->type == RT_TYPE_FILE) {
         LlmFile* lf = (LlmFile*)handle;
         if (!lf->fp) {
+            llm_set_error(400, "io read: closed file handle");
             return 0;
         }
         char stack_buf[4096];
         if (!fgets(stack_buf, sizeof(stack_buf), lf->fp)) {
+            if (ferror(lf->fp)) {
+                llm_set_error(500, "io read: %s", strerror(errno));
+            } else {
+                llm_clear_error();
+            }
             return 0;
         }
         stack_buf[strcspn(stack_buf, "\n")] = 0;
+        llm_clear_error();
         return (long)llm_rt_strdup(stack_buf);
     }
+    llm_set_error(400, "io read: invalid handle");
     return 0;
 }
 
 long llm_write(long handle, long s) {
     if (!handle || !s) {
+        llm_set_error(400, "io write: null handle or data");
         return 0;
     }
     LlmRtHeader* header = (LlmRtHeader*)(handle - sizeof(LlmRtHeader));
@@ -89,11 +100,13 @@ long llm_write(long handle, long s) {
                 return llm_http_server_respond((HttpRequest*)handle, (char*)s);
             }
         }
+        llm_set_error(400, "io write: unsupported socket handle");
         return 0;
     }
     if (header->magic == LLM_RT_MAGIC && header->type == RT_TYPE_FILE) {
         LlmFile* lf = (LlmFile*)handle;
         if (!lf->fp) {
+            llm_set_error(400, "io write: closed file handle");
             return 0;
         }
         char* src = (char*)s;
@@ -102,8 +115,14 @@ long llm_write(long handle, long s) {
         if (lf->fp == stdout || lf->fp == stderr) {
             fflush(lf->fp);
         }
+        if (written < len && ferror(lf->fp)) {
+            llm_set_error(500, "io write: %s", strerror(errno));
+        } else {
+            llm_clear_error();
+        }
         return (long)written;
     }
+    llm_set_error(400, "io write: invalid handle");
     return 0;
 }
 

@@ -44,10 +44,19 @@ long llm_loc(long s, long p) {
 long llm_reg(long s, long r) {
     char* src = (char*)s;
     char* re = (char*)r;
-    if (!src || !re) return 0;
+    if (!src || !re) {
+        llm_set_error(400, "regex: null input");
+        return 0;
+    }
     regex_t regex;
     int reti = regcomp(&regex, re, REG_EXTENDED);
-    if (reti) return 0;
+    if (reti) {
+        char errbuf[256];
+        regerror(reti, &regex, errbuf, sizeof(errbuf));
+        llm_set_error(400, "regex: %s", errbuf);
+        return 0;
+    }
+    llm_clear_error();
     reti = regexec(&regex, src, 0, NULL, 0);
     regfree(&regex);
     return reti == 0 ? 1 : 0;

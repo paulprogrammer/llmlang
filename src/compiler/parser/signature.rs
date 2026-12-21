@@ -71,7 +71,7 @@ impl SignatureResolver for FsSignatureResolver {
             return Ok("@ffi\n: open 2 -> handle path:str mode:str\n: close 1 -> int h:handle\n".to_string());
         }
         if module == "crypto" {
-            return Ok("@ffi\n: sign 2 -> str data:str key:str\n: verify 3 -> int data:str sig:str key:str\n: encrypt 2 -> str data:str key:str\n: decrypt 2 -> str data:str key:str\n".to_string());
+            return Ok("@ffi\n: sign 2 -> str key:str data:str\n: verify 3 -> int key:str sig:str data:str\n: encrypt 2 -> str key:str data:str\n: decrypt 2 -> str key:str data:str\n".to_string());
         }
         if module == "cms" {
             return Ok("@ffi\n: unwrap 2 -> str data:str key:str\n".to_string());
@@ -292,9 +292,58 @@ mod tests {
     fn resolves_builtin_modules_and_missing_module_e017() {
         let r = FsSignatureResolver;
         for m in ["io", "http", "db", "json", "file", "crypto", "cms", "num", "err", "bytes"] {
-            let sig = parse_signature(&r.resolve(m, &[], "test.llm").unwrap()).unwrap();
+            let src = r.resolve(m, &[], "test.llm").unwrap();
+            let sig = parse_signature(&src).unwrap();
             assert!(sig.ffi);
+            assert!(!sig.funcs.is_empty());
         }
         assert_eq!(r.resolve("no_such_mod_xyz", &[], "test.llm"), Err("E017".to_string()));
+    }
+
+    #[test]
+    fn abi_freeze_validates_crypto_signatures_and_codegen_llmi_roundtrip() {
+        use crate::compiler::codegen::CodeGen;
+        use crate::compiler::hir::lower::lower_module;
+        use crate::compiler::lexer::Lexer;
+        use crate::compiler::parser::Parser;
+        use crate::Config;
+        use inkwell::context::Context;
+
+        let r = FsSignatureResolver;
+        let crypto_src = r.resolve("crypto", &[], "test.llm").unwrap();
+        assert!(crypto_src.contains(": sign 2 -> str key:str data:str"), "{}", crypto_src);
+        assert!(crypto_src.contains(": verify 3 -> int key:str sig:str data:str"), "{}", crypto_src);
+        let crypto_sig = parse_signature(&crypto_src).unwrap();
+        assert_eq!(
+            crypto_sig.params["verify"],
+            vec![
+                ParamType::Kind(FieldType::Str),
+                ParamType::Kind(FieldType::Str),
+                ParamType::Kind(FieldType::Str),
+            ]
+        );
+
+        let src = "X # Entry id:int amount:money ratio:f64 active:bool payload:bytes raw:json title:str\n\
+                   X : inspect:Entry row:Entry scale:f64 h:handle\n    $ row\n";
+        let mut parser = Parser::new(Lexer::new(src), "entry_abi.llm".to_string()).unwrap();
+        let exprs = parser.parse_module().unwrap();
+        let ctx = Context::create();
+        let cg = CodeGen::new(&ctx, "entry_abi.llm", Config::default());
+        let hir = lower_module(&exprs, &cg.lower_options(false, HashMap::new(), HashMap::new())).unwrap();
+        cg.emit_hir_module(&hir).unwrap();
+        let llmi = cg.emit_signature_file();
+        let reparsed = parse_signature(&llmi).unwrap();
+        assert_eq!(reparsed.shapes.len(), 1);
+        assert_eq!(reparsed.shapes[0].0, "Entry");
+        assert_eq!(reparsed.shapes[0].2.len(), 7);
+        assert_eq!(
+            reparsed.params["inspect"],
+            vec![
+                ParamType::Shape("Entry".to_string()),
+                ParamType::Kind(FieldType::F64),
+                ParamType::Handle,
+            ]
+        );
+        assert_eq!(reparsed.returns["inspect"], ParamType::Shape("Entry".to_string()));
     }
 }

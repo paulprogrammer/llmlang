@@ -33,7 +33,7 @@
   * `(` : Read. `( handle` (takes a `handle`: `I io stdin`, `fo`, `I file open`, or HTTP server; raw fds `0`/`1`/`2` are rejected with E024).
   * `)` : Write. `) handle string` (takes a `handle`: `I io stdout`, `I io stderr`, `fo`, `I file open`, or HTTP request, plus a `str`).
   * `str` : Stringify. `str int|f64` -> string.
-  * `sp` : Split. `sp str delim idx` returns field `idx` (from 0) of `str` split on `delim`, matched as a literal string. Empty fields are skipped (`sp "/orders/7" "/" 0` is `"orders"`; `sp "a,,b" "," 1` is `"b"`); an index past the last field gives `""`.
+  * `sp` : Split. `sp str delim idx` returns field `idx` (from 0) of `str` split on `delim`, matched as a literal string. Empty fields are preserved (`sp "/orders/7" "/" 0` is `""`, `2` is `"7"`; `sp "a,,b" "," 1` is `""`, `2` is `"b"`); an index past the last field gives `""`.
   * `jp` : Pack (Columnar SoA JSON). `jp inst` -> JSON string (`{"col":[...]}`).
   * `jpo` : Pack Object (Row-oriented single row). `jpo inst idx` -> JSON object string (`{"col":val,...}`, or `"null"` if empty/out-of-bounds).
   * `jpa` : Pack Array (Row-oriented all rows). `jpa inst` -> JSON array of objects (`[{...},...]` or `"[]"` if empty).
@@ -135,7 +135,7 @@ Import symbols by module and name (`I mod sym`), then call them by bare symbol n
 | `db` | `connect 2 -> handle driver:str conn:str`, `connect_binding 2 -> handle driver:str binding:str`, `query 4 -> any_shape db:handle sql:str shape:str params:any_shape`, `exec 3 -> int db:handle sql:str params:any_shape`, `insert 3 -> int db:handle table:str rows:any_shape`, `get 4 -> any_shape db:handle table:str shape:str key:any_shape`, `error 1 -> str db:handle`, `null 0 -> str`, `is_null 1 -> bool v:str` |
 | `json` | `parse 1 -> handle s:str`, `stringify 1 -> str h:handle`, `get_int 2 -> int h:handle key:str`, `get_float 2 -> f64 h:handle key:str`, `get_str 2 -> str h:handle key:str`, `get_obj 2 -> handle h:handle key:str`, `get_arr 2 -> handle h:handle key:str`, `arr_len 1 -> int h:handle`, `arr_get 2 -> handle h:handle idx:int` |
 | `bytes` | `from_str 1 -> bytes s:str`, `to_str 1 -> str b:bytes`, `len 1 -> int b:bytes`, `at 2 -> int b:bytes idx:int`, `slice 3 -> bytes b:bytes off:int len:int`, `concat 2 -> bytes a:bytes b:bytes`, `eq 2 -> bool a:bytes b:bytes`, `find 2 -> int hay:bytes needle:bytes`, `rfind 2 -> int hay:bytes needle:bytes`, `b64url 1 -> str b:bytes`, `b64 1 -> str b:bytes`, `from_b64url 1 -> bytes s:str`, `from_b64 1 -> bytes s:str`, `hex 1 -> str b:bytes`, `from_hex 1 -> bytes s:str`, `read_file 2 -> bytes path:str max_len:int`, `write_file 2 -> int path:str b:bytes` |
-| `crypto` | `sign 2 -> str data:str key:str`, `verify 3 -> int data:str sig:str key:str`, `encrypt 2 -> str data:str key:str`, `decrypt 2 -> str data:str key:str` |
+| `crypto` | `sign 2 -> str key:str data:str`, `verify 3 -> int key:str sig:str data:str`, `encrypt 2 -> str key:str data:str`, `decrypt 2 -> str key:str data:str` |
 | `cms` | `unwrap 2 -> str data:str key:str` |
 
 ## 4. Examples (Dense)
@@ -168,7 +168,8 @@ Always prefer columnar access. Instead of an array of objects, use a single inst
 *   **Recoverable:** Wrap risky code in trap (`^`).
 *   **Panics unwind:** a panic runs back to the nearest trap (or the task's root, which ends the task), and every frame on the way releases what it owns: bound values, values passed in, and temporaries of the expression being evaluated (an earlier argument, the left side of `sc`, a `map` or `flt` result under construction). In an HTTP handler the server answers 500 and nothing the request touched leaks. A panic with no trap on the main thread prints its message and exits 1 without unwinding. C components release through cleanup handlers compiled with `-fexceptions`; Rust components never call back into llmlang code, so no Rust frame is ever unwound.
 *   **Result Pattern:** Return `0` (null) for soft failures (common in `ju` JSON unpack).
-*   **Last Error:** Runtime and component calls that fail set a per-task error. `I err code` (HTTP-style: 400, 401, 404, 409, 413, 503...), `I err msg`, `I err clear`.
+*   **Last Error:** Runtime and component calls (`file open`, `io`, `sr` regex compilation, `json parse`, `db`, `num`, `crypto`, `cms`, `tls`, `fetch`) that fail set a per-task error (`I err code` with HTTP-style codes 400, 401, 403, 404, 409, 413, 501, 503..., `I err msg`, `I err clear`) and clear it on success.
+*   **Graceful Bounded Shutdown:** Before `main` returns, `llm_runtime_shutdown` drains queued compute (`llm_fork`) and blocking worker tasks up to `LLM_SHUTDOWN_TIMEOUT_MS` (default `5000` ms), flushes pending OTel emissions, and cancels/terminates coroutine service carriers.
 *   **Numeric Parsing & Money/Float Conversions:** `I num ...`: see §3f. Bad input returns `0`/`0.0` with error 400; success clears the error (`? @0 code` right after). `I json get_float` returns a true `f64`; convert to `money` explicitly with `I num to_money`.
 *   **Bytes:** `I bytes ...`: see §3f. `find`/`rfind hay needle` return an offset or -1 and work on binary data; `sf` stops at the first NUL.
 

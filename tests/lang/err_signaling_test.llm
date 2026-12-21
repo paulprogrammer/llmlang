@@ -1,0 +1,40 @@
+// Error Signaling Integration Test (file, regex, json, unlinked db)
+I file open
+I json parse
+I db connect
+I err code
+I err msg
+I err clear
+
+: main:int
+    // 1. Missing file sets 404
+    L f @2 open "/nonexistent_llmlang_path_xyz.txt" "r"
+    L c1 @0 code
+    L m1 @0 msg
+    . ? = $ c1 404 0 ! "Expected 404 on missing file open"
+    . ? = sl $ m1 0 ! "Expected error message on missing file open" 0
+
+    // 2. Clear resets error state
+    . @0 clear
+    . ? = @0 code 0 0 ! "Expected err clear to reset code to 0"
+
+    // 3. Invalid regex sets 400
+    L r sr "abc" "[invalid"
+    L c2 @0 code
+    L m2 @0 msg
+    . ? = $ c2 400 0 ! "Expected 400 on invalid regex"
+    . ? = sl $ m2 0 ! "Expected error message on invalid regex" 0
+
+    // 4. Invalid JSON sets 400
+    L j @1 parse "{bad"
+    L c3 @0 code
+    L m3 @0 msg
+    . ? = $ c3 400 0 ! "Expected 400 on malformed JSON"
+    . ? = sl $ m3 0 ! "Expected error message on malformed JSON" 0
+
+    // 5. Unlinked DB driver sets 501
+    L d @2 connect "redis" "redis://127.0.0.1:6379"
+    L c4 @0 code
+    . ? = $ c4 501 0 ! "Expected 501 on unlinked DB driver"
+
+    0

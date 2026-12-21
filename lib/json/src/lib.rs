@@ -92,17 +92,27 @@ fn with_json<R>(handle: i64, f: impl FnOnce(i64, &Value) -> R) -> Option<R> {
 #[no_mangle]
 pub extern "C" fn json_parse(str_ptr: i64) -> i64 {
     rt::guard("json_parse", 0, || {
-        let Some(val) = rt::with_arg_cstr_str(str_ptr, |s| serde_json::from_str::<Value>(s).ok())
-            .flatten()
-        else {
-            return 0;
+        let parsed = rt::with_arg_cstr_str(str_ptr, |s| serde_json::from_str::<Value>(s));
+        let val = match parsed {
+            Some(Ok(v)) => v,
+            Some(Err(e)) => {
+                rt::set_error(400, &format!("json parse: {}", e));
+                return 0;
+            }
+            None => {
+                rt::set_error(400, "json parse: null or invalid utf-8 input");
+                return 0;
+            }
         };
         let boxed = Box::into_raw(Box::new(val));
         let h = json_handle(boxed, 0);
         if h == 0 {
             // SAFETY: `json_handle` failed so `boxed` is still uniquely owned here.
             drop(unsafe { Box::from_raw(boxed) });
+            rt::set_error(500, "json parse: allocation failed");
+            return 0;
         }
+        rt::clear_error();
         h
     })
 }
@@ -265,5 +275,21 @@ mod tests {
         rt::drop_value(arr);
         rt::drop_value(root);
         rt::drop_value(root_str);
+    }
+
+    #[test]
+    fn json_parse_sets_error_on_invalid_and_clears_on_valid() {
+        let bad = rt::new_string("{not json");
+        assert_eq!(json_parse(bad), 0);
+        assert_eq!(rt::error_code(), 400);
+        assert!(rt::error_msg().contains("json parse"), "{}", rt::error_msg());
+
+        let good = rt::new_string("{\"ok\":true}");
+        let h = json_parse(good);
+        assert_ne!(h, 0);
+        assert_eq!(rt::error_code(), 0);
+        rt::drop_value(h);
+        rt::drop_value(good);
+        rt::drop_value(bad);
     }
 }

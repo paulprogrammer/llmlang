@@ -2,30 +2,12 @@
 
 Items discussed and agreed or proposed, not yet built. Ordered by priority within each section; each line names where the detail lives. Finished work goes in `CHANGELOG.md`, not here.
 
-## Decisions needed first
+## Tracked Enhancements (GitHub Issues)
 
-- **`sp` and empty fields.** It skips empty fields, which path routing depends on. If CSV semantics are wanted, add a separate operator instead of changing `sp`.
-- **Thread-pool shutdown** (maturity finding #37, remainder). Decide what happens to queued work at exit: drain, cancel, or abandon.
+- **Key/value & document datastore components (Redis/Valkey, MongoDB):** GitHub issue #28.
+- **Automatic vector/matrix compute hoisting (CPU SIMD, CUDA, Vulkan):** GitHub issue #27.
 
-## Memory model
-
-- **Finish requiring typed parameters.** `handle`, declared/inferred return types, `.llmi` `-> type` propagation, stdlib annotations (`lib/jwt.llm`, `lib/otel.llm`, component `.llmi`s), and `W002` warnings on untyped parameters are in place. Next: annotate the remaining ~200 untyped test functions until `W002` count is 0, then promote `W002` to a compile error before 1.0.
-
-## Rust-first runtime
-
-New runtime code is Rust unless a C dependency forces otherwise. Core runtime and component ports are complete (`bytes`, `join`, `spool`, `store`, `sqlite`, `fetch`, `pg`, `duckdb`, `json`, `db`, `memory`, `http`, `tasks` in `lib/llm-components`). Remaining C to delete or replace later:
-
-- The OpenCL loader (until the GPU component replaces it) and the unused Redis and Mongo stub drivers.
-
-## GPU compute
-
-`SPEC-gpu-compute.md`, phases 1 to 5. The current OpenCL path never runs on the GPU:
-
-- **Wrong flag constant.** The driver defines `CL_MEM_WRITE_ONLY` as `1<<3`, which is `CL_MEM_USE_HOST_PTR`, so every call fails with -37 and falls back to the CPU. Verified on the RTX 5070: with the constant fixed, the kernel runs correctly for 20k and 10M elements.
-- **Kernels never generated.** The compiler only translates template functions, so no kernel is produced for ordinary functions.
-- **Library loaded from the working directory.** The runtime falls back to loading `./libllm_opencl.so` relative to the working directory. Remove that lookup or pin it to the executable's directory.
-
-Later phases: OpenCL component with kernel cache and cost model, then a Vulkan backend (reaches the Radeon 860M, which has no OpenCL).
+*(Resolved pre-1.0 items moved to `CHANGELOG.md` / commit history: per-expression source spans & zero-panic diagnostics, OpenSSL 3 `lib/tls` & `lib/crypto` migration + mbedtls removal (#26), empty-preserving `sp`, bounded worker-pool drain & service carrier shutdown, standardized error signaling, `.llmi` 1.0 ABI validation, and removal of dead C stubs and the broken OpenCL prototype.)*
 
 ## Runtime and platform
 
