@@ -42,6 +42,9 @@ pub struct Manifest {
     /// Module/symbol imports (`"module:symbol"` or `"module:*"`) that
     /// automatically imply this component.
     pub implies_imports: Vec<String>,
+    /// Optional dynamically loaded DB driver shared library (`lib*.so` / `*.dylib`)
+    /// relative to the component directory; preloaded at startup via `dlopen`.
+    pub plugin: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -179,6 +182,12 @@ pub fn parse_manifest(text: &str, dir: &Path) -> Result<Manifest, String> {
             return Err(format!("source '{}' must be relative to the component directory", s));
         }
     }
+    let plugin = get_str("plugin")?;
+    if let Some(p) = &plugin {
+        if p.is_empty() || p.contains("..") || Path::new(p).is_absolute() {
+            return Err(format!("plugin '{}' must be relative to the component directory", p));
+        }
+    }
     Ok(Manifest {
         name,
         dir: dir.to_path_buf(),
@@ -193,6 +202,7 @@ pub fn parse_manifest(text: &str, dir: &Path) -> Result<Manifest, String> {
         implies_drivers: get_list("implies_drivers")?,
         implies_prefixes: get_list("implies_prefixes")?,
         implies_imports: get_list("implies_imports")?,
+        plugin,
     })
 }
 
@@ -489,6 +499,18 @@ pub fn render_plan(components: &[Manifest]) -> String {
         if let Some(sym) = &c.init {
             out.push_str(&format!("INIT {}\n", sym));
         }
+        if let Some(p) = &c.plugin {
+            let abs_dir = if c.dir.is_absolute() {
+                c.dir.clone()
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(&c.dir))
+                    .unwrap_or_else(|_| c.dir.clone())
+            };
+            let joined = abs_dir.join(p);
+            let resolved = std::fs::canonicalize(&joined).unwrap_or(joined);
+            out.push_str(&format!("PLUGIN {}\n", resolved.display()));
+        }
         out.push_str("END\n");
     }
     out
@@ -541,7 +563,7 @@ mod tests {
         write_component(
             &vendor,
             "custom_kv",
-            "name = \"custom_kv\"\nimplies_drivers = [\"custom_kv\"]\n",
+            "name = \"custom_kv\"\nimplies_drivers = [\"custom_kv\"]\nplugin = \"libcustom_kv.so\"\n",
         );
         // Earlier -I path overrides pg with a custom implementation.
         write_component(
@@ -552,7 +574,11 @@ mod tests {
         let paths = vec![vendor.display().to_string(), bundled.display().to_string()];
 
         let src = "I db connect\n: main:int\n    L c @2 connect \"custom_kv\" \"addr\"\n    0\n";
-        assert_eq!(discover_implied_components(src, &paths), vec!["custom_kv"]);
+        let implied = discover_implied_components(src, &paths);
+        assert_eq!(implied, vec!["custom_kv"]);
+        let kv_plan = render_plan(&resolve(&implied, &paths).unwrap());
+        assert!(kv_plan.contains("PLUGIN "), "expected PLUGIN line in plan: {}", kv_plan);
+        assert!(kv_plan.contains("libcustom_kv.so"), "{}", kv_plan);
 
         let gcs_src = ": main:int\n    L b @1 open \"gs://bucket/prefix\"\n    0\n";
         assert_eq!(discover_implied_components(gcs_src, &paths), vec!["store_gcs"]);

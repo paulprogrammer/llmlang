@@ -175,6 +175,28 @@ assert "\"serverInfo\"" in line, line
 ' "$SYM_BIN/llm-mcp" || { echo "FAIL prebuilt/llm-mcp initialize" >&2; exit 1; }
 echo "[PASS] prebuilt/llm-mcp"
 
+# 8b. Public 3P Driver SDK header bundled & compiles a working plugin without cargo
+if [ ! -f "$INSTALL/include/llmlang_driver.h" ]; then
+    echo "FAIL prebuilt/driver-sdk: include/llmlang_driver.h missing" >&2
+    exit 1
+fi
+CC_SDK="${LLM_CC:-$(command -v clang || command -v cc || command -v gcc)}"
+SDK_EXT=".so"
+SDK_MAC_FLAGS=""
+if [ "$(uname -s)" = "Darwin" ]; then
+    SDK_EXT=".dylib"
+    SDK_MAC_FLAGS="-undefined dynamic_lookup"
+fi
+"$CC_SDK" -O2 -shared -fPIC -I"$INSTALL/include" \
+    "$ROOT/tests/integration/driver_plugin/mock3p_driver.c" \
+    $SDK_MAC_FLAGS -o "$WORK/libmock3p_sdk$SDK_EXT"
+chmod 755 "$WORK/libmock3p_sdk$SDK_EXT"
+run_in_work "$SYM_BIN/llm-clang" "$ROOT/tests/integration/driver_plugin/driver_plugin_app.llm" -o "$WORK/driver_plugin_sdk"
+DRIVER_TEST_MODE=positive MOCK3P_SO="$WORK/libmock3p_sdk$SDK_EXT" \
+    run_in_work "$WORK/driver_plugin_sdk" | grep -q "POSITIVE_OK" \
+    || { echo "FAIL prebuilt/driver-sdk positive run failed" >&2; exit 1; }
+echo "[PASS] prebuilt/driver-sdk"
+
 # 9. Negative check: --sanitize on read-only binary install must fail cleanly
 set +e
 san_err="$(LLM_SANITIZE=1 run_in_work "$SYM_BIN/llm-clang" "$WORK/hello.llm" -o "$WORK/hello_san" 2>&1)"

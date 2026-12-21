@@ -570,7 +570,7 @@ else
             "[SKIP]"*) echo -e "${YELLOW:-}[SKIP]${NC} san:${line#\[SKIP\] }" ;;
             *) echo "$line" ;;
         esac
-    done < <(LLM_TEST_JOBS="$JOBS" LLM_SANITIZE=1 LLM_SUITES="${LLM_SAN_SUITES:-http_server,jose,multipart,store,guards,pg,e2e_payables,duckdb}" tests/integration/run_integration.sh 2>&1)
+    done < <(LLM_TEST_JOBS="$JOBS" LLM_SANITIZE=1 LLM_SUITES="${LLM_SAN_SUITES:-http_server,jose,multipart,store,guards,pg,e2e_payables,duckdb,driver_plugin}" tests/integration/run_integration.sh 2>&1)
 fi
 
 # Cleanup library objects and signatures

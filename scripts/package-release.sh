@@ -135,6 +135,10 @@ if command -v strip >/dev/null 2>&1; then
 fi
 
 echo "4. Copying client library interfaces and stdlib modules..."
+if [ -f "$ROOT/include/llmlang_driver.h" ]; then
+    mkdir -p "$OUT/include"
+    cp -f "$ROOT/include/llmlang_driver.h" "$OUT/include/llmlang_driver.h"
+fi
 for f in "$ROOT"/lib/*.llm "$ROOT"/lib/*.llmi; do
     [ -f "$f" ] && cp -f "$f" "$OUT/lib/"
 done
@@ -169,7 +173,7 @@ arch=$(uname -m)
 libc=$LIBC_KIND
 core_native_libs=$NATIVE_LIBS
 rust_features=$ALL_FEATS
-archives=libllm_rt.a,libllm_components.a,components/libcrypto.a,components/libtls.a
+archives=libllm_rt.a,libllm_components.a
 EOF
 
 chmod -R a+rX "$OUT"

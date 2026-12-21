@@ -120,6 +120,18 @@ fn remaining_ms(deadline: std::time::Instant) -> u64 {
         .as_millis() as u64
 }
 
+static SHUTDOWN_HOOKS: std::sync::Mutex<Vec<fn()>> = std::sync::Mutex::new(Vec::new());
+
+/// Registers a teardown callback invoked at the end of `llm_runtime_shutdown`
+/// after worker pools, OTel, and coroutine carriers have stopped.
+pub fn register_shutdown_hook(hook: fn()) {
+    let mut g = SHUTDOWN_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    let ptr = hook as usize;
+    if !g.iter().any(|&h| (h as usize) == ptr) {
+        g.push(hook);
+    }
+}
+
 /// Bounded graceful shutdown: drains compute and blocking worker pools up to
 /// `LLM_SHUTDOWN_TIMEOUT_MS` (default 5000 ms), flushes pending OTel emissions,
 /// and cancels/terminates service carrier threads.
@@ -133,6 +145,14 @@ pub extern "C" fn llm_runtime_shutdown() {
     let _ = blocking::shutdown_blocking_pool(remaining_ms(deadline));
     let _ = otel::shutdown_otel(Some(remaining_ms(deadline)));
     let _ = scheduler::shutdown_carriers(remaining_ms(deadline).max(50));
+
+    let hooks = {
+        let g = SHUTDOWN_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+        g.clone()
+    };
+    for hook in hooks {
+        let _ = std::panic::catch_unwind(hook);
+    }
 }
 
 #[cfg(feature = "stubs")]

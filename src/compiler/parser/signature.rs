@@ -52,6 +52,7 @@ impl SignatureResolver for FsSignatureResolver {
 : insert 3 -> int db:handle table:str rows:any_shape\n\
 : get 4 -> any_shape db:handle table:str shape:str key:any_shape\n\
 : error 1 -> str db:handle\n\
+: load_driver 1 -> int path:str\n\
 : null 0 -> str\n\
 : is_null 1 -> bool v:str\n".to_string());
         }

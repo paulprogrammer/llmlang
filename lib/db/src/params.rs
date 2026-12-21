@@ -55,6 +55,29 @@ impl<'a> DbParams<'a> {
         matches!(self.0, DbParamsInner::Absent)
     }
 
+    pub fn row_count(&self) -> usize {
+        match self.0 {
+            DbParamsInner::Absent | DbParamsInner::Empty => 0,
+            DbParamsInner::Soa { view, .. } => view.len(),
+            DbParamsInner::_Marker(_) => 0,
+        }
+    }
+
+    pub fn col_count(&self) -> usize {
+        match self.0 {
+            DbParamsInner::Absent | DbParamsInner::Empty => 0,
+            DbParamsInner::Soa { view, .. } => view.nfields(),
+            DbParamsInner::_Marker(_) => 0,
+        }
+    }
+
+    pub fn col_type(&self, col: usize) -> u8 {
+        match self.0 {
+            DbParamsInner::Soa { view, .. } if col < view.nfields() => view.col_type(col),
+            _ => rt::SOA_COL_INT,
+        }
+    }
+
     pub fn get(&self, i: usize) -> DbParam {
         let DbParamsInner::Soa { view, row } = self.0 else {
             return DbParam::Int(0);

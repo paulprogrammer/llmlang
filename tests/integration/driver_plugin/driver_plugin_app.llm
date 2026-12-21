@@ -1,0 +1,119 @@
+I io stdout
+I db connect
+I db query
+I db exec
+I db insert
+I db get
+I db error
+I db null
+I db is_null
+I db load_driver
+I err code
+I err msg
+I bytes from_str
+I bytes to_str
+
+# Row k:str v:str n:int raw:bytes
+# KeyFilter k:str
+# BadRow k:str
+# Dummy x:int
+
+: run_positive:int use_load:int
+    . ? $ use_load
+        . ? = @1 load_driver env "MOCK3P_SO" 1 0 ! sc "load_driver failed: " @0 msg
+        // Idempotent reload of the same canonical path
+        . ? = @1 load_driver env "MOCK3P_SO" 1 0 ! "idempotent load_driver failed"
+        . ? = @0 code 0 0 ! "load_driver did not clear error"
+        0
+        0
+
+    // Failed connect error propagation
+    L fail_c @2 connect "mock3p" "bad://fail"
+    . ? = $ fail_c 0 0 ! "expected fail_c == 0"
+    . ? = @0 code 503 0 ! "expected 503 on bad://fail"
+
+    // Connect via primary name and alias
+    L conn @2 connect "mock3p" "mem://ok"
+    . ? = $ conn 0 ! "mock3p connect failed" 0
+    . ? = @0 code 0 0 ! "expected clear error after connect"
+
+    L alias_c @2 connect "mock3p_alt" "mem://alias"
+    . ? = $ alias_c 0 ! "mock3p_alt connect failed" 0
+
+    // Named-param INSERT (with Bytes)
+    L r1 N Row 1
+    . S $ r1 k 0 "alpha"
+    . S $ r1 v 0 "hello"
+    . S $ r1 n 0 77
+    . S $ r1 raw 0 @1 from_str "bin-payload"
+    . ? = @3 exec $ conn "INSERT INTO t VALUES (:k, :v, :n, :raw)" $ r1 1
+        0
+        ! "named exec insert failed"
+
+    // Batch insert via `db insert`, including NULL sentinel cell
+    L batch N Row 2
+    . S $ batch k 0 "beta"
+    . S $ batch v 0 @0 null
+    . S $ batch n 0 88
+    . S $ batch raw 0 @1 from_str "b2"
+    . S $ batch k 1 "gamma"
+    . S $ batch v 1 "three"
+    . S $ batch n 1 99
+    . S $ batch raw 1 @1 from_str "g3"
+    . ? = @3 insert $ conn "t" $ batch 2
+        0
+        ! "db insert batch failed"
+
+    // Error propagation from plugin + recovery
+    L dup N BadRow 1
+    . S $ dup k 0 "DUPLICATE"
+    L bad_n @3 exec $ conn "INSERT INTO t VALUES (:k)" $ dup
+    . ? lt $ bad_n 0 0 ! "expected negative exec on DUPLICATE"
+    . ? = @0 code 409 0 ! "expected 409 on DUPLICATE"
+    . ? gt sf @0 msg "duplicate key" -1 0 ! "expected error msg"
+    . ? gt sf @1 error $ conn "duplicate key" -1 0 ! "expected conn db error"
+
+    // `db get` clears last error on success and returns typed SoA rows
+    L kf N KeyFilter 1
+    . S $ kf k 0 "beta"
+    L got @4 get $ conn "t" "Row" $ kf
+    . ? = @0 code 0 0 ! "db get did not clear error"
+    . ? = sl $ got 1 0 ! "db get row count"
+    . ? = @1 is_null G $ got v 0 1 0 ! "expected SQL NULL in v"
+    . ? = G $ got n 0 88 0 ! "expected n=88"
+    L raw_s @1 to_str G $ got raw 0
+    . ? = > raw_s "b2" 0 ! "expected raw bytes b2"
+
+    // `db query` + JSON serialization (`jpa`)
+    L d N Dummy 1
+    . S $ d x 0 0
+    L all @4 query $ conn "SELECT k, v, n, raw FROM t" "Row" $ d
+    . ? = sl $ all 3 0 ! "expected 3 total rows"
+    L js jpa > all
+    . ? gt sf $ js "\"gamma\"" -1 0 ! "missing gamma in jpa"
+
+    . ) @0 stdout "POSITIVE_OK\n"
+    0
+
+: run_negative_probe:int
+    L kind env "PROBE_KIND"
+    match $ kind 3
+        "load" @1 load_driver env "PROBE_PATH"
+        "double_load"
+            . ? = @1 load_driver env "PROBE_PATH" 1 0 ! "first load failed"
+            @1 load_driver env "PROBE_PATH2"
+        "connect"
+            L c @2 connect env "PROBE_DRV" "mem://x"
+            ? = $ c 0 0 1
+        0
+
+: main:int
+    L mode env "DRIVER_TEST_MODE"
+    match $ mode 3
+        "positive" @1 run_positive 1
+        "autoload" @1 run_positive 0
+        "probe"
+            L ok @0 run_negative_probe
+            . ) @0 stdout sc "PROBE:" sc str $ ok sc ":" sc str @0 code sc ":" sc @0 msg "\n"
+            ? = $ ok 1 0 1
+        ! "unknown DRIVER_TEST_MODE"

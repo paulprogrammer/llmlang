@@ -8,6 +8,7 @@ extern crate llm_memory;
 mod binding;
 mod ffi;
 mod params;
+pub mod plugin;
 mod rows;
 
 pub use binding::llm_db_connect_binding;
@@ -17,6 +18,7 @@ pub use ffi::{
     llm_db_exec, llm_db_is_null, llm_db_null, llm_db_query, llm_db_wrap, llm_drop_db,
     register_rust_driver, with_rust_conn, wrap_rust_conn,
 };
+pub use plugin::{db_load_driver, llm_db_load_driver, llm_db_load_driver_cstr, llm_db_unload_plugins};
 pub use params::{DbConn, DbDriver, DbError, DbParam, DbParams};
 pub use rows::{
     count_csv_fields, db_rows_abort, db_rows_add, db_rows_finish, db_rows_init,

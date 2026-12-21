@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::binding::llm_db_connect_binding;
-use crate::params::{DbConn, DbDriver, DbParams};
+use crate::params::{DbConn, DbDriver, DbError, DbParams};
 
 const LLM_RT_MAGIC: u32 = 0x4C4C_4D52;
 const LLM_RT_IMMORTAL: u32 = 0xFFFF_FFFF;
@@ -37,31 +37,56 @@ static G_NULL: NullSentinel = NullSentinel {
 
 // ------------------------------------------------------------ safe Rust driver API
 
-static RUST_DRIVERS: Mutex<[Option<&'static dyn DbDriver>; 16]> = Mutex::new([None; 16]);
+struct StaticDriverRef(&'static dyn DbDriver);
 
-pub fn register_rust_driver(driver: &'static dyn DbDriver) {
-    let mut reg = RUST_DRIVERS.lock().unwrap_or_else(|e| e.into_inner());
-    for slot in reg.iter_mut() {
-        if let Some(existing) = slot {
-            if existing.name() == driver.name() {
-                *slot = Some(driver);
-                return;
-            }
-        }
+impl DbDriver for StaticDriverRef {
+    fn name(&self) -> &'static str {
+        self.0.name()
     }
-    for slot in reg.iter_mut() {
-        if slot.is_none() {
-            *slot = Some(driver);
-            return;
-        }
+
+    fn connect(&self, conn_str: &str) -> Result<Arc<dyn DbConn>, DbError> {
+        self.0.connect(conn_str)
     }
-    eprintln!("llmlang db: driver table full");
-    std::process::abort();
 }
 
-fn find_rust_driver(name: &str) -> Option<&'static dyn DbDriver> {
+static RUST_DRIVERS: Mutex<Vec<(String, Arc<dyn DbDriver>)>> = Mutex::new(Vec::new());
+
+pub fn register_rust_driver(driver: &'static dyn DbDriver) {
+    register_dynamic_driver(driver.name().to_string(), Arc::new(StaticDriverRef(driver)));
+}
+
+pub(crate) fn register_dynamic_driver(name: String, driver: Arc<dyn DbDriver>) {
+    let mut reg = RUST_DRIVERS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = reg.iter_mut().find(|(n, _)| n == &name) {
+        slot.1 = driver;
+    } else {
+        reg.push((name, driver));
+    }
+}
+
+pub(crate) fn has_registered_driver(name: &str) -> bool {
+    {
+        let reg = RUST_DRIVERS.lock().unwrap_or_else(|e| e.into_inner());
+        if reg.iter().any(|(n, _)| n == name) {
+            return true;
+        }
+    }
+    if let Ok(cname) = CString::new(name) {
+        return !db_find_driver(cname.as_ptr()).is_null();
+    }
+    false
+}
+
+pub(crate) fn unregister_dynamic_drivers(names: &[String]) {
+    let mut reg = RUST_DRIVERS.lock().unwrap_or_else(|e| e.into_inner());
+    reg.retain(|(n, _)| !names.iter().any(|drop_name| drop_name == n));
+}
+
+fn find_rust_driver(name: &str) -> Option<Arc<dyn DbDriver>> {
     let reg = RUST_DRIVERS.lock().unwrap_or_else(|e| e.into_inner());
-    reg.iter().flatten().find(|d| d.name() == name).copied()
+    reg.iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, d)| Arc::clone(d))
 }
 
 #[repr(C)]
@@ -265,6 +290,9 @@ pub extern "C" fn llm_drop_db(s: c_long) {
 // ------------------------------------------------------------ FFI entry points
 
 pub(crate) fn connect_str(driver_name: &str, conn_str: &str) -> i64 {
+    if find_rust_driver(driver_name).is_none() {
+        crate::plugin::autoload_env_once();
+    }
     if let Some(drv) = find_rust_driver(driver_name) {
         return match drv.connect(conn_str) {
             Ok(conn) => {

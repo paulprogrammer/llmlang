@@ -350,7 +350,7 @@ pub fn guard_f64<F: FnOnce() -> f64>(export: &str, on_panic: f64, f: F) -> f64 {
 
 // ---------------------------------------------------------------- tasks
 
-pub use llm_tasks::{blocking, TaskMutex, TaskWaitQueue};
+pub use llm_tasks::{blocking, register_shutdown_hook, TaskMutex, TaskWaitQueue};
 
 #[inline]
 pub fn monotonic_ns() -> i64 {

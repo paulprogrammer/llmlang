@@ -40,6 +40,7 @@ suite_ceiling() {
         pg) echo 90 ;;
         e2e_payables) echo 75 ;;
         duckdb) echo 75 ;;
+        driver_plugin) echo 45 ;;
         rust_component_units) echo 180 ;;
         *) echo 600 ;;
     esac
@@ -168,6 +169,7 @@ fi
 queue_suite jose tests/integration/jose/approvals_api.llm APPROVALS_API_BIN tests/integration/test_jose.py
 queue_suite multipart tests/integration/multipart/vendor_onboarding.llm VENDOR_APP_BIN tests/integration/test_multipart.py
 queue_suite guards tests/integration/guards/expense_api.llm EXPENSE_API_BIN tests/integration/test_guards.py
+queue_suite driver_plugin tests/integration/driver_plugin/driver_plugin_app.llm DRIVER_PLUGIN_BIN tests/integration/test_driver_plugin.py
 
 # Phase 1: build all wanted suite binaries in parallel (without competing
 # against rust_component_units's cargo build).

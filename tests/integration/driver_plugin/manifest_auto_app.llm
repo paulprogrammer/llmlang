@@ -1,0 +1,16 @@
+I io stdout
+I db connect
+I db exec
+I db query
+
+# Row k:str v:str n:int raw:bytes
+# KeyFilter k:str
+
+: main:int
+    L conn @2 connect "mock3p" "mem://manifest-auto"
+    . ? = $ conn 0 ! "manifest auto connect failed" 0
+    L fk N KeyFilter 1
+    . S $ fk k 0 "hello-manifest"
+    L q @4 query $ conn "SELECT k FROM t WHERE k = :k" "Row" $ fk
+    . ) @0 stdout sc "MANIFEST_AUTO_OK:" sc str sl > q "\n"
+    0
