@@ -147,8 +147,8 @@ pub extern "C" fn llm_runtime_shutdown() {
     let _ = scheduler::shutdown_carriers(remaining_ms(deadline).max(50));
 
     let hooks = {
-        let g = SHUTDOWN_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
-        g.clone()
+        let mut g = SHUTDOWN_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *g)
     };
     for hook in hooks {
         let _ = std::panic::catch_unwind(hook);

@@ -37,26 +37,43 @@ static G_NULL: NullSentinel = NullSentinel {
 
 // ------------------------------------------------------------ safe Rust driver API
 
-struct StaticDriverRef(&'static dyn DbDriver);
+enum ResolvedDriver {
+    Static(&'static dyn DbDriver),
+    Dynamic(Arc<dyn DbDriver>),
+}
 
-impl DbDriver for StaticDriverRef {
-    fn name(&self) -> &'static str {
-        self.0.name()
-    }
-
+impl ResolvedDriver {
     fn connect(&self, conn_str: &str) -> Result<Arc<dyn DbConn>, DbError> {
-        self.0.connect(conn_str)
+        match self {
+            ResolvedDriver::Static(d) => d.connect(conn_str),
+            ResolvedDriver::Dynamic(d) => d.connect(conn_str),
+        }
     }
 }
 
-static RUST_DRIVERS: Mutex<Vec<(String, Arc<dyn DbDriver>)>> = Mutex::new(Vec::new());
+static STATIC_RUST_DRIVERS: Mutex<[Option<&'static dyn DbDriver>; 16]> = Mutex::new([None; 16]);
+static DYNAMIC_DRIVERS: Mutex<Vec<(String, Arc<dyn DbDriver>)>> = Mutex::new(Vec::new());
 
 pub fn register_rust_driver(driver: &'static dyn DbDriver) {
-    register_dynamic_driver(driver.name().to_string(), Arc::new(StaticDriverRef(driver)));
+    let mut reg = STATIC_RUST_DRIVERS.lock().unwrap_or_else(|e| e.into_inner());
+    for slot in reg.iter_mut() {
+        if let Some(existing) = slot {
+            if existing.name() == driver.name() {
+                *slot = Some(driver);
+                return;
+            }
+        }
+    }
+    for slot in reg.iter_mut() {
+        if slot.is_none() {
+            *slot = Some(driver);
+            return;
+        }
+    }
 }
 
 pub(crate) fn register_dynamic_driver(name: String, driver: Arc<dyn DbDriver>) {
-    let mut reg = RUST_DRIVERS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = DYNAMIC_DRIVERS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(slot) = reg.iter_mut().find(|(n, _)| n == &name) {
         slot.1 = driver;
     } else {
@@ -66,7 +83,13 @@ pub(crate) fn register_dynamic_driver(name: String, driver: Arc<dyn DbDriver>) {
 
 pub(crate) fn has_registered_driver(name: &str) -> bool {
     {
-        let reg = RUST_DRIVERS.lock().unwrap_or_else(|e| e.into_inner());
+        let reg = STATIC_RUST_DRIVERS.lock().unwrap_or_else(|e| e.into_inner());
+        if reg.iter().flatten().any(|d| d.name() == name) {
+            return true;
+        }
+    }
+    {
+        let reg = DYNAMIC_DRIVERS.lock().unwrap_or_else(|e| e.into_inner());
         if reg.iter().any(|(n, _)| n == name) {
             return true;
         }
@@ -78,15 +101,24 @@ pub(crate) fn has_registered_driver(name: &str) -> bool {
 }
 
 pub(crate) fn unregister_dynamic_drivers(names: &[String]) {
-    let mut reg = RUST_DRIVERS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = DYNAMIC_DRIVERS.lock().unwrap_or_else(|e| e.into_inner());
     reg.retain(|(n, _)| !names.iter().any(|drop_name| drop_name == n));
+    if reg.is_empty() {
+        *reg = Vec::new();
+    }
 }
 
-fn find_rust_driver(name: &str) -> Option<Arc<dyn DbDriver>> {
-    let reg = RUST_DRIVERS.lock().unwrap_or_else(|e| e.into_inner());
+fn find_rust_driver(name: &str) -> Option<ResolvedDriver> {
+    {
+        let reg = STATIC_RUST_DRIVERS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(d) = reg.iter().flatten().find(|d| d.name() == name).copied() {
+            return Some(ResolvedDriver::Static(d));
+        }
+    }
+    let reg = DYNAMIC_DRIVERS.lock().unwrap_or_else(|e| e.into_inner());
     reg.iter()
         .find(|(n, _)| n == name)
-        .map(|(_, d)| Arc::clone(d))
+        .map(|(_, d)| ResolvedDriver::Dynamic(Arc::clone(d)))
 }
 
 #[repr(C)]
