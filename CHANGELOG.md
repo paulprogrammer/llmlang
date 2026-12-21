@@ -2,6 +2,18 @@
 
 All notable changes to llmlang. Versions follow [SemVer](https://semver.org/) (see `docs/design/release-and-soak.md`); entries are grouped by kind, newest release first. Commit hashes point at the change itself.
 
+## [1.0.0-rc.2] - 2026-12-21
+
+Pre-1.0 release candidate replacing fragile heuristic auto-parallelism with explicit, compiler-checked structured concurrency, typed bounded FIFO channels, and compile-time concurrency safety guards.
+
+### Added
+- **Explicit structured concurrency (`par`, `fan`, `pmap`).** Added bounded parallel join (`par <limit> <N> [name expr]... <join_body>`), parallel map-reduce (`fan <limit> <count> <idx> <task_body> <acc> <val> <init> <reduce_body>`), and columnar parallel `Shape` transform (`pmap <limit> <inst> "<field>" <fn>`), backed by a pull-based `ComputePool`, `CaptureEnv`, work reclamation, and scoped panic propagation/cancellation in `lib/tasks/src/scope.rs`. (`461af34`)
+- **Typed bounded FIFO channels (`chan:<T>`).** Added affine channel values (`chan <Type> <cap>`), blocking/timed sends & receives (`csend`, `csend_to`, `crecv`, `crecv_to`), closing (`cclose`), and length inspection (`sl`) backed by atomic-refcounted `RT_TYPE_CHAN` with `408` timeout and `499` scope-cancellation reporting (`lib/tasks/src/chan.rs`). (`461af34`)
+- **Compile-time fork-cycle and shared-`Shape` guards (`E031`, `E032`).** Added static call-graph fork-cycle detection (`E031`) unless bounded via opt-in `M "max_fork_depth" N` (`1..=16`), literal bound validation (`1..=1024`), and outer-captured `Shape` mutation rejection (`E032`) in `src/compiler/analysis/concurrency.rs`, plus per-task `LlmTaskTls` isolation (`IsolatedTaskTlsGuard`) and clean pool shutdown in `lib/tasks`. (`461af34`)
+
+### Removed
+- **Heuristic auto-parallelism (`--parallel`, `threads.c`).** Deleted implicit compiler auto-forking (`is_pure()`, `complexity()`, `--parallel` / `parallel_threshold`) and `src/runtime/threads.c`; retained runtime worker sizing (`--threads`/`--queue`, `LLM_THREADS`). (`461af34`)
+
 ## [1.0.0-rc.1] - 2026-12-21
 
 Pre-1.0 release candidate freezing the `1.x` language/ABI contract (`STABILITY.md`), adding dynamic 3rd-party DB driver plugins, transparent per-thread regex caching, cross-architecture FP state parity, compiler fuzz/depth hardening, build caching, and consolidated documentation.
