@@ -346,3 +346,63 @@ fn test_router_debug_prints_gated() {
     assert!(debug_dump.contains("path: "), "missing path debug print: {}", debug_dump);
     assert!(debug_dump.contains("method: "), "missing method debug print: {}", debug_dump);
 }
+
+#[test]
+fn test_cli_help_and_emit_sig_llmi() {
+    use std::process::Command;
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let help = Command::new(env!("CARGO_BIN_EXE_llmlang"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert_eq!(help.status.code(), Some(0));
+    let help_out = String::from_utf8_lossy(&help.stdout);
+    assert!(help_out.contains("--emit-sig"), "missing --emit-sig in help:\n{}", help_out);
+    assert!(help_out.contains(".llmi"), "missing .llmi in help:\n{}", help_out);
+    assert!(!help_out.contains(".llms"), "stale .llms in help:\n{}", help_out);
+    assert!(!help_out.contains("--parallel"), "stale --parallel in help:\n{}", help_out);
+
+    let dir = std::env::temp_dir().join(format!("llmlang-emit-sig-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = Cleanup(dir.clone());
+
+    let src = dir.join("sample.llm");
+    std::fs::write(&src, "X : inc:int x:int\n    + $ x 1\n").unwrap();
+
+    // Standalone `--emit-sig` writes `<input>.llmi`
+    let sig_only = Command::new(env!("CARGO_BIN_EXE_llmlang"))
+        .arg(&src)
+        .arg("--emit-sig")
+        .output()
+        .unwrap();
+    assert_eq!(sig_only.status.code(), Some(0), "{}", String::from_utf8_lossy(&sig_only.stderr));
+    let src_llmi = dir.join("sample.llm.llmi");
+    assert!(src_llmi.exists(), "expected {:?} to be created", src_llmi);
+    assert!(!dir.join("sample.llm.llms").exists());
+    let sig_text = std::fs::read_to_string(&src_llmi).unwrap();
+    assert!(sig_text.contains(": inc 1 -> int x:int"), "unexpected sig:\n{}", sig_text);
+
+    // `-o <dir>/out.o --emit-sig` writes `<dir>/out.llmi`
+    let obj_out = dir.join("out.o");
+    let obj_run = Command::new(env!("CARGO_BIN_EXE_llmlang"))
+        .arg(&src)
+        .arg("--emit-sig")
+        .arg("-o")
+        .arg(&obj_out)
+        .output()
+        .unwrap();
+    assert_eq!(obj_run.status.code(), Some(0), "{}", String::from_utf8_lossy(&obj_run.stderr));
+    let out_llmi = dir.join("out.llmi");
+    assert!(out_llmi.exists(), "expected {:?} to be created", out_llmi);
+    assert!(!dir.join("out.llms").exists());
+    let out_sig_text = std::fs::read_to_string(&out_llmi).unwrap();
+    assert!(out_sig_text.contains(": inc 1 -> int x:int"), "unexpected sig:\n{}", out_sig_text);
+}

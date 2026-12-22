@@ -27,10 +27,9 @@ SUBCOMMANDS:
 OPTIONS:
     -o <OUTPUT>         Path to the output file (object file by default)
     -S, --emit-ir       Emit LLVM IR to stdout or to the file specified by -o
-    --emit-sig          Emit structural signature file (.llms) for indexing
+    --emit-sig          Emit structural interface/signature file (.llmi) for indexing
     -c, --config <FILE> Path to a JSON configuration file
     -I <PATH>           Add a directory to the module search path
-    --parallel <NUM>    Set the complexity threshold for auto-parallelism (default: 50)
     --threads <NUM>     Set the number of worker threads (default: 8)
     --queue <NUM>       Set the thread pool queue size (default: 64)
     --target <TRIPLE>   Emit code for another target (e.g. aarch64-unknown-linux-gnu;
