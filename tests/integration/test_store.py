@@ -344,6 +344,7 @@ class GcsStoreTests(StoreContract, unittest.TestCase):
         os.chmod(spool, 0o700)
         cls.env = {"APP_PORT": "0", "STORE_URL": f"gs://acme-invoices/archive/2026?credentials={cls.keyfile}",
                    "STORE_GCS_ENDPOINT": cls.gcs.base, "LLM_SPOOL_DIR": spool, "LLM_STORE_LIST_PAGE": "3",
+                   "LLM_FETCH_ALLOW_PRIVATE_NET": "1",
                    "STORE_GCS_RETRY_BASE_MS": "10", "STORE_GCS_RESUMABLE_THRESHOLD": str(1024 * 1024),
                    "STORE_GCS_CHUNK_BYTES": str(256 * 1024), "LLM_HTTP_MAX_BODY": str(10 * 1024 * 1024)}
         cls.srv = Server(cls.env, bin_path=BIN, port_var="APP_PORT")
@@ -480,6 +481,7 @@ class GcsCredentialTests(unittest.TestCase):
         os.chmod(spool, 0o700)
         srv = Server({"APP_PORT": "0", "STORE_URL": "gs://acme-invoices", "STORE_GCS_ENDPOINT": gcs.base,
                       "GCE_METADATA_HOST": f"127.0.0.1:{gcs.port}", "GOOGLE_APPLICATION_CREDENTIALS": "",
+                      "LLM_FETCH_ALLOW_PRIVATE_NET": "1",
                       "LLM_SPOOL_DIR": spool}, bin_path=BIN, port_var="APP_PORT")
         try:
             self.assertEqual(srv.get("/invoices/MD-1", "PUT", b"%PDF", {})[0], 201)
@@ -496,7 +498,8 @@ class GcsCredentialTests(unittest.TestCase):
         keyfile = os.path.join(tempfile.mkdtemp(), "key.json")
         gcs.write_key_file(keyfile, imposter)
         srv = Server({"APP_PORT": "0", "STORE_URL": f"gs://acme-invoices?credentials={keyfile}",
-                      "STORE_GCS_ENDPOINT": gcs.base}, bin_path=BIN, port_var="APP_PORT")
+                      "STORE_GCS_ENDPOINT": gcs.base, "LLM_FETCH_ALLOW_PRIVATE_NET": "1"},
+                     bin_path=BIN, port_var="APP_PORT")
         try:
             status, _, body = srv.get("/invoices/X")
             self.assertEqual(status, 403)

@@ -35,6 +35,7 @@ pub(crate) struct PgConfig {
     pub password: String,
     pub dbname: String,
     pub sslmode: SslMode,
+    pub sslmode_explicit: bool,
     pub sslrootcert: Option<String>,
     pub sslcert: Option<String>,
     pub sslkey: Option<String>,
@@ -121,12 +122,13 @@ pub(crate) fn parse_pg_url(url: &str) -> Result<PgConfig, String> {
         .or_else(|| std::env::var("PGDATABASE").ok().filter(|s| !s.is_empty()))
         .unwrap_or_else(|| user.clone());
 
-    let mut sslmode = std::env::var("PGSSLMODE")
+    let env_sslmode = std::env::var("PGSSLMODE")
         .ok()
         .filter(|s| !s.is_empty())
         .map(|s| SslMode::parse(&s))
-        .transpose()?
-        .unwrap_or(SslMode::Prefer);
+        .transpose()?;
+    let mut sslmode_explicit = env_sslmode.is_some();
+    let mut sslmode = env_sslmode.unwrap_or(SslMode::Prefer);
     let mut sslrootcert = std::env::var("PGSSLROOTCERT")
         .ok()
         .filter(|s| !s.is_empty());
@@ -161,7 +163,10 @@ pub(crate) fn parse_pg_url(url: &str) -> Result<PgConfig, String> {
                 "user" => user = v,
                 "password" => password = v,
                 "dbname" => dbname = v,
-                "sslmode" => sslmode = SslMode::parse(&v)?,
+                "sslmode" => {
+                    sslmode = SslMode::parse(&v)?;
+                    sslmode_explicit = true;
+                }
                 "sslrootcert" => {
                     if !v.is_empty() {
                         sslrootcert = Some(v);
@@ -207,6 +212,7 @@ pub(crate) fn parse_pg_url(url: &str) -> Result<PgConfig, String> {
         password,
         dbname,
         sslmode,
+        sslmode_explicit,
         sslrootcert,
         sslcert,
         sslkey,
@@ -280,7 +286,12 @@ mod tests {
         assert_eq!(cfg.port, 15432);
         assert_eq!(cfg.dbname, "ledger");
         assert_eq!(cfg.sslmode, SslMode::VerifyFull);
+        assert!(cfg.sslmode_explicit);
         assert_eq!(cfg.sslrootcert.as_deref(), Some("/tmp/ca.crt"));
+
+        let cfg_implicit = parse_pg_url("postgresql://localhost/ledger").unwrap();
+        assert_eq!(cfg_implicit.sslmode, SslMode::Prefer);
+        assert!(!cfg_implicit.sslmode_explicit);
 
         assert!(parse_pg_url("mysql://ap@localhost/ledger").is_err());
         assert!(parse_pg_url("postgresql://localhost:notaport/db").is_err());

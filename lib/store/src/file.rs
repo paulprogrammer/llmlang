@@ -443,36 +443,41 @@ impl FileStore {
     }
 
     fn list_json(&self, prefix: &str, token: &str, max: i64) -> String {
-        let mut entries: Vec<(String, i64)> = Vec::new();
-        walk_dir(&self.base, "", &mut entries);
-        entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        let base = self.base.clone();
+        let prefix = prefix.to_string();
+        let token = token.to_string();
+        rt::blocking(move || {
+            let mut entries: Vec<(String, i64)> = Vec::new();
+            walk_dir(&base, "", &prefix, &mut entries);
+            entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
 
-        let mut items = Vec::new();
-        let mut last: Option<&str> = None;
-        let mut more = false;
-        for (k, sz) in &entries {
-            if !k.starts_with(prefix) {
-                continue;
+            let mut items = Vec::new();
+            let mut last: Option<&str> = None;
+            let mut more = false;
+            for (k, sz) in &entries {
+                if !k.starts_with(&prefix) {
+                    continue;
+                }
+                if !token.is_empty() && k.as_bytes() <= token.as_bytes() {
+                    continue;
+                }
+                if items.len() as i64 == max {
+                    more = true;
+                    break;
+                }
+                items.push(serde_json::json!({
+                    "key": k,
+                    "size": *sz,
+                }));
+                last = Some(k.as_str());
             }
-            if !token.is_empty() && k.as_bytes() <= token.as_bytes() {
-                continue;
-            }
-            if items.len() as i64 == max {
-                more = true;
-                break;
-            }
-            items.push(serde_json::json!({
-                "key": k,
-                "size": *sz,
-            }));
-            last = Some(k.as_str());
-        }
-        let next = if more { last.unwrap_or("") } else { "" };
-        serde_json::json!({
-            "items": items,
-            "next_page_token": next,
+            let next = if more { last.unwrap_or("") } else { "" };
+            serde_json::json!({
+                "items": items,
+                "next_page_token": next,
+            })
+            .to_string()
         })
-        .to_string()
     }
 
     fn del_key(&self, key: &str) -> Result<(), (i32, String)> {
@@ -496,7 +501,7 @@ impl FileStore {
     }
 }
 
-fn walk_dir(base: &Path, rel: &str, out: &mut Vec<(String, i64)>) {
+fn walk_dir(base: &Path, rel: &str, prefix: &str, out: &mut Vec<(String, i64)>) {
     let dir = if rel.is_empty() {
         base.to_path_buf()
     } else {
@@ -523,8 +528,11 @@ fn walk_dir(base: &Path, rel: &str, out: &mut Vec<(String, i64)>) {
         };
         let ft = meta.file_type();
         if ft.is_dir() {
-            walk_dir(base, &child, out);
-        } else if ft.is_file() {
+            let dir_prefix = format!("{}/", child);
+            if prefix.is_empty() || dir_prefix.starts_with(prefix) || prefix.starts_with(&dir_prefix) {
+                walk_dir(base, &child, prefix, out);
+            }
+        } else if ft.is_file() && child.starts_with(prefix) {
             out.push((child, meta.len() as i64));
         }
     }

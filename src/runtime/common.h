@@ -11,6 +11,7 @@
 #include <setjmp.h>
 #include <stdatomic.h>
 #include <stddef.h>
+#include <stdint.h>
 
 typedef struct llm_trap_frame {
     jmp_buf buf;
@@ -352,6 +353,7 @@ __attribute__((weak)) long llm_http_get_header(long req_ptr, long name_ptr);
 __attribute__((weak)) void llm_drop_json(long s);
 typedef struct {
     FILE* fp;
+    pthread_mutex_t lock;
 } LlmFile;
 
 __attribute__((weak)) long llm_file_open(long path, long mode);

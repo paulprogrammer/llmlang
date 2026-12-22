@@ -216,19 +216,105 @@ fn emission_flusher_thread() {
     }
 }
 
-#[no_mangle]
-pub extern "C" fn llm_emit_async(ty: c_long, arg1: c_long, arg2: c_long, arg3: c_long) -> c_long {
+fn json_escape_into(out: &mut String, s: &str) {
+    use std::fmt::Write;
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+}
+
+fn emission_queue_max() -> usize {
+    std::env::var("LLM_OTEL_QUEUE_MAX")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|v| v.clamp(1, 1_048_576))
+        .unwrap_or(16384)
+}
+
+fn drop_emission_task_args(ty: c_long, arg1: c_long, arg2: c_long, arg3: c_long) {
+    if ty == 1 || ty == 3 {
+        if arg1 != 0 {
+            llm_memory::drop_val(arg1);
+        }
+        if arg2 != 0 {
+            llm_memory::drop_val(arg2);
+        }
+        if arg3 != 0 {
+            llm_memory::drop_val(arg3);
+        }
+    } else if ty == 2 {
+        if arg1 != 0 {
+            llm_memory::drop_val(arg1);
+        }
+    } else if ty == 4 {
+        if arg1 != 0 {
+            llm_memory::drop_val(arg1);
+        }
+        if arg2 != 0 {
+            llm_memory::drop_val(arg2);
+        }
+    }
+}
+
+fn emit_async_owned(ty: c_long, arg1: c_long, arg2: c_long, arg3: c_long) -> c_long {
+    let max_q = emission_queue_max();
     let mut st = G_EMISSION.lock().unwrap_or_else(|e| e.into_inner());
+    if st.queue.len() >= max_q {
+        drop(st);
+        drop_emission_task_args(ty, arg1, arg2, arg3);
+        return 0;
+    }
     if st.worker.is_none() {
         st.shutdown = false;
-        if let Ok(handle) = std::thread::Builder::new().spawn(emission_flusher_thread) {
-            st.alive = true;
-            st.worker = Some(handle);
+        match std::thread::Builder::new().spawn(emission_flusher_thread) {
+            Ok(handle) => {
+                st.alive = true;
+                st.worker = Some(handle);
+            }
+            Err(_) => {
+                drop(st);
+                drop_emission_task_args(ty, arg1, arg2, arg3);
+                return 0;
+            }
         }
     }
     st.queue.push_back(EmissionTask { ty, arg1, arg2, arg3 });
     G_EMISSION_CV.notify_one();
     0
+}
+
+#[no_mangle]
+pub extern "C" fn llm_emit_async(ty: c_long, arg1: c_long, arg2: c_long, arg3: c_long) -> c_long {
+    let (a1, a2, a3) = if ty == 1 || ty == 3 {
+        (
+            if arg1 != 0 { llm_memory::dup(arg1) } else { 0 },
+            if arg2 != 0 { llm_memory::dup(arg2) } else { 0 },
+            if arg3 != 0 { llm_memory::dup(arg3) } else { 0 },
+        )
+    } else if ty == 2 {
+        (if arg1 != 0 { llm_memory::dup(arg1) } else { 0 }, 0, 0)
+    } else if ty == 4 {
+        (
+            if arg1 != 0 { llm_memory::dup(arg1) } else { 0 },
+            if arg2 != 0 { llm_memory::dup(arg2) } else { 0 },
+            0,
+        )
+    } else {
+        (arg1, arg2, arg3)
+    };
+    emit_async_owned(ty, a1, a2, a3)
 }
 
 pub(crate) fn shutdown_otel(timeout_ms: Option<u64>) -> bool {
@@ -290,17 +376,19 @@ pub extern "C" fn llm_otel_emit_span(name_ptr: c_long, start: c_long, end: c_lon
         String::from_utf8_lossy(b).into_owned()
     })
     .unwrap_or_default();
+    let mut escaped_name = String::with_capacity(name.len());
+    json_escape_into(&mut escaped_name, &name);
     let json = format!(
         "{{\"trace_id\":\"{}\",\"span_id\":\"{}\",\"name\":\"{}\",\"start_time\":{},\"end_time\":{}}}",
-        trace_id, span_id, name, start, end
+        trace_id, span_id, escaped_name, start, end
     );
     let payload = new_rt_string(&json);
     match std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT") {
         Ok(endpoint) if !endpoint.is_empty() => {
-            llm_emit_async(3, new_rt_string("POST"), new_rt_string(&endpoint), payload);
+            emit_async_owned(3, new_rt_string("POST"), new_rt_string(&endpoint), payload);
         }
         _ => {
-            llm_emit_async(2, payload, 0, 0);
+            emit_async_owned(2, payload, 0, 0);
         }
     }
 }

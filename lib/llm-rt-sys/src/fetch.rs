@@ -15,6 +15,8 @@ pub struct FetchRequest<'a> {
     pub upload: Option<UploadRange<'a>>,
     pub timeout_ms: i64,
     pub max_response: usize,
+    /// Internal-only opt-out for trusted platform endpoints (e.g., GCE metadata).
+    pub allow_private: bool,
 }
 
 impl<'a> FetchRequest<'a> {
@@ -27,6 +29,7 @@ impl<'a> FetchRequest<'a> {
             upload: None,
             timeout_ms: 30_000,
             max_response: 0,
+            allow_private: false,
         }
     }
     pub fn header(mut self, name: &str, value: &str) -> Self {
@@ -35,6 +38,10 @@ impl<'a> FetchRequest<'a> {
     }
     pub fn body(mut self, b: &'a [u8]) -> Self {
         self.body = Some(b);
+        self
+    }
+    pub fn allow_private(mut self, allow: bool) -> Self {
+        self.allow_private = allow;
         self
     }
 }

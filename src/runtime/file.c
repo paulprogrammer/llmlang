@@ -23,6 +23,13 @@ long llm_file_open(long path, long mode) {
         llm_set_error(500, "file open: allocation failed");
         return 0;
     }
+    if (pthread_mutex_init(&lf->lock, NULL) != 0) {
+        fclose(fp);
+        lf->fp = NULL;
+        llm_drop((long)lf);
+        llm_set_error(500, "file open: mutex init failed");
+        return 0;
+    }
     lf->fp = fp;
     llm_clear_error();
     return (long)lf;
@@ -44,10 +51,12 @@ long file_close(long handle) {
             return 0;
         }
         LlmFile* lf = (LlmFile*)handle;
+        pthread_mutex_lock(&lf->lock);
         if (lf->fp) {
             fclose(lf->fp);
             lf->fp = NULL;
         }
+        pthread_mutex_unlock(&lf->lock);
         llm_clear_error();
         return 0;
     }

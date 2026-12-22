@@ -23,7 +23,7 @@ impl SignatureResolver for FsSignatureResolver {
 : respond 2 -> int req:handle data:str\n\
 : decode 1 -> str s:str\n\
 : get_header 2 -> str req:handle name:str\n\
-: serve_rt 2 -> int srv:handle dispatch:int\n\
+: serve_rt 2 -> int srv:handle dispatch:fn\n\
 : set_limit 3 -> int srv:handle name:str value:int\n\
 : reply 4 -> int req:handle status:int headers:str body:str\n\
 : reply_bytes 4 -> int req:handle status:int headers:str body:bytes\n\
@@ -41,7 +41,7 @@ impl SignatureResolver for FsSignatureResolver {
 : set_ctx_handle 3 -> int req:handle key:str value:handle\n\
 : guard_reset 0 -> int\n\
 : guard_deny 1 -> int req:handle\n\
-: set_guard_deny 1 -> int fn_ptr:int\n".to_string());
+: set_guard_deny 1 -> int fn_ptr:fn\n".to_string());
         }
         if module == "db" {
             return Ok("@ffi\n\

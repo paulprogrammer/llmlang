@@ -1,8 +1,9 @@
+use crate::parse::{is_field_vchar, is_tchar};
 use crate::server::HttpServer;
 use llm_rt_sys as rt;
 use std::ffi::{c_char, c_int, c_long, c_void};
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicPtr, Ordering};
@@ -32,8 +33,8 @@ pub(crate) fn tls_ops() -> Option<&'static LlmTlsOps> {
     unsafe { p.as_ref() }
 }
 
-pub(crate) fn listen_tcp(port: u16) -> Option<(TcpListener, i32)> {
-    let listener = match TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)) {
+pub(crate) fn listen_tcp(addr: (IpAddr, u16)) -> Option<(TcpListener, i32)> {
+    let listener = match TcpListener::bind(SocketAddr::new(addr.0, addr.1)) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("listen: {}", e);
@@ -44,7 +45,7 @@ pub(crate) fn listen_tcp(port: u16) -> Option<(TcpListener, i32)> {
         eprintln!("nonblocking: {}", e);
         return None;
     }
-    let local_port = listener.local_addr().map(|a| a.port() as i32).unwrap_or(port as i32);
+    let local_port = listener.local_addr().map(|a| a.port() as i32).unwrap_or(addr.1 as i32);
     Some((listener, local_port))
 }
 
@@ -305,6 +306,35 @@ pub(crate) fn has_header_line(headers: Option<&[u8]>, name: &[u8]) -> bool {
     false
 }
 
+pub(crate) fn validate_reply_headers(headers: &[u8]) -> bool {
+    if memchr::memchr(b'\r', headers).is_some() || memchr::memchr(b'\0', headers).is_some() {
+        return false;
+    }
+    for line in headers.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let Some(colon) = memchr::memchr(b':', line) else {
+            return false;
+        };
+        let name = &line[..colon];
+        if name.is_empty() || !name.iter().all(|&b| is_tchar(b)) {
+            return false;
+        }
+        if name.eq_ignore_ascii_case(b"Content-Length")
+            || name.eq_ignore_ascii_case(b"Transfer-Encoding")
+            || name.eq_ignore_ascii_case(b"Connection")
+        {
+            return false;
+        }
+        let val = &line[colon + 1..];
+        if !val.iter().all(|&b| is_field_vchar(b)) {
+            return false;
+        }
+    }
+    true
+}
+
 pub(crate) fn conn_reply(
     c: &mut HttpConn,
     mut status: c_int,
@@ -316,8 +346,8 @@ pub(crate) fn conn_reply(
         return false;
     }
     if let Some(h) = headers {
-        if memchr::memchr(b'\r', h).is_some() {
-            return false; // header injection guard
+        if !validate_reply_headers(h) {
+            return false; // header injection / framing guard
         }
     }
     c.responded = true;
@@ -418,5 +448,13 @@ mod tests {
         assert_eq!(reason_phrase(413), "Content Too Large");
         assert_eq!(reason_phrase(431), "Request Header Fields Too Large");
         assert_eq!(reason_phrase(999), "Status");
+
+        assert!(validate_reply_headers(b"X-Ok: hello\nContent-Type: application/json"));
+        assert!(!validate_reply_headers(b"X-Bad: a\r\nSet-Cookie: x=1"));
+        assert!(!validate_reply_headers(b"X-Null: a\x00b"));
+        assert!(!validate_reply_headers(b"NoColonHeader"));
+        assert!(!validate_reply_headers(b"Content-Length: 99"));
+        assert!(!validate_reply_headers(b"Transfer-Encoding: chunked"));
+        assert!(!validate_reply_headers(b"Connection: keep-alive"));
     }
 }

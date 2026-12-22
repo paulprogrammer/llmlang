@@ -452,6 +452,7 @@ pub extern "C" fn bytes_write_file(path: c_long, b: c_long) -> c_long {
                 .write(true)
                 .create(true)
                 .truncate(true)
+                .custom_flags(libc::O_NOFOLLOW)
                 .mode(0o644)
                 .open(Path::new(OsStr::from_bytes(path_bytes)))
             else {

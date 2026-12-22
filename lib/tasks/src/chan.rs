@@ -12,7 +12,7 @@ use std::mem::size_of;
 use std::sync::{Arc, OnceLock};
 
 use llm_memory::{
-    drop_val, rt_alloc, rt_is_type, rt_register_type_bytes,
+    drop_val, rt_alloc, rt_probe_and_dup, rt_register_type_bytes,
 };
 
 use crate::scheduler::llm_monotonic_ns;
@@ -90,11 +90,29 @@ pub fn chan_rt_type() -> u32 {
     *CHAN_RT_TYPE.get_or_init(|| rt_register_type_bytes(b"chan\0", Some(llm_drop_chan)))
 }
 
+struct ChanRefGuard {
+    ptr: c_long,
+    owned: bool,
+}
+
+impl Drop for ChanRefGuard {
+    fn drop(&mut self) {
+        if self.owned {
+            drop_val(self.ptr);
+        }
+    }
+}
+
 fn chan_from_handle(ch: c_long) -> Option<Arc<ChannelInner>> {
-    if ch == 0 || !rt_is_type(ch, chan_rt_type()) {
+    if ch == 0 {
         return None;
     }
-    // SAFETY: `rt_is_type` verified `ch` has a live `chan` header and caller borrows `ch` across the call.
+    let (ty, owned) = rt_probe_and_dup(ch)?;
+    let _guard = ChanRefGuard { ptr: ch, owned };
+    if ty != chan_rt_type() {
+        return None;
+    }
+    // SAFETY: `probe_and_dup` verified `ch` is a live `chan` handle pinned by `_guard`.
     unsafe {
         let inner_ptr = (*(ch as *const LlmChanBox)).inner;
         if inner_ptr.is_null() {

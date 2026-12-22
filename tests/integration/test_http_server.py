@@ -138,7 +138,7 @@ class HttpServerTests(unittest.TestCase):
         cls.upstream.daemon_threads = True
         threading.Thread(target=cls.upstream.serve_forever, daemon=True).start()
         os.environ["UPSTREAM_URL"] = f"http://127.0.0.1:{cls.upstream.server_address[1]}/inventory/slow"
-        cls.srv = Server()
+        cls.srv = Server({"LLM_FETCH_ALLOW_PRIVATE_NET": "1"})
 
     @classmethod
     def tearDownClass(cls):
@@ -332,6 +332,29 @@ class HttpServerTests(unittest.TestCase):
         self.assertNotIn(b"Set-Cookie", out)
         self.assertIn(b"rejected unsafe header", out)
 
+    def test_duplicate_host_rejected(self):
+        out = self.srv.raw(b"GET /health HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\n\r\n")
+        self.assertEqual(status_of(out), 400)
+
+    def test_bare_lf_rejected_in_head_and_chunked(self):
+        out1 = self.srv.raw(b"GET /health HTTP/1.1\nHost: x\r\n\r\n")
+        self.assertEqual(status_of(out1), 400)
+        out2 = self.srv.raw(b"GET /health HTTP/1.1\r\nHost: x\n\r\n")
+        self.assertEqual(status_of(out2), 400)
+        out3 = self.srv.raw(
+            b"POST /orders HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1\na\r\n0\n\r\n"
+        )
+        self.assertEqual(status_of(out3), 400)
+
+    def test_ssrf_blocks_loopback_upstream_by_default(self):
+        srv = Server({"LLM_FETCH_ALLOW_PRIVATE_NET": "0"})
+        try:
+            status, _, body = srv.get("/slow")
+            self.assertEqual(status, 200)
+            self.assertEqual(body, b"")
+        finally:
+            srv.stop()
+
 
 class PanicTests(unittest.TestCase):
     """Panicking handlers, on a server of their own.
@@ -443,7 +466,10 @@ class ShutdownTests(unittest.TestCase):
     def test_sigterm_drains_in_flight_requests(self):
         upstream = ThreadingHTTPServer(("127.0.0.1", 0), SlowInventory)
         threading.Thread(target=upstream.serve_forever, daemon=True).start()
-        srv = Server({"UPSTREAM_URL": f"http://127.0.0.1:{upstream.server_address[1]}/x"})
+        srv = Server({
+            "UPSTREAM_URL": f"http://127.0.0.1:{upstream.server_address[1]}/x",
+            "LLM_FETCH_ALLOW_PRIVATE_NET": "1",
+        })
         try:
             result = {}
 

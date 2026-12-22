@@ -143,6 +143,43 @@ fn check_crc(g: &Gcs, resp: &rt::FetchResponse, key: &str, expected: &str) -> Re
     fail(502, format!("integrity check failed for '{}': sent crc32c {}, GCS stored {}", key, expected, got.unwrap_or_else(|| "none".into())))
 }
 
+pub(crate) fn validate_session_uri(session: &str, ep: &str) -> bool {
+    if session.is_empty()
+        || session
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    let ep = ep.trim_end_matches('/');
+    let Some((ep_scheme, ep_rest)) = ep.split_once("://") else {
+        return false;
+    };
+    let Some((sess_scheme, sess_rest)) = session.split_once("://") else {
+        return false;
+    };
+    if !sess_scheme.eq_ignore_ascii_case(ep_scheme) {
+        return false;
+    }
+    let ep_auth_end = ep_rest.find(['/', '?', '#']).unwrap_or(ep_rest.len());
+    let sess_auth_end = sess_rest.find(['/', '?', '#']).unwrap_or(sess_rest.len());
+    let ep_auth = &ep_rest[..ep_auth_end];
+    let sess_auth = &sess_rest[..sess_auth_end];
+    if ep_auth.is_empty() || !sess_auth.eq_ignore_ascii_case(ep_auth) {
+        return false;
+    }
+    let ep_path = &ep_rest[ep_auth_end..];
+    if ep_path.is_empty() {
+        return true;
+    }
+    let sess_tail = &sess_rest[sess_auth_end..];
+    sess_tail.starts_with(ep_path)
+        && matches!(
+            sess_tail.as_bytes().get(ep_path.len()).copied(),
+            None | Some(b'/') | Some(b'?')
+        )
+}
+
 pub(crate) fn put(g: &Gcs, key: &str, content: Content, ctype: &str, crc: u32) -> Result<(), Fail> {
     let expected = crc32c_b64(crc);
     let total = content.len();
@@ -177,6 +214,9 @@ pub(crate) fn put(g: &Gcs, key: &str, content: Content, ctype: &str, crc: u32) -
         return status_fail(&resp, "start resumable upload");
     }
     let session = resp.header("Location").ok_or(Fail { code: 502, msg: "resumable upload: no session URI".into() })?;
+    if !validate_session_uri(&session, &endpoint()) {
+        return fail(502, "resumable upload: session URI origin mismatch");
+    }
     let quantum = 256 * 1024;
     let chunk = ((env_u64("STORE_GCS_CHUNK_BYTES", 8 << 20) as i64 / quantum).max(1)) * quantum;
     let mut offset = 0i64;
@@ -351,5 +391,18 @@ mod tests {
         assert_eq!(committed(&empty), 0);
         let partial = rt::FetchResponse::new(308, Vec::new(), "Range: bytes=0-4095\r\n".into());
         assert_eq!(committed(&partial), 4096);
+    }
+
+    #[test]
+    fn validates_resumable_session_origin() {
+        let ep = "https://storage.googleapis.com";
+        assert!(validate_session_uri(
+            "https://storage.googleapis.com/upload/storage/v1/b/bkt/o?uploadType=resumable&upload_id=abc",
+            ep
+        ));
+        assert!(!validate_session_uri("https://evil.example.com/upload", ep));
+        assert!(!validate_session_uri("https://storage.googleapis.com.evil.com/upload", ep));
+        assert!(!validate_session_uri("http://storage.googleapis.com/upload", ep));
+        assert!(!validate_session_uri("https://storage.googleapis.com/upload\r\nX-Hdr: 1", ep));
     }
 }

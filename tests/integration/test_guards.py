@@ -67,13 +67,24 @@ class Guards(unittest.TestCase):
             "type": "about:blank",
             "title": "Unauthorized",
             "status": 401,
-            "detail": "missing API key",
+            "detail": "unauthorized",
             "instance": "/expenses/EXP-7",
         })
 
     def test_wrong_key_is_401(self):
         status, prob, _ = self.problem("/expenses/EXP-7", **{**OK, "x-api-key": "k3y"})
-        self.assertEqual((status, prob["title"], prob["detail"]), (401, "Unauthorized", "invalid API key"))
+        self.assertEqual((status, prob["title"], prob["detail"]), (401, "Unauthorized", "unauthorized"))
+
+    def test_duplicate_auth_header_is_denied(self):
+        raw = (
+            f"GET /expenses/EXP-7 HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            f"x-api-key: {KEY}\r\nx-api-key: wrong\r\nConnection: close\r\n\r\n"
+        ).encode()
+        resp = self.srv.raw(raw)
+        head, _, body = resp.partition(b"\r\n\r\n")
+        self.assertTrue(head.startswith(b"HTTP/1.1 401 "), head)
+        prob = json.loads(body)
+        self.assertEqual(prob["detail"], "unauthorized")
 
     def test_guard_without_error_denies_with_default_403(self):
         status, prob, _ = self.problem("/expenses/EXP-7", **{**OK, "x-tenant": "globex"})
@@ -90,19 +101,20 @@ class Guards(unittest.TestCase):
     def test_role_guard_denies_missing_and_lookalike_roles(self):
         for roles in ("", "clerk", "approvers", "pre-approver"):
             status, prob, _ = self.problem("/expenses/EXP-7/approve", "POST", **OK, **{"x-roles": roles})
-            self.assertEqual((status, prob["detail"]), (403, "requires role approver"), roles)
+            self.assertEqual((status, prob["detail"]), (403, "forbidden"), roles)
+            self.assertNotIn("requires role", prob["detail"])
 
     def test_first_denial_wins(self):
         # No key and no role: svc (first) answers; the role guard never runs.
         status, prob, _ = self.problem("/expenses/EXP-7/approve", "POST", **{"x-tenant": "acme"})
-        self.assertEqual((status, prob["detail"]), (401, "missing API key"))
+        self.assertEqual((status, prob["detail"]), (401, "unauthorized"))
         # Key but unknown tenant: tenant (second) answers before role (third).
         status, prob, _ = self.problem("/expenses/EXP-7/approve", "POST", **{**OK, "x-tenant": "globex"})
         self.assertEqual((status, prob["detail"]), (403, "forbidden"))
 
     def test_guarded_handler_called_directly_is_still_guarded(self):
         status, prob, _ = self.problem("/summary/EXP-9")
-        self.assertEqual((status, prob["detail"]), (401, "missing API key"))
+        self.assertEqual((status, prob["detail"]), (401, "unauthorized"))
         self.assertEqual(self.call("/summary/EXP-9", **OK)[:2], (200, "acme|payroll-sync|EXP-9"))
 
     def test_unknown_route_is_404(self):
@@ -193,7 +205,7 @@ class Guards(unittest.TestCase):
         def one(i):
             if i % 3 == 0:
                 status, prob, _ = self.problem("/expenses/EXP-1")
-                return status == 401 and prob["detail"] == "missing API key"
+                return status == 401 and prob["detail"] == "unauthorized"
             return self.call("/expenses/EXP-1", **OK)[:2] == (200, "acme|payroll-sync|EXP-1")
 
         with concurrent.futures.ThreadPoolExecutor(12) as pool:

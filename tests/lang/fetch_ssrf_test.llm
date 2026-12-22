@@ -1,0 +1,17 @@
+// SSRF default protection: loopback and metadata endpoints are blocked by default.
+I http fetch
+I err code
+I err msg
+
+: main:int
+    L r1 http "GET" "http://127.0.0.1:8080/" ""
+    L c1 @0 code
+    L r2 @4 fetch "GET" "http://169.254.169.254/latest/meta-data/" "" ""
+    L c2 @0 code
+    L m2 @0 msg
+    . ? = sl $ r1 0 0 ! "loopback GET should fail closed"
+    . ? = $ c1 403 0 ! "loopback GET should set error 403"
+    . ? = sl $ r2 0 0 ! "metadata fetch should fail closed"
+    . ? = $ c2 403 0 ! "metadata fetch should set error 403"
+    . ? lt sf $ m2 "blocked private/reserved" 0 ! "error msg should mention blocked address" 0
+    0

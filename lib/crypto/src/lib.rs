@@ -8,6 +8,15 @@ use openssl::rand::rand_bytes;
 use openssl::sign::{Signer, Verifier};
 use openssl::symm::{decrypt_aead, encrypt_aead, Cipher};
 use std::ffi::c_long;
+use std::sync::atomic::{compiler_fence, Ordering};
+
+fn zeroize(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid mutable byte in `buf`.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
 
 fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -47,15 +56,18 @@ pub extern "C" fn llm_crypto_component_init() {
 #[no_mangle]
 pub extern "C" fn crypto_sign(key_ptr: c_long, data_ptr: c_long) -> c_long {
     rt::guard("crypto_sign", 0, || {
-        let Some(key_pem) = rt::with_arg_cstr_bytes(key_ptr as i64, |b| b.to_vec()) else {
+        let Some(mut key_pem) = rt::with_arg_cstr_bytes(key_ptr as i64, |b| b.to_vec()) else {
             rt::set_error(400, "crypto sign: null key");
             return 0;
         };
         let Some(data) = rt::with_arg_bytes(data_ptr as i64, |b| b.to_vec()) else {
+            zeroize(&mut key_pem);
             rt::set_error(400, "crypto sign: null data");
             return 0;
         };
-        let pkey = match PKey::private_key_from_pem(&key_pem) {
+        let pkey = PKey::private_key_from_pem(&key_pem);
+        zeroize(&mut key_pem);
+        let pkey = match pkey {
             Ok(k) => k,
             Err(e) => {
                 rt::set_error(400, &format!("crypto sign: invalid private key: {}", e));
@@ -140,36 +152,43 @@ pub extern "C" fn crypto_verify(key_ptr: c_long, sig_ptr: c_long, data_ptr: c_lo
 #[no_mangle]
 pub extern "C" fn crypto_encrypt(key_ptr: c_long, data_ptr: c_long) -> c_long {
     rt::guard("crypto_encrypt", 0, || {
-        let Some(key_hex) = rt::with_arg_cstr_bytes(key_ptr as i64, |b| b.to_vec()) else {
+        let Some(mut key_hex) = rt::with_arg_cstr_bytes(key_ptr as i64, |b| b.to_vec()) else {
             rt::set_error(400, "crypto encrypt: null key");
             return 0;
         };
         let Some(data) = rt::with_arg_bytes(data_ptr as i64, |b| b.to_vec()) else {
+            zeroize(&mut key_hex);
             rt::set_error(400, "crypto encrypt: null data");
             return 0;
         };
-        let Some(key) = hex_decode(&key_hex) else {
+        let key_opt = hex_decode(&key_hex);
+        zeroize(&mut key_hex);
+        let Some(mut key) = key_opt else {
             rt::set_error(400, "crypto encrypt: key must be valid hex");
             return 0;
         };
         if key.len() != 32 {
+            zeroize(&mut key);
             rt::set_error(400, "crypto encrypt: key must be 32 bytes (64 hex chars)");
             return 0;
         }
         let mut iv = [0u8; 12];
         if let Err(e) = rand_bytes(&mut iv) {
+            zeroize(&mut key);
             rt::set_error(500, &format!("crypto encrypt: rng failed: {}", e));
             return 0;
         }
         let mut tag = [0u8; 16];
-        match encrypt_aead(
+        let enc_res = encrypt_aead(
             Cipher::aes_256_gcm(),
             &key,
             Some(&iv),
             &[],
             &data,
             &mut tag,
-        ) {
+        );
+        zeroize(&mut key);
+        match enc_res {
             Ok(ct) => {
                 rt::clear_error();
                 let mut out = String::with_capacity((iv.len() + tag.len() + ct.len()) * 2);
@@ -189,39 +208,47 @@ pub extern "C" fn crypto_encrypt(key_ptr: c_long, data_ptr: c_long) -> c_long {
 #[no_mangle]
 pub extern "C" fn crypto_decrypt(key_ptr: c_long, enc_ptr: c_long) -> c_long {
     rt::guard("crypto_decrypt", 0, || {
-        let Some(key_hex) = rt::with_arg_cstr_bytes(key_ptr as i64, |b| b.to_vec()) else {
+        let Some(mut key_hex) = rt::with_arg_cstr_bytes(key_ptr as i64, |b| b.to_vec()) else {
             rt::set_error(400, "crypto decrypt: null key");
             return 0;
         };
         let Some(enc_hex) = rt::with_arg_cstr_bytes(enc_ptr as i64, |b| b.to_vec()) else {
+            zeroize(&mut key_hex);
             rt::set_error(400, "crypto decrypt: null ciphertext");
             return 0;
         };
-        let Some(key) = hex_decode(&key_hex) else {
+        let key_opt = hex_decode(&key_hex);
+        zeroize(&mut key_hex);
+        let Some(mut key) = key_opt else {
             rt::set_error(400, "crypto decrypt: invalid hex key");
             return 0;
         };
         if key.len() != 32 {
+            zeroize(&mut key);
             rt::set_error(400, "crypto decrypt: key must be 32 bytes (64 hex chars)");
             return 0;
         }
         let Some(raw) = hex_decode(&enc_hex) else {
+            zeroize(&mut key);
             rt::set_error(400, "crypto decrypt: invalid hex ciphertext");
             return 0;
         };
         if raw.len() < 12 + 16 {
+            zeroize(&mut key);
             rt::set_error(400, "crypto decrypt: truncated ciphertext");
             return 0;
         }
         let (iv, rest) = raw.split_at(12);
         let (tag, ct) = rest.split_at(16);
-        match decrypt_aead(Cipher::aes_256_gcm(), &key, Some(iv), &[], ct, tag) {
+        let dec_res = decrypt_aead(Cipher::aes_256_gcm(), &key, Some(iv), &[], ct, tag);
+        zeroize(&mut key);
+        match dec_res {
             Ok(plain) => {
                 rt::clear_error();
                 rt::new_string_bytes(&plain) as c_long
             }
-            Err(e) => {
-                rt::set_error(400, &format!("crypto decrypt: auth/decrypt failed: {}", e));
+            Err(_) => {
+                rt::set_error(400, "crypto decrypt: decryption failed");
                 0
             }
         }
@@ -235,15 +262,18 @@ pub extern "C" fn cms_unwrap(env_ptr: c_long, key_ptr: c_long) -> c_long {
             rt::set_error(400, "cms unwrap: null envelope");
             return 0;
         };
-        let Some(key_pem) = rt::with_arg_cstr_bytes(key_ptr as i64, |b| b.to_vec()) else {
+        let Some(mut key_pem) = rt::with_arg_cstr_bytes(key_ptr as i64, |b| b.to_vec()) else {
             rt::set_error(400, "cms unwrap: null private key");
             return 0;
         };
         let Some(der) = hex_decode(&env_hex) else {
+            zeroize(&mut key_pem);
             rt::set_error(400, "cms unwrap: invalid hex DER payload");
             return 0;
         };
-        let pkey = match PKey::private_key_from_pem(&key_pem) {
+        let pkey = PKey::private_key_from_pem(&key_pem);
+        zeroize(&mut key_pem);
+        let pkey = match pkey {
             Ok(k) => k,
             Err(e) => {
                 rt::set_error(400, &format!("cms unwrap: invalid private key PEM: {}", e));
@@ -262,8 +292,8 @@ pub extern "C" fn cms_unwrap(env_ptr: c_long, key_ptr: c_long) -> c_long {
                 rt::clear_error();
                 rt::new_string_bytes(&plain) as c_long
             }
-            Err(e) => {
-                rt::set_error(400, &format!("cms unwrap: decryption failed: {}", e));
+            Err(_) => {
+                rt::set_error(400, "cms unwrap: decryption failed");
                 0
             }
         }

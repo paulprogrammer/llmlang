@@ -1,0 +1,5 @@
+// expect: E024
+I http set_guard_deny
+
+: main:int
+    @1 set_guard_deny 42

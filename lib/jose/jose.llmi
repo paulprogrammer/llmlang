@@ -4,6 +4,3 @@
 : verify_jwks 4 -> str token:str jwks_url:str issuer:str audience:str
 : sign_rs256 3 -> str claims:str pem:str kid:str
 : claim 2 -> str claims:str name:str
-: legacy_sign 3 -> str header:str payload:str pem:str
-: legacy_verify 2 -> int token:str pem:str
-: legacy_decode 1 -> str token:str

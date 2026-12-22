@@ -33,12 +33,17 @@ impl BodyReader {
     pub fn header(&self, name: &str) -> Option<String> {
         let target = name.as_bytes();
         with_request(self.req, |req| {
-            for (k, v) in req.headers.iter().rev() {
+            let mut found: Option<&str> = None;
+            for (k, v) in &req.headers {
                 if k.as_bytes().eq_ignore_ascii_case(target) {
-                    return Some(v.as_str().to_string());
+                    if found.is_some() {
+                        llm_rt_sys::set_error(400, "http: duplicate request header");
+                        return None;
+                    }
+                    found = Some(v.as_str());
                 }
             }
-            None
+            found.map(str::to_string)
         })
         .flatten()
     }
@@ -54,9 +59,13 @@ impl BodyReader {
 }
 
 pub(crate) fn parse_chunk_size_line(line: &[u8]) -> Result<i64, c_int> {
+    let mut trimmed = line.strip_suffix(b"\r\n").ok_or(400)?;
+    if memchr::memchr(b'\r', trimmed).is_some() || memchr::memchr(b'\0', trimmed).is_some() {
+        return Err(400);
+    }
     let mut size: i64 = 0;
-    let mut digits = 0;
-    for &ch in line {
+    let mut digits = 0usize;
+    for &ch in trimmed {
         let v = match ch {
             b'0'..=b'9' => (ch - b'0') as i64,
             b'a'..=b'f' => (ch - b'a' + 10) as i64,
@@ -71,6 +80,23 @@ pub(crate) fn parse_chunk_size_line(line: &[u8]) -> Result<i64, c_int> {
     }
     if digits == 0 {
         return Err(400);
+    }
+    trimmed = &trimmed[digits..];
+    while let Some(&b) = trimmed.first() {
+        if b == b' ' || b == b'\t' {
+            trimmed = &trimmed[1..];
+        } else {
+            break;
+        }
+    }
+    if !trimmed.is_empty() {
+        if !trimmed.starts_with(b";")
+            || !trimmed[1..]
+                .iter()
+                .all(|&b| b == b'\t' || (0x20..=0x7e).contains(&b))
+        {
+            return Err(400);
+        }
     }
     Ok(size)
 }
@@ -204,7 +230,7 @@ pub(crate) fn req_body_read(req: &mut HttpRequest, buf: &mut [u8]) -> c_long {
         if req.chunk_state == 2 {
             let valid = {
                 let c = req.conn().unwrap();
-                (line_len == 2 && c.buf[0] == b'\r') || line_len == 1
+                line_len == 2 && c.buf[0] == b'\r' && c.buf[1] == b'\n'
             };
             if !valid {
                 return body_fail(req, 400);
@@ -214,11 +240,36 @@ pub(crate) fn req_body_read(req: &mut HttpRequest, buf: &mut [u8]) -> c_long {
             continue;
         }
         if req.chunk_state == 3 {
-            let empty = line_len <= 2;
+            let (empty, bad_trailer) = {
+                let c = req.conn().unwrap();
+                let line = &c.buf[..line_len];
+                match line.strip_suffix(b"\r\n") {
+                    Some(b"") => (true, false),
+                    Some(stripped) => {
+                        let bad = memchr::memchr(b'\r', stripped).is_some()
+                            || memchr::memchr(b'\0', stripped).is_some()
+                            || memchr::memchr(b':', stripped).is_none();
+                        (false, bad)
+                    }
+                    None => (false, true),
+                }
+            };
             conn_consume(req.conn_mut().unwrap(), line_len);
             if empty {
                 req.body_done = true;
                 return 0;
+            }
+            if bad_trailer {
+                return body_fail(req, 400);
+            }
+            let max_header = req
+                .conn()
+                .map(|c| c.server.max_header.load(Ordering::Relaxed) as usize)
+                .unwrap_or(64 * 1024);
+            req.trailer_lines = req.trailer_lines.saturating_add(1);
+            req.trailer_bytes = req.trailer_bytes.saturating_add(line_len);
+            if req.trailer_bytes > max_header || req.trailer_lines > crate::parse::MAX_HEADERS {
+                return body_fail(req, 431);
             }
             continue; // trailer field: ignored
         }
@@ -241,7 +292,11 @@ pub(crate) fn req_body_read(req: &mut HttpRequest, buf: &mut [u8]) -> c_long {
 }
 
 pub(crate) fn read_full_body_vec(req: &mut HttpRequest) -> Option<Vec<u8>> {
-    let init_cap = if req.content_length > 0 { req.content_length as usize } else { 4096 };
+    let init_cap = if req.content_length > 0 {
+        (req.content_length as usize).min(64 * 1024)
+    } else {
+        4096
+    };
     let mut tmp = Vec::with_capacity(init_cap);
     let mut chunk = [0u8; 8192];
     loop {
@@ -292,8 +347,13 @@ mod tests {
     #[test]
     fn chunk_size_line_valid_and_invalid() {
         assert_eq!(parse_chunk_size_line(b"1a;ext=1\r\n"), Ok(0x1a));
+        assert_eq!(parse_chunk_size_line(b"5 \t;ext=1\r\n"), Ok(5));
+        assert_eq!(parse_chunk_size_line(b"5 \t;ext=1\n"), Err(400));
         assert_eq!(parse_chunk_size_line(b"0\r\n"), Ok(0));
+        assert_eq!(parse_chunk_size_line(b"0\n"), Err(400));
         assert_eq!(parse_chunk_size_line(b"xyz\r\n"), Err(400));
+        assert_eq!(parse_chunk_size_line(b"10xyz\r\n"), Err(400));
+        assert_eq!(parse_chunk_size_line(b"10\rfoo\r\n"), Err(400));
         assert_eq!(parse_chunk_size_line(b"\r\n"), Err(400));
         assert_eq!(parse_chunk_size_line(b"ffffffffffffffff\r\n"), Err(413));
     }

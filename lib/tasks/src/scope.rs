@@ -1142,6 +1142,17 @@ fn run_fan_inner(
         }
         return Err("fan task count must be non-negative".to_string());
     }
+    let max_fan: c_long = std::env::var("LLM_FAN_MAX_COUNT")
+        .ok()
+        .and_then(|v| v.parse::<c_long>().ok())
+        .map(|v| v.clamp(1, 10_000_000))
+        .unwrap_or(1_000_000);
+    if count > max_fan {
+        if acc_is_ref != 0 && init_val != 0 {
+            drop_val(init_val);
+        }
+        return Err(format!("fan task count {} exceeds maximum {}", count, max_fan));
+    }
     if count == 0 {
         clear_error();
         return Ok(init_val);

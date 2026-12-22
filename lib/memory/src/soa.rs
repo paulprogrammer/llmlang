@@ -117,12 +117,7 @@ pub extern "C" fn llm_soa_alloc(
         return std::ptr::null_mut();
     }
     // SAFETY: caller guarantees `col_types` is null or readable for `field_count` bytes.
-    let ptr = unsafe { alloc_soa_inner(count, field_count as usize, col_types) };
-    if ptr.is_null() {
-        eprintln!("llmlang: out of memory allocating a shape instance");
-        std::process::abort();
-    }
-    ptr
+    unsafe { alloc_soa_inner(count, field_count as usize, col_types) }
 }
 
 // SAFETY: `addr` must be a live `RT_TYPE_SOA` payload whose refcount reached 0.

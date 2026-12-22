@@ -491,6 +491,24 @@ impl<'a> FnLowerer<'a> {
                     &mut fallback_num_locals,
                     self.current_line,
                 );
+                if try_val.ty != HirType::Never && fallback_val.ty != HirType::Never {
+                    let compat = |v: &LoweredVal| {
+                        (v.is_null_sentinel && res_ty.is_pointer_like())
+                            || res_ty.accepts(&v.ty)
+                            || v.ty.accepts(&res_ty)
+                            || (res_ty.is_f64() && matches!(v.ty, HirType::Int | HirType::Money | HirType::Bool))
+                    };
+                    if !compat(&try_val) || !compat(&fallback_val) {
+                        return Err(self.err_msg(
+                            "E024",
+                            format!(
+                                "trap (^) branches produce incompatible types: {} vs {}",
+                                try_val.ty.name(),
+                                fallback_val.ty.name()
+                            ),
+                        ));
+                    }
+                }
 
                 let unwind_drops = self.live_owned.clone();
                 let id = self.emit_let(
@@ -694,12 +712,18 @@ impl<'a> FnLowerer<'a> {
             let rf = self.coerce_to_f64(rhs.clone());
             self.emit_let(res_ty.clone(), HirRvalue::FloatBinOp { op: op.clone(), lhs: lf, rhs: rf })
         } else {
+            let unwind_drops = if *op == Token::Div {
+                self.live_owned.clone()
+            } else {
+                Vec::new()
+            };
             self.emit_let(
                 res_ty.clone(),
                 HirRvalue::IntBinOp {
                     op: op.clone(),
                     lhs: lhs.id,
                     rhs: rhs.id,
+                    unwind_drops,
                 },
             )
         };
@@ -816,6 +840,24 @@ impl<'a> FnLowerer<'a> {
                 &mut else_stmts,
                 &mut else_live,
             );
+        if then_val.ty != HirType::Never && else_val.ty != HirType::Never {
+            let compat = |v: &LoweredVal| {
+                (v.is_null_sentinel && res_ty.is_pointer_like())
+                    || res_ty.accepts(&v.ty)
+                    || v.ty.accepts(&res_ty)
+                    || (res_ty.is_f64() && matches!(v.ty, HirType::Int | HirType::Money | HirType::Bool))
+            };
+            if !compat(&then_val) || !compat(&else_val) {
+                return Err(self.err_msg(
+                    "E024",
+                    format!(
+                        "? branches produce incompatible types: {} vs {}",
+                        then_val.ty.name(),
+                        else_val.ty.name()
+                    ),
+                ));
+            }
+        }
 
         if then_val.ty != HirType::Never {
             for (b, st) in self.bindings.iter_mut().zip(then_states.iter()) {
@@ -1118,11 +1160,19 @@ impl<'a> FnLowerer<'a> {
         };
         let col_types: Vec<u8> = types.iter().copied().map(field_type_to_soa_col).collect();
         let count = self.lower_expr(count_expr)?;
+        if count.ty != HirType::Never && !HirType::Int.accepts(&count.ty) {
+            return Err(self.err_msg(
+                "E024",
+                format!("N on '{}' requires int count, got {}", shape_name, count.ty.name()),
+            ));
+        }
+        let unwind_drops = self.live_owned.clone();
         let id = self.emit_let(
             HirType::Shape(shape_name.to_string()),
             HirRvalue::SoaNew {
                 col_types,
                 count: count.id,
+                unwind_drops,
             },
         );
         self.consume_or_drop_temp(&count);
@@ -1146,6 +1196,12 @@ impl<'a> FnLowerer<'a> {
                 format!("G on '{}' requires a shape instance, got {}", field_name, inst.ty.name()),
             ));
         };
+        if index.ty != HirType::Never && !HirType::Int.accepts(&index.ty) {
+            return Err(self.err_msg(
+                "E024",
+                format!("G on '{}' requires int index, got {}", field_name, index.ty.name()),
+            ));
+        }
         let fields = self.env.shapes.get(shape_name).ok_or_else(|| self.err_msg("E006", format!("unknown shape '{}'", shape_name)))?;
         let Some(pos) = fields.iter().position(|f| f == field_name) else {
             return Err(self.err_msg(
@@ -1161,6 +1217,7 @@ impl<'a> FnLowerer<'a> {
             .copied()
             .unwrap_or(FieldType::Int);
         let ret_ty = HirType::from_field_type(ft);
+        let unwind_drops = self.live_owned.clone();
         let loaded_id = self.emit_let(
             ret_ty.clone(),
             HirRvalue::SoaGet {
@@ -1168,6 +1225,7 @@ impl<'a> FnLowerer<'a> {
                 field_idx: (pos + 1) as u64,
                 is_f64: ft == FieldType::F64,
                 index: index.id,
+                unwind_drops,
             },
         );
         self.consume_or_drop_temp(&index);
@@ -1207,6 +1265,12 @@ impl<'a> FnLowerer<'a> {
                 format!("S on '{}' requires a shape instance, got {}", field_name, inst.ty.name()),
             ));
         };
+        if index.ty != HirType::Never && !HirType::Int.accepts(&index.ty) {
+            return Err(self.err_msg(
+                "E024",
+                format!("S on '{}' requires int index, got {}", field_name, index.ty.name()),
+            ));
+        }
         if self.in_concurrent_task && inst.is_shared_borrow {
             return Err(self.err_msg(
                 "E032",
@@ -1261,15 +1325,16 @@ impl<'a> FnLowerer<'a> {
             val.clone()
         };
 
-        let (final_stored, transferred) =
+        let (final_stored, transferred, unwind_drops) =
             if is_ptr && !val.is_null_sentinel && val.own != Ownership::Static {
                 let owned = self.coerce_to_owned(stored_val);
+                let unwind_drops = self.live_owned.clone();
                 if owned.own == Ownership::Owned {
                     self.remove_live_owned(owned.id);
                 }
-                (owned, true)
+                (owned, true, unwind_drops)
             } else {
-                (stored_val, false)
+                (stored_val, false, self.live_owned.clone())
             };
 
         self.emit_let(
@@ -1281,6 +1346,7 @@ impl<'a> FnLowerer<'a> {
                 is_ptr,
                 index: index.id,
                 val: final_stored.id,
+                unwind_drops,
             },
         );
         self.consume_or_drop_temp(&index);
@@ -1480,6 +1546,56 @@ impl<'a> FnLowerer<'a> {
                 return Err(self.err("E010"));
             }
             let resolved = self.env.resolve_func_name(name);
+            let field_ft = self
+                .env
+                .shape_types
+                .get(shape_name)
+                .and_then(|ts| ts.get(pos))
+                .copied()
+                .unwrap_or(FieldType::Int);
+            let field_hir = HirType::from_field_type(field_ft);
+            if let Some(ptys) = self.env.lookup_param_types(name, &resolved) {
+                if ptys.len() != 1 {
+                    return Err(self.err_msg(
+                        "E024",
+                        format!("map callback '{}' must take 1 parameter, got {}", name, ptys.len()),
+                    ));
+                }
+                let p_hir = HirType::from_param_type(&ptys[0]);
+                let arg_ok = p_hir.accepts(&field_hir)
+                    || (p_hir.is_f64() && matches!(field_hir, HirType::Int | HirType::Money | HirType::Bool))
+                    || (field_hir.is_f64() && matches!(p_hir, HirType::Int | HirType::Money | HirType::Bool));
+                if !arg_ok {
+                    return Err(self.err_msg(
+                        "E024",
+                        format!(
+                            "map callback '{}' parameter is {}, incompatible with field '{}' ({})",
+                            name,
+                            p_hir.name(),
+                            field_name,
+                            field_hir.name()
+                        ),
+                    ));
+                }
+            }
+            if let Some(ret_pt) = self.env.lookup_return_type(name, &resolved) {
+                let r_hir = HirType::from_param_type(ret_pt);
+                let ret_ok = field_hir.accepts(&r_hir)
+                    || (field_hir.is_f64() && matches!(r_hir, HirType::Int | HirType::Money | HirType::Bool))
+                    || (r_hir.is_f64() && matches!(field_hir, HirType::Int | HirType::Money | HirType::Bool));
+                if !ret_ok {
+                    return Err(self.err_msg(
+                        "E024",
+                        format!(
+                            "map callback '{}' returns {}, incompatible with field '{}' ({})",
+                            name,
+                            r_hir.name(),
+                            field_name,
+                            field_hir.name()
+                        ),
+                    ));
+                }
+            }
             func_name = Some(resolved);
         }
 
@@ -1522,7 +1638,53 @@ impl<'a> FnLowerer<'a> {
             if !self.env.functions.contains_key(name) {
                 return Err(self.err("E010"));
             }
-            Some(self.env.resolve_func_name(name))
+            let resolved = self.env.resolve_func_name(name);
+            if let Some(ptys) = self.env.lookup_param_types(name, &resolved) {
+                if ptys.len() != fields.len() {
+                    return Err(self.err_msg(
+                        "E024",
+                        format!(
+                            "flt predicate '{}' must take {} parameters for shape '{}', got {}",
+                            name,
+                            fields.len(),
+                            shape_name,
+                            ptys.len()
+                        ),
+                    ));
+                }
+                if let Some(ftypes) = self.env.shape_types.get(shape_name) {
+                    for (idx, (pt, &ft)) in ptys.iter().zip(ftypes.iter()).enumerate() {
+                        let p_hir = HirType::from_param_type(pt);
+                        let c_hir = HirType::from_field_type(ft);
+                        let ok = p_hir.accepts(&c_hir)
+                            || (p_hir.is_f64() && matches!(c_hir, HirType::Int | HirType::Money | HirType::Bool))
+                            || (c_hir.is_f64() && matches!(p_hir, HirType::Int | HirType::Money | HirType::Bool));
+                        if !ok {
+                            return Err(self.err_msg(
+                                "E024",
+                                format!(
+                                    "flt predicate '{}' parameter {} ({}) is incompatible with field '{}' ({})",
+                                    name,
+                                    idx + 1,
+                                    p_hir.name(),
+                                    fields[idx],
+                                    c_hir.name()
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(ret_pt) = self.env.lookup_return_type(name, &resolved) {
+                let r_hir = HirType::from_param_type(ret_pt);
+                if !matches!(r_hir, HirType::Int | HirType::Bool | HirType::Money) {
+                    return Err(self.err_msg(
+                        "E024",
+                        format!("flt predicate '{}' must return bool/int, got {}", name, r_hir.name()),
+                    ));
+                }
+            }
+            Some(resolved)
         } else {
             None
         };
@@ -1795,12 +1957,46 @@ impl<'a> FnLowerer<'a> {
             if arg_val.is_null_sentinel && want.returns_ptr() {
                 continue;
             }
+            if arg_val.is_null_sentinel && matches!(want, ParamType::Fn) && name == "set_guard_deny" {
+                continue;
+            }
             let arg_line = self
                 .env
                 .expr_lines
                 .get(&(arg_ast as *const Expr as usize))
                 .copied()
                 .unwrap_or(self.current_line);
+            if matches!(want, ParamType::Fn) {
+                if let HirType::FnRef(target) = &arg_val.ty {
+                    if name == "serve_rt" || name == "set_guard_deny" {
+                        let final_name = self.env.resolve_func_name(target);
+                        let bad_sig = match (
+                            self.env.lookup_param_types(target, &final_name),
+                            self.env.lookup_return_type(target, &final_name),
+                        ) {
+                            (Some(params), Some(ret)) => {
+                                params != [ParamType::Handle]
+                                    || !matches!(ret, ParamType::Kind(FieldType::Int))
+                            }
+                            _ => false,
+                        };
+                        if bad_sig {
+                            return Err(CompileError::with_message(
+                                "E024",
+                                format!(
+                                    "parameter {} of '{}' requires callback '(handle) -> int'; '{}' has incompatible signature",
+                                    i + 1,
+                                    name,
+                                    target
+                                ),
+                                &self.env.filename,
+                                arg_line,
+                            ));
+                        }
+                    }
+                    continue;
+                }
+            }
             if matches!(want, ParamType::AnyShape) {
                 if !arg_val.ty.is_shape() {
                     return Err(CompileError::with_message(
@@ -1831,6 +2027,13 @@ impl<'a> FnLowerer<'a> {
                     ),
                     (ParamType::Handle, _) => format!(
                         "parameter {} of '{}' expects handle; got {} ({})",
+                        i + 1,
+                        name,
+                        arg_val.ty.name(),
+                        crate::compiler::ast::display::PrettyExpr::new(arg_ast, 0)
+                    ),
+                    (ParamType::Fn, _) => format!(
+                        "parameter {} of '{}' expects fn; got {} ({})",
                         i + 1,
                         name,
                         arg_val.ty.name(),
@@ -2002,6 +2205,7 @@ impl<'a> FnLowerer<'a> {
         let rv = self.lower_expr(right)?;
         self.expect_not(&lv, &NOT_MONEY, "money arithmetic", left)?;
         self.expect_not(&rv, &NOT_MONEY, "money arithmetic", right)?;
+        let unwind_drops = self.live_owned.clone();
         let res_id = match op {
             Token::Add | Token::Sub | Token::Mul | Token::Div => self.emit_let(
                 HirType::Money,
@@ -2009,6 +2213,7 @@ impl<'a> FnLowerer<'a> {
                     op: op.clone(),
                     lhs: lv.id,
                     rhs: rv.id,
+                    unwind_drops,
                 },
             ),
             _ => return Err(self.err("E008")),

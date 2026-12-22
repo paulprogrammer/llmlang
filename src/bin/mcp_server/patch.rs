@@ -73,6 +73,10 @@ impl MCPServerState {
         let new_body_llm = args.get("new_body_llm").and_then(Value::as_str);
         let new_body_ast = args.get("new_body_ast").filter(|v| !v.is_null());
         let includes = parse_include_paths_arg(args)?;
+        if let Some(p) = path_arg {
+            let _ = self.check_confined_path(p, create)?;
+        }
+        self.check_confined_includes(&includes)?;
 
         let mode_count = usize::from(new_source.is_some())
             + usize::from(new_body_llm.is_some())
@@ -107,6 +111,7 @@ impl MCPServerState {
         };
 
         let file_path = resolved.path().to_string();
+        let _ = self.check_confined_path(&file_path, false)?;
         if resolved.is_shape() && new_source.is_none() {
             return Err(RpcError::invalid_params(format!(
                 "'{}' is a shape; pass new_source to replace it",

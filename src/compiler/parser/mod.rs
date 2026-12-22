@@ -782,7 +782,10 @@ impl Parser {
             Token::Integer(i) => {
                 let val = *i;
                 self.consume()?;
-                Ok(Expr::Integer(val * 10000))
+                let scaled = val.checked_mul(10000).ok_or_else(|| {
+                    self.error_msg("E001", format!("money literal '%{}' overflows i64", val))
+                })?;
+                Ok(Expr::Integer(scaled))
             }
             Token::Float(f) => {
                 let val = *f;

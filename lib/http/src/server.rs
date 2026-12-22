@@ -127,6 +127,8 @@ pub(crate) struct HttpRequest {
     pub(crate) continue_sent: bool,
     pub(crate) chunk_remaining: i64,
     pub(crate) chunk_state: i32,
+    pub(crate) trailer_bytes: usize,
+    pub(crate) trailer_lines: usize,
     pub(crate) body_deadline: i64,
     pub(crate) ctx: Vec<CtxEntry>,
     pub(crate) in_guard_deny: bool,
@@ -289,6 +291,8 @@ pub(crate) fn conn_read_request(c: &mut HttpConn, idle_deadline: i64, status: &m
                         continue_sent: false,
                         chunk_remaining: 0,
                         chunk_state: 0,
+                        trailer_bytes: 0,
+                        trailer_lines: 0,
                         body_deadline: 0,
                         ctx: Vec::new(),
                         in_guard_deny: false,
@@ -341,11 +345,17 @@ pub(crate) fn prepare_framing_only(
 ) -> (c_int, bool) {
     let mut te: Option<&[u8]> = None;
     let mut cl: Option<&[u8]> = None;
+    let mut host_count: usize = 0;
 
     for (k, v) in &req.headers {
         let name = k.as_bytes();
         let val = v.as_bytes();
-        if name.eq_ignore_ascii_case(b"Transfer-Encoding") {
+        if name.eq_ignore_ascii_case(b"Host") {
+            host_count += 1;
+            if host_count > 1 {
+                return (400, false);
+            }
+        } else if name.eq_ignore_ascii_case(b"Transfer-Encoding") {
             if te.is_some() {
                 return (400, false);
             }
@@ -460,9 +470,27 @@ pub(crate) fn parse_port(s: Option<&[u8]>) -> u16 {
     }
 }
 
+pub(crate) fn parse_bind_addr(s: Option<&[u8]>) -> (std::net::IpAddr, u16) {
+    let default = (std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 8080);
+    let Some(bytes) = s else {
+        return default;
+    };
+    if let Ok(raw) = std::str::from_utf8(bytes) {
+        let trimmed = raw.trim();
+        if trimmed.contains(':') {
+            if let Ok(sa) = trimmed.parse::<std::net::SocketAddr>() {
+                if sa.port() > 0 {
+                    return (sa.ip(), sa.port());
+                }
+            }
+        }
+    }
+    (std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), parse_port(Some(bytes)))
+}
+
 pub(crate) fn listen_server(port_bytes: Option<&[u8]>) -> c_long {
-    let port = parse_port(port_bytes);
-    let Some((listener, local_port)) = listen_tcp(port) else {
+    let addr = parse_bind_addr(port_bytes);
+    let Some((listener, local_port)) = listen_tcp(addr) else {
         return 0;
     };
     alloc_socket_handle(SOCKET_SUB_SERVER, Arc::new(HttpServer::new(listener, local_port)))
@@ -695,6 +723,8 @@ mod tests {
             continue_sent: false,
             chunk_remaining: 0,
             chunk_state: 0,
+            trailer_bytes: 0,
+            trailer_lines: 0,
             body_deadline: 0,
             ctx: Vec::new(),
             in_guard_deny: false,
@@ -710,6 +740,14 @@ mod tests {
         assert_eq!(parse_port(Some(b"0")), 8080);
         assert_eq!(parse_port(Some(b"-9")), 8080);
         assert_eq!(parse_port(Some(b"abc")), 8080);
+        assert_eq!(
+            parse_bind_addr(Some(b"127.0.0.1:9000")),
+            (std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 9000)
+        );
+        assert_eq!(
+            parse_bind_addr(Some(b"9000")),
+            (std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 9000)
+        );
     }
 
     #[test]
@@ -732,5 +770,8 @@ mod tests {
 
         let mut bad_expect = mk_req(1, &[(b"Expect", b"unknown")]);
         assert_eq!(prepare_framing_only(&mut bad_expect, 1024, 1000).0, 417);
+
+        let mut dup_host = mk_req(1, &[(b"Host", b"a.example"), (b"Host", b"b.example")]);
+        assert_eq!(prepare_framing_only(&mut dup_host, 1024, 1000).0, 400);
     }
 }

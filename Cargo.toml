@@ -4,7 +4,7 @@ version = "1.0.0"
 edition = "2024"
 
 [dependencies]
-inkwell = { git = "https://github.com/TheDan64/inkwell", branch = "master", features = ["llvm22-1"], optional = true }
+inkwell = { git = "https://github.com/TheDan64/inkwell", rev = "39f778fc393ee6d31d595ae1bb1c524b9d799e57", features = ["llvm22-1"], optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 walkdir = "2.5.0"

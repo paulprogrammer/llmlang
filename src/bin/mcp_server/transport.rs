@@ -118,7 +118,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "run_symbol_tests",
-            "description": "Discovers functions tagged M \"test\" in a .llm file, executes each in an isolated sandboxed process, and returns structured JSON mapping test failures to the target symbol's AST fingerprint",
+            "description": "Discovers functions tagged M \"test\" in a .llm file, executes each in an isolated child process, and returns structured JSON mapping test failures to the target symbol's AST fingerprint",
             "inputSchema": {
                 "type": "object",
                 "properties": {

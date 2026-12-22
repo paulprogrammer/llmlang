@@ -30,7 +30,27 @@ pub fn scan(sql: &str) -> Scan {
     let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     while i < n {
         let c = b[i];
-        if c == b'\'' || c == b'"' {
+        if (c == b'E' || c == b'e')
+            && i + 1 < n
+            && b[i + 1] == b'\''
+            && (i == 0 || !is_ident(b[i - 1]))
+        {
+            i += 2;
+            while i < n {
+                if b[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                } else if b[i] == b'\'' {
+                    if i + 1 < n && b[i + 1] == b'\'' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else if c == b'\'' || c == b'"' {
             // Quoted: a doubled quote is an escaped quote.
             i += 1;
             while i < n {
@@ -50,10 +70,21 @@ pub fn scan(sql: &str) -> Scan {
             }
         } else if c == b'/' && i + 1 < n && b[i + 1] == b'*' {
             i += 2;
-            while i + 1 < n && !(b[i] == b'*' && b[i + 1] == b'/') {
-                i += 1;
+            let mut depth = 1usize;
+            while i + 1 < n && depth > 0 {
+                if b[i] == b'/' && b[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
             }
-            i += 2;
+            if depth > 0 {
+                i = n;
+            }
         } else if c == b'$' {
             // Dollar quote $tag$ ... $tag$ (a $1 parameter is left alone).
             let mut t = i + 1;
@@ -187,6 +218,12 @@ mod tests {
             assert!(out.contains(kept), "{} missing from {}", kept, out);
         }
         assert_eq!(scan("SELECT 'it''s :x' WHERE a = :a").named.len(), 1);
+
+        let esc = "SELECT E'it\\'s :nope', /* outer /* :inner */ :also */ :id FROM t";
+        assert_eq!(
+            rewrite(esc, "P", &fields).unwrap().unwrap(),
+            "SELECT E'it\\'s :nope', /* outer /* :inner */ :also */ ?1 FROM t"
+        );
     }
 
     #[test]

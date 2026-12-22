@@ -17,6 +17,7 @@ pub struct Param {
 pub enum ParamType {
     Kind(FieldType),
     Handle,
+    Fn,
     Shape(String),
     Chan(Box<ParamType>),
     AnyShape,
@@ -45,12 +46,12 @@ impl ParamType {
         None
     }
 
-    /// Parses builtin `.llmi` parameter/return types, including internal `any_shape`.
+    /// Parses builtin `.llmi` parameter/return types, including internal `any_shape` and `fn`.
     pub fn parse_builtin(name: &str) -> Option<ParamType> {
-        if name == "any_shape" {
-            Some(ParamType::AnyShape)
-        } else {
-            Self::parse(name)
+        match name {
+            "any_shape" => Some(ParamType::AnyShape),
+            "fn" => Some(ParamType::Fn),
+            _ => Self::parse(name),
         }
     }
 
@@ -58,6 +59,7 @@ impl ParamType {
         match self {
             ParamType::Kind(k) => Cow::Borrowed(k.name()),
             ParamType::Handle => Cow::Borrowed("handle"),
+            ParamType::Fn => Cow::Borrowed("fn"),
             ParamType::Shape(s) => Cow::Borrowed(s),
             ParamType::Chan(elem) => Cow::Owned(format!("chan:{}", elem.name())),
             ParamType::AnyShape => Cow::Borrowed("any_shape"),
@@ -108,6 +110,7 @@ impl ParamType {
         match (self, given) {
             (ParamType::Kind(w), ParamType::Kind(g)) => w.accepts(*g),
             (ParamType::Handle, ParamType::Handle) => true,
+            (ParamType::Fn, ParamType::Fn) => true,
             (ParamType::Shape(w), ParamType::Shape(g)) => w == g,
             (ParamType::Chan(w), ParamType::Chan(g)) => w == g,
             (ParamType::AnyShape, ParamType::Shape(_) | ParamType::AnyShape) => true,

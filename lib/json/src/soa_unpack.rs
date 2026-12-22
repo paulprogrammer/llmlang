@@ -17,6 +17,53 @@ fn json_kind_name(v: &Value) -> &'static str {
     }
 }
 
+fn normalize_money_sci(s: &str) -> Option<String> {
+    let (mant, exp_str) = s.split_once(['e', 'E'])?;
+    let exp: i32 = exp_str.parse().ok()?;
+    if !(-30..=30).contains(&exp) {
+        return None;
+    }
+    let (neg, unsigned) = match mant.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, mant.strip_prefix('+').unwrap_or(mant)),
+    };
+    let (int_part, frac_part) = match unsigned.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (unsigned, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+    digits.push_str(int_part);
+    digits.push_str(frac_part);
+    let dec_pos = int_part.len() as i32 + exp;
+    let mut out = if neg { String::from("-") } else { String::new() };
+    if dec_pos <= 0 {
+        out.push_str("0.");
+        for _ in 0..(-dec_pos) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+    } else if (dec_pos as usize) >= digits.len() {
+        out.push_str(&digits);
+        for _ in 0..(dec_pos as usize - digits.len()) {
+            out.push('0');
+        }
+    } else {
+        let split = dec_pos as usize;
+        out.push_str(&digits[..split]);
+        out.push('.');
+        out.push_str(&digits[split..]);
+    }
+    Some(out)
+}
+
 pub(crate) fn unpack_cell(
     t: FieldType,
     field: &str,
@@ -43,17 +90,14 @@ pub(crate) fn unpack_cell(
         }
         FieldType::Money => {
             if let Value::Number(n) = item {
-                if let Some(v) = money_parse(&n.to_string()) {
+                let raw = n.to_string();
+                if let Some(v) = money_parse(&raw) {
                     return Ok((v as c_long, false));
                 }
-                if let Some(d) = n.as_f64() {
-                    let units = d * 10_000.0;
-                    let rounded = if units < 0.0 {
-                        units - 0.5
-                    } else {
-                        units + 0.5
-                    } as i64;
-                    return Ok((rounded as c_long, false));
+                if let Some(norm) = normalize_money_sci(&raw) {
+                    if let Some(v) = money_parse(&norm) {
+                        return Ok((v as c_long, false));
+                    }
                 }
             }
             if let Value::String(s) = item {
@@ -178,6 +222,16 @@ pub extern "C" fn llm_unpack(json: *const c_char, fields_csv: *const c_char) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn money_scientific_and_overflow_rejection() {
+        assert_eq!(
+            unpack_cell(FieldType::Money, "amt", Some(&serde_json::json!(1.5e2))).unwrap(),
+            (1_500_000, false)
+        );
+        assert!(unpack_cell(FieldType::Money, "amt", Some(&serde_json::json!(1e30))).is_err());
+        assert!(unpack_cell(FieldType::Money, "amt", Some(&serde_json::json!(1.00001))).is_err());
+    }
 
     #[test]
     fn unpack_cell_valid_and_type_errors() {

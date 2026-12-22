@@ -58,6 +58,7 @@ impl HirType {
         match pt {
             ParamType::Kind(k) => Self::from_field_type(*k),
             ParamType::Handle => HirType::Handle,
+            ParamType::Fn => HirType::FnRef(String::new()),
             ParamType::Shape(s) => HirType::Shape(s.clone()),
             ParamType::Chan(elem) => HirType::Chan(Box::new(Self::from_param_type(elem))),
             ParamType::AnyShape => HirType::Shape(String::new()),
@@ -77,7 +78,8 @@ impl HirType {
             HirType::Shape(s) if s.is_empty() => Some(ParamType::AnyShape),
             HirType::Shape(s) => Some(ParamType::Shape(s.clone())),
             HirType::Chan(elem) => Some(ParamType::Chan(Box::new(elem.to_param_type()?))),
-            HirType::FnRef(_) | HirType::DynRef | HirType::Never => None,
+            HirType::FnRef(_) => Some(ParamType::Fn),
+            HirType::DynRef | HirType::Never => None,
         }
     }
 
@@ -134,8 +136,7 @@ impl HirType {
             (HirType::Str | HirType::Json | HirType::Handle, HirType::DynRef) => true,
             (HirType::Money, HirType::Int) | (HirType::Int, HirType::Money) => true,
             (HirType::Bool, HirType::Int) | (HirType::Int, HirType::Bool) => true,
-            // Function references (FFI callbacks / router dispatchers) pass as i64 `int`.
-            (HirType::Int, HirType::FnRef(_)) => true,
+            (HirType::FnRef(_), HirType::FnRef(_)) => true,
             (a, b) if a == b => true,
             _ => false,
         }
@@ -347,6 +348,7 @@ pub enum HirRvalue {
         op: Token,
         lhs: LocalId,
         rhs: LocalId,
+        unwind_drops: Vec<LocalId>,
     },
     FloatBinOp {
         op: Token,
@@ -357,6 +359,7 @@ pub enum HirRvalue {
         op: Token,
         lhs: LocalId,
         rhs: LocalId,
+        unwind_drops: Vec<LocalId>,
     },
     TimeOp {
         op: Token,
@@ -370,6 +373,7 @@ pub enum HirRvalue {
     SoaNew {
         col_types: Vec<u8>,
         count: LocalId,
+        unwind_drops: Vec<LocalId>,
     },
     SoaLen {
         inst: LocalId,
@@ -379,6 +383,7 @@ pub enum HirRvalue {
         field_idx: u64,
         is_f64: bool,
         index: LocalId,
+        unwind_drops: Vec<LocalId>,
     },
     SoaSet {
         inst: LocalId,
@@ -387,6 +392,7 @@ pub enum HirRvalue {
         is_ptr: bool,
         index: LocalId,
         val: LocalId,
+        unwind_drops: Vec<LocalId>,
     },
     SoaMap {
         inst: LocalId,

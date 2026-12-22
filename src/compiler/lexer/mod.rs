@@ -128,10 +128,10 @@ impl Lexer {
         self.pos += 1;
 
         let tok = match ch {
-            '@' => self.lex_arity_token(Token::Apply(1)),
+            '@' => self.lex_arity_token(Token::Apply(1))?,
             '+' => Token::Add,
             // `-1` (no space) is a negative literal; `- a b` is subtraction.
-            '-' if self.pos < self.input.len() && self.input[self.pos].is_ascii_digit() => self.lex_number('-'),
+            '-' if self.pos < self.input.len() && self.input[self.pos].is_ascii_digit() => self.lex_number('-')?,
             '-' => Token::Sub,
             '*' => Token::Mul,
             '/' => Token::Div,
@@ -151,9 +151,9 @@ impl Lexer {
             '(' => Token::Read,
             ')' => Token::Write,
             '%' => Token::Money,
-            '^' => self.lex_trap_or_debruijn(),
+            '^' => self.lex_trap_or_debruijn()?,
             '"' => self.lex_string()?,
-            '0'..='9' => self.lex_number(ch),
+            '0'..='9' => self.lex_number(ch)?,
             'a'..='z' | 'A'..='Z' | '_' => self.lex_identifier(ch),
             _ => return Err(CompileError::with_message("E001", format!("unexpected character '{}' (0x{:x})", ch, ch as u32), &self.filename, self.line)),
         };
@@ -161,21 +161,28 @@ impl Lexer {
         Ok(tok)
     }
 
-    fn lex_arity_token(&mut self, default: Token) -> Token {
+    fn lex_arity_token(&mut self, default: Token) -> Result<Token, CompileError> {
         let mut num_str = String::new();
         while self.pos < self.input.len() && self.input[self.pos].is_digit(10) {
             num_str.push(self.input[self.pos]);
             self.pos += 1;
         }
         if num_str.is_empty() {
-            default
+            Ok(default)
         } else {
-            let arity = num_str.parse().unwrap_or(1);
-            match default {
+            let arity = num_str.parse::<usize>().map_err(|_| {
+                CompileError::with_message(
+                    "E001",
+                    format!("invalid arity literal '@{}'", num_str),
+                    &self.filename,
+                    self.token_line,
+                )
+            })?;
+            Ok(match default {
                 Token::Apply(_) => Token::Apply(arity),
                 Token::Pack(_) => Token::Pack(arity),
                 _ => default,
-            }
+            })
         }
     }
 
@@ -202,7 +209,7 @@ impl Lexer {
         }
     }
 
-    fn lex_number(&mut self, first_ch: char) -> Token {
+    fn lex_number(&mut self, first_ch: char) -> Result<Token, CompileError> {
         let mut num_str = first_ch.to_string();
         while self.pos < self.input.len() && (self.input[self.pos].is_digit(10) || self.input[self.pos] == '.') {
             num_str.push(self.input[self.pos]);
@@ -210,9 +217,25 @@ impl Lexer {
         }
 
         if num_str.contains('.') {
-            Token::Float(num_str.parse().unwrap())
+            let f = num_str.parse::<f64>().map_err(|_| {
+                CompileError::with_message(
+                    "E001",
+                    format!("invalid float literal '{}'", num_str),
+                    &self.filename,
+                    self.token_line,
+                )
+            })?;
+            Ok(Token::Float(f))
         } else {
-            Token::Integer(num_str.parse().unwrap())
+            let i = num_str.parse::<i64>().map_err(|_| {
+                CompileError::with_message(
+                    "E001",
+                    format!("invalid or out-of-range integer literal '{}'", num_str),
+                    &self.filename,
+                    self.token_line,
+                )
+            })?;
+            Ok(Token::Integer(i))
         }
     }
 
@@ -297,16 +320,24 @@ impl Lexer {
         }
     }
 
-    fn lex_trap_or_debruijn(&mut self) -> Token {
+    fn lex_trap_or_debruijn(&mut self) -> Result<Token, CompileError> {
         if self.pos < self.input.len() && self.input[self.pos].is_digit(10) {
             let mut num_str = String::new();
             while self.pos < self.input.len() && self.input[self.pos].is_digit(10) {
                 num_str.push(self.input[self.pos]);
                 self.pos += 1;
             }
-            Token::DeBruijn(num_str.parse().unwrap_or(0))
+            let idx = num_str.parse::<usize>().map_err(|_| {
+                CompileError::with_message(
+                    "E001",
+                    format!("invalid De Bruijn index '^{}'", num_str),
+                    &self.filename,
+                    self.token_line,
+                )
+            })?;
+            Ok(Token::DeBruijn(idx))
         } else {
-            Token::Trap
+            Ok(Token::Trap)
         }
     }
 
@@ -398,4 +429,28 @@ impl Lexer {
         ))
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_overflow_int_and_malformed_float_with_e001() {
+        let mut lex_int = Lexer::new("999999999999999999999999999999");
+        let err = lex_int.next_token().unwrap_err();
+        assert_eq!(err.code, "E001");
+
+        let mut lex_float = Lexer::new("1.2.3");
+        let err = lex_float.next_token().unwrap_err();
+        assert_eq!(err.code, "E001");
+
+        let mut lex_arity = Lexer::new("@99999999999999999999999999999 foo");
+        let err = lex_arity.next_token().unwrap_err();
+        assert_eq!(err.code, "E001");
+
+        let mut lex_db = Lexer::new("^99999999999999999999999999999");
+        let err = lex_db.next_token().unwrap_err();
+        assert_eq!(err.code, "E001");
+    }
 }

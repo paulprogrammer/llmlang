@@ -7,14 +7,41 @@ use crate::ffi::connect_str;
 
 // ------------------------------------------------------------ service bindings
 
+fn is_safe_binding_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name != "."
+        && name != ".."
+        && !name.contains("..")
+        && !name
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || b == b'/' || b == b'\\')
+}
+
+fn is_safe_conn_component(val: &str, allow_slash: bool) -> bool {
+    !val.is_empty()
+        && !val.bytes().any(|b| {
+            b <= 0x20
+                || b == 0x7f
+                || (!allow_slash && (b == b'/' || b == b'\\'))
+                || matches!(b, b'?' | b'#' | b'@')
+        })
+}
+
 fn read_binding_file(dir: &Path, key: &str) -> Option<String> {
     let text = fs::read_to_string(dir.join(key)).ok()?;
     let first = text.lines().next().unwrap_or("");
     let trimmed = first.trim_end_matches(|c| matches!(c, '\n' | '\r' | ' ' | '\t'));
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
     Some(trimmed.to_string())
 }
 
 pub(crate) fn build_binding_conn_str(root: &str, driver_name: &str, binding_name: &str) -> String {
+    if !is_safe_binding_name(binding_name) {
+        return String::new();
+    }
     let dir = Path::new(root).join(binding_name);
     if let Some(url) = read_binding_file(&dir, "url")
         .or_else(|| read_binding_file(&dir, "connection-string"))
@@ -32,12 +59,20 @@ pub(crate) fn build_binding_conn_str(root: &str, driver_name: &str, binding_name
     let Some(host) = read_binding_file(&dir, "host") else {
         return String::new();
     };
+    if !is_safe_conn_component(&host, false) {
+        return String::new();
+    }
     let port = read_binding_file(&dir, "port");
+    if let Some(ref p) = port {
+        if p.parse::<u16>().map_or(true, |n| n == 0) {
+            return String::new();
+        }
+    }
     let username = read_binding_file(&dir, "username")
         .or_else(|| read_binding_file(&dir, "user"))
         .map(|u| userinfo_encode(&u));
     let password = read_binding_file(&dir, "password").map(|p| userinfo_encode(&p));
-    let database = read_binding_file(&dir, "database");
+    let database = read_binding_file(&dir, "database").map(|d| userinfo_encode(&d));
 
     let mut url = format!("{}://", driver_name);
     if let Some(u) = username {
@@ -69,6 +104,10 @@ pub extern "C" fn llm_db_connect_binding(driver_name_ptr: i64, binding_name_ptr:
         let Some(binding_name) = rt::arg_cstr_string(binding_name_ptr) else {
             return 0;
         };
+        if !is_safe_binding_name(&binding_name) {
+            rt::set_error(400, "db connect_binding: invalid binding name");
+            return 0;
+        }
         let root = std::env::var("SERVICE_BINDING_ROOT")
             .ok()
             .filter(|s| !s.is_empty())
@@ -125,6 +164,24 @@ mod tests {
         );
         assert_eq!(build_binding_conn_str(root, "postgresql", "incomplete"), "");
         assert_eq!(build_binding_conn_str(root, "sqlite", "incomplete"), "");
+
+        // Rejects path traversal and unsafe host/port, and percent-encodes database
+        assert_eq!(build_binding_conn_str(root, "postgresql", "../pg1"), "");
+        assert_eq!(build_binding_conn_str(root, "postgresql", "a/b"), "");
+        fs::create_dir_all(base.join("badhost")).unwrap();
+        fs::write(base.join("badhost/host"), "db.internal?sslmode=disable").unwrap();
+        assert_eq!(build_binding_conn_str(root, "postgresql", "badhost"), "");
+        fs::create_dir_all(base.join("badport")).unwrap();
+        fs::write(base.join("badport/host"), "db.internal").unwrap();
+        fs::write(base.join("badport/port"), "5432/evil").unwrap();
+        assert_eq!(build_binding_conn_str(root, "postgresql", "badport"), "");
+        fs::create_dir_all(base.join("qdb")).unwrap();
+        fs::write(base.join("qdb/host"), "db.internal").unwrap();
+        fs::write(base.join("qdb/database"), "db?sslmode=disable").unwrap();
+        assert_eq!(
+            build_binding_conn_str(root, "postgresql", "qdb"),
+            "postgresql://db.internal/db%3Fsslmode%3Ddisable"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

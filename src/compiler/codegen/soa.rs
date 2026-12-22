@@ -41,6 +41,8 @@ impl<'ctx> CodeGen<'ctx> {
         &self,
         count: IntValue<'ctx>,
         col_types: &[u8],
+        unwind_drops: &[LocalId],
+        locals: &[Option<BasicValueEnum<'ctx>>],
     ) -> Result<(PointerValue<'ctx>, IntValue<'ctx>), CompileError> {
         let i64_type = self.context.i64_type();
         let ptr_type = self.context.ptr_type(inkwell::AddressSpace::default());
@@ -63,6 +65,22 @@ impl<'ctx> CodeGen<'ctx> {
             .builder
             .build_ptr_to_int(struct_ptr_raw, i64_type, "struct_ptr")
             .unwrap();
+        let is_null = self
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                struct_ptr_int,
+                i64_type.const_int(0, false),
+                "soa_null",
+            )
+            .unwrap();
+        self.emit_panic_if(
+            is_null,
+            "shape allocation failed (negative count or out of memory)",
+            unwind_drops,
+            locals,
+            &[],
+        );
         Ok((struct_ptr_raw, struct_ptr_int))
     }
 

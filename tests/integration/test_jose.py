@@ -95,6 +95,7 @@ class JoseTests(unittest.TestCase):
         cls.env = {
             "JOSE_IAP_JWKS_URL": cls.idp.base + "/iap/jwk",
             "JOSE_ALLOW_INSECURE_HTTP": "1",
+            "LLM_FETCH_ALLOW_PRIVATE_NET": "1",
             "IAP_AUDIENCE": AUD,
             "PARTNER_ISSUER": cls.idp.issuer,
             "SA_KEY_FILE": cls.sa_key.path,
@@ -297,6 +298,7 @@ class ColdStartTests(unittest.TestCase):
 
     def start(self, **env):
         base = {"JOSE_IAP_JWKS_URL": self.idp.base + "/iap/jwk", "JOSE_ALLOW_INSECURE_HTTP": "1",
+                "LLM_FETCH_ALLOW_PRIVATE_NET": "1",
                 "IAP_AUDIENCE": AUD, "PARTNER_ISSUER": self.idp.issuer, "APP_PORT": "0"}
         base.update(env)
         return Server(base, bin_path=BIN, port_var="APP_PORT")

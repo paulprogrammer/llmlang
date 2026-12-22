@@ -1,0 +1,8 @@
+// expect: E024
+I http set_guard_deny
+
+: bad_deny:int x:int
+    + $ x 1
+
+: main:int
+    @1 set_guard_deny bad_deny

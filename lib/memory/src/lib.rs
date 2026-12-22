@@ -205,9 +205,17 @@ pub fn dup(s: c_long) -> c_long {
     if let Some(hdr) = header_ptr(s) {
         // SAFETY: `hdr` points to a valid `LlmRtHeader` with `LLM_RT_MAGIC`.
         unsafe {
-            if (*hdr).ref_cnt.load(Ordering::Relaxed) != LLM_RT_IMMORTAL {
-                (*hdr).ref_cnt.fetch_add(1, Ordering::Relaxed);
-            }
+            let _ = (*hdr)
+                .ref_cnt
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    if cur == LLM_RT_IMMORTAL {
+                        None
+                    } else if cur >= LLM_RT_IMMORTAL - 1 {
+                        Some(LLM_RT_IMMORTAL)
+                    } else {
+                        Some(cur + 1)
+                    }
+                });
         }
     }
     s
@@ -265,13 +273,19 @@ pub fn drop_val(s: c_long) {
                 f(s);
             }
         }
-        // SAFETY: `addr` points to an `RT_TYPE_FILE` payload holding a nullable `FILE*`.
+        // SAFETY: `addr` points to an `RT_TYPE_FILE` payload matching `LlmFile` in `common.h`.
         RT_TYPE_FILE => unsafe {
-            let fp_slot = addr as *mut *mut libc::FILE;
-            if !(*fp_slot).is_null() {
-                libc::fclose(*fp_slot);
-                *fp_slot = std::ptr::null_mut();
+            #[repr(C)]
+            struct LlmFileLayout {
+                fp: *mut libc::FILE,
+                lock: libc::pthread_mutex_t,
             }
+            let lf = addr as *mut LlmFileLayout;
+            if !(*lf).fp.is_null() {
+                libc::fclose((*lf).fp);
+                (*lf).fp = std::ptr::null_mut();
+            }
+            libc::pthread_mutex_destroy(&mut (*lf).lock);
         },
         RT_TYPE_TLS_CONFIG | RT_TYPE_TLS_CTX | RT_TYPE_CRYPTO_KEY => {
             if let Some(f) = lookup_drop_fn(ty) {

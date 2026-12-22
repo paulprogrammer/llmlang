@@ -139,17 +139,31 @@ pub fn parse_manifest(text: &str, dir: &Path) -> Result<Manifest, String> {
         let value = parse_value(v).map_err(|e| format!("line {}: {}", lineno + 1, e))?;
         kv.insert(key, value);
     }
+    let check_clean = |k: &str, s: &str| -> Result<(), String> {
+        if s.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+            return Err(format!("'{}' must not contain newline or NUL characters", k));
+        }
+        Ok(())
+    };
     let get_str = |k: &str| -> Result<Option<String>, String> {
         match kv.get(k) {
             None => Ok(None),
-            Some(Value::Str(s)) => Ok(Some(s.clone())),
+            Some(Value::Str(s)) => {
+                check_clean(k, s)?;
+                Ok(Some(s.clone()))
+            }
             Some(_) => Err(format!("'{}' must be a string", k)),
         }
     };
     let get_list = |k: &str| -> Result<Vec<String>, String> {
         match kv.get(k) {
             None => Ok(Vec::new()),
-            Some(Value::List(l)) => Ok(l.clone()),
+            Some(Value::List(l)) => {
+                for s in l {
+                    check_clean(k, s)?;
+                }
+                Ok(l.clone())
+            }
             Some(_) => Err(format!("'{}' must be a list of strings", k)),
         }
     };
@@ -169,7 +183,10 @@ pub fn parse_manifest(text: &str, dir: &Path) -> Result<Manifest, String> {
     let rust = get_bool("rust")?;
     let init = get_str("init")?;
     if let Some(sym) = &init {
-        if sym.is_empty() || !sym.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        if sym.is_empty()
+            || !sym.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            || !sym.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
             return Err(format!("'init' must be a C identifier, got '{}'", sym));
         }
     }
@@ -637,6 +654,8 @@ mod tests {
         assert!(parse_manifest("name = \"a\"\nsources = [\"../evil.c\"]\n", Path::new("/x")).is_err(), "path escape");
         assert!(parse_manifest("name = \"a\"\nself_register = \"yes\"\n", Path::new("/x")).is_err(), "bad bool");
         assert!(parse_manifest("name = \"a\"\nsources = [\"a.c\" \"b.c\"]\n", Path::new("/x")).is_err(), "missing comma");
+        assert!(parse_manifest("name = \"a\"\ncflags = [\"-O2\\n-D\" ]\n", Path::new("/x")).is_err(), "newline in cflags");
+        assert!(parse_manifest("name = \"a\"\ninit = \"9bad\"\n", Path::new("/x")).is_err(), "digit-leading init");
     }
 
     #[test]

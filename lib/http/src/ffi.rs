@@ -1,7 +1,7 @@
 use crate::body::{read_full_body_vec, req_body_read};
 use crate::conn::{
-    accept_conn, conn_reply, conn_start_tls, conn_write_all, install_stop_signals, llm_tls_ops, ms,
-    reason_phrase, reply_error, tls_ops, HttpConn, LlmTlsOps,
+    accept_conn, conn_reply, conn_start_tls, install_stop_signals, llm_tls_ops, ms, reason_phrase,
+    reply_error, tls_ops, HttpConn, LlmTlsOps,
 };
 use crate::ctx::{
     conn_ctx_int, conn_ctx_str, enter_guard_deny_hook, guard_deny_problem_json,
@@ -62,13 +62,10 @@ pub extern "C" fn llm_drop_socket(s: c_long) {
     }
 }
 
-/// `) req "body"`: 200 with a guessed content type, or a raw response when the
-/// body starts with `"HTTP/1."` (the connection then closes).
+/// `) req "body"`: 200 with a guessed content type.
 #[no_mangle]
 pub extern "C" fn llm_http_server_respond(req_ptr: c_long, data_str: *const c_char) -> c_long {
-    let data_val = data_str as i64;
-    let is_bytes = rt::is_bytes(data_val);
-    let body = rt::arg_bytes_vec(data_val).unwrap_or_default();
+    let body = rt::arg_bytes_vec(data_str as i64).unwrap_or_default();
     with_request(req_ptr, |req| {
         let owns_conn = req.owns_conn;
         let Some(c) = req.conn_mut() else {
@@ -76,11 +73,6 @@ pub extern "C" fn llm_http_server_respond(req_ptr: c_long, data_str: *const c_ch
         };
         if c.responded {
             return 0;
-        }
-        if !is_bytes && body.starts_with(b"HTTP/1.") {
-            c.responded = true;
-            c.close_after = true;
-            return c_long::from(conn_write_all(c, &body));
         }
         c_long::from(conn_reply(c, 200, None, &body, owns_conn))
     })
@@ -519,20 +511,96 @@ pub extern "C" fn http_decode(s: c_long) -> c_long {
     .unwrap_or_else(|| rt::empty_string() as c_long)
 }
 
-/// Owned header lookup used by llmlang's `hdr req "Name"` expression (first
-/// occurrence wins, returns a newly dup'd string or `""`).
+/// Owned header lookup used by llmlang's `hdr req "Name"` expression.
+/// Rejects duplicate header names (error 400 + empty string) to prevent header
+/// smuggling/desync between proxies and handlers.
 #[no_mangle]
 pub extern "C" fn llm_http_get_header(req_ptr: c_long, name_ptr: c_long) -> c_long {
     with_request(req_ptr, |req| {
         rt::with_arg_cstr_bytes(name_ptr as i64, |target| {
+            let mut found: Option<&CBytes> = None;
             for (k, v) in &req.headers {
                 if k.as_bytes().eq_ignore_ascii_case(target) {
-                    return v.to_rt_string();
+                    if found.is_some() {
+                        rt::set_error(400, "http: duplicate request header");
+                        return rt::empty_string() as c_long;
+                    }
+                    found = Some(v);
                 }
             }
-            rt::empty_string() as c_long
+            match found {
+                Some(v) => v.to_rt_string(),
+                None => rt::empty_string() as c_long,
+            }
         })
         .unwrap_or_else(|| rt::empty_string() as c_long)
     })
     .unwrap_or_else(|| rt::empty_string() as c_long)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conn::listen_tcp;
+    use std::io::Read;
+    use std::net::{IpAddr, Ipv4Addr, TcpStream};
+
+    extern crate llm_memory;
+
+    #[test]
+    fn respond_does_not_sniff_http1_and_get_header_rejects_duplicates() {
+        let (listener, port) = listen_tcp((IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+        let client_handle = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(("127.0.0.1", port as u16)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            use std::io::Write;
+            s.write_all(
+                b"GET / HTTP/1.1\r\nHost: localhost\r\nX-One: alpha\r\nX-Dup: a\r\nX-Dup: b\r\n\r\n",
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            let _ = s.read_to_end(&mut out);
+            out
+        });
+
+        let (stream, peer_ip, peer_port) = accept_conn(&listener, 0).unwrap();
+        let server = Arc::new(crate::server::HttpServer::new(listener, port));
+        let mut conn = HttpConn::new(stream, server, peer_ip, peer_port);
+        conn.close_after = true;
+        let mut status = 0;
+        let req_handle = conn_read_request(&mut conn, rt::monotonic_ns() + ms(5000), &mut status);
+        assert_ne!(req_handle, 0);
+        let _ = Box::into_raw(conn);
+        with_request(req_handle, |req| req.owns_conn = true);
+
+        // Unique header succeeds; duplicate header sets error 400 and returns empty string.
+        let h_one = rt::new_string("X-One");
+        let v_one = llm_http_get_header(req_handle, h_one);
+        assert_eq!(rt::arg_cstr_string(v_one as i64).as_deref(), Some("alpha"));
+        rt::drop_value(h_one as i64);
+        rt::drop_value(v_one as i64);
+
+        rt::clear_error();
+        let h_dup = rt::new_string("X-Dup");
+        let v_dup = llm_http_get_header(req_handle, h_dup);
+        assert_eq!(rt::arg_cstr_string(v_dup as i64).as_deref(), Some(""));
+        assert_eq!(rt::error_code(), 400);
+        rt::drop_value(h_dup as i64);
+        rt::drop_value(v_dup as i64);
+
+        // Respond with payload starting with "HTTP/1." — must be framed as response body, not raw headers.
+        let payload = "HTTP/1.1 200 OK\r\nX-Injected: 1\r\n\r\nfake";
+        let payload_val = rt::new_string(payload);
+        assert_eq!(llm_http_server_respond(req_handle, payload_val as *const c_char), 1);
+        rt::drop_value(payload_val as i64);
+        llm_drop_socket(req_handle);
+        rt::drop_value(req_handle as i64);
+
+        let raw_resp = client_handle.join().unwrap();
+        let resp_str = String::from_utf8(raw_resp).unwrap();
+        let (head, body) = resp_str.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "head: {}", head);
+        assert!(!head.contains("X-Injected"), "raw header injected: {}", head);
+        assert_eq!(body, payload);
+    }
 }

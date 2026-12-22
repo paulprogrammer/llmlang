@@ -839,6 +839,19 @@ mod tests {
         let io_err = try_lower_src(": bad:str\n    ( 0\n").unwrap_err();
         assert!(io_err.code.contains("E024"), "{:?}", io_err);
         assert!(io_err.to_string().contains("I io stdin"), "{}", io_err);
+
+        // Non-int SoA count/index and bad map/flt callbacks (E024)
+        assert_eq!(try_lower_src("# Row id:int\n: main:int\n    sl N Row \"bad\"\n").unwrap_err().code, "E024");
+        assert_eq!(try_lower_src("# Row id:int\n: main:int\n    L r N Row 1\n    . G $ r id \"0\"\n    sl > r\n").unwrap_err().code, "E024");
+        assert_eq!(try_lower_src("# Row id:int\n: main:int\n    L r N Row 1\n    . S $ r id \"0\" 1\n    sl > r\n").unwrap_err().code, "E024");
+        assert_eq!(try_lower_src("# Row id:int\n: bad_cb:int x:int y:int\n    + $ x $ y\n: main:int\n    L r N Row 1\n    sl map > r \"id\" bad_cb\n").unwrap_err().code, "E024");
+        assert_eq!(try_lower_src("# Row id:int name:str\n: bad_pred:int id:int\n    $ id\n: main:int\n    L r N Row 1\n    sl flt > r bad_pred\n").unwrap_err().code, "E024");
+
+        // Incompatible ? / ^ branches (E024)
+        assert_eq!(try_lower_src(": main:int\n    . ? 1 \"str\" 5\n    0\n").unwrap_err().code, "E024");
+        assert_eq!(try_lower_src(": main:int\n    . ^ \"str\" 5\n    0\n").unwrap_err().code, "E024");
+        // Pointer branch with 0 null sentinel remains valid
+        assert!(try_lower_src(": main:int\n    L s ? 1 sc \"a\" \"b\" 0\n    sl > s\n").is_ok());
     }
 
     #[test]

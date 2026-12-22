@@ -1,0 +1,99 @@
+// Security regression test: SoA bounds/null traps, div-by-zero / INT64_MIN/-1 traps,
+// 128-bit money multiply & overflow traps, and strict ju money unpack errors.
+I err code
+I err clear
+I num money
+
+# Item id:int tag:str
+# Amt amt:money
+
+: read_oob:int p:Item idx:int
+    G $ p id $ idx
+
+: write_oob:int p:Item idx:int val:int
+    . S $ p id $ idx $ val
+    1
+
+: bad_new:int cnt:int
+    L q N Item $ cnt
+    sl > q
+
+: div_int:int a:int b:int
+    / $ a $ b
+
+: add_money:money a:money b:money
+    %+ $ a $ b
+
+: sub_money:money a:money b:money
+    %- $ a $ b
+
+: mul_money:money a:money b:money
+    %* $ a $ b
+
+: div_money:money a:money b:money
+    %/ $ a $ b
+
+: main:int
+    L p N Item 2
+    . S $ p id 0 11
+    . S $ p tag 0 "a"
+    . S $ p id 1 22
+    . S $ p tag 1 "b"
+
+    // 1. Valid SoA length & reads
+    . ? = sl $ p 2 0 ! "len mismatch"
+    . ? = @2 read_oob $ p 1 22 0 ! "get mismatch"
+
+    // 2. SoA G/S OOB (negative, == len, > len) must trap cleanly
+    . ? = ^ @2 read_oob $ p -1 -999 -999 0 ! "neg G did not trap"
+    . ? = ^ @2 read_oob $ p 2 -999 -999 0 ! "eq-len G did not trap"
+    . ? = ^ @3 write_oob $ p -1 7 -999 -999 0 ! "neg S did not trap"
+    . ? = ^ @3 write_oob $ p 2 7 -999 -999 0 ! "eq-len S did not trap"
+
+    // 3. Negative N allocation must trap; null shape sl returns 0; G/S on null traps
+    . ? = ^ @1 bad_new -1 -999 -999 0 ! "neg N did not trap"
+    L empty ju "{}" "Item"
+    . ? = sl $ empty 0 0 ! "null sl must return 0"
+    . ? = ^ @2 read_oob $ empty 0 -999 -999 0 ! "null G did not trap"
+    . ? = ^ @3 write_oob $ empty 0 5 -999 -999 0 ! "null S did not trap"
+
+    // 4. Integer / 0 and INT64_MIN / -1 must trap cleanly
+    . ? = ^ @2 div_int 10 0 -999 -999 0 ! "int div 0 did not trap"
+    L min64 - -9223372036854775807 1
+    . ? = ^ @2 div_int $ min64 -1 -999 -999 0 ! "INT64_MIN / -1 did not trap"
+
+    // 5. Money %* must not wrap in 64 bits for $500,000 * $500,000
+    L m_500k @1 money "500000.00"
+    L m_250b @1 money "250000000000.00"
+    . ? = @2 mul_money $ m_500k $ m_500k $ m_250b 0 ! "money 128-bit mul failed"
+    . ? = @2 div_money $ m_250b $ m_500k $ m_500k 0 ! "money 128-bit div failed"
+
+    // 6. Money overflow and div-by-zero must trap cleanly
+    L m_max_near @1 money "922337203685477.5800"
+    L m_min_near @1 money "-922337203685477.5800"
+    L m_100b @1 money "100000000000.00"
+    . ? = ^ @2 add_money $ m_max_near %100.00 -999 -999 0 ! "money add overflow did not trap"
+    . ? = ^ @2 sub_money $ m_min_near %100.00 -999 -999 0 ! "money sub overflow did not trap"
+    . ? = ^ @2 mul_money $ m_100b $ m_100b -999 -999 0 ! "money mul overflow did not trap"
+    . ? = ^ @2 div_money %10.00 %0.00 -999 -999 0 ! "money div 0 did not trap"
+
+    // 7. Strict ju money unpack: reject saturation & excess precision
+    . @0 clear
+    L m_over ju "{\"amt\":[1e30]}" "Amt"
+    . ? = $ m_over 0 0 ! "1e30 must fail ju"
+    . ? = @0 code 400 0 ! "expected 400 on 1e30"
+
+    . @0 clear
+    L m_prec ju "{\"amt\":[1.00001]}" "Amt"
+    . ? = $ m_prec 0 0 ! "1.00001 must fail ju"
+    . ? = @0 code 400 0 ! "expected 400 on excess decimals"
+
+    . @0 clear
+    L m_ok ju "{\"amt\":[1.5e2]}" "Amt"
+    . ? = sl $ m_ok 1 0 ! "1.5e2 should unpack"
+    . ? = G $ m_ok amt 0 %150.00 0 ! "1.5e2 != 150.00"
+
+    // 8. Async emission (oe 2) with dynamic heap strings must not UAF/double-free
+    . oe 2 sc "security-test-span-" str 1 0 0
+
+    0

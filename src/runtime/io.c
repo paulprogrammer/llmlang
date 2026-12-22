@@ -18,15 +18,15 @@ _Static_assert(offsetof(StaticLlmFile, file) - offsetof(StaticLlmFile, hdr) == s
 
 _Alignas(16) static StaticLlmFile g_stdin_handle = {
     .hdr = {LLM_RT_MAGIC, RT_TYPE_FILE, LLM_RT_IMMORTAL},
-    .file = {NULL},
+    .file = {NULL, PTHREAD_MUTEX_INITIALIZER},
 };
 _Alignas(16) static StaticLlmFile g_stdout_handle = {
     .hdr = {LLM_RT_MAGIC, RT_TYPE_FILE, LLM_RT_IMMORTAL},
-    .file = {NULL},
+    .file = {NULL, PTHREAD_MUTEX_INITIALIZER},
 };
 _Alignas(16) static StaticLlmFile g_stderr_handle = {
     .hdr = {LLM_RT_MAGIC, RT_TYPE_FILE, LLM_RT_IMMORTAL},
-    .file = {NULL},
+    .file = {NULL, PTHREAD_MUTEX_INITIALIZER},
 };
 static pthread_once_t g_stdio_once = PTHREAD_ONCE_INIT;
 
@@ -51,6 +51,16 @@ long io_stderr(void) {
     return (long)&g_stderr_handle.file;
 }
 
+static size_t io_max_line_bytes(void) {
+    const char* env = getenv("LLM_IO_MAX_LINE");
+    if (!env || !*env) return 16u * 1024u * 1024u;
+    char* end = NULL;
+    unsigned long long val = strtoull(env, &end, 10);
+    if (end == env || *end != '\0' || val == 0) return 16u * 1024u * 1024u;
+    if (val > 256ULL * 1024ULL * 1024ULL) return 256u * 1024u * 1024u;
+    return (size_t)val;
+}
+
 long llm_read(long handle) {
     if (!handle) {
         llm_set_error(400, "io read: null handle");
@@ -69,28 +79,78 @@ long llm_read(long handle) {
     }
     if (header->magic == LLM_RT_MAGIC && header->type == RT_TYPE_FILE) {
         LlmFile* lf = (LlmFile*)handle;
+        pthread_mutex_lock(&lf->lock);
         if (!lf->fp) {
+            pthread_mutex_unlock(&lf->lock);
             llm_set_error(400, "io read: closed file handle");
             return 0;
         }
-        char* line = NULL;
-        size_t cap = 0;
-        ssize_t nread = getline(&line, &cap, lf->fp);
-        if (nread < 0) {
+        size_t max_line = io_max_line_bytes();
+        size_t cap = 256;
+        size_t len = 0;
+        char* line = (char*)malloc(cap);
+        if (!line) {
+            pthread_mutex_unlock(&lf->lock);
+            llm_set_error(500, "io read: out of memory");
+            return 0;
+        }
+        flockfile(lf->fp);
+        int overflow = 0;
+        int ch;
+        while ((ch = getc_unlocked(lf->fp)) != EOF) {
+            if (len >= max_line) {
+                overflow = 1;
+                while (ch != '\n' && ch != EOF) {
+                    ch = getc_unlocked(lf->fp);
+                }
+                break;
+            }
+            if (len + 2 > cap) {
+                size_t new_cap = cap * 2;
+                if (new_cap > max_line + 1) new_cap = max_line + 1;
+                char* tmp = (char*)realloc(line, new_cap);
+                if (!tmp) {
+                    funlockfile(lf->fp);
+                    free(line);
+                    pthread_mutex_unlock(&lf->lock);
+                    llm_set_error(500, "io read: out of memory");
+                    return 0;
+                }
+                line = tmp;
+                cap = new_cap;
+            }
+            if (ch == '\n') {
+                break;
+            }
+            line[len++] = (char)ch;
+        }
+        funlockfile(lf->fp);
+        if (overflow) {
+            free(line);
+            pthread_mutex_unlock(&lf->lock);
+            llm_set_error(413, "io read: line exceeds maximum length (%zu bytes)", max_line);
+            return 0;
+        }
+        if (len == 0 && ch == EOF) {
+            int has_err = ferror(lf->fp);
             int err = errno;
             free(line);
-            if (ferror(lf->fp)) {
+            pthread_mutex_unlock(&lf->lock);
+            if (has_err) {
                 llm_set_error(500, "io read: %s", strerror(err));
             } else {
                 llm_clear_error();
             }
             return 0;
         }
-        if (nread > 0 && line[nread - 1] == '\n') {
-            line[nread - 1] = '\0';
-        }
+        pthread_mutex_unlock(&lf->lock);
+        line[len] = '\0';
         char* dup = llm_rt_strdup(line);
         free(line);
+        if (!dup) {
+            llm_set_error(500, "io read: out of memory");
+            return 0;
+        }
         llm_clear_error();
         return (long)dup;
     }
@@ -116,7 +176,9 @@ long llm_write(long handle, long s) {
     }
     if (header->magic == LLM_RT_MAGIC && header->type == RT_TYPE_FILE) {
         LlmFile* lf = (LlmFile*)handle;
+        pthread_mutex_lock(&lf->lock);
         if (!lf->fp) {
+            pthread_mutex_unlock(&lf->lock);
             llm_set_error(400, "io write: closed file handle");
             return 0;
         }
@@ -131,6 +193,7 @@ long llm_write(long handle, long s) {
         } else {
             llm_clear_error();
         }
+        pthread_mutex_unlock(&lf->lock);
         return (long)written;
     }
     llm_set_error(400, "io write: invalid handle");

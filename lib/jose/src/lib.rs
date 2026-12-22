@@ -20,6 +20,7 @@
 //! arguments.
 
 mod keys;
+#[cfg(feature = "legacy-jwt")]
 mod legacy;
 
 #[cfg(test)]
@@ -100,8 +101,29 @@ fn sources() -> &'static Mutex<HashMap<String, Arc<KeySource>>> {
     S.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+const MAX_CACHE_ENTRIES: usize = 256;
+
 fn source_for(url: &str) -> Arc<KeySource> {
     let mut map = sources().lock().unwrap();
+    if let Some(existing) = map.get(url) {
+        return existing.clone();
+    }
+    if map.len() >= MAX_CACHE_ENTRIES {
+        let now = rt::monotonic_ms();
+        let evict_key = map
+            .iter()
+            .find(|(_, src)| {
+                src.state
+                    .lock()
+                    .map(|st| st.keys.is_none() || now >= st.stale_until_ms)
+                    .unwrap_or(false)
+            })
+            .or_else(|| map.iter().next())
+            .map(|(k, _)| k.clone());
+        if let Some(k) = evict_key {
+            map.remove(&k);
+        }
+    }
     map.entry(url.to_string())
         .or_insert_with(|| {
             Arc::new(KeySource { url: url.to_string(), state: Mutex::new(CacheState::default()), refreshing: AtomicBool::new(false) })
@@ -232,7 +254,17 @@ fn jwks_uri_for(issuer: &str) -> Result<String, Rejection> {
         .to_string();
     check_url(&uri, "jwks_uri")?;
     let ttl = max_age_s(resp.header("Cache-Control")) * 1000;
-    discovery().lock().unwrap().insert(issuer.to_string(), (uri.clone(), now + ttl));
+    {
+        let mut disc = discovery().lock().unwrap();
+        let now2 = rt::monotonic_ms();
+        disc.retain(|_, (_, exp)| now2 < *exp);
+        if !disc.contains_key(issuer) && disc.len() >= MAX_CACHE_ENTRIES {
+            if let Some(oldest) = disc.iter().min_by_key(|(_, (_, exp))| *exp).map(|(k, _)| k.clone()) {
+                disc.remove(&oldest);
+            }
+        }
+        disc.insert(issuer.to_string(), (uri.clone(), now.saturating_add(ttl)));
+    }
     Ok(uri)
 }
 
@@ -308,16 +340,16 @@ pub fn validate_claims(claims: &Map<String, Value>, issuer: &str, audience: &str
         return Err(reject(format!("audience does not include '{}'", audience)));
     }
     let exp = num_claim(claims, "exp")?.ok_or_else(|| reject("token has no expiry"))?;
-    if now > exp + skew {
+    if now > exp.saturating_add(skew) {
         return Err(reject("token expired"));
     }
     if let Some(nbf) = num_claim(claims, "nbf")? {
-        if now + skew < nbf {
+        if now.saturating_add(skew) < nbf {
             return Err(reject("token not yet valid"));
         }
     }
     if let Some(iat) = num_claim(claims, "iat")? {
-        if now + skew < iat {
+        if now.saturating_add(skew) < iat {
             return Err(reject("token issued in the future"));
         }
     }

@@ -1,0 +1,6 @@
+// expect: E024
+I http serve_rt
+
+: main:int
+    L s srv 0 "0"
+    @2 serve_rt > s 12345

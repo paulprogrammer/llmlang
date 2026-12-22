@@ -242,6 +242,28 @@ fn test_handle_param_type_checking() {
 }
 
 #[test]
+fn test_fn_callback_type_checking() {
+    // Valid handler (handle) -> int and sentinel 0 reset pass for set_guard_deny.
+    assert_eq!(
+        module_error("I http set_guard_deny\n: my_deny:int req:handle\n    0\n: main:int\n    . @1 set_guard_deny my_deny\n    @1 set_guard_deny 0\n"),
+        None
+    );
+    // Rejects non-zero int, wrong-signature callback, and int in serve_rt.
+    assert_eq!(
+        module_error("I http set_guard_deny\n: main:int\n    @1 set_guard_deny 42\n").as_deref(),
+        Some("E024")
+    );
+    assert_eq!(
+        module_error("I http set_guard_deny\n: bad:int x:int\n    $ x\n: main:int\n    @1 set_guard_deny bad\n").as_deref(),
+        Some("E024")
+    );
+    assert_eq!(
+        module_error("I http serve_rt\n: main:int\n    L s srv 0 \"0\"\n    @2 serve_rt > s 0\n").as_deref(),
+        Some("E024")
+    );
+}
+
+#[test]
 fn test_uncalled_function_is_verified() {
     let src = "# Bill cents:money\n\n: late_fee:money b:Bill\n    G $ b amount 0\n\n: main:int\n    0\n";
     assert_eq!(module_error(src), Some("E007".to_string()));

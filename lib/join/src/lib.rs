@@ -12,6 +12,7 @@ use llm_rt_sys as rt;
 extern crate llm_db;
 #[cfg(test)]
 extern crate llm_memory;
+use std::collections::HashMap;
 use std::ffi::c_long;
 
 #[derive(Clone, Copy)]
@@ -48,9 +49,15 @@ fn parse_plan(plan: &str) -> (bool, Vec<PlanCol>) {
     (key_is_text, out)
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum JKey {
     Null,
+    Int(i64),
+    Text(Vec<u8>),
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum NonNullKey {
     Int(i64),
     Text(Vec<u8>),
 }
@@ -70,37 +77,21 @@ impl JKey {
         JKey::Int(n)
     }
 
-    fn is_null(&self) -> bool {
-        matches!(self, JKey::Null)
-    }
-
-    fn hash(&self) -> u64 {
-        let mut h: u64 = 1469598103934665603;
+    fn into_non_null(self) -> Option<NonNullKey> {
         match self {
-            JKey::Text(bytes) => {
-                for &b in bytes {
-                    h = (h ^ (b as u64)).wrapping_mul(1099511628211);
-                }
-                h ^ 0x5bd1e995
-            }
-            JKey::Int(v) => {
-                let u = *v as u64;
-                for i in 0..8 {
-                    h = (h ^ ((u >> (i * 8)) & 0xff)).wrapping_mul(1099511628211);
-                }
-                h
-            }
-            JKey::Null => 0,
+            JKey::Int(v) => Some(NonNullKey::Int(v)),
+            JKey::Text(b) => Some(NonNullKey::Text(b)),
+            JKey::Null => None,
         }
     }
+}
 
-    fn eq_key(&self, other: &Self) -> bool {
-        match (self, other) {
-            (JKey::Text(a), JKey::Text(b)) => a == b,
-            (JKey::Int(a), JKey::Int(b)) => a == b,
-            _ => false,
-        }
-    }
+fn join_max_rows() -> usize {
+    std::env::var("LLM_JOIN_MAX_ROWS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(10_000_000)
 }
 
 #[no_mangle]
@@ -111,99 +102,109 @@ pub extern "C" fn llm_shape_join(
     rkey: c_long,
     plan_ptr: c_long,
 ) -> c_long {
-    let (key_is_text, plan) = rt::with_arg_cstr_str(plan_ptr as i64, parse_plan).unwrap_or((false, Vec::new()));
+    shape_join_with_limit(left, right, lkey, rkey, plan_ptr, join_max_rows())
+}
 
-    // SAFETY: `left` and `right` are SoA shape instances (or 0/null).
-    let left_soa = unsafe { rt::SoaView::from_raw(left as i64) };
-    let right_soa = unsafe { rt::SoaView::from_raw(right as i64) };
-    let nr = right_soa.map_or(0, |s| s.len());
-    let lkey_col = lkey as usize;
-    let rkey_col = rkey as usize;
+fn shape_join_with_limit(
+    left: c_long,
+    right: c_long,
+    lkey: c_long,
+    rkey: c_long,
+    plan_ptr: c_long,
+    max_rows: usize,
+) -> c_long {
+    rt::guard("llm_shape_join", 0, || {
+        let (key_is_text, plan) =
+            rt::with_arg_cstr_str(plan_ptr as i64, parse_plan).unwrap_or((false, Vec::new()));
 
-    // Hash the right side: head/tail chains preserve right-side order.
-    let mut nb: usize = 16;
-    while nb < nr.saturating_mul(2) {
-        nb <<= 1;
-    }
-    let mask = nb - 1;
-    let mut head = vec![-1isize; nb];
-    let mut tail = vec![-1isize; nb];
-    let mut next = vec![-1isize; nr];
-    let mut rk = Vec::with_capacity(nr);
-    if let Some(rsoa) = right_soa {
-        // SAFETY: `rkey_col` is validated by the compiler for `right`.
-        let rcol = unsafe { rsoa.col(rkey_col) };
-        for (r, &cell) in rcol.iter().enumerate() {
-            let k = JKey::of(cell, key_is_text);
-            let is_null = k.is_null();
-            let h = k.hash();
-            rk.push(k);
-            if is_null {
-                continue;
-            }
-            let b = (h as usize) & mask;
-            if tail[b] < 0 {
-                head[b] = r as isize;
-            } else {
-                next[tail[b] as usize] = r as isize;
-            }
-            tail[b] = r as isize;
-        }
-    }
+        // SAFETY: `left` and `right` are SoA shape instances (or 0/null).
+        let left_soa = unsafe { rt::SoaView::from_raw(left as i64) };
+        let right_soa = unsafe { rt::SoaView::from_raw(right as i64) };
+        let nr = right_soa.map_or(0, |s| s.len());
+        let lkey_col = usize::try_from(lkey).unwrap_or(usize::MAX);
+        let rkey_col = usize::try_from(rkey).unwrap_or(usize::MAX);
 
-    // Collect matching (left, right) pairs in left order, then right order.
-    let mut pairs: Vec<(usize, usize)> = Vec::new();
-    if let Some(lsoa) = left_soa {
-        // SAFETY: `lkey_col` is validated by the compiler for `left`.
-        let lcol = unsafe { lsoa.col(lkey_col) };
-        for (l, &cell) in lcol.iter().enumerate() {
-            let k = JKey::of(cell, key_is_text);
-            if k.is_null() {
-                continue;
+        // Hash the right side with randomized SipHash: Vec preserves right-side order.
+        let mut right_buckets: HashMap<NonNullKey, Vec<usize>> = HashMap::with_capacity(nr);
+        if let Some(rsoa) = right_soa {
+            if rkey_col >= rsoa.nfields() {
+                rt::set_error(400, "jn: right key column out of range");
+                return 0;
             }
-            let mut r = head[(k.hash() as usize) & mask];
-            while r >= 0 {
-                let ru = r as usize;
-                if k.eq_key(&rk[ru]) {
-                    pairs.push((l, ru));
+            // SAFETY: `rkey_col` is bounds-checked against `rsoa.nfields()`.
+            let rcol = unsafe { rsoa.col(rkey_col) };
+            for (r, &cell) in rcol.iter().enumerate() {
+                if let Some(k) = JKey::of(cell, key_is_text).into_non_null() {
+                    right_buckets.entry(k).or_default().push(r);
                 }
-                r = next[ru];
             }
         }
-    }
 
-    let col_types: Vec<u8> = plan
-        .iter()
-        .map(|spec| {
-            let src = if spec.is_right { right_soa } else { left_soa };
-            if spec.is_ptr {
-                src.map(|s| s.col_type(spec.col))
-                    .filter(|&t| t == rt::SOA_COL_STR || t == rt::SOA_COL_BYTES)
-                    .unwrap_or(rt::SOA_COL_STR)
-            } else {
-                src.map(|s| s.col_type(spec.col)).unwrap_or(rt::SOA_COL_INT)
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        if let Some(lsoa) = left_soa {
+            if lkey_col >= lsoa.nfields() {
+                rt::set_error(400, "jn: left key column out of range");
+                return 0;
             }
-        })
-        .collect();
-    let Some(mut out) = rt::SoaBuilder::new(&col_types, pairs.len()) else {
-        return 0;
-    };
-    for (c, spec) in plan.iter().enumerate() {
-        let Some(src) = (if spec.is_right { right_soa } else { left_soa }) else {
-            continue;
-        };
-        // SAFETY: `spec.col` comes from the compiler-emitted join plan.
-        let src_col = unsafe { src.col(spec.col) };
-        for (i, &(l, r)) in pairs.iter().enumerate() {
-            let row = if spec.is_right { r } else { l };
-            let mut v = src_col[row];
-            if spec.is_ptr && v != 0 {
-                v = rt::dup_value(v as i64) as c_long;
+            // SAFETY: `lkey_col` is bounds-checked against `lsoa.nfields()`.
+            let lcol = unsafe { lsoa.col(lkey_col) };
+            for (l, &cell) in lcol.iter().enumerate() {
+                let Some(k) = JKey::of(cell, key_is_text).into_non_null() else {
+                    continue;
+                };
+                if let Some(matches) = right_buckets.get(&k) {
+                    if pairs.len().saturating_add(matches.len()) > max_rows {
+                        rt::set_error(
+                            413,
+                            &format!("jn: join result exceeds LLM_JOIN_MAX_ROWS={}", max_rows),
+                        );
+                        return 0;
+                    }
+                    for &ru in matches {
+                        pairs.push((l, ru));
+                    }
+                }
             }
-            out.set(c, i, v);
         }
-    }
-    out.finish() as c_long
+
+        let col_types: Vec<u8> = plan
+            .iter()
+            .map(|spec| {
+                let src = if spec.is_right { right_soa } else { left_soa };
+                let src = src.filter(|s| spec.col < s.nfields());
+                if spec.is_ptr {
+                    src.map(|s| s.col_type(spec.col))
+                        .filter(|&t| t == rt::SOA_COL_STR || t == rt::SOA_COL_BYTES)
+                        .unwrap_or(rt::SOA_COL_STR)
+                } else {
+                    src.map(|s| s.col_type(spec.col)).unwrap_or(rt::SOA_COL_INT)
+                }
+            })
+            .collect();
+        let Some(mut out) = rt::SoaBuilder::new(&col_types, pairs.len()) else {
+            return 0;
+        };
+        for (c, spec) in plan.iter().enumerate() {
+            let Some(src) = (if spec.is_right { right_soa } else { left_soa }) else {
+                continue;
+            };
+            if spec.col >= src.nfields() {
+                continue;
+            }
+            // SAFETY: `spec.col` is bounds-checked against `src.nfields()`.
+            let src_col = unsafe { src.col(spec.col) };
+            for (i, &(l, r)) in pairs.iter().enumerate() {
+                let row = if spec.is_right { r } else { l };
+                let mut v = src_col[row];
+                if spec.is_ptr && v != 0 {
+                    v = rt::dup_value(v as i64) as c_long;
+                }
+                out.set(c, i, v);
+            }
+        }
+        rt::clear_error();
+        out.finish() as i64
+    }) as c_long
 }
 
 #[cfg(test)]
@@ -224,13 +225,38 @@ mod tests {
 
     #[test]
     fn key_equality_and_hashing() {
-        let a = JKey::Text(b"INV-100".to_vec());
-        let b = JKey::Text(b"INV-100".to_vec());
-        let c = JKey::Int(100);
-        assert!(a.eq_key(&b));
-        assert_eq!(a.hash(), b.hash());
-        assert!(!a.eq_key(&c));
-        assert!(JKey::Null.is_null());
-        assert!(!JKey::Null.eq_key(&JKey::Null));
+        let a = JKey::Text(b"INV-100".to_vec()).into_non_null().unwrap();
+        let b = JKey::Text(b"INV-100".to_vec()).into_non_null().unwrap();
+        let c = JKey::Int(100).into_non_null().unwrap();
+        assert!(a == b);
+        assert!(a != c);
+        assert!(JKey::Null.into_non_null().is_none());
+    }
+
+    #[test]
+    fn join_enforces_max_rows_cap() {
+        let mut lb = rt::SoaBuilder::new(&[rt::SOA_COL_INT], 2).unwrap();
+        lb.set(0, 0, 7);
+        lb.set(0, 1, 7);
+        let l = lb.finish();
+
+        let mut rb = rt::SoaBuilder::new(&[rt::SOA_COL_INT], 2).unwrap();
+        rb.set(0, 0, 7);
+        rb.set(0, 1, 7);
+        let r = rb.finish();
+
+        let plan = rt::new_string("K:i;L0:i,R0:i");
+        // 2x2 cartesian match = 4 rows > limit 2 -> error 413
+        let res = shape_join_with_limit(l as c_long, r as c_long, 0, 0, plan as c_long, 2);
+        assert_eq!(res, 0);
+        assert_eq!(rt::error_code(), 413);
+
+        // Limit 4 succeeds and returns 4 rows
+        let ok = shape_join_with_limit(l as c_long, r as c_long, 0, 0, plan as c_long, 4);
+        assert_ne!(ok, 0);
+        rt::drop_value(ok as i64);
+        rt::drop_value(plan);
+        rt::drop_value(r as i64);
+        rt::drop_value(l as i64);
     }
 }

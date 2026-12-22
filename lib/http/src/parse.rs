@@ -26,7 +26,7 @@ pub enum ParseStatus<'a> {
 
 /// RFC 9110 token characters (`tchar`).
 #[inline]
-fn is_tchar(b: u8) -> bool {
+pub(crate) fn is_tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric()
         || matches!(
             b,
@@ -55,7 +55,7 @@ fn is_target_char(b: u8) -> bool {
 
 /// Valid header field value character: HTAB, SP..=~, or obs-text (0x80..=0xff).
 #[inline]
-fn is_field_vchar(b: u8) -> bool {
+pub(crate) fn is_field_vchar(b: u8) -> bool {
     b == b'\t' || (0x20..=0x7e).contains(&b) || b >= 0x80
 }
 
@@ -69,11 +69,10 @@ fn split_line(buf: &[u8]) -> Result<Option<(&[u8], usize)>, ()> {
         }
         return Ok(None);
     };
-    let line = if nl > 0 && buf[nl - 1] == b'\r' {
-        &buf[..nl - 1]
-    } else {
-        &buf[..nl]
-    };
+    if nl == 0 || buf[nl - 1] != b'\r' {
+        return Err(());
+    }
+    let line = &buf[..nl - 1];
     if memchr::memchr(b'\r', line).is_some() {
         return Err(());
     }
@@ -199,6 +198,9 @@ mod tests {
         assert_eq!(parse_request(b"GET / HTTP/1.1\r\nBad Header : v\r\n\r\n"), ParseStatus::Error);
         assert_eq!(parse_request(b"GET / HTTP/1.1\r\nX-Null: a\x00b\r\n\r\n"), ParseStatus::Error);
         assert_eq!(parse_request(b"GET / HTTP/1.1\r\nX-Cr: a\rb\r\n\r\n"), ParseStatus::Error);
+        assert_eq!(parse_request(b"GET / HTTP/1.1\nHost: x\r\n\r\n"), ParseStatus::Error);
+        assert_eq!(parse_request(b"GET / HTTP/1.1\r\nHost: x\n\r\n"), ParseStatus::Error);
+        assert_eq!(parse_request(b"GET / HTTP/1.1\r\nHost: x\r\n\n"), ParseStatus::Error);
     }
 
     #[test]

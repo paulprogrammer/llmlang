@@ -3,7 +3,7 @@
 use llm_rt_sys as rt;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::mem::size_of;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
@@ -167,43 +167,54 @@ extern "C" fn host_drop_value(v: i64) {
 }
 
 extern "C" fn host_params_row_count(h: LlmParamsHandle) -> usize {
-    if h.is_null() {
-        return 0;
-    }
-    // SAFETY: `h` points to a stack-pinned `PluginParams` for this synchronous call.
-    let p = unsafe { &*(h as *const PluginParams<'_>) };
-    p.inner.row_count()
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if h.is_null() {
+            return 0;
+        }
+        // SAFETY: `h` points to a stack-pinned `PluginParams` for this synchronous call.
+        let p = unsafe { &*(h as *const PluginParams<'_>) };
+        p.inner.row_count()
+    }))
+    .unwrap_or(0)
 }
 
 extern "C" fn host_params_col_count(h: LlmParamsHandle) -> usize {
-    if h.is_null() {
-        return 0;
-    }
-    // SAFETY: `h` points to a stack-pinned `PluginParams` for this synchronous call.
-    let p = unsafe { &*(h as *const PluginParams<'_>) };
-    p.inner.col_count()
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if h.is_null() {
+            return 0;
+        }
+        // SAFETY: `h` points to a stack-pinned `PluginParams` for this synchronous call.
+        let p = unsafe { &*(h as *const PluginParams<'_>) };
+        p.inner.col_count()
+    }))
+    .unwrap_or(0)
 }
 
 extern "C" fn host_params_col_type(h: LlmParamsHandle, col: usize) -> u8 {
-    if h.is_null() {
-        return rt::SOA_COL_INT;
-    }
-    // SAFETY: `h` points to a stack-pinned `PluginParams` for this synchronous call.
-    let p = unsafe { &*(h as *const PluginParams<'_>) };
-    p.inner.col_type(col)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if h.is_null() {
+            return rt::SOA_COL_INT;
+        }
+        // SAFETY: `h` points to a stack-pinned `PluginParams` for this synchronous call.
+        let p = unsafe { &*(h as *const PluginParams<'_>) };
+        p.inner.col_type(col)
+    }))
+    .unwrap_or(rt::SOA_COL_INT)
 }
 
 extern "C" fn host_params_get_int(h: LlmParamsHandle, col: usize) -> i64 {
-    if h.is_null() {
-        return 0;
-    }
-    // SAFETY: `h` points to a stack-pinned `PluginParams` for this synchronous call.
-    let p = unsafe { &*(h as *const PluginParams<'_>) };
-    match p.inner.get(col) {
-        DbParam::Int(n) => n,
-        DbParam::Text(s) => s.parse::<i64>().unwrap_or(0),
-        _ => 0,
-    }
+    rt::guard("host_params_get_int", 0, || {
+        if h.is_null() {
+            return 0;
+        }
+        // SAFETY: `h` points to a stack-pinned `PluginParams` for this synchronous call.
+        let p = unsafe { &*(h as *const PluginParams<'_>) };
+        match p.inner.get(col) {
+            DbParam::Int(n) => n,
+            DbParam::Text(s) => s.parse::<i64>().unwrap_or(0),
+            _ => 0,
+        }
+    })
 }
 
 extern "C" fn host_params_get_str(
@@ -211,36 +222,39 @@ extern "C" fn host_params_get_str(
     col: usize,
     out_len: *mut usize,
 ) -> *const c_char {
-    if h.is_null() {
-        if !out_len.is_null() {
-            // SAFETY: caller supplied `out_len` pointer.
-            unsafe { *out_len = 0 };
-        }
-        return std::ptr::null();
-    }
-    // SAFETY: `h` is a unique `&mut PluginParams` during synchronous query/exec dispatch.
-    let p = unsafe { &mut *(h as *mut PluginParams<'_>) };
-    let text = match p.inner.get(col) {
-        DbParam::Null => {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if h.is_null() {
             if !out_len.is_null() {
+                // SAFETY: caller supplied `out_len` pointer.
                 unsafe { *out_len = 0 };
             }
             return std::ptr::null();
         }
-        DbParam::Text(s) => s,
-        DbParam::Int(n) => n.to_string(),
-        DbParam::Bytes(b) => String::from_utf8_lossy(&b).into_owned(),
-    };
-    let mut buf = text.into_bytes();
-    let len = buf.len();
-    buf.push(0);
-    p.scratch_strs.push(buf);
-    let ptr = p.scratch_strs.last().unwrap().as_ptr() as *const c_char;
-    if !out_len.is_null() {
-        // SAFETY: caller supplied `out_len` pointer.
-        unsafe { *out_len = len };
-    }
-    ptr
+        // SAFETY: `h` is a unique `&mut PluginParams` during synchronous query/exec dispatch.
+        let p = unsafe { &mut *(h as *mut PluginParams<'_>) };
+        let text = match p.inner.get(col) {
+            DbParam::Null => {
+                if !out_len.is_null() {
+                    unsafe { *out_len = 0 };
+                }
+                return std::ptr::null();
+            }
+            DbParam::Text(s) => s,
+            DbParam::Int(n) => n.to_string(),
+            DbParam::Bytes(b) => String::from_utf8_lossy(&b).into_owned(),
+        };
+        let mut buf = text.into_bytes();
+        let len = buf.len();
+        buf.push(0);
+        p.scratch_strs.push(buf);
+        let ptr = p.scratch_strs.last().unwrap().as_ptr() as *const c_char;
+        if !out_len.is_null() {
+            // SAFETY: caller supplied `out_len` pointer.
+            unsafe { *out_len = len };
+        }
+        ptr
+    }))
+    .unwrap_or(std::ptr::null())
 }
 
 extern "C" fn host_params_get_bytes(
@@ -248,128 +262,156 @@ extern "C" fn host_params_get_bytes(
     col: usize,
     out_len: *mut usize,
 ) -> *const u8 {
-    if h.is_null() {
-        if !out_len.is_null() {
-            // SAFETY: caller supplied `out_len` pointer.
-            unsafe { *out_len = 0 };
-        }
-        return std::ptr::null();
-    }
-    // SAFETY: `h` is a unique `&mut PluginParams` during synchronous query/exec dispatch.
-    let p = unsafe { &mut *(h as *mut PluginParams<'_>) };
-    let bytes = match p.inner.get(col) {
-        DbParam::Null => {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if h.is_null() {
             if !out_len.is_null() {
+                // SAFETY: caller supplied `out_len` pointer.
                 unsafe { *out_len = 0 };
             }
             return std::ptr::null();
         }
-        DbParam::Bytes(b) => b,
-        DbParam::Text(s) => s.into_bytes(),
-        DbParam::Int(n) => n.to_string().into_bytes(),
-    };
-    let len = bytes.len();
-    p.scratch_bytes.push(bytes);
-    let ptr = p.scratch_bytes.last().unwrap().as_ptr();
-    if !out_len.is_null() {
-        // SAFETY: caller supplied `out_len` pointer.
-        unsafe { *out_len = len };
-    }
-    ptr
+        // SAFETY: `h` is a unique `&mut PluginParams` during synchronous query/exec dispatch.
+        let p = unsafe { &mut *(h as *mut PluginParams<'_>) };
+        let bytes = match p.inner.get(col) {
+            DbParam::Null => {
+                if !out_len.is_null() {
+                    unsafe { *out_len = 0 };
+                }
+                return std::ptr::null();
+            }
+            DbParam::Bytes(b) => b,
+            DbParam::Text(s) => s.into_bytes(),
+            DbParam::Int(n) => n.to_string().into_bytes(),
+        };
+        let len = bytes.len();
+        p.scratch_bytes.push(bytes);
+        let ptr = p.scratch_bytes.last().unwrap().as_ptr();
+        if !out_len.is_null() {
+            // SAFETY: caller supplied `out_len` pointer.
+            unsafe { *out_len = len };
+        }
+        ptr
+    }))
+    .unwrap_or(std::ptr::null())
 }
 
 extern "C" fn host_params_is_null(h: LlmParamsHandle, col: usize) -> i32 {
-    if h.is_null() {
-        return 1;
-    }
-    // SAFETY: `h` points to a stack-pinned `PluginParams` for this synchronous call.
-    let p = unsafe { &*(h as *const PluginParams<'_>) };
-    i32::from(matches!(p.inner.get(col), DbParam::Null))
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if h.is_null() {
+            return 1;
+        }
+        // SAFETY: `h` points to a stack-pinned `PluginParams` for this synchronous call.
+        let p = unsafe { &*(h as *const PluginParams<'_>) };
+        i32::from(matches!(p.inner.get(col), DbParam::Null))
+    }))
+    .unwrap_or(1)
 }
 
 extern "C" fn host_rows_new(fields_csv: *const c_char) -> LlmRowsHandle {
-    // SAFETY: `fields_csv` is null or valid NUL-terminated UTF-8 string.
-    let csv = unsafe { rt::cstr_lossy(fields_csv) };
-    Box::into_raw(Box::new(RowsBuilder::new_typed(&csv))) as LlmRowsHandle
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `fields_csv` is null or valid NUL-terminated UTF-8 string.
+        let csv = unsafe { rt::cstr_lossy(fields_csv) };
+        Box::into_raw(Box::new(RowsBuilder::new_typed(&csv))) as LlmRowsHandle
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 extern "C" fn host_rows_push_int(h: LlmRowsHandle, val: i64) -> i32 {
-    if h.is_null() {
-        return -1;
-    }
-    // SAFETY: `h` was returned by `host_rows_new` and not yet consumed.
-    let b = unsafe { &mut *(h as *mut RowsBuilder) };
-    b.push_int(val);
-    0
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if h.is_null() {
+            return -1;
+        }
+        // SAFETY: `h` was returned by `host_rows_new` and not yet consumed.
+        let b = unsafe { &mut *(h as *mut RowsBuilder) };
+        b.push_int(val);
+        0
+    }))
+    .unwrap_or(-1)
 }
 
 extern "C" fn host_rows_push_text(h: LlmRowsHandle, data: *const c_char, len: usize) -> i32 {
-    if h.is_null() {
-        return -1;
-    }
-    // SAFETY: `h` was returned by `host_rows_new` and not yet consumed.
-    let b = unsafe { &mut *(h as *mut RowsBuilder) };
-    if data.is_null() {
-        b.push_null();
-        return 0;
-    }
-    // SAFETY: plugin passed readable `[data..data + len]`.
-    let slice = unsafe { std::slice::from_raw_parts(data as *const u8, len) };
-    b.push_text_bytes(slice);
-    0
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if h.is_null() {
+            return -1;
+        }
+        // SAFETY: `h` was returned by `host_rows_new` and not yet consumed.
+        let b = unsafe { &mut *(h as *mut RowsBuilder) };
+        if data.is_null() {
+            b.push_null();
+            return 0;
+        }
+        // SAFETY: plugin passed readable `[data..data + len]`.
+        let slice = unsafe { std::slice::from_raw_parts(data as *const u8, len) };
+        b.push_text_bytes(slice);
+        0
+    }))
+    .unwrap_or(-1)
 }
 
 extern "C" fn host_rows_push_bytes(h: LlmRowsHandle, data: *const u8, len: usize) -> i32 {
-    if h.is_null() {
-        return -1;
-    }
-    // SAFETY: `h` was returned by `host_rows_new` and not yet consumed.
-    let b = unsafe { &mut *(h as *mut RowsBuilder) };
-    if data.is_null() {
-        b.push_bytes(&[]);
-        return 0;
-    }
-    // SAFETY: plugin passed readable `[data..data + len]`.
-    let slice = unsafe { std::slice::from_raw_parts(data, len) };
-    b.push_bytes(slice);
-    0
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if h.is_null() {
+            return -1;
+        }
+        // SAFETY: `h` was returned by `host_rows_new` and not yet consumed.
+        let b = unsafe { &mut *(h as *mut RowsBuilder) };
+        if data.is_null() {
+            b.push_bytes(&[]);
+            return 0;
+        }
+        // SAFETY: plugin passed readable `[data..data + len]`.
+        let slice = unsafe { std::slice::from_raw_parts(data, len) };
+        b.push_bytes(slice);
+        0
+    }))
+    .unwrap_or(-1)
 }
 
 extern "C" fn host_rows_push_null(h: LlmRowsHandle) -> i32 {
-    if h.is_null() {
-        return -1;
-    }
-    // SAFETY: `h` was returned by `host_rows_new` and not yet consumed.
-    let b = unsafe { &mut *(h as *mut RowsBuilder) };
-    b.push_null();
-    0
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if h.is_null() {
+            return -1;
+        }
+        // SAFETY: `h` was returned by `host_rows_new` and not yet consumed.
+        let b = unsafe { &mut *(h as *mut RowsBuilder) };
+        b.push_null();
+        0
+    }))
+    .unwrap_or(-1)
 }
 
 extern "C" fn host_rows_end_row(h: LlmRowsHandle) -> i32 {
-    if h.is_null() {
-        return -1;
-    }
-    // SAFETY: `h` was returned by `host_rows_new` and not yet consumed.
-    let b = unsafe { &mut *(h as *mut RowsBuilder) };
-    b.end_row();
-    0
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if h.is_null() {
+            return -1;
+        }
+        // SAFETY: `h` was returned by `host_rows_new` and not yet consumed.
+        let b = unsafe { &mut *(h as *mut RowsBuilder) };
+        b.end_row();
+        0
+    }))
+    .unwrap_or(-1)
 }
 
 extern "C" fn host_rows_finish(h: LlmRowsHandle) -> i64 {
-    if h.is_null() {
-        return 0;
-    }
-    // SAFETY: `h` was allocated by `Box::into_raw` in `host_rows_new`; consumes ownership.
-    let b = unsafe { Box::from_raw(h as *mut RowsBuilder) };
-    b.finish()
+    rt::guard("host_rows_finish", 0, || {
+        if h.is_null() {
+            return 0;
+        }
+        // SAFETY: `h` was allocated by `Box::into_raw` in `host_rows_new`; consumes ownership.
+        let b = unsafe { Box::from_raw(h as *mut RowsBuilder) };
+        b.finish()
+    })
 }
 
 extern "C" fn host_rows_abort(h: LlmRowsHandle) {
-    if h.is_null() {
-        return;
-    }
-    // SAFETY: `h` was allocated by `Box::into_raw` in `host_rows_new`; consumes ownership.
-    unsafe { drop(Box::from_raw(h as *mut RowsBuilder)) };
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if h.is_null() {
+            return;
+        }
+        // SAFETY: `h` was allocated by `Box::into_raw` in `host_rows_new`; consumes ownership.
+        unsafe { drop(Box::from_raw(h as *mut RowsBuilder)) };
+    }));
 }
 
 static HOST_API_V1: LlmHostApiV1 = LlmHostApiV1 {
@@ -580,17 +622,35 @@ fn validate_plugin_path(raw: &str) -> Result<PathBuf, (i32, String)> {
             format!("db load_driver: '..' segments not permitted in '{}'", raw),
         ));
     }
-    let meta = match std::fs::metadata(p) {
+    let pre_meta = match std::fs::metadata(p) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err((404, format!("db load_driver: driver not found: '{}'", raw)))
         }
         Err(e) => return Err((400, format!("db load_driver: {}: {}", raw, e))),
     };
+    if !pre_meta.file_type().is_file() {
+        return Err((
+            400,
+            format!("db load_driver: not a regular file: '{}'", raw),
+        ));
+    }
+    let canonical =
+        std::fs::canonicalize(p).map_err(|e| (400, format!("db load_driver: {}: {}", raw, e)))?;
+    let meta =
+        std::fs::metadata(&canonical).map_err(|e| (400, format!("db load_driver: {}: {}", raw, e)))?;
     if !meta.file_type().is_file() {
         return Err((
             400,
             format!("db load_driver: not a regular file: '{}'", raw),
+        ));
+    }
+    // SAFETY: `geteuid` is always safe and side-effect free.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid && meta.uid() != 0 {
+        return Err((
+            403,
+            format!("db load_driver: refusing untrusted owner for driver '{}'", raw),
         ));
     }
     if (meta.permissions().mode() & 0o002) != 0 {
@@ -599,11 +659,18 @@ fn validate_plugin_path(raw: &str) -> Result<PathBuf, (i32, String)> {
             format!("db load_driver: refusing world-writable driver '{}'", raw),
         ));
     }
-    if let Some(parent) = p.parent() {
+    if let Some(parent) = canonical.parent() {
         if let Ok(pm) = std::fs::metadata(parent) {
-            let mode = pm.permissions().mode();
-            // Reject world-writable parent directories without sticky bit (except /tmp-like sticky dirs)
-            if (mode & 0o002) != 0 && (mode & 0o1000) == 0 {
+            if pm.uid() != euid && pm.uid() != 0 {
+                return Err((
+                    403,
+                    format!(
+                        "db load_driver: refusing driver in directory owned by untrusted user '{}'",
+                        parent.display()
+                    ),
+                ));
+            }
+            if (pm.permissions().mode() & 0o002) != 0 {
                 return Err((
                     403,
                     format!(
@@ -614,7 +681,7 @@ fn validate_plugin_path(raw: &str) -> Result<PathBuf, (i32, String)> {
             }
         }
     }
-    std::fs::canonicalize(p).map_err(|e| (400, format!("db load_driver: {}: {}", raw, e)))
+    Ok(canonical)
 }
 
 fn validate_driver_vtable(desc: &LlmDriverV1) -> Result<Vec<String>, (i32, String)> {

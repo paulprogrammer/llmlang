@@ -16,7 +16,7 @@ use std::ffi::c_long;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpStream};
 use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -37,6 +37,111 @@ extern crate llm_tasks;
 const DEFAULT_MAX_RESPONSE: usize = 64 << 20;
 const DEFAULT_TIMEOUT_MS: i64 = 30_000;
 
+fn is_blocked_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 0 // 0.0.0.0/8 ("this network" / unspecified)
+        || o[0] == 10 // 10.0.0.0/8 (RFC 1918)
+        || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 (CGNAT)
+        || o[0] == 127 // 127.0.0.0/8 (loopback)
+        || (o[0] == 169 && o[1] == 254) // 169.254.0.0/16 (link-local / cloud metadata)
+        || (o[0] == 172 && (16..=31).contains(&o[1])) // 172.16.0.0/12 (RFC 1918)
+        || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2)) // IETF / TEST-NET-1
+        || (o[0] == 192 && o[1] == 168) // 192.168.0.0/16 (RFC 1918)
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 198.18.0.0/15 (benchmarking)
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100) // TEST-NET-2
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113) // TEST-NET-3
+        || o[0] >= 224 // 224.0.0.0/4 (multicast) & 240.0.0.0/4 (reserved/broadcast)
+}
+
+fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_blocked_v4(v4);
+            }
+            if let Some(v4) = v6.to_ipv4() {
+                return v6.is_unspecified() || v6.is_loopback() || is_blocked_v4(v4);
+            }
+            if v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+            {
+                return true;
+            }
+            let s = v6.segments();
+            // Site-local fec0::/10, discard 100::/64, doc 2001:db8::/32, benchmark 2001:2::/48, Teredo 2001::/32
+            if (s[0] & 0xffc0) == 0xfec0
+                || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0)
+                || (s[0] == 0x2001 && s[1] == 0x0db8)
+                || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0)
+                || (s[0] == 0x2001 && s[1] == 0)
+            {
+                return true;
+            }
+            // NAT64 local 64:ff9b:1::/48
+            if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001 {
+                return true;
+            }
+            // NAT64 well-known 64:ff9b::/96 -> validate embedded IPv4
+            if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0
+            {
+                let v4 = Ipv4Addr::new(
+                    (s[6] >> 8) as u8,
+                    s[6] as u8,
+                    (s[7] >> 8) as u8,
+                    s[7] as u8,
+                );
+                return is_blocked_v4(v4);
+            }
+            // 6to4 2002::/16 -> validate embedded IPv4
+            if s[0] == 0x2002 {
+                let v4 = Ipv4Addr::new(
+                    (s[1] >> 8) as u8,
+                    s[1] as u8,
+                    (s[2] >> 8) as u8,
+                    s[2] as u8,
+                );
+                return is_blocked_v4(v4);
+            }
+            false
+        }
+    }
+}
+
+fn env_allows_private(host: &str) -> bool {
+    if let Ok(v) = std::env::var("LLM_FETCH_ALLOW_PRIVATE_NET") {
+        let t = v.trim();
+        if t == "1" || t.eq_ignore_ascii_case("true") {
+            return true;
+        }
+    }
+    if let Ok(list) = std::env::var("LLM_FETCH_ALLOW_HOSTS") {
+        let clean = host.trim_start_matches('[').trim_end_matches(']');
+        if !clean.is_empty() {
+            for entry in list.split(',') {
+                let e = entry.trim().trim_start_matches('[').trim_end_matches(']');
+                if !e.is_empty() && e.eq_ignore_ascii_case(clean) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn check_allowed_ip(ip: IpAddr, host: &str, allow_private: bool) -> Result<(), Error> {
+    if !allow_private && !env_allows_private(host) && is_blocked_ip(ip) {
+        return Err(Error::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("fetch: blocked private/reserved address {} for host '{}'", ip, host),
+        )));
+    }
+    Ok(())
+}
+
 fn timeout_to_deadline(t: NextTimeout) -> Result<i64, Error> {
     if t.after.is_zero() {
         return Err(Error::Timeout(t.reason));
@@ -50,7 +155,9 @@ fn timeout_to_deadline(t: NextTimeout) -> Result<i64, Error> {
 }
 
 #[derive(Debug)]
-struct BlockingResolver;
+struct BlockingResolver {
+    allow_private: bool,
+}
 
 impl Resolver for BlockingResolver {
     fn resolve(
@@ -86,8 +193,11 @@ impl Resolver for BlockingResolver {
                 IpFamily::Ipv4Only => addr.is_ipv4(),
                 IpFamily::Ipv6Only => addr.is_ipv6(),
             };
-            if keep && out.len() < 16 {
-                out.push(addr);
+            if keep {
+                check_allowed_ip(addr.ip(), authority.host(), self.allow_private)?;
+                if out.len() < 16 {
+                    out.push(addr);
+                }
             }
         }
         if out.is_empty() {
@@ -108,12 +218,14 @@ impl ShutdownHandle for TaskShutdown {
 
 struct TaskHttpConnector {
     ssl: OnceLock<Result<SslConnector, String>>,
+    allow_private: bool,
 }
 
 impl TaskHttpConnector {
-    fn new() -> Self {
+    fn new(allow_private: bool) -> Self {
         TaskHttpConnector {
             ssl: OnceLock::new(),
+            allow_private,
         }
     }
 
@@ -121,6 +233,8 @@ impl TaskHttpConnector {
         let res = self.ssl.get_or_init(|| {
             let mut b = SslConnector::builder(SslMethod::tls_client())
                 .map_err(|e| format!("TLS init failed: {}", e))?;
+            b.set_min_proto_version(Some(openssl::ssl::SslVersion::TLS1_2))
+                .map_err(|e| format!("TLS min version failed: {}", e))?;
             b.set_default_verify_paths()
                 .map_err(|e| format!("TLS CA store init failed: {}", e))?;
             Ok(b.build())
@@ -163,6 +277,10 @@ impl Connector<()> for TaskHttpConnector {
         _chained: Option<()>,
     ) -> Result<Option<Self::Out>, Error> {
         let deadline_ns = timeout_to_deadline(details.timeout)?;
+        let host = details.uri.host().unwrap_or("");
+        for addr in &details.addrs {
+            check_allowed_ip(addr.ip(), host, self.allow_private)?;
+        }
         let mut last_err: Option<io::Error> = None;
         let mut connected: Option<TaskTcpStream> = None;
         for addr in &details.addrs {
@@ -308,25 +426,35 @@ impl Transport for TaskHttpTransport {
 
 thread_local! {
     static TL_AGENT: RefCell<Option<Agent>> = const { RefCell::new(None) };
+    static TL_AGENT_PRIVATE: RefCell<Option<Agent>> = const { RefCell::new(None) };
 }
 
-fn carrier_agent() -> Agent {
-    TL_AGENT.with(|slot| {
+fn build_agent(allow_private: bool) -> Agent {
+    let config = Config::builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .max_idle_connections(32)
+        .max_idle_connections_per_host(8)
+        .max_idle_age(Duration::from_secs(60))
+        .user_agent("llmlang-http-client/1.1")
+        .build();
+    Agent::with_parts(
+        config,
+        TaskHttpConnector::new(allow_private),
+        BlockingResolver { allow_private },
+    )
+}
+
+fn carrier_agent(allow_private: bool) -> Agent {
+    let cell = if allow_private {
+        &TL_AGENT_PRIVATE
+    } else {
+        &TL_AGENT
+    };
+    cell.with(|slot| {
         let mut g = slot.borrow_mut();
         if g.is_none() {
-            let config = Config::builder()
-                .http_status_as_error(false)
-                .max_redirects(0)
-                .max_idle_connections(32)
-                .max_idle_connections_per_host(8)
-                .max_idle_age(Duration::from_secs(60))
-                .user_agent("llmlang-http-client/1.1")
-                .build();
-            *g = Some(Agent::with_parts(
-                config,
-                TaskHttpConnector::new(),
-                BlockingResolver,
-            ));
+            *g = Some(build_agent(allow_private));
         }
         g.as_ref().unwrap().clone()
     })
@@ -404,7 +532,7 @@ fn execute_fetch(rq: &rt::FetchRequest<'_>) -> Result<rt::FetchResponse, String>
         DEFAULT_MAX_RESPONSE
     };
 
-    let agent = carrier_agent();
+    let agent = carrier_agent(rq.allow_private);
     let mut file_reader: Option<FileSliceReader<'_>> = None;
     if let Some(ref up) = rq.upload {
         if up.len > 0 {
@@ -486,8 +614,14 @@ fn fetch_text(method: &str, url: &str, body: Option<&[u8]>) -> i64 {
     }
     let mut rq = rt::FetchRequest::new(method, url);
     rq.body = body;
-    let Ok(resp) = execute_fetch(&rq) else {
-        return rt::empty_string();
+    let resp = match execute_fetch(&rq) {
+        Ok(r) => r,
+        Err(e) => {
+            if e.contains("blocked private/reserved") {
+                rt::set_error(403, &e);
+            }
+            return rt::empty_string();
+        }
     };
     let cut = resp
         .body
@@ -571,8 +705,14 @@ pub extern "C" fn http_fetch(
             }
         }
 
-        let Ok(resp) = execute_fetch(&rq) else {
-            return rt::empty_string();
+        let resp = match execute_fetch(&rq) {
+            Ok(r) => r,
+            Err(e) => {
+                if e.contains("blocked private/reserved") {
+                    rt::set_error(403, &e);
+                }
+                return rt::empty_string();
+            }
         };
         let mut out = format!("{}\n", resp.status).into_bytes();
         let cut = resp
@@ -647,7 +787,9 @@ mod tests {
 
         // 1. GET with custom header
         let u1 = format!("http://{}/hello", addr);
-        let rq = rt::FetchRequest::new("GET", &u1).header("X-Custom", "v1");
+        let rq = rt::FetchRequest::new("GET", &u1)
+            .header("X-Custom", "v1")
+            .allow_private(true);
         let resp = execute_fetch(&rq).unwrap();
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, b"/hello:v1:");
@@ -655,7 +797,9 @@ mod tests {
 
         // 2. POST body
         let u2 = format!("http://{}/echo", addr);
-        let rq = rt::FetchRequest::new("POST", &u2).body(b"payload");
+        let rq = rt::FetchRequest::new("POST", &u2)
+            .body(b"payload")
+            .allow_private(true);
         let resp = execute_fetch(&rq).unwrap();
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, b"/echo::payload");
@@ -665,7 +809,7 @@ mod tests {
         std::fs::write(&tmp, b"0123456789abcdef").unwrap();
         let file = File::open(&tmp).unwrap();
         let u3 = format!("http://{}/up", addr);
-        let mut rq = rt::FetchRequest::new("PUT", &u3);
+        let mut rq = rt::FetchRequest::new("PUT", &u3).allow_private(true);
         rq.upload = Some(rt::UploadRange {
             file: &file,
             offset: 4,
@@ -678,7 +822,7 @@ mod tests {
 
         // 4. max_response enforcement
         let u4 = format!("http://{}/big", addr);
-        let mut rq = rt::FetchRequest::new("GET", &u4);
+        let mut rq = rt::FetchRequest::new("GET", &u4).allow_private(true);
         rq.max_response = 256;
         let err = execute_fetch(&rq).unwrap_err();
         assert!(err.contains("exceeds 256 bytes"), "unexpected error: {}", err);
@@ -754,27 +898,96 @@ mod tests {
         });
 
         let u1 = format!("http://{}/r1", addr);
-        let r1 = execute_fetch(&rt::FetchRequest::new("GET", &u1)).unwrap();
+        let r1 = execute_fetch(&rt::FetchRequest::new("GET", &u1).allow_private(true)).unwrap();
         assert_eq!(r1.status, 200);
         assert_eq!(r1.body, b"GET:/r1:");
 
         let u2 = format!("http://{}/r2", addr);
-        let r2 = execute_fetch(&rt::FetchRequest::new("POST", &u2).body(b"hello")).unwrap();
+        let r2 = execute_fetch(
+            &rt::FetchRequest::new("POST", &u2)
+                .body(b"hello")
+                .allow_private(true),
+        )
+        .unwrap();
         assert_eq!(r2.status, 200);
         assert_eq!(r2.body, b"POST:/r2:hello");
 
         let u3 = format!("http://{}/r3", addr);
-        let r3 = execute_fetch(&rt::FetchRequest::new("HEAD", &u3)).unwrap();
+        let r3 = execute_fetch(&rt::FetchRequest::new("HEAD", &u3).allow_private(true)).unwrap();
         assert_eq!(r3.status, 200);
         assert_eq!(r3.body, b"");
 
         let u4 = format!("http://{}/r4", addr);
-        let r4 = execute_fetch(&rt::FetchRequest::new("GET", &u4)).unwrap();
+        let r4 = execute_fetch(&rt::FetchRequest::new("GET", &u4).allow_private(true)).unwrap();
         assert_eq!(r4.status, 200);
         assert_eq!(r4.body, b"GET:/r4:");
 
         server.join().unwrap();
         assert_eq!(accepts.load(Ordering::SeqCst), 1);
         assert_eq!(served.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn ssrf_blocks_private_loopback_and_metadata_ips() {
+        use std::net::Ipv6Addr;
+
+        for blocked in [
+            "0.0.0.0",
+            "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.5.4",
+            "192.168.1.1",
+            "198.18.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "fe80::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "64:ff9b::a9fe:a9fe", // NAT64 -> 169.254.169.254
+            "2002:7f00:0001::1",   // 6to4 -> 127.0.0.1
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(is_blocked_ip(ip), "expected {} to be blocked", blocked);
+        }
+
+        for allowed in ["93.184.216.34", "8.8.8.8", "2606:4700:4700::1111"] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(!is_blocked_ip(ip), "expected {} to be allowed", allowed);
+        }
+        assert!(!is_blocked_ip(IpAddr::V6(
+            "64:ff9b::0808:0808".parse::<Ipv6Addr>().unwrap()
+        )));
+
+        // End-to-end check: execute_fetch blocks loopback by default, allows with allow_private(true).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut rdr = BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                rdr.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
+        });
+
+        let url = format!("http://{}/secret", addr);
+        let err = execute_fetch(&rt::FetchRequest::new("GET", &url)).unwrap_err();
+        assert!(err.contains("blocked private/reserved"), "unexpected err: {}", err);
+
+        let resp = execute_fetch(&rt::FetchRequest::new("GET", &url).allow_private(true)).unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"ok");
+        srv.join().unwrap();
     }
 }

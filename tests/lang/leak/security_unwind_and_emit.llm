@@ -1,0 +1,32 @@
+// Leak and ASan regression test:
+// 1. Trapping inside SoA S OOB and div-by-zero with live heap strings releases all allocations.
+// 2. Async emission (`oe`) with dynamic heap strings does not UAF, double-free, or leak.
+# Note id:int label:str
+
+: set_oob_with_temp:int n:Note idx:int i:int
+    L msg sc "dynamic-label-" str $ i
+    . S $ n label $ idx > msg
+    1
+
+: div_with_temp:int denom:int i:int
+    L tmp sc "held-before-div-" str $ i
+    L q / 100 $ denom
+    + $ q sl $ tmp
+
+: main:int
+    L n N Note 1
+    . S $ n label 0 sc "initial-" str 0
+
+    // Trap SoA OOB set while storing a fresh heap string
+    L a ^ @3 set_oob_with_temp $ n 5 1 99
+    . ? = $ a 99 0 ! "expected SoA OOB trap"
+
+    // Trap div-by-zero with a live heap string in the same frame
+    L b ^ @2 div_with_temp 0 2 88
+    . ? = $ b 88 0 ! "expected div trap"
+
+    // Exercise oe (file target /dev/null) with dynamic heap strings (0 reachable bytes at exit)
+    . oe 4 "/dev/null" sc "audit-span-" str 1 0
+    . oe 4 "/dev/null" sc "audit-span-" str 2 0
+
+    0

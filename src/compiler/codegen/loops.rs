@@ -20,13 +20,38 @@ impl<'ctx> CodeGen<'ctx> {
         let i64_ty = self.context.i64_type();
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
         let inst_ptr_int = self.as_int(self.local_val(locals, inst)?)?;
+        let parent_func = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let is_null = self
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                inst_ptr_int,
+                i64_ty.const_int(0, false),
+                "map_null",
+            )
+            .unwrap();
+        let empty_bb = self.context.append_basic_block(parent_func, "map_empty");
+        let body_start_bb = self.context.append_basic_block(parent_func, "map_nonnull");
+        let map_done_bb = self.context.append_basic_block(parent_func, "map_done");
+        self.builder
+            .build_conditional_branch(is_null, empty_bb, body_start_bb)
+            .unwrap();
+
+        self.builder.position_at_end(empty_bb);
+        let (_, empty_inst_int) =
+            self.gen_soa_alloc(i64_ty.const_int(0, false), col_types, unwind_drops, locals)?;
+        let empty_exit_bb = self.builder.get_insert_block().unwrap();
+        self.builder.build_unconditional_branch(map_done_bb).unwrap();
+
+        self.builder.position_at_end(body_start_bb);
         let inst_ptr = self
             .builder
             .build_int_to_ptr(inst_ptr_int, ptr_ty, "inst_ptr")
             .unwrap();
         let count_val = self.builder.build_load(i64_ty, inst_ptr, "count").unwrap();
         let count = self.as_int(count_val)?;
-        let (struct_ptr_raw, new_inst_ptr_int) = self.gen_soa_alloc(count, col_types)?;
+        let (struct_ptr_raw, new_inst_ptr_int) =
+            self.gen_soa_alloc(count, col_types, unwind_drops, locals)?;
 
         let (col_ptr, _) = self.gen_soa_col_ptr(inst_ptr, field_idx as u64)?;
         let (new_col_ptr, _) =
@@ -37,7 +62,6 @@ impl<'ctx> CodeGen<'ctx> {
             i64_ty.into()
         };
 
-        let parent_func = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let after_map_bb = self.context.append_basic_block(parent_func, "after_map");
         let loop_bb = self.context.append_basic_block(parent_func, "map_loop");
         let loop_body_bb = self.context.append_basic_block(parent_func, "map_body");
@@ -177,7 +201,13 @@ impl<'ctx> CodeGen<'ctx> {
             self.builder.position_at_end(copy_after_bb);
         }
 
-        Ok(new_inst_ptr_int.into())
+        let mapped_exit_bb = self.builder.get_insert_block().unwrap();
+        self.builder.build_unconditional_branch(map_done_bb).unwrap();
+
+        self.builder.position_at_end(map_done_bb);
+        let phi = self.builder.build_phi(i64_ty, "map_res").unwrap();
+        phi.add_incoming(&[(&empty_inst_int, empty_exit_bb), (&new_inst_ptr_int, mapped_exit_bb)]);
+        Ok(phi.as_basic_value())
     }
 
     pub(super) fn emit_soa_filter(
@@ -192,6 +222,30 @@ impl<'ctx> CodeGen<'ctx> {
         let i64_ty = self.context.i64_type();
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
         let inst_ptr_int = self.as_int(self.local_val(locals, inst)?)?;
+        let parent_func = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let is_null = self
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                inst_ptr_int,
+                i64_ty.const_int(0, false),
+                "flt_null",
+            )
+            .unwrap();
+        let empty_bb = self.context.append_basic_block(parent_func, "flt_empty");
+        let nonnull_bb = self.context.append_basic_block(parent_func, "flt_nonnull");
+        let flt_done_bb = self.context.append_basic_block(parent_func, "flt_done");
+        self.builder
+            .build_conditional_branch(is_null, empty_bb, nonnull_bb)
+            .unwrap();
+
+        self.builder.position_at_end(empty_bb);
+        let (_, empty_inst_int) =
+            self.gen_soa_alloc(i64_ty.const_int(0, false), col_types, unwind_drops, locals)?;
+        let empty_exit_bb = self.builder.get_insert_block().unwrap();
+        self.builder.build_unconditional_branch(flt_done_bb).unwrap();
+
+        self.builder.position_at_end(nonnull_bb);
         let inst_ptr = self
             .builder
             .build_int_to_ptr(inst_ptr_int, ptr_ty, "inst_ptr")
@@ -199,7 +253,6 @@ impl<'ctx> CodeGen<'ctx> {
         let count_val = self.builder.build_load(i64_ty, inst_ptr, "count").unwrap();
         let count = self.as_int(count_val)?;
 
-        let parent_func = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let count_loop_bb = self
             .context
             .append_basic_block(parent_func, "filter_count_loop");
@@ -268,7 +321,7 @@ impl<'ctx> CodeGen<'ctx> {
                 .unwrap(),
         )?;
         let (struct_ptr_raw, new_inst_ptr_int) =
-            self.gen_soa_alloc(final_matching_count, col_types)?;
+            self.gen_soa_alloc(final_matching_count, col_types, unwind_drops, locals)?;
 
         let copy_loop_bb = self
             .context
@@ -315,6 +368,23 @@ impl<'ctx> CodeGen<'ctx> {
                 .build_load(i64_ty, next_dst_idx_ptr, "d")
                 .unwrap(),
         )?;
+        let dst_oob = self
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::UGE,
+                dst_idx,
+                final_matching_count,
+                "flt_dst_oob",
+            )
+            .unwrap();
+        let extra = [new_inst_ptr_int.into()];
+        self.emit_panic_if(
+            dst_oob,
+            "SoA filter predicate returned inconsistent results across passes",
+            unwind_drops,
+            locals,
+            &extra,
+        );
         let dup_fn =
             self.get_or_add_external_fn("llm_dup", i64_ty.fn_type(&[i64_ty.into()], false));
         for (idx, &ct) in col_types.iter().enumerate() {
@@ -357,6 +427,12 @@ impl<'ctx> CodeGen<'ctx> {
         self.builder.build_unconditional_branch(copy_loop_bb).unwrap();
 
         self.builder.position_at_end(copy_after_bb);
-        Ok(new_inst_ptr_int.into())
+        let flt_exit_bb = self.builder.get_insert_block().unwrap();
+        self.builder.build_unconditional_branch(flt_done_bb).unwrap();
+
+        self.builder.position_at_end(flt_done_bb);
+        let phi = self.builder.build_phi(i64_ty, "flt_res").unwrap();
+        phi.add_incoming(&[(&empty_inst_int, empty_exit_bb), (&new_inst_ptr_int, flt_exit_bb)]);
+        Ok(phi.as_basic_value())
     }
 }

@@ -268,7 +268,13 @@ run_one_app() {
         return 1
     fi
 
-    (cd "$run_dir" && timed run "$test_file" "$T_RUN" "$bin_name") >/dev/null 2>&1 || exit_code=$?
+    local allow_private=0
+    case "$test_name" in
+        http_test.llm|http_native_test.llm|http_live_test.llm|https_json_test.llm)
+            allow_private=1
+            ;;
+    esac
+    (cd "$run_dir" && LLM_FETCH_ALLOW_PRIVATE_NET="$allow_private" timed run "$test_file" "$T_RUN" "$bin_name") >/dev/null 2>&1 || exit_code=$?
     rm -rf "$bin_name" "$run_dir"
     if [ $exit_code -eq 0 ]; then
         echo "[PASS] $test_name"
@@ -537,7 +543,13 @@ else
             return 1
         fi
         local abs_bin="$PWD/$bin_name"
-        (cd "$run_dir" && timed san_run "$test_file" "$T_SAN_RUN" "$abs_bin") > "$bin_name.out" 2> "$bin_name.err" < /dev/null || san_rc=$?
+        local allow_private=0
+        case "$(basename "$test_file")" in
+            http_test.llm|http_native_test.llm|http_live_test.llm|https_json_test.llm)
+                allow_private=1
+                ;;
+        esac
+        (cd "$run_dir" && LLM_FETCH_ALLOW_PRIVATE_NET="$allow_private" timed san_run "$test_file" "$T_SAN_RUN" "$abs_bin") > "$bin_name.out" 2> "$bin_name.err" < /dev/null || san_rc=$?
         rm -rf "$run_dir"
         if [ $san_rc -eq 0 ] && ! grep -qE "ERROR: (Address|Leak)Sanitizer|runtime error:" "$bin_name.err"; then
             echo "[PASS] san:$label"

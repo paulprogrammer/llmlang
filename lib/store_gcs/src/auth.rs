@@ -144,7 +144,9 @@ pub(crate) fn fetch_token(creds: &Creds) -> Result<(String, u64), Fail> {
         }
         Creds::Metadata(host) => {
             let url = format!("http://{}/computeMetadata/v1/instance/service-accounts/default/token", host);
-            let mut rq = rt::FetchRequest::new("GET", &url).header("Metadata-Flavor", "Google");
+            let mut rq = rt::FetchRequest::new("GET", &url)
+                .header("Metadata-Flavor", "Google")
+                .allow_private(true);
             rq.timeout_ms = 5_000;
             with_retry(|| rt::fetch(&rq))?
         }

@@ -229,8 +229,12 @@ fn test_soa_store_borrowed_cell_emits_dup_and_drop() {
     let ir = compile_ir_module(input);
     let fn_ir = extract_fn_ir(&ir, "copy_cells");
     let dup_count = fn_ir.matches("call i64 @llm_dup(").count();
-    let drop_count = fn_ir.matches("call void @llm_drop(").count();
+    let normal_drop_count: usize = fn_ir
+        .split("\n\n")
+        .filter(|bb| !bb.trim_start().starts_with("unwind_cleanup"))
+        .map(|bb| bb.matches("call void @llm_drop(").count())
+        .sum();
     assert_eq!(dup_count, 2, "expected 2 llm_dup calls for cell stores:\n{}", fn_ir);
-    assert_eq!(drop_count, 2, "expected 2 llm_drop calls for overwritten cells:\n{}", fn_ir);
+    assert_eq!(normal_drop_count, 2, "expected 2 normal-path llm_drop calls for overwritten cells:\n{}", fn_ir);
     assert!(!fn_ir.contains("llm_soa_adopt"), "unexpected llm_soa_adopt:\n{}", fn_ir);
 }

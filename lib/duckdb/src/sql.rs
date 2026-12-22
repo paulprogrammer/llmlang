@@ -145,7 +145,27 @@ pub(crate) fn renumber(sql: &str) -> (Option<String>, Vec<i32>) {
     while i < n {
         let ch = bytes[i];
         let start = i;
-        if ch == b'\'' || ch == b'"' {
+        if (ch == b'E' || ch == b'e')
+            && i + 1 < n
+            && bytes[i + 1] == b'\''
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            i += 2;
+            while i < n {
+                if bytes[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                } else if bytes[i] == b'\'' {
+                    if i + 1 < n && bytes[i + 1] == b'\'' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else if ch == b'\'' || ch == b'"' {
             i += 1;
             while i < n && !(bytes[i] == ch && (i + 1 >= n || bytes[i + 1] != ch)) {
                 i += if bytes[i] == ch { 2 } else { 1 };
@@ -157,10 +177,21 @@ pub(crate) fn renumber(sql: &str) -> (Option<String>, Vec<i32>) {
             }
         } else if ch == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
             i += 2;
-            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
+            let mut depth = 1usize;
+            while i + 1 < n && depth > 0 {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
             }
-            i += 2;
+            if depth > 0 {
+                i = n;
+            }
         } else if (ch == b'?' || ch == b'$') && i + 1 < n && bytes[i + 1].is_ascii_digit() {
             let mut k = 0i32;
             i += 1;
@@ -443,6 +474,13 @@ mod tests {
 
         let (out, fields) = renumber("SELECT $tag$?5$tag$, $2");
         assert_eq!(out.as_deref(), Some("SELECT $tag$?5$tag$, $1"));
+        assert_eq!(fields, vec![2]);
+
+        let (out, fields) = renumber("SELECT E'it\\'s ?9', /* outer /* ?8 */ ?7 */ ?2");
+        assert_eq!(
+            out.as_deref(),
+            Some("SELECT E'it\\'s ?9', /* outer /* ?8 */ ?7 */ $1")
+        );
         assert_eq!(fields, vec![2]);
     }
 

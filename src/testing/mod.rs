@@ -265,6 +265,88 @@ fn resolve_cache_dir() -> Option<PathBuf> {
     resolve_cache_dir_from(env_val.as_deref(), user.as_deref())
 }
 
+#[cfg(unix)]
+pub(crate) fn ensure_secure_cache_dir(dir: &Path) -> Result<(), String> {
+    use std::fs::DirBuilder;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "test cache dir '{}' is a symlink or not a directory",
+                    dir.display()
+                ));
+            }
+            let euid = unsafe { libc::geteuid() };
+            if meta.uid() != euid {
+                return Err(format!(
+                    "test cache dir '{}' is owned by uid {}, expected {}",
+                    dir.display(),
+                    meta.uid(),
+                    euid
+                ));
+            }
+            if (meta.permissions().mode() & 0o077) != 0 {
+                return Err(format!(
+                    "test cache dir '{}' has unsafe permissions {:o} (expected 0700)",
+                    dir.display(),
+                    meta.permissions().mode() & 0o777
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(|err| format!("cannot create cache dir '{}': {}", dir.display(), err))?;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|err| format!("cannot chmod cache dir '{}': {}", dir.display(), err))?;
+            let meta = std::fs::symlink_metadata(dir)
+                .map_err(|err| format!("cannot stat cache dir '{}': {}", dir.display(), err))?;
+            let euid = unsafe { libc::geteuid() };
+            if meta.file_type().is_symlink()
+                || !meta.is_dir()
+                || meta.uid() != euid
+                || (meta.permissions().mode() & 0o077) != 0
+            {
+                return Err(format!(
+                    "test cache dir '{}' failed ownership/mode verification",
+                    dir.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) => Err(format!("cannot stat cache dir '{}': {}", dir.display(), e)),
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn ensure_secure_cache_dir(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|err| format!("cannot create cache dir '{}': {}", dir.display(), err))
+}
+
+#[cfg(unix)]
+fn is_secure_cached_bin(bin: &Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Ok(meta) = std::fs::symlink_metadata(bin) else {
+        return false;
+    };
+    let euid = unsafe { libc::geteuid() };
+    !meta.file_type().is_symlink()
+        && meta.is_file()
+        && meta.uid() == euid
+        && (meta.permissions().mode() & 0o022) == 0
+}
+
+#[cfg(not(unix))]
+fn is_secure_cached_bin(bin: &Path) -> bool {
+    bin.is_file()
+}
+
 fn file_stamp(path: &Path) -> Option<(u64, u128)> {
     let meta = std::fs::metadata(path).ok()?;
     let mtime = meta
@@ -369,7 +451,14 @@ fn get_or_compile_harness(
     import_paths: &[String],
 ) -> Result<(PathBuf, Option<PathBuf>), String> {
     let llm_clang = find_llm_clang(Path::new(source_path))?;
-    if let Some(cache_dir) = resolve_cache_dir() {
+    let secure_cache = resolve_cache_dir().and_then(|dir| match ensure_secure_cache_dir(&dir) {
+        Ok(()) => Some(dir),
+        Err(msg) => {
+            eprintln!("warning: {}, disabling test cache", msg);
+            None
+        }
+    });
+    if let Some(cache_dir) = secure_cache {
         let key = compute_harness_cache_key(
             source_path,
             &imports.source_bytes,
@@ -380,7 +469,7 @@ fn get_or_compile_harness(
         );
         let entry_dir = cache_dir.join(&key);
         let cached_bin = entry_dir.join("llmtest_harness_bin");
-        if cached_bin.is_file() {
+        if is_secure_cached_bin(&cached_bin) {
             return Ok((cached_bin, None));
         }
 
@@ -401,14 +490,23 @@ fn get_or_compile_harness(
         );
         let res = match build_res {
             Ok(built_bin) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &built_bin,
+                        std::fs::Permissions::from_mode(0o700),
+                    );
+                }
                 if let Err(e) = std::fs::create_dir_all(&entry_dir) {
                     let _ = std::fs::remove_dir_all(&staging_dir);
                     return Err(format!("cannot create cache entry dir: {}", e));
                 }
                 match std::fs::rename(&built_bin, &cached_bin) {
-                    Ok(()) => Ok((cached_bin, None)),
+                    Ok(()) if is_secure_cached_bin(&cached_bin) => Ok((cached_bin, None)),
+                    Ok(()) => Err("cached test binary failed ownership/mode verification".to_string()),
                     Err(rename_err) => {
-                        if cached_bin.is_file() {
+                        if is_secure_cached_bin(&cached_bin) {
                             Ok((cached_bin, None))
                         } else {
                             Err(format!("cannot finalize cached test binary: {}", rename_err))
@@ -742,5 +840,29 @@ mod tests {
         );
         let dflt = resolve_cache_dir_from(None, Some("alice.dev")).unwrap();
         assert!(dflt.ends_with("llmlang-test-cache-alice_dev"), "{}", dflt.display());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_secure_cache_dir_rejects_symlink_and_world_writable() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("llm-cache-sec-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let good = base.join("good_cache");
+        assert!(ensure_secure_cache_dir(&good).is_ok());
+
+        let ww = base.join("ww_cache");
+        std::fs::create_dir_all(&ww).unwrap();
+        std::fs::set_permissions(&ww, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(ensure_secure_cache_dir(&ww).is_err());
+
+        let link = base.join("link_cache");
+        std::os::unix::fs::symlink(&good, &link).unwrap();
+        assert!(ensure_secure_cache_dir(&link).is_err());
+
+        let _ = std::fs::set_permissions(&ww, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

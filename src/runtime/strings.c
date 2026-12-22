@@ -12,10 +12,11 @@ long llm_cat(long l, long r) {
     char* s2 = (char*)r;
     size_t len1 = s1 ? strlen(s1) : 0;
     size_t len2 = s2 ? strlen(s2) : 0;
+    if (len1 > SIZE_MAX - len2 - 1) return 0;
     char* res = llm_rt_alloc(len1 + len2 + 1, RT_TYPE_STRING);
-    if (s1) strcpy(res, s1);
-    else res[0] = '\0';
-    if (s2) strcpy(res + len1, s2);
+    if (!res) return 0;
+    if (s1) memcpy(res, s1, len1);
+    if (s2) memcpy(res + len1, s2, len2);
     res[len1 + len2] = '\0';
     return (long)res;
 }
@@ -25,11 +26,12 @@ long llm_sub(long s, long start, long len) {
     if (!src) return 0;
     size_t src_len = strlen(src);
     if (start < 0) start = 0;
-    if (start >= src_len) return (long)llm_rt_strdup("");
+    if ((size_t)start >= src_len) return (long)llm_rt_strdup("");
     if (len < 0) len = 0;
-    if (start + len > src_len) len = src_len - start;
-    char* res = llm_rt_alloc(len + 1, RT_TYPE_STRING);
-    strncpy(res, src + start, len);
+    if ((size_t)len > src_len - (size_t)start) len = (long)(src_len - (size_t)start);
+    char* res = llm_rt_alloc((size_t)len + 1, RT_TYPE_STRING);
+    if (!res) return 0;
+    if (len > 0) memcpy(res, src + start, (size_t)len);
     res[len] = '\0';
     return (long)res;
 }
@@ -287,6 +289,17 @@ long str_regex_cache_stats(void) {
     return llm_regex_cache_stats();
 }
 
+static size_t regex_max_pattern_len(void) {
+    const char* env = getenv("LLM_REGEX_MAX_PATTERN");
+    if (!env || !*env) return 4096;
+    char* end = NULL;
+    long val = strtol(env, &end, 10);
+    if (end == env || *end != '\0') return 4096;
+    if (val < 64) return 64;
+    if (val > 65536) return 65536;
+    return (size_t)val;
+}
+
 long llm_reg(long s, long r) {
     const char* src = (const char*)s;
     const char* re = (const char*)r;
@@ -294,10 +307,14 @@ long llm_reg(long s, long r) {
         llm_set_error(400, "regex: null input");
         return 0;
     }
+    size_t pat_len = strlen(re);
+    if (pat_len > regex_max_pattern_len()) {
+        llm_set_error(400, "regex: pattern exceeds maximum length");
+        return 0;
+    }
 
     LlmRegexCache* cache = get_thread_regex_cache();
     if (cache && cache->policy != LLM_REGEX_CACHE_OFF && cache->cap > 0) {
-        size_t pat_len = strlen(re);
         uint64_t h = fnv1a_hash(re, pat_len);
         for (LlmRegexEntry* e = cache->head; e != NULL; e = e->next) {
             if (e->hash == h && e->len == pat_len && memcmp(e->pattern, re, pat_len) == 0) {
@@ -376,6 +393,7 @@ long llm_reg(long s, long r) {
 
 long llm_itoa(long n) {
     char* buffer = llm_rt_alloc(32, RT_TYPE_STRING);
+    if (!buffer) return 0;
     sprintf(buffer, "%ld", n);
     return (long)buffer;
 }
@@ -413,6 +431,7 @@ long llm_split(long s, long d, long index) {
         size_t tok_len = found ? (size_t)(found - cursor) : strlen(cursor);
         if (current == index) {
             char* res = llm_rt_alloc(tok_len + 1, RT_TYPE_STRING);
+            if (!res) return 0;
             if (tok_len > 0) {
                 memcpy(res, cursor, tok_len);
             }

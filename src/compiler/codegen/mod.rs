@@ -471,6 +471,42 @@ impl<'ctx> CodeGen<'ctx> {
         ptr_int.into()
     }
 
+    pub(crate) fn emit_runtime_panic(
+        &self,
+        msg: &str,
+        unwind_drops: &[LocalId],
+        locals: &[Option<BasicValueEnum<'ctx>>],
+        extra: &[BasicValueEnum<'ctx>],
+    ) {
+        let i64_ty = self.context.i64_type();
+        let panic_fn = self.get_or_add_external_fn(
+            "llm_panic",
+            self.context.void_type().fn_type(&[i64_ty.into()], false),
+        );
+        let msg_val = self.gen_string_constant(msg);
+        self.build_unwinding_call(panic_fn, &[msg_val], "", unwind_drops, locals, extra);
+        self.builder.build_unreachable().unwrap();
+    }
+
+    pub(crate) fn emit_panic_if(
+        &self,
+        cond: IntValue<'ctx>,
+        msg: &str,
+        unwind_drops: &[LocalId],
+        locals: &[Option<BasicValueEnum<'ctx>>],
+        extra: &[BasicValueEnum<'ctx>],
+    ) {
+        let parent = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let panic_bb = self.context.append_basic_block(parent, "panic_trap");
+        let ok_bb = self.context.append_basic_block(parent, "trap_ok");
+        self.builder
+            .build_conditional_branch(cond, panic_bb, ok_bb)
+            .unwrap();
+        self.builder.position_at_end(panic_bb);
+        self.emit_runtime_panic(msg, unwind_drops, locals, extra);
+        self.builder.position_at_end(ok_bb);
+    }
+
     pub(crate) fn emit_drop(&self, val: BasicValueEnum<'ctx>) {
         if val.is_float_value() {
             return;

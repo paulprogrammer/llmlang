@@ -17,10 +17,11 @@ failures = []
 
 
 class Server:
-    def __init__(self, env_extra):
+    def __init__(self, env_extra, extra_args=None):
         env = dict(os.environ)
         env.update(env_extra)
-        self.proc = subprocess.Popen([MCP], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        cmd = [MCP] + list(extra_args or [])
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL, text=True, env=env)
         self.next_id = 0
         self.rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
@@ -127,24 +128,32 @@ try:
                 ": add2:int a:int b:int\n"
                 "    + $ a $ b\n"
             )
-        srv.call_tool("analyze_codebase", {"path": sample})
-        sym_text = text_result(srv.call_tool("search_symbols", {"query": "add2"}))
-        check("Adds two ints." in sym_text and ": add2:int" in sym_text,
-              "search_symbols returns signature and doc summary")
-        def_text = text_result(srv.call_tool("get_definition", {"name": "add2", "path": sample}))
-        check("Doc: Adds two ints." in def_text and "+ $ a $ b" in def_text and "BinaryOp" not in def_text,
-              "get_definition returns compact .llm source and doc")
+        escaped_resp = srv.call_tool("analyze_codebase", {"path": sample})
+        check("error" in escaped_resp and "escapes" in json.dumps(escaped_resp),
+              "default llm-mcp confines paths to cwd and rejects temp dir escape")
 
-        patch_resp = srv.call_tool("patch_symbol", {
-            "symbol_name": "add2",
-            "path": sample,
-            "new_body_llm": "- $ a $ b",
-        })
-        check("Successfully patched" in text_result(patch_resp), "patch_symbol accepts new_body_llm")
-        with open(sample) as f:
-            updated = f.read()
-        check("// Keep top comment" in updated and "// inline comment" in updated and "- $ a $ b" in updated,
-              "span splicing preserves unrelated comments and functions")
+        td_srv = Server({"LLMLANG": COMPILER}, extra_args=["--root", td])
+        try:
+            td_srv.call_tool("analyze_codebase", {"path": sample})
+            sym_text = text_result(td_srv.call_tool("search_symbols", {"query": "add2"}))
+            check("Adds two ints." in sym_text and ": add2:int" in sym_text,
+                  "search_symbols returns signature and doc summary")
+            def_text = text_result(td_srv.call_tool("get_definition", {"name": "add2", "path": sample}))
+            check("Doc: Adds two ints." in def_text and "+ $ a $ b" in def_text and "BinaryOp" not in def_text,
+                  "get_definition returns compact .llm source and doc")
+
+            patch_resp = td_srv.call_tool("patch_symbol", {
+                "symbol_name": "add2",
+                "path": sample,
+                "new_body_llm": "- $ a $ b",
+            })
+            check("Successfully patched" in text_result(patch_resp), "patch_symbol accepts new_body_llm")
+            with open(sample) as f:
+                updated = f.read()
+            check("// Keep top comment" in updated and "// inline comment" in updated and "- $ a $ b" in updated,
+                  "span splicing preserves unrelated comments and functions")
+        finally:
+            td_srv.close()
 finally:
     srv.close()
 

@@ -8,18 +8,129 @@ use crate::transport::{
 };
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use walkdir::WalkDir;
 
 pub struct MCPServerState {
     pub index: CodebaseIndex,
+    pub root: Option<PathBuf>,
 }
 
 impl MCPServerState {
+    #[allow(dead_code)]
     pub fn new() -> Self {
+        Self::with_root(None)
+    }
+
+    pub fn with_root(root: Option<PathBuf>) -> Self {
         Self {
             index: CodebaseIndex::new(),
+            root: root.map(|r| std::fs::canonicalize(&r).unwrap_or(r)),
         }
+    }
+
+    pub fn check_confined_path(
+        &self,
+        raw: &str,
+        allow_missing_leaf: bool,
+    ) -> Result<PathBuf, RpcError> {
+        let p = PathBuf::from(raw);
+        let Some(ref root) = self.root else {
+            return Ok(p);
+        };
+        if raw.is_empty() {
+            return Err(RpcError::invalid_params("Path cannot be empty"));
+        }
+        let abs = if p.is_absolute() {
+            p
+        } else {
+            std::env::current_dir()
+                .map_err(|e| RpcError::internal(e.to_string()))?
+                .join(p)
+        };
+        if abs.exists() {
+            let canon = std::fs::canonicalize(&abs).map_err(|e| {
+                RpcError::invalid_params(format!("Cannot resolve path '{}': {}", raw, e))
+            })?;
+            if !canon.starts_with(root) {
+                return Err(RpcError::invalid_params(format!(
+                    "Path '{}' escapes configured MCP root",
+                    raw
+                )));
+            }
+            return Ok(canon);
+        }
+        if !allow_missing_leaf {
+            // Still verify ancestor confinement so non-existent probes cannot escape root.
+            let mut probe: &Path = &abs;
+            while !probe.exists() {
+                probe = probe.parent().ok_or_else(|| {
+                    RpcError::invalid_params(format!("Path '{}' escapes configured MCP root", raw))
+                })?;
+            }
+            let existing_canon = std::fs::canonicalize(probe).map_err(|e| {
+                RpcError::invalid_params(format!("Cannot resolve path '{}': {}", raw, e))
+            })?;
+            if !existing_canon.starts_with(root) {
+                return Err(RpcError::invalid_params(format!(
+                    "Path '{}' escapes configured MCP root",
+                    raw
+                )));
+            }
+            return Err(RpcError::invalid_params(format!(
+                "Path does not exist: {}",
+                raw
+            )));
+        }
+        // Walk ancestors until an existing dir is found, ensuring no '..' in missing tail.
+        let mut tail_rev = Vec::new();
+        let mut probe: &Path = &abs;
+        let existing_canon = loop {
+            if probe.exists() {
+                break std::fs::canonicalize(probe).map_err(|e| {
+                    RpcError::invalid_params(format!("Cannot resolve path '{}': {}", raw, e))
+                })?;
+            }
+            let name = probe.file_name().ok_or_else(|| {
+                RpcError::invalid_params(format!("Path '{}' escapes configured MCP root", raw))
+            })?;
+            if tail_rev.iter().any(|_| false) {
+                unreachable!();
+            }
+            let _ = Component::Normal(name);
+            tail_rev.push(name.to_os_string());
+            probe = probe.parent().ok_or_else(|| {
+                RpcError::invalid_params(format!("Path '{}' escapes configured MCP root", raw))
+            })?;
+        };
+        if abs.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(RpcError::invalid_params(format!(
+                "'..' segments not permitted in new path '{}'",
+                raw
+            )));
+        }
+        if !existing_canon.starts_with(root) {
+            return Err(RpcError::invalid_params(format!(
+                "Path '{}' escapes configured MCP root",
+                raw
+            )));
+        }
+        let mut resolved = existing_canon;
+        for seg in tail_rev.into_iter().rev() {
+            resolved.push(seg);
+        }
+        Ok(resolved)
+    }
+
+    pub fn check_confined_includes(&self, includes: &[String]) -> Result<(), RpcError> {
+        if self.root.is_some() {
+            for inc in includes {
+                if !inc.trim().is_empty() {
+                    let _ = self.check_confined_path(inc, false)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn merged_includes(&self, target: Option<&str>, explicit: &[String]) -> Vec<String> {
@@ -55,6 +166,8 @@ impl MCPServerState {
         path: &str,
         explicit_includes: &[String],
     ) -> Result<String, RpcError> {
+        let _ = self.check_confined_path(path, false)?;
+        self.check_confined_includes(explicit_includes)?;
         if !explicit_includes.is_empty() {
             self.index.extra_includes = explicit_includes.to_vec();
         }
@@ -317,6 +430,8 @@ impl MCPServerState {
             .and_then(Value::as_str)
             .ok_or_else(|| RpcError::invalid_params("Missing path"))?;
         let includes = parse_include_paths_arg(args)?;
+        let _ = self.check_confined_path(path, false)?;
+        self.check_confined_includes(&includes)?;
         let content =
             std::fs::read_to_string(path).map_err(|e| RpcError::internal(e.to_string()))?;
         let resolved_includes = self.merged_includes(Some(path), &includes);
@@ -377,6 +492,11 @@ impl MCPServerState {
             .ok_or_else(|| RpcError::invalid_params("Missing path"))?;
         let test_data_dir = args.get("test_data_dir").and_then(Value::as_str);
         let includes = parse_include_paths_arg(args)?;
+        let _ = self.check_confined_path(path, false)?;
+        if let Some(td) = test_data_dir {
+            let _ = self.check_confined_path(td, true)?;
+        }
+        self.check_confined_includes(&includes)?;
         let resolved_includes = self.merged_includes(Some(path), &includes);
 
         let report = run_tests_with_compiler(path, test_data_dir, &resolved_includes)
@@ -562,6 +682,32 @@ mod tests {
 
         assert!(state.call_tool("get_definition", &json!({ "name": "missing" })).is_err());
         assert!(state.call_tool("analyze_codebase", &json!({ "path": dir.join("missing").display().to_string() })).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn with_root_confines_paths_and_rejects_escapes() {
+        let dir = temp_test_dir("mcp_root");
+        let root = dir.join("workspace");
+        let outside = dir.join("secret.llm");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("ok.llm"), ": ok:int 0\n").unwrap();
+        std::fs::write(&outside, ": secret:int 0\n").unwrap();
+
+        let mut state = MCPServerState::with_root(Some(root.clone()));
+        assert!(state
+            .call_tool("get_diagnostics", &json!({ "path": root.join("ok.llm").display().to_string() }))
+            .is_ok());
+        let err = state
+            .call_tool("get_diagnostics", &json!({ "path": outside.display().to_string() }))
+            .unwrap_err();
+        assert!(err.message.contains("escapes configured MCP root"), "{}", err.message);
+
+        let traversal = root.join("../secret.llm").display().to_string();
+        assert!(state
+            .call_tool("analyze_codebase", &json!({ "path": traversal }))
+            .is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

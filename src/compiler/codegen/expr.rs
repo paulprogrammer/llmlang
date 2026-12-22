@@ -167,14 +167,57 @@ impl<'ctx> CodeGen<'ctx> {
                     .into()))
             }
             HirRvalue::ToInt(id) => Ok(Some(self.as_int(self.local_val(locals, *id)?)?.into())),
-            HirRvalue::IntBinOp { op, lhs, rhs } => {
+            HirRvalue::IntBinOp { op, lhs, rhs, unwind_drops } => {
                 let l = self.as_int(self.local_val(locals, *lhs)?)?;
                 let r = self.as_int(self.local_val(locals, *rhs)?)?;
                 match op {
                     Token::Add => Ok(Some(self.builder.build_int_add(l, r, "add").unwrap().into())),
                     Token::Sub => Ok(Some(self.builder.build_int_sub(l, r, "sub").unwrap().into())),
                     Token::Mul => Ok(Some(self.builder.build_int_mul(l, r, "mul").unwrap().into())),
-                    Token::Div => Ok(Some(self.builder.build_int_signed_div(l, r, "div").unwrap().into())),
+                    Token::Div => {
+                        let const_safe = r.get_sign_extended_constant().is_some_and(|rv| {
+                            rv != 0 && (rv != -1 || l.get_sign_extended_constant().is_some_and(|lv| lv != i64::MIN))
+                        });
+                        if !const_safe {
+                            let is_zero = self
+                                .builder
+                                .build_int_compare(
+                                    inkwell::IntPredicate::EQ,
+                                    r,
+                                    i64_ty.const_int(0, false),
+                                    "div_zero",
+                                )
+                                .unwrap();
+                            let is_min = self
+                                .builder
+                                .build_int_compare(
+                                    inkwell::IntPredicate::EQ,
+                                    l,
+                                    i64_ty.const_int(i64::MIN as u64, true),
+                                    "div_min",
+                                )
+                                .unwrap();
+                            let is_neg1 = self
+                                .builder
+                                .build_int_compare(
+                                    inkwell::IntPredicate::EQ,
+                                    r,
+                                    i64_ty.const_int((-1i64) as u64, true),
+                                    "div_neg1",
+                                )
+                                .unwrap();
+                            let is_min_div = self.builder.build_and(is_min, is_neg1, "min_div_neg1").unwrap();
+                            let bad = self.builder.build_or(is_zero, is_min_div, "div_bad").unwrap();
+                            self.emit_panic_if(
+                                bad,
+                                "integer division by zero or overflow",
+                                unwind_drops,
+                                locals,
+                                &[],
+                            );
+                        }
+                        Ok(Some(self.builder.build_int_signed_div(l, r, "div").unwrap().into()))
+                    }
                     Token::Eq => {
                         let cmp = self
                             .builder
@@ -234,28 +277,112 @@ impl<'ctx> CodeGen<'ctx> {
                     _ => Err(self.err("E008")),
                 }
             }
-            HirRvalue::MoneyOp { op, lhs, rhs } => {
+            HirRvalue::MoneyOp { op, lhs, rhs, unwind_drops } => {
                 let l = self.as_int(self.local_val(locals, *lhs)?)?;
                 let r = self.as_int(self.local_val(locals, *rhs)?)?;
-                let scale = i64_ty.const_int(crate::compiler::codegen::MONEY_SCALE, false);
+                let i128_ty = self.context.i128_type();
+                let scale128 = i128_ty.const_int(crate::compiler::codegen::MONEY_SCALE, false);
                 match op {
-                    Token::Add => Ok(Some(self.builder.build_int_add(l, r, "money_add").unwrap().into())),
-                    Token::Sub => Ok(Some(self.builder.build_int_sub(l, r, "money_sub").unwrap().into())),
-                    Token::Mul => {
-                        let mul = self.builder.build_int_mul(l, r, "mul_raw").unwrap();
-                        Ok(Some(self
+                    Token::Add | Token::Sub => {
+                        let res = if *op == Token::Add {
+                            self.builder.build_int_add(l, r, "money_add").unwrap()
+                        } else {
+                            self.builder.build_int_sub(l, r, "money_sub").unwrap()
+                        };
+                        let zero = i64_ty.const_int(0, false);
+                        let ovf_bits = if *op == Token::Add {
+                            let lx = self.builder.build_xor(l, res, "lxs").unwrap();
+                            let rx = self.builder.build_xor(r, res, "rxs").unwrap();
+                            self.builder.build_and(lx, rx, "ovf_bits").unwrap()
+                        } else {
+                            let lr = self.builder.build_xor(l, r, "lxr").unwrap();
+                            let ls = self.builder.build_xor(l, res, "lxs").unwrap();
+                            self.builder.build_and(lr, ls, "ovf_bits").unwrap()
+                        };
+                        let ovf = self
                             .builder
-                            .build_int_signed_div(mul, scale, "money_mul")
-                            .unwrap()
-                            .into()))
+                            .build_int_compare(inkwell::IntPredicate::SLT, ovf_bits, zero, "m_ovf")
+                            .unwrap();
+                        let msg = if *op == Token::Add {
+                            "money addition overflow"
+                        } else {
+                            "money subtraction overflow"
+                        };
+                        self.emit_panic_if(ovf, msg, unwind_drops, locals, &[]);
+                        Ok(Some(res.into()))
                     }
-                    Token::Div => {
-                        let scaled = self.builder.build_int_mul(l, scale, "lhs_scaled").unwrap();
-                        Ok(Some(self
+                    Token::Mul | Token::Div => {
+                        if *op == Token::Div {
+                            let is_zero = self
+                                .builder
+                                .build_int_compare(
+                                    inkwell::IntPredicate::EQ,
+                                    r,
+                                    i64_ty.const_int(0, false),
+                                    "mdiv_zero",
+                                )
+                                .unwrap();
+                            self.emit_panic_if(
+                                is_zero,
+                                "money division by zero",
+                                unwind_drops,
+                                locals,
+                                &[],
+                            );
+                        }
+                        let l128 = self.builder.build_int_s_extend(l, i128_ty, "ml128").unwrap();
+                        let r128 = self.builder.build_int_s_extend(r, i128_ty, "mr128").unwrap();
+                        let q128 = if *op == Token::Mul {
+                            let prod = self.builder.build_int_mul(l128, r128, "mprod128").unwrap();
+                            self.builder
+                                .build_int_signed_div(prod, scale128, "mmul128")
+                                .unwrap()
+                        } else {
+                            let scaled = self
+                                .builder
+                                .build_int_mul(l128, scale128, "mscaled128")
+                                .unwrap();
+                            self.builder
+                                .build_int_signed_div(scaled, r128, "mdiv128")
+                                .unwrap()
+                        };
+                        let min128 = self
                             .builder
-                            .build_int_signed_div(scaled, r, "money_div")
-                            .unwrap()
-                            .into()))
+                            .build_int_s_extend(
+                                i64_ty.const_int(i64::MIN as u64, true),
+                                i128_ty,
+                                "i64_min128",
+                            )
+                            .unwrap();
+                        let max128 = self
+                            .builder
+                            .build_int_s_extend(
+                                i64_ty.const_int(i64::MAX as u64, true),
+                                i128_ty,
+                                "i64_max128",
+                            )
+                            .unwrap();
+                        let under = self
+                            .builder
+                            .build_int_compare(inkwell::IntPredicate::SLT, q128, min128, "munder")
+                            .unwrap();
+                        let over = self
+                            .builder
+                            .build_int_compare(inkwell::IntPredicate::SGT, q128, max128, "mover")
+                            .unwrap();
+                        let ovf = self.builder.build_or(under, over, "movf").unwrap();
+                        let msg = if *op == Token::Mul {
+                            "money multiplication overflow"
+                        } else {
+                            "money division overflow"
+                        };
+                        self.emit_panic_if(ovf, msg, unwind_drops, locals, &[]);
+                        Ok(Some(
+                            self.builder
+                                .build_int_truncate(q128, i64_ty, "money_res")
+                                .unwrap()
+                                .into(),
+                        ))
                     }
                     _ => Err(self.err("E008")),
                 }
@@ -270,12 +397,30 @@ impl<'ctx> CodeGen<'ctx> {
                 }
             }
             HirRvalue::RuntimeCall { op, args } => Ok(Some(self.emit_runtime_call(*op, args, locals)?)),
-            HirRvalue::SoaNew { col_types, count } => {
+            HirRvalue::SoaNew { col_types, count, unwind_drops } => {
                 let cnt = self.as_int(self.local_val(locals, *count)?)?;
-                Ok(Some(self.gen_soa_alloc(cnt, col_types)?.1.into()))
+                Ok(Some(self.gen_soa_alloc(cnt, col_types, unwind_drops, locals)?.1.into()))
             }
             HirRvalue::SoaLen { inst } => {
                 let ptr_int = self.as_int(self.local_val(locals, *inst)?)?;
+                let is_null = self
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::EQ,
+                        ptr_int,
+                        i64_ty.const_int(0, false),
+                        "sl_null",
+                    )
+                    .unwrap();
+                let parent = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                let nonnull_bb = self.context.append_basic_block(parent, "sl_nonnull");
+                let merge_bb = self.context.append_basic_block(parent, "sl_merge");
+                let entry_bb = self.builder.get_insert_block().unwrap();
+                self.builder
+                    .build_conditional_branch(is_null, merge_bb, nonnull_bb)
+                    .unwrap();
+
+                self.builder.position_at_end(nonnull_bb);
                 let ptr = self
                     .builder
                     .build_int_to_ptr(
@@ -284,15 +429,35 @@ impl<'ctx> CodeGen<'ctx> {
                         "soa_ptr",
                     )
                     .unwrap();
-                Ok(Some(self.builder.build_load(i64_ty, ptr, "count").unwrap()))
+                let loaded_count = self.builder.build_load(i64_ty, ptr, "count").unwrap();
+                let loaded_bb = self.builder.get_insert_block().unwrap();
+                self.builder.build_unconditional_branch(merge_bb).unwrap();
+
+                self.builder.position_at_end(merge_bb);
+                let phi = self.builder.build_phi(i64_ty, "sl_len").unwrap();
+                let zero = i64_ty.const_int(0, false);
+                phi.add_incoming(&[(&zero, entry_bb), (&loaded_count, loaded_bb)]);
+                Ok(Some(phi.as_basic_value()))
             }
             HirRvalue::SoaGet {
                 inst,
                 field_idx,
                 is_f64,
                 index,
+                unwind_drops,
             } => {
                 let ptr_int = self.as_int(self.local_val(locals, *inst)?)?;
+                let idx = self.as_int(self.local_val(locals, *index)?)?;
+                let is_null = self
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::EQ,
+                        ptr_int,
+                        i64_ty.const_int(0, false),
+                        "g_null",
+                    )
+                    .unwrap();
+                self.emit_panic_if(is_null, "SoA null shape dereference", unwind_drops, locals, &[]);
                 let struct_ptr = self
                     .builder
                     .build_int_to_ptr(
@@ -301,7 +466,12 @@ impl<'ctx> CodeGen<'ctx> {
                         "struct_ptr",
                     )
                     .unwrap();
-                let idx = self.as_int(self.local_val(locals, *index)?)?;
+                let count = self.as_int(self.builder.build_load(i64_ty, struct_ptr, "count").unwrap())?;
+                let oob = self
+                    .builder
+                    .build_int_compare(inkwell::IntPredicate::UGE, idx, count, "g_oob")
+                    .unwrap();
+                self.emit_panic_if(oob, "SoA index out of bounds", unwind_drops, locals, &[]);
                 let elem_ty: BasicTypeEnum = if *is_f64 { f64_ty.into() } else { i64_ty.into() };
                 let (col_ptr, _) = self.gen_soa_col_ptr(struct_ptr, *field_idx)?;
                 Ok(Some(self.gen_soa_elem_load(elem_ty, col_ptr, idx)))
@@ -313,8 +483,21 @@ impl<'ctx> CodeGen<'ctx> {
                 is_ptr,
                 index,
                 val,
+                unwind_drops,
             } => {
                 let ptr_int = self.as_int(self.local_val(locals, *inst)?)?;
+                let idx = self.as_int(self.local_val(locals, *index)?)?;
+                let v = self.local_val(locals, *val)?;
+                let is_null = self
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::EQ,
+                        ptr_int,
+                        i64_ty.const_int(0, false),
+                        "s_null",
+                    )
+                    .unwrap();
+                self.emit_panic_if(is_null, "SoA null shape dereference", unwind_drops, locals, &[]);
                 let struct_ptr = self
                     .builder
                     .build_int_to_ptr(
@@ -323,8 +506,12 @@ impl<'ctx> CodeGen<'ctx> {
                         "struct_ptr",
                     )
                     .unwrap();
-                let idx = self.as_int(self.local_val(locals, *index)?)?;
-                let v = self.local_val(locals, *val)?;
+                let count = self.as_int(self.builder.build_load(i64_ty, struct_ptr, "count").unwrap())?;
+                let oob = self
+                    .builder
+                    .build_int_compare(inkwell::IntPredicate::UGE, idx, count, "s_oob")
+                    .unwrap();
+                self.emit_panic_if(oob, "SoA index out of bounds", unwind_drops, locals, &[]);
                 let elem_ty: BasicTypeEnum = if *is_f64 { f64_ty.into() } else { i64_ty.into() };
                 let (col_ptr, _) = self.gen_soa_col_ptr(struct_ptr, *field_idx)?;
                 if *is_ptr {

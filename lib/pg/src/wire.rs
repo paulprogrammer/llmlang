@@ -16,9 +16,13 @@ use postgres_protocol::message::backend::{ErrorResponseBody, Message};
 use postgres_protocol::message::frontend;
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::config::{PgConfig, SslMode};
 use crate::pool::PgPool;
+
+static WARNED_IMPLICIT_SSLMODE: AtomicBool = AtomicBool::new(false);
+static WARNED_PLAINTEXT_FALLBACK: AtomicBool = AtomicBool::new(false);
 
 // --- wire stream & TLS ------------------------------------------------------
 
@@ -239,7 +243,13 @@ impl PgWireConn {
 
         // Negotiate TLS on TCP connections when sslmode != disable.
         let mut tls_cb: Option<Vec<u8>> = None;
-        let stream = if matches!(base_stream, TaskStream::Tcp(_)) && cfg.sslmode != SslMode::Disable
+        let is_tcp = matches!(base_stream, TaskStream::Tcp(_));
+        if is_tcp && !cfg.sslmode_explicit && !WARNED_IMPLICIT_SSLMODE.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "warning: pg connecting over TCP without explicit sslmode (defaulting to 'prefer', which allows plaintext fallback and skips certificate verification); set sslmode=verify-full for verified TLS"
+            );
+        }
+        let stream = if is_tcp && cfg.sslmode != SslMode::Disable
         {
             base_stream.set_deadline(deadline);
             let mut req = BytesMut::with_capacity(8);
@@ -266,6 +276,12 @@ impl PgWireConn {
                             503,
                             "pg: connection failed: server does not support SSL",
                         ));
+                    }
+                    if !WARNED_PLAINTEXT_FALLBACK.swap(true, Ordering::Relaxed) {
+                        eprintln!(
+                            "warning: pg server declined TLS; falling back to plaintext TCP connection (sslmode={:?})",
+                            cfg.sslmode
+                        );
                     }
                     PgStream::Plain(base_stream)
                 }
@@ -448,6 +464,9 @@ fn upgrade_tls(
 ) -> Result<SslStream<TaskStream>, DbError> {
     let mut builder = SslConnector::builder(SslMethod::tls_client())
         .map_err(|e| DbError::new(503, format!("pg: TLS init failed: {}", e)))?;
+    builder
+        .set_min_proto_version(Some(openssl::ssl::SslVersion::TLS1_2))
+        .map_err(|e| DbError::new(503, format!("pg: TLS min version failed: {}", e)))?;
 
     match cfg.sslmode {
         SslMode::VerifyCa | SslMode::VerifyFull => {

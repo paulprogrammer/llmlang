@@ -20,6 +20,7 @@ const TEXTOID: u32 = 25;
 const OIDOID: u32 = 26;
 
 const PG_USED_CAP: usize = 256;
+const PG_MAX_PARAMS: usize = 65535;
 
 // --- placeholders and parameters --------------------------------------------
 
@@ -45,7 +46,27 @@ pub(crate) fn scan_sql(sql: &str) -> (String, usize, [bool; PG_USED_CAP]) {
         while i < n {
             let ch = bytes[i];
             let start = i;
-            if ch == b'\'' || ch == b'"' {
+            if (ch == b'E' || ch == b'e')
+                && i + 1 < n
+                && bytes[i + 1] == b'\''
+                && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            {
+                i += 2;
+                while i < n {
+                    if bytes[i] == b'\\' && i + 1 < n {
+                        i += 2;
+                    } else if bytes[i] == b'\'' {
+                        if i + 1 < n && bytes[i + 1] == b'\'' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else if ch == b'\'' || ch == b'"' {
                 i += 1;
                 while i < n && !(bytes[i] == ch && (i + 1 >= n || bytes[i + 1] != ch)) {
                     i += if bytes[i] == ch { 2 } else { 1 };
@@ -57,15 +78,26 @@ pub(crate) fn scan_sql(sql: &str) -> (String, usize, [bool; PG_USED_CAP]) {
                 }
             } else if ch == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
                 i += 2;
-                while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
+                let mut depth = 1usize;
+                while i + 1 < n && depth > 0 {
+                    if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
                 }
-                i += 2;
+                if depth > 0 {
+                    i = n;
+                }
             } else if ch == b'$' && i + 1 < n && bytes[i + 1].is_ascii_digit() {
                 let mut k = 0usize;
                 i += 1;
                 while i < n && bytes[i].is_ascii_digit() {
-                    k = k * 10 + (bytes[i] - b'0') as usize;
+                    k = k.saturating_mul(10).saturating_add((bytes[i] - b'0') as usize);
                     i += 1;
                 }
                 has_dollar_param = true;
@@ -94,7 +126,7 @@ pub(crate) fn scan_sql(sql: &str) -> (String, usize, [bool; PG_USED_CAP]) {
                 let mut k = 0usize;
                 i += 1;
                 while i < n && bytes[i].is_ascii_digit() {
-                    k = k * 10 + (bytes[i] - b'0') as usize;
+                    k = k.saturating_mul(10).saturating_add((bytes[i] - b'0') as usize);
                     i += 1;
                 }
                 if pass == 0 {
@@ -154,6 +186,12 @@ pub(crate) fn run_stmt(
     collect_rows: bool,
 ) -> Result<StmtResult, DbError> {
     let (rewritten, n, used) = scan_sql(sql);
+    if n > PG_MAX_PARAMS {
+        return Err(DbError::new(
+            400,
+            format!("pg: statement has {} parameters (max {})", n, PG_MAX_PARAMS),
+        ));
+    }
     if n > 0 && params.is_absent() {
         return Err(DbError::new(
             400,
@@ -401,5 +439,15 @@ mod tests {
         assert_eq!(out, sql);
         assert_eq!(n, 1);
         assert!(used[0]);
+
+        // E'...' escapes and nested block comments do not trigger parameter rewrites
+        let esc_sql = "SELECT E'it\\'s ? still literal', /* outer /* nested ? */ still comment */ ? FROM t";
+        let (out, n, _) = scan_sql(esc_sql);
+        assert_eq!(n, 1);
+        assert!(out.ends_with("still comment */ $1 FROM t"), "{}", out);
+
+        // Huge placeholder number saturates instead of overflowing usize
+        let (_, big_n, _) = scan_sql("SELECT $99999999999999999999999");
+        assert!(big_n > PG_MAX_PARAMS);
     }
 }

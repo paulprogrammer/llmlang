@@ -95,6 +95,7 @@ class PayablesTests(unittest.TestCase):
             "STORE_URL": f"gs://{BUCKET}/ap?credentials={creds}", "STORE_GCS_ENDPOINT": cls.gcs.base,
             "STORE_GCS_RETRY_BASE_MS": "10",
             "JOSE_IAP_JWKS_URL": cls.idp.base + "/iap/jwk", "JOSE_ALLOW_INSECURE_HTTP": "1", "IAP_AUDIENCE": AUD,
+            "LLM_FETCH_ALLOW_PRIVATE_NET": "1",
             "LLM_SPOOL_DIR": spool, "LLM_HTTP_MAX_BODY": str(4 * 1024 * 1024),
         }
         cls.srv = Server(cls.env, bin_path=BIN, port_var="APP_PORT")

@@ -112,16 +112,25 @@ pub(crate) fn conn_ctx_int(req: &HttpRequest, key: &[u8]) -> c_long {
 pub(crate) fn guard_deny_problem_json(req: &mut HttpRequest) -> c_long {
     let mut code = rt::error_code();
     let detail_owned = rt::error_msg();
-    let detail: &str = if !(400..=599).contains(&code) {
-        code = 403;
-        "forbidden"
-    } else if detail_owned.is_empty() {
-        if code == 401 { "unauthorized" } else { "forbidden" }
-    } else {
-        &detail_owned
-    };
     let instance = std::str::from_utf8(req.path.as_bytes()).unwrap_or("");
-    let body = llm_json::problem_details(code, reason_phrase(code as c_int), detail, instance);
+    if !(400..=599).contains(&code) {
+        code = 403;
+    }
+    if !detail_owned.is_empty() {
+        eprintln!(
+            "http: guard denied {} {} ({}): {}",
+            req.method.as_str(),
+            instance,
+            code,
+            detail_owned
+        );
+    }
+    let detail: String = match code {
+        401 => "unauthorized".to_string(),
+        403 => "forbidden".to_string(),
+        _ => reason_phrase(code as c_int).to_ascii_lowercase(),
+    };
+    let body = llm_json::problem_details(code, reason_phrase(code as c_int), &detail, instance);
     let Some(c) = req.conn_mut() else {
         return 0;
     };

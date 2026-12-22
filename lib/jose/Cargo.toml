@@ -10,6 +10,9 @@ description = "llmlang jose component: IAP/OIDC JWT verification and RS256 signi
 name = "llm_jose"
 path = "src/lib.rs"
 
+[features]
+legacy-jwt = []
+
 [dependencies]
 llm-rt-sys.workspace = true
 openssl.workspace = true
