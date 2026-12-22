@@ -1,5 +1,0 @@
-: encode_b64url 1 -> str s:str
-: decode_b64url 1 -> str s:str
-: sign 3 -> str header:str payload:str private_key:str
-: verify 2 -> int token:str public_key:str
-: decode 1 -> str token:str
