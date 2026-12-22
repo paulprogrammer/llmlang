@@ -111,7 +111,8 @@ I http fetch           // method url headers body -> "<status>\n<body>" ("" on t
   L status ss $ res 0 $ nl
   L body ss $ res + $ nl 1 - sl $ res + $ nl 1
   ```
-* **Nonblocking Keep-Alive Pooling:** Each carrier thread owns a thread-local `ureq::Agent` over `TaskTcpStream` + OpenSSL 3 with configured idle pool limits (`32` total idle connections, `8` per host, `60s` max idle age) and `HEAD` response draining so TCP/TLS connections are reused across sequential requests without cross-carrier lock contention. Default response body cap is `64 MiB` (`DEFAULT_MAX_RESPONSE`).
+* **Nonblocking Keep-Alive Pooling:** Each carrier thread owns a thread-local `ureq::Agent` over `TaskTcpStream` + OpenSSL 3 with TLS 1.2 minimum, configured idle pool limits (`32` total idle connections, `8` per host, `60s` max idle age), and `HEAD` response draining so TCP/TLS connections are reused across sequential requests without cross-carrier lock contention. Default response body cap is `64 MiB` (`DEFAULT_MAX_RESPONSE`).
+* **SSRF Protection:** DNS resolution and TCP connections block private, loopback, CGNAT, link-local/`169.254.169.254`, IPv4-mapped IPv6, NAT64, and 6to4 addresses by default (`403` error). Trusted internal hosts can be opted in via `LLM_FETCH_ALLOW_HOSTS` (comma-separated hostnames/IPs, preferred) or `LLM_FETCH_ALLOW_PRIVATE_NET=1`; `store_gcs` GCE metadata auth sets internal `allow_private` automatically.
 
 ### 2b. `tls` and `crypto`: Server TLS & EVP Cryptography (Rust, OpenSSL 3)
 

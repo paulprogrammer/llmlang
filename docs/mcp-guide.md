@@ -46,11 +46,15 @@ The server communicates over **stdio** and is designed to be used by an MCP clie
 # release tarballs package llm-mcp)
 cargo build --bin llm-mcp --release --no-default-features --target-dir target/mcp-only
 
-# Run the server (stdio)
+# Run the server (stdio; confined to current working directory by default)
 ./target/mcp-only/release/llm-mcp
+
+# Confine to an explicit workspace root, or opt out of confinement:
+./target/mcp-only/release/llm-mcp --root /path/to/workspace
+./target/mcp-only/release/llm-mcp --allow-unconfined   # or LLM_MCP_ALLOW_UNCONFINED=1
 ```
 
-The server links only the lexer, parser, AST, verifier and patching code. `run_symbol_tests` needs to compile and run code, so it calls the compiler: `llmlang test <file> --format json`. The compiler is found through the `LLMLANG` environment variable, then next to the `llm-mcp` binary, then in `target/release` or `target/debug` above it or the working directory, then `PATH`. Without a compiler, `run_symbol_tests` returns an error saying to set `LLMLANG`; every other tool works.
+By default, `llm-mcp` confines all tool file paths and `include_paths` to the canonicalized current working directory (override with `--root <dir>` or `LLM_MCP_ROOT=<dir>`; opt out with `--allow-unconfined` or `LLM_MCP_ALLOW_UNCONFINED=1`). The server links only the lexer, parser, AST, verifier and patching code. `run_symbol_tests` needs to compile and run code, so it calls the compiler: `llmlang test <file> --format json`. The compiler is found through the `LLMLANG` environment variable, then next to the `llm-mcp` binary, then in `target/release` or `target/debug` above it or the working directory, then `PATH`. Without a compiler, `run_symbol_tests` returns an error saying to set `LLMLANG`; every other tool works.
 
 ## Integration with the LLM
 When an LLM uses this server, it can quickly orient itself in a large codebase by:
