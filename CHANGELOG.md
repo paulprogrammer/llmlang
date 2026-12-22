@@ -2,6 +2,10 @@
 
 All notable changes to llmlang. Versions follow [SemVer](https://semver.org/) (see `docs/design/release-and-soak.md`); entries are grouped by kind, newest release first. Commit hashes point at the change itself.
 
+## [1.1.1] - 2026-12-22
+
+Documentation sync release aligning `LLM_SPEC.md` (embedded in `llm-mcp`), guard specifications, and component/database/MCP guides with `1.1.0` security defaults (`fn` callback typing, generic `guard_deny` responses, duplicate `hdr` rejection, `fetch` SSRF blocking + opt-out variables, `pg` TLS warnings + TLS 1.2 min, `llm-mcp` `cwd` confinement, and new runtime caps). (`90fc883`)
+
 ## [1.1.0] - 2026-12-22
 
 Security hardening minor release across the compiler, C/Rust runtimes, HTTP server, outbound HTTP client, Postgres connector, JOSE/JWT, GCS storage, and `llm-mcp`. (`a4a37f1`)
