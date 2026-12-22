@@ -2,6 +2,13 @@
 
 All notable changes to llmlang. Versions follow [SemVer](https://semver.org/) (see `docs/design/release-and-soak.md`); entries are grouped by kind, newest release first. Commit hashes point at the change itself.
 
+## [1.0.0] - 2026-12-22
+
+First stable `1.0` release, finalizing the frozen `1.x` language/ABI contract (`STABILITY.md`), explicit structured concurrency & typed bounded FIFO channels (`1.0.0-rc.2`), dynamic 3rd-party DB driver plugins, transparent per-thread regex caching (`1.0.0-rc.1`), and CLI polish.
+
+### Fixed
+- **CLI `--help` accuracy.** Fixed `--emit-sig` help description from `.llms` to `.llmi` and removed the stale `--parallel` flag entry (`f95f65c`).
+
 ## [1.0.0-rc.2] - 2026-12-21
 
 Pre-1.0 release candidate replacing fragile heuristic auto-parallelism with explicit, compiler-checked structured concurrency, typed bounded FIFO channels, and compile-time concurrency safety guards.
