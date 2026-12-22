@@ -2,6 +2,16 @@
 
 All notable changes to llmlang. Versions follow [SemVer](https://semver.org/) (see `docs/design/release-and-soak.md`); entries are grouped by kind, newest release first. Commit hashes point at the change itself.
 
+## [1.1.0] - 2026-12-22
+
+Security hardening minor release across the compiler, C/Rust runtimes, HTTP server, outbound HTTP client, Postgres connector, JOSE/JWT, GCS storage, and `llm-mcp`. (`a4a37f1`)
+
+### Security
+- **Compiler safety & callback typing.** Enforced compile-time bounds/type checks (`E024`) on SoA counts/indices, `map`/`flt`, and `?`/`^` branches; trapped division-by-zero, `INT64_MIN / -1`, and checked 128-bit `money` arithmetic (`%+`, `%-`, `%*`, `%/`) with unwind drop tracking; rejected lexer/parser numeric overflows (`E001`); introduced typed `fn` callback parameters for `http set_guard_deny` and `http serve_rt`; and hardened SQL named-parameter scanning for `E'...'` escapes and nested `/* */` comments. (`a4a37f1`)
+- **HTTP server & guard hardening.** Rejected bare LF (`\n` without `\r`) in HTTP/1.1 heads and chunked framing, rejected duplicate `Host` headers and duplicate `hdr` / `BodyReader::header` lookups (`400`), removed raw `"HTTP/1."` response sniffing in `) req $ data`, redacted internal `rt::error_msg()` details from default `application/problem+json` guard denials (logging them to `stderr`), and enforced TLS 1.2 minimum, header injection validation, and strict chunk/trailer bounds. (`a4a37f1`)
+- **Default SSRF protection & GCE metadata scoping.** Blocked loopback, RFC 1918, CGNAT, link-local/`169.254.169.254`, IPv4-mapped IPv6, NAT64, and 6to4 addresses by default in `lib/fetch` DNS resolution and TCP connect (opt-out via `LLM_FETCH_ALLOW_PRIVATE_NET=1` or `LLM_FETCH_ALLOW_HOSTS`, with internal `FetchRequest::allow_private` scoped to `store_gcs` GCE metadata auth), and validated GCS resumable upload session origins. (`a4a37f1`)
+- **Runtime, DB, MCP & JOSE hardening.** Added bounds/lock/OOM/UAF fixes across `src/runtime/` and `lib/{memory,tasks,join,bytes,json,crypto}`; validated DB plugin paths, ownership, and panics across `HOST_API_V1`; added one-time TCP warnings in `lib/pg` when omitting `sslmode` (default `prefer`) or falling back to plaintext; gated `jose_legacy_*` behind opt-in Cargo feature `legacy-jwt` and removed deprecated `lib/jwt.llm`; and enabled workspace confinement (`cwd` default root) by default in `llm-mcp` (`--allow-unconfined` / `LLM_MCP_ALLOW_UNCONFINED=1` to opt out). (`a4a37f1`)
+
 ## [1.0.0] - 2026-12-22
 
 First stable `1.0` release, finalizing the frozen `1.x` language/ABI contract (`STABILITY.md`), explicit structured concurrency & typed bounded FIFO channels (`1.0.0-rc.2`), dynamic 3rd-party DB driver plugins, transparent per-thread regex caching (`1.0.0-rc.1`), and CLI polish.
