@@ -1,0 +1,147 @@
+// Prompt: Write an llmlang program defining an AllocItem shape (label:str, weight:int, share:money, rem:int) that implements deterministic lump-sum equal splitting and weighted allocation via the Largest Remainder Method (Hamilton's method) so sum(shares) == total always holds (including negative refunds), rejecting null/empty sets, sub-cent totals, negative weights, or zero weight sums with err code 400, with main verifying conservation of money and edge cases to stdout.
+// money_allocation.llm
+// Conservation-preserving equal and weighted monetary allocation (Hamilton's method)
+
+I io stdout
+I err code
+I err fail
+I err clear
+
+# AllocItem label:str weight:int share:money rem:int
+
+// Prompt: Recursively sum weights of items from idx to total, returning -1 immediately if any weight is negative.
+: sum_weights_loop:int items:AllocItem idx:int total:int acc:int
+    . ? = lt $ idx $ total 0 R $ acc 0
+    L w G $ items weight $ idx
+    . ? lt $ w 0 R -1 0
+    @4 sum_weights_loop $ items + $ idx 1 $ total + $ acc $ w
+
+// Prompt: Sum all weights in items, returning -1 if items is null, empty, or contains a negative weight.
+: sum_weights:int items:AllocItem
+    . ? = $ items 0 R -1 0
+    L total sl $ items
+    . ? = $ total 0 R -1 0
+    @4 sum_weights_loop $ items 0 $ total 0
+
+// Prompt: Recursively sum the share column across items from idx to total.
+: sum_shares_loop:money items:AllocItem idx:int total:int acc:money
+    . ? = lt $ idx $ total 0 R $ acc 0
+    @4 sum_shares_loop $ items + $ idx 1 $ total 💰+ $ acc G $ items share $ idx
+
+// Prompt: Return the sum of all allocated share values in items, or 0 if items is null or empty.
+: sum_shares:money items:AllocItem
+    . ? = $ items 0 R 0 0
+    @4 sum_shares_loop $ items 0 sl $ items 0
+
+// Prompt: Recursively find the lowest index in items[idx..total) with the strictly largest non-negative remainder rem, returning -1 if none remain.
+: find_best_rem_loop:int items:AllocItem idx:int total:int best_idx:int best_rem:int
+    . ? = lt $ idx $ total 0 R $ best_idx 0
+    L r G $ items rem $ idx
+    L better ? gt $ r $ best_rem 1 0
+    L nb_idx ? $ better $ idx $ best_idx
+    L nb_rem ? $ better $ r $ best_rem
+    @5 find_best_rem_loop $ items + $ idx 1 $ total $ nb_idx $ nb_rem
+
+// Prompt: Recursively distribute leftover pennies (each of value penny, +1 cent or -1 cent) one by one to the items with largest remaining remainder.
+: distribute_pennies_loop:int items:AllocItem leftover:int penny:money
+    . ? lt $ leftover 1 R 0 0
+    L total sl $ items
+    L best @5 find_best_rem_loop $ items 0 $ total -1 -1
+    . ? lt $ best 0 R 0 0
+    . S $ items share $ best 💰+ G $ items share $ best $ penny
+    . S $ items rem $ best -1
+    @3 distribute_pennies_loop $ items - $ leftover 1 $ penny
+
+// Prompt: Recursively populate floor base shares and exact integer remainders across items[idx..total) for mag_cents and sum_w, returning total base cents allocated.
+: fill_weighted_base_loop:int items:AllocItem mag_cents:int sum_w:int sign:int idx:int acc_cents:int
+    . ? = lt $ idx sl $ items 0 R $ acc_cents 0
+    L w G $ items weight $ idx
+    L num * $ mag_cents $ w
+    L base_c / $ num $ sum_w
+    L r % $ num $ sum_w
+    . S $ items share $ idx * * $ sign $ base_c 100
+    . S $ items rem $ idx $ r
+    @6 fill_weighted_base_loop $ items $ mag_cents $ sum_w $ sign + $ idx 1 + $ acc_cents $ base_c
+
+// Prompt: Allocate total across items proportionally to each row's weight using Hamilton's Largest Remainder Method, returning 1 on success or setting err 400 and returning 0 on invalid input.
+: allocate_weighted:int total:money items:AllocItem
+    . ? = $ items 0 R @2 fail 400 "alloc: null items" 0
+    . ? = sl $ items 0 R @2 fail 400 "alloc: empty items" 0
+    . ? = % $ total 100 0 0 R @2 fail 400 "alloc: total must be whole cents"
+    L sum_w @1 sum_weights $ items
+    . ? lt $ sum_w 1 R @2 fail 400 "alloc: weights must be non-negative with positive sum" 0
+    L total_c / $ total 100
+    L sign ? lt $ total_c 0 -1 1
+    L mag_c ? lt $ total_c 0 - 0 $ total_c $ total_c
+    L base_sum @6 fill_weighted_base_loop $ items $ mag_c $ sum_w $ sign 0 0
+    L leftover - $ mag_c $ base_sum
+    L penny * $ sign 100
+    . @3 distribute_pennies_loop $ items $ leftover $ penny
+    . @0 clear
+    1
+
+// Prompt: Split total across n equal-weight AllocItem rows preserving sum(shares) == total, returning 0 with err 400 if n <= 0 or total has sub-cents.
+: split_equal:AllocItem total:money n:int
+    . ? lt $ n 1
+        . @2 fail 400 "alloc: n must be >= 1"
+        R 0
+        0
+    . ? = % $ total 100 0
+        0
+        . @2 fail 400 "alloc: total must be whole cents"
+        R 0
+    L items N AllocItem $ n
+    . @3 init_equal_loop $ items 0 $ n
+    L ok @2 allocate_weighted $ total $ items
+    . ? = $ ok 0 R 0 0
+    $ items
+
+// Prompt: Recursively initialize labels and unit weight 1 across equal-split AllocItem rows from idx to n.
+: init_equal_loop:int items:AllocItem idx:int n:int
+    . ? = lt $ idx $ n 0 R 0 0
+    . S $ items label $ idx sc "part-" str + $ idx 1
+    . S $ items weight $ idx 1
+    @3 init_equal_loop $ items + $ idx 1 $ n
+
+// Prompt: Verify equal splits, negative refund splits, weighted shipping allocation, and invalid-input 400 errors, printing summaries to stdout and returning 0.
+: main:int
+    L eq3 @2 split_equal 💰100.00 3
+    . ? = $ eq3 0 ! "split_equal 100/3 failed" 0
+    . ? = @0 code 0 0 ! "split_equal should clear err code"
+    . ? = G $ eq3 share 0 💰33.34 0 ! "eq3[0] mismatch"
+    . ? = G $ eq3 share 1 💰33.33 0 ! "eq3[1] mismatch"
+    . ? = G $ eq3 share 2 💰33.33 0 ! "eq3[2] mismatch"
+    . ? = @1 sum_shares $ eq3 💰100.00 0 ! "eq3 conservation failed"
+
+    L neg3 @2 split_equal 💰-100.00 3
+    . ? = G $ neg3 share 0 💰-33.34 0 ! "neg3[0] mismatch"
+    . ? = G $ neg3 share 1 💰-33.33 0 ! "neg3[1] mismatch"
+    . ? = G $ neg3 share 2 💰-33.33 0 ! "neg3[2] mismatch"
+    . ? = @1 sum_shares $ neg3 💰-100.00 0 ! "neg3 conservation failed"
+
+    L ship N AllocItem 3
+    . S $ ship label 0 "small"
+    . S $ ship weight 0 1
+    . S $ ship label 1 "medium-a"
+    . S $ ship weight 1 3
+    . S $ ship label 2 "medium-b"
+    . S $ ship weight 2 3
+    L ok_ship @2 allocate_weighted 💰10.00 $ ship
+    . ? = $ ok_ship 1 0 ! "weighted shipping alloc failed"
+    . ? = G $ ship share 0 💰1.43 0 ! "ship[0] mismatch"
+    . ? = G $ ship share 1 💰4.29 0 ! "ship[1] mismatch"
+    . ? = G $ ship share 2 💰4.28 0 ! "ship[2] mismatch"
+    . ? = @1 sum_shares $ ship 💰10.00 0 ! "ship conservation failed"
+
+    . ? = @2 split_equal 💰10.00 0 0 0 ! "n=0 should return 0"
+    . ? = @0 code 400 0 ! "n=0 should set err 400"
+    . ? = @2 split_equal 💰10.005 2 0 0 ! "sub-cent total should return 0"
+    . ? = @0 code 400 0 ! "sub-cent total should set err 400"
+
+    . S $ ship weight 1 -1
+    . ? = @2 allocate_weighted 💰10.00 $ ship 0 0 ! "negative weight should fail"
+    . ? = @0 code 400 0 ! "negative weight should set err 400"
+
+    . ) @0 stdout sc "100/3 -> [" sc 💰str G $ eq3 share 0 sc ", " sc 💰str G $ eq3 share 1 sc ", " sc 💰str G $ eq3 share 2 "]\n"
+    . ) @0 stdout sc "10.00 (1:3:3) -> [" sc 💰str G $ ship share 0 sc ", " sc 💰str G $ ship share 1 sc ", " sc 💰str G $ ship share 2 "]\n"
+    0

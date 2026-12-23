@@ -1,0 +1,301 @@
+// Prompt: Write an llmlang program defining a SemVer shape (major:int, minor:int, patch:int, pre:str, build:str) that strictly parses SemVer 2.0.0 strings, compares versions according to SemVer §11 precedence rules, formats canonical strings, and bumps major/minor/patch components, setting err code 400 and returning 0 on invalid versions, with main verifying precedence, formatting, bumping, and invalid cases.
+// semver_parser.llm
+// Strict SemVer 2.0.0 parser, comparator, formatter, and bumper
+
+I io stdout
+I err code
+I err fail
+I err clear
+I bytes from_str
+I bytes at
+I bytes len
+
+# SemVer major:int minor:int patch:int pre:str build:str
+
+// Prompt: Recursively accumulate ASCII digits from buf[pos..blen] into acc, returning -1 on any non-digit byte.
+: parse_semver_uint_loop:int buf:bytes blen:int pos:int acc:int
+    . ? = lt $ pos $ blen 0 R $ acc 0
+    L ch @2 at $ buf $ pos
+    . ? lt $ ch 48 R -1 0
+    . ? gt $ ch 57 R -1 0
+    @4 parse_semver_uint_loop $ buf $ blen + $ pos 1 + * $ acc 10 - $ ch 48
+
+// Prompt: Parse a SemVer numeric core component (non-empty digits with no leading zeroes unless "0"), returning -1 if invalid.
+: parse_semver_uint:int tok:str
+    . ? = $ tok 0 R -1 0
+    L slen sl $ tok
+    . ? = $ slen 0 R -1 0
+    L buf @1 from_str $ tok
+    . ? gt $ slen 1
+        ? = @2 at $ buf 0 48 R -1 0
+        0
+    @4 parse_semver_uint_loop $ buf $ slen 0 0
+
+// Prompt: Return 1 if byte b is a valid SemVer identifier character ([0-9A-Za-z-]), and 0 otherwise.
+: is_ident_char:bool b:int
+    . ? = $ b 45 R 1 0
+    . ? lt $ b 48 R 0 0
+    . ? lt $ b 58 R 1 0
+    . ? lt $ b 65 R 0 0
+    . ? lt $ b 91 R 1 0
+    . ? lt $ b 97 R 0 0
+    ? lt $ b 123 1 0
+
+// Prompt: Recursively verify every byte in buf[pos..blen] is an ASCII digit ('0'..'9').
+: is_all_digits_loop:bool buf:bytes blen:int pos:int
+    . ? = lt $ pos $ blen 0 R 1 0
+    L ch @2 at $ buf $ pos
+    . ? lt $ ch 48 R 0 0
+    . ? gt $ ch 57 R 0 0
+    @3 is_all_digits_loop $ buf $ blen + $ pos 1
+
+// Prompt: Return 1 if non-empty string tok consists solely of ASCII digits, and 0 otherwise.
+: is_all_digits:bool tok:str
+    L slen sl $ tok
+    . ? = $ slen 0 R 0 0
+    L buf @1 from_str $ tok
+    @3 is_all_digits_loop $ buf $ slen 0
+
+// Prompt: Recursively verify every byte in buf[pos..blen] is a valid SemVer identifier character [0-9A-Za-z-].
+: validate_ident_chars:bool buf:bytes blen:int pos:int
+    . ? = lt $ pos $ blen 0 R 1 0
+    . ? = @1 is_ident_char @2 at $ buf $ pos 0 R 0 0
+    @3 validate_ident_chars $ buf $ blen + $ pos 1
+
+// Prompt: Recursively count '.' delimiters in buf[pos..blen].
+: count_dots_loop:int buf:bytes blen:int pos:int acc:int
+    . ? = lt $ pos $ blen 0 R $ acc 0
+    L hit ? = @2 at $ buf $ pos 46 1 0
+    @4 count_dots_loop $ buf $ blen + $ pos 1 + $ acc > hit
+
+// Prompt: Return the number of '.' characters in s.
+: count_dots:int s:str
+    L buf @1 from_str $ s
+    @4 count_dots_loop $ buf @1 len $ buf 0 0
+
+// Prompt: Recursively validate each dot-separated identifier in raw from idx to total; if check_no_lz is 1, reject leading zeroes on numeric-only identifiers.
+: validate_dot_idents_loop:bool raw:str idx:int total:int check_no_lz:bool
+    . ? = lt $ idx $ total 0 R 1 0
+    L part sp $ raw "." $ idx
+    L plen sl $ part
+    . ? = $ plen 0 R 0 0
+    L buf @1 from_str $ part
+    . ? = @3 validate_ident_chars $ buf $ plen 0 0 R 0 0
+    . ? $ check_no_lz
+        ? @1 is_all_digits $ part
+            ? gt $ plen 1
+                ? = @2 at $ buf 0 48 R 0 0
+                0
+            0
+        0
+    @4 validate_dot_idents_loop $ raw + $ idx 1 $ total $ check_no_lz
+
+// Prompt: Validate a non-empty SemVer pre-release or build metadata string (dot-separated non-empty [0-9A-Za-z-]+ identifiers, with leading-zero check when check_no_lz is 1).
+: validate_dot_idents:bool raw:str check_no_lz:bool
+    . ? = sl $ raw 0 R 0 0
+    L total + @1 count_dots $ raw 1
+    @4 validate_dot_idents_loop $ raw 0 $ total $ check_no_lz
+
+// Prompt: Parse a strict SemVer 2.0.0 string raw into a SemVer SoA instance, setting err 400 and returning 0 if malformed.
+: parse_semver:SemVer raw:str
+    . ? = $ raw 0
+        . @2 fail 400 "semver: null input"
+        R 0
+        0
+    L plus_idx sf $ raw "+"
+    L pre_plus ? lt $ plus_idx 0 $ raw ss $ raw 0 $ plus_idx
+    L build_s ? lt $ plus_idx 0 "" ss $ raw + $ plus_idx 1 - sl $ raw + $ plus_idx 1
+    . ? gt $ plus_idx -1
+        ? = @2 validate_dot_idents $ build_s 0 0
+            . @2 fail 400 "semver: invalid build metadata"
+            R 0
+            0
+        0
+    L dash_idx sf $ pre_plus "-"
+    L core_s ? lt $ dash_idx 0 $ pre_plus ss $ pre_plus 0 $ dash_idx
+    L pre_s ? lt $ dash_idx 0 "" ss $ pre_plus + $ dash_idx 1 - sl $ pre_plus + $ dash_idx 1
+    . ? gt $ dash_idx -1
+        ? = @2 validate_dot_idents $ pre_s 1 0
+            . @2 fail 400 "semver: invalid pre-release"
+            R 0
+            0
+        0
+    . ? = @1 count_dots $ core_s 2
+        0
+        . @2 fail 400 "semver: core must have MAJOR.MINOR.PATCH"
+        R 0
+    L maj @1 parse_semver_uint sp $ core_s "." 0
+    L min @1 parse_semver_uint sp $ core_s "." 1
+    L pat @1 parse_semver_uint sp $ core_s "." 2
+    . ? lt $ maj 0
+        . @2 fail 400 "semver: invalid major version"
+        R 0
+        0
+    . ? lt $ min 0
+        . @2 fail 400 "semver: invalid minor version"
+        R 0
+        0
+    . ? lt $ pat 0
+        . @2 fail 400 "semver: invalid patch version"
+        R 0
+        0
+    L out N SemVer 1
+    . S $ out major 0 $ maj
+    . S $ out minor 0 $ min
+    . S $ out patch 0 $ pat
+    . S $ out pre 0 > pre_s
+    . S $ out build 0 > build_s
+    . @0 clear
+    $ out
+
+// Prompt: Recursively compare two strings a and b by unsigned ASCII byte order from pos up to min(la, lb), returning -1, 0, or 1.
+: cmp_str_lex_loop:int ba:bytes la:int bb:bytes lb:int pos:int
+    L min_l ? lt $ la $ lb $ la $ lb
+    . ? = lt $ pos $ min_l 0
+        . ? lt $ la $ lb R -1 0
+        . ? gt $ la $ lb R 1 0
+        R 0
+        0
+    L ca @2 at $ ba $ pos
+    L cb @2 at $ bb $ pos
+    . ? lt $ ca $ cb R -1 0
+    . ? gt $ ca $ cb R 1 0
+    @5 cmp_str_lex_loop $ ba $ la $ bb $ lb + $ pos 1
+
+// Prompt: Compare two strings a and b lexicographically by ASCII byte values, returning -1, 0, or 1.
+: cmp_str_lex:int a:str b:str
+    @5 cmp_str_lex_loop @1 from_str $ a sl $ a @1 from_str $ b sl $ b 0
+
+// Prompt: Compare two single SemVer pre-release identifiers a and b according to SemVer §11.4, returning -1, 0, or 1.
+: cmp_pre_ident:int a:str b:str
+    L a_num @1 is_all_digits $ a
+    L b_num @1 is_all_digits $ b
+    . ? $ a_num
+        ? $ b_num
+            L na @1 parse_semver_uint $ a
+            L nb @1 parse_semver_uint $ b
+            R ? lt $ na $ nb -1 ? gt $ na $ nb 1 0
+            R -1
+        0
+    ? $ b_num 1 @2 cmp_str_lex $ a $ b
+
+// Prompt: Recursively compare dot-separated pre-release identifiers of pa and pb from idx, returning -1, 0, or 1.
+: cmp_pre_loop:int pa:str na:int pb:str nb:int idx:int
+    L has_a lt $ idx $ na
+    L has_b lt $ idx $ nb
+    . ? = $ has_a 0 ? = $ has_b 0 R 0 R -1 0
+    . ? = $ has_b 0 R 1 0
+    L c @2 cmp_pre_ident sp $ pa "." $ idx sp $ pb "." $ idx
+    . ? = $ c 0 0 R $ c
+    @5 cmp_pre_loop $ pa $ na $ pb $ nb + $ idx 1
+
+// Prompt: Compare two pre-release strings pa and pb according to SemVer §11.3-11.4 (empty pre-release has higher precedence than non-empty), returning -1, 0, or 1.
+: cmp_prerelease:int pa:str pb:str
+    L la sl $ pa
+    L lb sl $ pb
+    . ? = $ la 0 ? = $ lb 0 R 0 R 1 0
+    . ? = $ lb 0 R -1 0
+    @5 cmp_pre_loop $ pa + @1 count_dots $ pa 1 $ pb + @1 count_dots $ pb 1 0
+
+// Prompt: Compare two SemVer instances a and b per SemVer 2.0.0 §11 precedence (ignoring build metadata), returning -1, 0, or 1.
+: compare_semver:int a:SemVer b:SemVer
+    L ma G $ a major 0
+    L mb G $ b major 0
+    . ? lt $ ma $ mb R -1 0
+    . ? gt $ ma $ mb R 1 0
+    L na G $ a minor 0
+    L nb G $ b minor 0
+    . ? lt $ na $ nb R -1 0
+    . ? gt $ na $ nb R 1 0
+    L pa G $ a patch 0
+    L pb G $ b patch 0
+    . ? lt $ pa $ pb R -1 0
+    . ? gt $ pa $ pb R 1 0
+    @2 cmp_prerelease G $ a pre 0 G $ b pre 0
+
+// Prompt: Format a SemVer SoA instance back into its canonical "MAJOR.MINOR.PATCH[-PRE][+BUILD]" string, returning "" if v is null.
+: format_semver:str v:SemVer
+    . ? = $ v 0 R "" 0
+    L core sc str G $ v major 0 sc "." sc str G $ v minor 0 sc "." str G $ v patch 0
+    L pre_s G $ v pre 0
+    L bld_s G $ v build 0
+    L with_pre ? gt sl $ pre_s 0 sc $ core sc "-" $ pre_s $ core
+    ? gt sl $ bld_s 0 sc $ with_pre sc "+" $ bld_s $ with_pre
+
+// Prompt: Return a new SemVer instance with major, minor, or patch incremented (clearing pre and build), or set err 400 and return 0 on null or unknown part.
+: bump_semver:SemVer v:SemVer part:str
+    . ? = $ v 0
+        . @2 fail 400 "semver: null SemVer in bump"
+        R 0
+        0
+    L maj G $ v major 0
+    L min G $ v minor 0
+    L pat G $ v patch 0
+    L out N SemVer 1
+    . S $ out pre 0 ""
+    . S $ out build 0 ""
+    . ? = $ part "major"
+        . S $ out major 0 + $ maj 1
+        . S $ out minor 0 0
+        . S $ out patch 0 0
+        . @0 clear
+        R $ out
+        0
+    . ? = $ part "minor"
+        . S $ out major 0 $ maj
+        . S $ out minor 0 + $ min 1
+        . S $ out patch 0 0
+        . @0 clear
+        R $ out
+        0
+    . ? = $ part "patch"
+        . S $ out major 0 $ maj
+        . S $ out minor 0 $ min
+        . S $ out patch 0 + $ pat 1
+        . @0 clear
+        R $ out
+        0
+    . @2 fail 400 "semver: bump part must be major, minor, or patch"
+    0
+
+// Prompt: Assert that SemVer string sa has precedence less than sb, panicking with message on failure.
+: assert_lt:int sa:str sb:str
+    L va @1 parse_semver $ sa
+    L vb @1 parse_semver $ sb
+    . ? = $ va 0 ! sc "parse failed: " $ sa 0
+    . ? = $ vb 0 ! sc "parse failed: " $ sb 0
+    ? = @2 compare_semver $ va $ vb -1 0 ! sc "expected " sc $ sa sc " < " $ sb
+
+// Prompt: Verify SemVer 2.0.0 parsing, §11 precedence order, build metadata equality, formatting, bumping, and invalid-version rejection, printing results to stdout and returning 0.
+: main:int
+    . @2 assert_lt "1.0.0-alpha" "1.0.0-alpha.1"
+    . @2 assert_lt "1.0.0-alpha.1" "1.0.0-alpha.beta"
+    . @2 assert_lt "1.0.0-alpha.beta" "1.0.0-beta"
+    . @2 assert_lt "1.0.0-beta" "1.0.0-beta.2"
+    . @2 assert_lt "1.0.0-beta.2" "1.0.0-beta.11"
+    . @2 assert_lt "1.0.0-beta.11" "1.0.0-rc.1"
+    . @2 assert_lt "1.0.0-rc.1" "1.0.0"
+
+    L b1 @1 parse_semver "1.0.0+001"
+    L b2 @1 parse_semver "1.0.0+20130313144700"
+    . ? = @2 compare_semver $ b1 $ b2 0 0 ! "build metadata must not affect precedence"
+    . ? = @1 format_semver $ b1 "1.0.0+001" 0 ! "format_semver roundtrip mismatch"
+
+    L cur @1 parse_semver "2.3.4-rc.1+build.9"
+    L bumped @2 bump_semver $ cur "minor"
+    L bumped_str @1 format_semver > bumped
+    . ? = $ bumped_str "2.4.0" 0 ! sc "minor bump mismatch: " $ bumped_str
+
+    . ? = @1 parse_semver "01.2.3" 0 0 ! "leading zero major should fail"
+    . ? = @0 code 400 0 ! "leading zero major should set err 400"
+    . ? = @1 parse_semver "1.0.0-01" 0 0 ! "leading zero numeric pre should fail"
+    . ? = @0 code 400 0 ! "leading zero numeric pre should set err 400"
+    . ? = @1 parse_semver "1.2" 0 0 ! "missing patch should fail"
+    . ? = @0 code 400 0 ! "missing patch should set err 400"
+    . ? = @1 parse_semver "1.0.0-" 0 0 ! "empty pre should fail"
+    . ? = @0 code 400 0 ! "empty pre should set err 400"
+    . ? = @1 parse_semver "1.0.0+a..b" 0 0 ! "empty build ident should fail"
+    . ? = @0 code 400 0 ! "empty build ident should set err 400"
+
+    . ) @0 stdout sc "Bumped 2.3.4-rc.1+build.9 minor -> " sc $ bumped_str "\n"
+    0

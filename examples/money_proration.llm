@@ -1,0 +1,170 @@
+// Prompt: Write an llmlang program defining a PlanSegment shape (plan:str, rate:money, start_tai:int, end_tai:int, charge:money) that computes time-based subscription proration across calendar denominators (28/29/30/31-day Actual/Actual months via TAI64 timestamps and US 30/360) plus cumulative drift-free multi-segment settlement over mid-cycle plan changes, setting err 400 on invalid intervals or sub-cent rates, with main verifying calendar sensitivity, drift elimination, and error checks.
+// money_proration.llm
+// Calendar-aware proration and drift-free cumulative mid-cycle settlement
+
+I io stdout
+I err code
+I err fail
+I err clear
+
+# PlanSegment plan:str rate:money start_tai:int end_tai:int charge:money
+
+// Prompt: Round signed integer division numer / denom half-away-from-zero for positive denom, returning 0 with err 400 if denom <= 0.
+: round_div_half_up:int numer:int denom:int
+    . ? lt $ denom 1 R @2 fail 400 "prorate: denominator must be > 0" 0
+    L sign ? lt $ numer 0 -1 1
+    L mag ? lt $ numer 0 - 0 $ numer $ numer
+    L q / $ mag $ denom
+    L r % $ mag $ denom
+    L rounded ? lt * $ r 2 $ denom $ q + $ q 1
+    . @0 clear
+    * $ sign $ rounded
+
+// Prompt: Return 1 if Gregorian year is a leap year, and 0 otherwise.
+: is_leap_year:bool yr:int
+    . ? = % $ yr 400 0 R 1 0
+    . ? = % $ yr 100 0 R 0 0
+    ? = % $ yr 4 0 1 0
+
+// Prompt: Return the exact number of days (28..31) in Gregorian month 1..12 of yr, or 0 for an invalid month.
+: days_in_month_greg:int yr:int mon:int
+    match $ mon 12
+        1 31
+        2 ? @1 is_leap_year $ yr 29 28
+        3 31
+        4 30
+        5 31
+        6 30
+        7 31
+        8 31
+        9 30
+        10 31
+        11 30
+        12 31
+        0
+
+// Prompt: Prorate a cent-quantized non-negative rate by elapsed / total_period (half-away-from-zero to whole cents), setting err 400 and returning 0 on invalid arguments.
+: prorate_ratio:money rate:money elapsed:int total_period:int
+    . ? lt $ rate 0 R @2 fail 400 "prorate: rate must be >= 0" 0
+    . ? = % $ rate 100 0 0 R @2 fail 400 "prorate: rate must be whole cents"
+    . ? lt $ total_period 1 R @2 fail 400 "prorate: total_period must be > 0" 0
+    . ? lt $ elapsed 0 R @2 fail 400 "prorate: elapsed must be >= 0" 0
+    . ? gt $ elapsed $ total_period R @2 fail 400 "prorate: elapsed > total_period" 0
+    L rate_c / $ rate 100
+    L res_c @2 round_div_half_up * $ rate_c $ elapsed $ total_period
+    * $ res_c 100
+
+// Prompt: Prorate rate over exact TAI64 interval [start_tai, change_tai] within billing cycle [start_tai, end_tai], setting err 400 and returning 0 if timestamps are out of order.
+: prorate_tai64:money rate:money start_tai:int change_tai:int end_tai:int
+    L period tn- $ end_tai $ start_tai
+    L elapsed tn- $ change_tai $ start_tai
+    . ? lt $ period 1 R @2 fail 400 "prorate: cycle end must be after start" 0
+    . ? lt $ elapsed 0 R @2 fail 400 "prorate: change_tai before start_tai" 0
+    . ? gt $ elapsed $ period R @2 fail 400 "prorate: change_tai after end_tai" 0
+    @3 prorate_ratio $ rate $ elapsed $ period
+
+// Prompt: Prorate monthly_rate under the US 30/360 convention for day-of-month range [start_day, end_day] (clamping day 31 to 30), returning 0 with err 400 if invalid.
+: prorate_30_360:money monthly_rate:money start_day:int end_day:int
+    . ? lt $ start_day 1 R @2 fail 400 "prorate: start_day < 1" 0
+    . ? gt $ start_day 31 R @2 fail 400 "prorate: start_day > 31" 0
+    . ? lt $ end_day $ start_day R @2 fail 400 "prorate: end_day < start_day" 0
+    . ? gt $ end_day 31 R @2 fail 400 "prorate: end_day > 31" 0
+    L d1 ? = $ start_day 31 30 $ start_day
+    L d2 ? = $ end_day 31 30 $ end_day
+    @3 prorate_ratio $ monthly_rate - $ d2 $ d1 30
+
+// Prompt: Recursively verify contiguity of PlanSegment rows[idx..total) spanning [expected_start, cycle_end], returning 1 if valid or 0 with err 400 otherwise.
+: validate_segments_loop:bool segs:PlanSegment idx:int total:int expected_start:int cycle_end:int
+    . ? = lt $ idx $ total 0 R = $ expected_start $ cycle_end 0
+    L r G $ segs rate $ idx
+    . ? lt $ r 0 R @2 fail 400 "prorate: negative segment rate" 0
+    . ? = % $ r 100 0 0 R @2 fail 400 "prorate: segment rate must be whole cents"
+    L s G $ segs start_tai $ idx
+    L e G $ segs end_tai $ idx
+    . ? = $ s $ expected_start 0 R @2 fail 400 "prorate: non-contiguous segment start"
+    . ? gt $ e $ s 0 R @2 fail 400 "prorate: segment end must be > start"
+    @5 validate_segments_loop $ segs + $ idx 1 $ total $ e $ cycle_end
+
+// Prompt: Recursively settle cumulative prorated charges across contiguous PlanSegment rows[idx..total) without rounding drift, storing each segment delta charge and returning total billed money.
+: settle_segments_loop:money segs:PlanSegment period_secs:int idx:int acc_num:int billed_cents:int
+    . ? = lt $ idx sl $ segs 0 R * $ billed_cents 100 0
+    L rate_c / G $ segs rate $ idx 100
+    L seg_secs tn- G $ segs end_tai $ idx G $ segs start_tai $ idx
+    L next_num + $ acc_num * $ rate_c $ seg_secs
+    L target_c @2 round_div_half_up $ next_num $ period_secs
+    L delta_c - $ target_c $ billed_cents
+    . S $ segs charge $ idx * $ delta_c 100
+    @5 settle_segments_loop $ segs $ period_secs + $ idx 1 $ next_num $ target_c
+
+// Prompt: Validate and settle contiguous mid-cycle PlanSegment rows spanning [cycle_start, cycle_end] via cumulative rational tracking so multi-segment billing has zero rounding drift, returning 0 with err 400 on invalid input.
+: settle_segments_no_drift:money segs:PlanSegment cycle_start:int cycle_end:int
+    . ? = $ segs 0 R @2 fail 400 "prorate: null segments" 0
+    L total sl $ segs
+    . ? = $ total 0 R @2 fail 400 "prorate: empty segments" 0
+    L period_secs tn- $ cycle_end $ cycle_start
+    . ? lt $ period_secs 1 R @2 fail 400 "prorate: invalid cycle bounds" 0
+    . ? = @5 validate_segments_loop $ segs 0 $ total $ cycle_start $ cycle_end 0 R 0 0
+    L billed @5 settle_segments_loop $ segs $ period_secs 0 0 0
+    . @0 clear
+    $ billed
+
+// Prompt: Verify Actual/Actual calendar month differences, 30/360 proration, drift-free 3-segment settlement, mid-cycle upgrade, and err 400 checks, printing summaries to stdout and returning 0.
+: main:int
+    L feb26 @3 prorate_ratio 💰30.00 10 @2 days_in_month_greg 2026 2
+    L feb24 @3 prorate_ratio 💰30.00 10 @2 days_in_month_greg 2024 2
+    L mar26 @3 prorate_ratio 💰30.00 10 @2 days_in_month_greg 2026 3
+    L u30 @3 prorate_30_360 💰30.00 1 11
+    . ? = $ feb26 💰10.71 0 ! "Feb 2026 10d mismatch"
+    . ? = $ feb24 💰10.34 0 ! "Feb 2024 leap 10d mismatch"
+    . ? = $ mar26 💰9.68 0 ! "Mar 2026 10d mismatch"
+    . ? = $ u30 💰10.00 0 ! "30/360 10d mismatch"
+
+    L c_start ts 2026 4 1 0 0 0
+    L c_d10 tn+ $ c_start 864000
+    L c_d20 tn+ $ c_start 1728000
+    L c_end ts 2026 5 1 0 0 0
+    L seg3 N PlanSegment 3
+    . S $ seg3 plan 0 "pro"
+    . S $ seg3 rate 0 💰100.00
+    . S $ seg3 start_tai 0 $ c_start
+    . S $ seg3 end_tai 0 $ c_d10
+    . S $ seg3 plan 1 "pro"
+    . S $ seg3 rate 1 💰100.00
+    . S $ seg3 start_tai 1 $ c_d10
+    . S $ seg3 end_tai 1 $ c_d20
+    . S $ seg3 plan 2 "pro"
+    . S $ seg3 rate 2 💰100.00
+    . S $ seg3 start_tai 2 $ c_d20
+    . S $ seg3 end_tai 2 $ c_end
+    L tot3 @3 settle_segments_no_drift $ seg3 $ c_start $ c_end
+    . ? = $ tot3 💰100.00 0 ! "3-segment cumulative sum must equal 100.00"
+    . ? = G $ seg3 charge 0 💰33.33 0 ! "seg3[0] mismatch"
+    . ? = G $ seg3 charge 1 💰33.34 0 ! "seg3[1] mismatch"
+    . ? = G $ seg3 charge 2 💰33.33 0 ! "seg3[2] mismatch"
+
+    L m_start ts 2026 3 1 0 0 0
+    L m_mid ts 2026 3 16 0 0 0
+    L m_end ts 2026 4 1 0 0 0
+    L upg N PlanSegment 2
+    . S $ upg plan 0 "starter"
+    . S $ upg rate 0 💰30.00
+    . S $ upg start_tai 0 $ m_start
+    . S $ upg end_tai 0 $ m_mid
+    . S $ upg plan 1 "enterprise"
+    . S $ upg rate 1 💰90.00
+    . S $ upg start_tai 1 $ m_mid
+    . S $ upg end_tai 1 $ m_end
+    L tot_upg @3 settle_segments_no_drift $ upg $ m_start $ m_end
+    . ? = $ tot_upg 💰60.97 0 ! "mid-cycle upgrade total mismatch"
+    . ? = G $ upg charge 0 💰14.52 0 ! "upgrade seg 0 mismatch"
+    . ? = G $ upg charge 1 💰46.45 0 ! "upgrade seg 1 mismatch"
+
+    . ? = @4 prorate_tai64 💰30.00 $ m_start tn+ $ m_end 1 $ m_end 0 0 ! "out-of-range change_tai should fail"
+    . ? = @0 code 400 0 ! "out-of-range change_tai should set err 400"
+    . S $ upg start_tai 1 $ m_start
+    . ? = @3 settle_segments_no_drift $ upg $ m_start $ m_end 0 0 ! "non-contiguous segment should fail"
+    . ? = @0 code 400 0 ! "non-contiguous segment should set err 400"
+
+    . ) @0 stdout sc "10d of $30 (Feb26/Feb24/Mar26/30-360): " sc 💰str $ feb26 sc " / " sc 💰str $ feb24 sc " / " sc 💰str $ mar26 sc " / " sc 💰str $ u30 "\n"
+    . ) @0 stdout sc "3x10d of $100 -> [" sc 💰str G $ seg3 charge 0 sc ", " sc 💰str G $ seg3 charge 1 sc ", " sc 💰str G $ seg3 charge 2 sc "] = " sc 💰str $ tot3 "\n"
+    0

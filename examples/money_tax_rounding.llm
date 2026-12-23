@@ -1,0 +1,145 @@
+// Prompt: Write an llmlang program defining TaxBreakdown (gross:money, net:money, tax:money) and InvoiceLine (desc:str, amount:money, line_tax:money) shapes to perform exact tax-inclusive back-calculation (preserving net + tax == gross) and compare per-line tax rounding against invoice-level tax rounding under half_up and half_even modes, setting err 400 on invalid inputs, with main verifying tax extraction, aggregation drift, and error handling.
+// money_tax_rounding.llm
+// Tax-inclusive back-calculation and line-vs-invoice tax rounding drift
+
+I io stdout
+I err code
+I err fail
+I err clear
+
+# TaxBreakdown gross:money net:money tax:money
+# InvoiceLine desc:str amount:money line_tax:money
+
+// Prompt: Round non-negative rational (numer / denom) using mode ("half_up" or "half_even"), returning -1 if denom <= 0 or mode is unknown.
+: round_div_nonneg:int numer:int denom:int mode:str
+    . ? lt $ denom 1 R -1 0
+    L q / $ numer $ denom
+    L rem % $ numer $ denom
+    L cmp2 * $ rem 2
+    . ? = $ mode "half_up"
+        R ? lt $ cmp2 $ denom $ q + $ q 1
+        0
+    . ? = $ mode "half_even"
+        . ? lt $ cmp2 $ denom R $ q 0
+        . ? gt $ cmp2 $ denom R + $ q 1 0
+        R ? = % $ q 2 0 $ q + $ q 1
+        0
+    -1
+
+// Prompt: Round signed rational (numer / denom) symmetrically around zero using mode ("half_up" or "half_even"), returning 0 with err 400 on invalid denom or mode.
+: round_div_signed:int numer:int denom:int mode:str
+    . ? lt $ denom 1 R @2 fail 400 "tax: denominator must be > 0" 0
+    L sign ? lt $ numer 0 -1 1
+    L mag ? lt $ numer 0 - 0 $ numer $ numer
+    L r @3 round_div_nonneg $ mag $ denom $ mode
+    . ? lt $ r 0 R @2 fail 400 "tax: unknown rounding mode" 0
+    . @0 clear
+    * $ sign $ r
+
+// Prompt: Back-calculate net and tax from tax-inclusive gross at rate_bps basis points (guaranteeing net + tax == gross), returning a 1-row TaxBreakdown or 0 with err 400 on invalid inputs.
+: extract_tax_inclusive:TaxBreakdown gross:money rate_bps:int mode:str
+    . ? = % $ gross 100 0 0
+        . @2 fail 400 "tax: gross must be whole cents"
+        R 0
+    . ? lt $ rate_bps 0
+        . @2 fail 400 "tax: rate_bps must be >= 0"
+        R 0
+        0
+    L gross_c / $ gross 100
+    L net_c @3 round_div_signed * $ gross_c 10000 + 10000 $ rate_bps $ mode
+    . ? = @0 code 0 0 R 0
+    L net_m * $ net_c 100
+    L tax_m 💰- $ gross $ net_m
+    L out N TaxBreakdown 1
+    . S $ out gross 0 $ gross
+    . S $ out net 0 $ net_m
+    . S $ out tax 0 $ tax_m
+    . @0 clear
+    $ out
+
+// Prompt: Calculate tax-exclusive rounded tax on cent-quantized amount at rate_bps using mode, setting err 400 and returning 0 on invalid arguments.
+: calc_tax_exclusive:money amount:money rate_bps:int mode:str
+    . ? = % $ amount 100 0 0 R @2 fail 400 "tax: amount must be whole cents"
+    . ? lt $ rate_bps 0 R @2 fail 400 "tax: rate_bps must be >= 0" 0
+    L amt_c / $ amount 100
+    L tax_c @3 round_div_signed * $ amt_c $ rate_bps 10000 $ mode
+    . ? = @0 code 0 0 R 0
+    * $ tax_c 100
+
+// Prompt: Recursively compute and store per-line rounded tax across lines[idx..total), returning the summed line taxes or setting err 400 on failure.
+: tax_lines_loop:money lines:InvoiceLine rate_bps:int mode:str idx:int total:int acc:money
+    . ? = lt $ idx $ total 0 R $ acc 0
+    L lt_val @3 calc_tax_exclusive G $ lines amount $ idx $ rate_bps $ mode
+    . ? = @0 code 0 0 R 0
+    . S $ lines line_tax $ idx $ lt_val
+    @6 tax_lines_loop $ lines $ rate_bps $ mode + $ idx 1 $ total 💰+ $ acc $ lt_val
+
+// Prompt: Compute and store rounded tax on each InvoiceLine row and return the sum of per-line taxes, returning 0 with err 400 on null/empty lines or invalid parameters.
+: sum_line_taxes:money lines:InvoiceLine rate_bps:int mode:str
+    . ? = $ lines 0 R @2 fail 400 "tax: null lines" 0
+    L total sl $ lines
+    . ? = $ total 0 R @2 fail 400 "tax: empty lines" 0
+    @6 tax_lines_loop $ lines $ rate_bps $ mode 0 $ total 0
+
+// Prompt: Recursively sum line amounts across lines[idx..total).
+: sum_line_amounts_loop:money lines:InvoiceLine idx:int total:int acc:money
+    . ? = lt $ idx $ total 0 R $ acc 0
+    @4 sum_line_amounts_loop $ lines + $ idx 1 $ total 💰+ $ acc G $ lines amount $ idx
+
+// Prompt: Sum all line amounts in lines first and round tax once at the invoice level, returning 0 with err 400 on null/empty lines or invalid parameters.
+: invoice_level_tax:money lines:InvoiceLine rate_bps:int mode:str
+    . ? = $ lines 0 R @2 fail 400 "tax: null lines" 0
+    L total sl $ lines
+    . ? = $ total 0 R @2 fail 400 "tax: empty lines" 0
+    L sub @4 sum_line_amounts_loop $ lines 0 $ total 0
+    @3 calc_tax_exclusive $ sub $ rate_bps $ mode
+
+// Prompt: Recursively initialize n InvoiceLine rows with identical desc and amount from idx to n.
+: init_uniform_lines:int lines:InvoiceLine desc:str amount:money idx:int n:int
+    . ? = lt $ idx $ n 0 R 0 0
+    . S $ lines desc $ idx $ desc
+    . S $ lines amount $ idx $ amount
+    . S $ lines line_tax $ idx 0
+    @5 init_uniform_lines $ lines $ desc $ amount + $ idx 1 $ n
+
+// Prompt: Verify tax-inclusive extraction, credit-memo symmetry, line-vs-invoice aggregation drift, half-up vs half-even ties, and err 400 checks, printing summaries to stdout and returning 0.
+: main:int
+    L b1 @3 extract_tax_inclusive 💰100.00 2000 "half_up"
+    . ? = $ b1 0 ! "100.00 @ 20% failed" 0
+    . ? = G $ b1 net 0 💰83.33 0 ! "net 100/1.2 mismatch"
+    . ? = G $ b1 tax 0 💰16.67 0 ! "tax 100/1.2 mismatch"
+    . ? = 💰+ G $ b1 net 0 G $ b1 tax 0 💰100.00 0 ! "net+tax conservation failed"
+
+    L b2 @3 extract_tax_inclusive 💰19.99 825 "half_up"
+    . ? = G $ b2 net 0 💰18.47 0 ! "19.99 @ 8.25% net mismatch"
+    . ? = G $ b2 tax 0 💰1.52 0 ! "19.99 @ 8.25% tax mismatch"
+    . ? = 💰+ G $ b2 net 0 G $ b2 tax 0 💰19.99 0 ! "19.99 net+tax conservation failed"
+
+    L b_neg @3 extract_tax_inclusive 💰-100.00 2000 "half_up"
+    . ? = G $ b_neg net 0 💰-83.33 0 ! "negative net mismatch"
+    . ? = G $ b_neg tax 0 💰-16.67 0 ! "negative tax mismatch"
+
+    L inv N InvoiceLine 6
+    . @5 init_uniform_lines $ inv "widget" 💰1.00 0 6
+    L line_sum @3 sum_line_taxes $ inv 825 "half_up"
+    L inv_tax @3 invoice_level_tax $ inv 825 "half_up"
+    L drift 💰- $ inv_tax $ line_sum
+    . ? = $ line_sum 💰0.48 0 ! "line-level tax sum mismatch"
+    . ? = $ inv_tax 💰0.50 0 ! "invoice-level tax mismatch"
+    . ? = $ drift 💰0.02 0 ! "aggregation drift mismatch"
+
+    L tie_up @3 calc_tax_exclusive 💰1.00 850 "half_up"
+    L tie_even @3 calc_tax_exclusive 💰1.00 850 "half_even"
+    . ? = $ tie_up 💰0.09 0 ! "half_up tie mismatch"
+    . ? = $ tie_even 💰0.08 0 ! "half_even tie mismatch"
+
+    . ? = @3 extract_tax_inclusive 💰10.00 -5 "half_up" 0 0 ! "negative rate should fail"
+    . ? = @0 code 400 0 ! "negative rate should set err 400"
+    . ? = @3 extract_tax_inclusive 💰10.005 500 "half_up" 0 0 ! "sub-cent gross should fail"
+    . ? = @0 code 400 0 ! "sub-cent gross should set err 400"
+    . ? = @3 calc_tax_exclusive 💰10.00 500 "bogus" 0 0 ! "bad mode should fail"
+    . ? = @0 code 400 0 ! "bad mode should set err 400"
+
+    . ) @0 stdout sc "100.00 incl 20% VAT -> net=" sc 💰str G $ b1 net 0 sc ", tax=" sc 💰str G $ b1 tax 0 "\n"
+    . ) @0 stdout sc "6x $1.00 @ 8.25%: line_sum=" sc 💰str $ line_sum sc ", invoice_tax=" sc 💰str $ inv_tax sc ", drift=" sc 💰str $ drift "\n"
+    0

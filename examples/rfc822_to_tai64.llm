@@ -1,0 +1,260 @@
+// Prompt: Write an llmlang program that parses RFC 822 / RFC 2822 date-time strings (optional weekday, 1-2 digit day, month name, 2- or 4-digit year, HH:MM or HH:MM:SS, and numeric ±HHMM or standard named timezones) into native TAI64 timestamps, setting error 400 and returning 0 on malformed or out-of-range inputs, with main verifying conversions and edge cases to stdout.
+// rfc822_to_tai64.llm
+// Parse RFC 822 / RFC 2822 date strings into native TAI64 labels
+
+I io stdout
+I err code
+I err fail
+I err clear
+I str fold
+I bytes from_str
+I bytes at
+I bytes len
+
+// Prompt: Return 1 if byte b is ASCII space, tab, carriage return, or newline, and 0 otherwise.
+: is_ws_byte:bool b:int
+    . ? = $ b 32 R 1 0
+    . ? = $ b 9 R 1 0
+    . ? = $ b 13 R 1 0
+    ? = $ b 10 1 0
+
+// Prompt: Recursively scan buf from pos to blen, collapsing leading, trailing, and repeated ASCII whitespace into single spaces appended to acc.
+: collapse_ws_loop:str s:str buf:bytes blen:int pos:int need_sp:bool acc:str
+    . ? = lt $ pos $ blen 0 R $ acc 0
+    L ch @2 at $ buf $ pos
+    ? @1 is_ws_byte $ ch
+        L next_sp ? gt sl $ acc 0 1 0
+        @6 collapse_ws_loop $ s $ buf $ blen + $ pos 1 $ next_sp $ acc
+        L prefix ? $ need_sp sc $ acc " " $ acc
+        @6 collapse_ws_loop $ s $ buf $ blen + $ pos 1 0 sc > prefix ss $ s $ pos 1
+
+// Prompt: Trim leading/trailing whitespace and collapse internal whitespace runs in raw to single spaces, returning "" if raw is null or empty.
+: collapse_ws:str raw:str
+    . ? = $ raw 0 R "" 0
+    L buf @1 from_str $ raw
+    L blen @1 len $ buf
+    @6 collapse_ws_loop $ raw $ buf $ blen 0 0 ""
+
+// Prompt: Recursively count occurrences of byte target in buf starting at pos, returning the total accumulated count.
+: count_char_loop:int buf:bytes blen:int target:int pos:int acc:int
+    . ? = lt $ pos $ blen 0 R $ acc 0
+    L hit ? = @2 at $ buf $ pos $ target 1 0
+    @5 count_char_loop $ buf $ blen $ target + $ pos 1 + $ acc > hit
+
+// Prompt: Count occurrences of ASCII byte target in s, returning 0 when s is null or empty.
+: count_char:int s:str target:int
+    . ? = $ s 0 R 0 0
+    L buf @1 from_str $ s
+    L blen @1 len $ buf
+    @5 count_char_loop $ buf $ blen $ target 0 0
+
+// Prompt: Recursively parse ASCII digit bytes in buf from pos to blen into acc, returning -1 if any non-digit byte is encountered.
+: parse_uint_loop:int buf:bytes blen:int pos:int acc:int
+    . ? = lt $ pos $ blen 0 R $ acc 0
+    L ch @2 at $ buf $ pos
+    . ? lt $ ch 48 R -1 0
+    . ? gt $ ch 57 R -1 0
+    @4 parse_uint_loop $ buf $ blen + $ pos 1 + * $ acc 10 - $ ch 48
+
+// Prompt: Parse raw as an unsigned ASCII integer whose length is between min_len and max_len inclusive, returning -1 on null, wrong length, or non-digit characters.
+: parse_uint_digits:int raw:str min_len:int max_len:int
+    . ? = $ raw 0 R -1 0
+    L slen sl $ raw
+    . ? lt $ slen $ min_len R -1 0
+    . ? gt $ slen $ max_len R -1 0
+    L buf @1 from_str $ raw
+    @4 parse_uint_loop $ buf $ slen 0 0
+
+// Prompt: Return 1 if wd matches a 3-letter English RFC 822 weekday name (case-insensitive), or 0 otherwise.
+: is_valid_weekday:bool wd:str
+    . ? = $ wd 0 R 0 0
+    L low @2 fold $ wd 1
+    match > low 7
+        "sun" 1
+        "mon" 1
+        "tue" 1
+        "wed" 1
+        "thu" 1
+        "fri" 1
+        "sat" 1
+        0
+
+// Prompt: Convert a 3-letter English month abbreviation mon (case-insensitive) to 1..12, returning 0 if unrecognized.
+: month_number:int mon:str
+    . ? = $ mon 0 R 0 0
+    L low @2 fold $ mon 1
+    match > low 12
+        "jan" 1
+        "feb" 2
+        "mar" 3
+        "apr" 4
+        "may" 5
+        "jun" 6
+        "jul" 7
+        "aug" 8
+        "sep" 9
+        "oct" 10
+        "nov" 11
+        "dec" 12
+        0
+
+// Prompt: Return 1 if Gregorian year is a leap year and 0 otherwise.
+: is_leap_year:bool year:int
+    . ? = % $ year 400 0 R 1 0
+    . ? = % $ year 100 0 R 0 0
+    ? = % $ year 4 0 1 0
+
+// Prompt: Return the number of days (28..31) in month 1..12 of year, or 0 for an invalid month.
+: days_in_month:int year:int month:int
+    match $ month 12
+        1 31
+        2 ? @1 is_leap_year $ year 29 28
+        3 31
+        4 30
+        5 31
+        6 30
+        7 31
+        8 31
+        9 30
+        10 31
+        11 30
+        12 31
+        0
+
+// Prompt: Parse an RFC 822 timezone token (±HHMM or named zone like GMT, UTC, UT, Z, EST..PDT) into seconds east of UTC, returning -999999 on invalid format or out-of-range HH/MM.
+: parse_tz_offset:int tz_tok:str
+    . ? = $ tz_tok 0 R -999999 0
+    L slen sl $ tz_tok
+    . ? = $ slen 5
+        L buf @1 from_str $ tz_tok
+        L sign_ch @2 at $ buf 0
+        L sign ? = $ sign_ch 43 1 ? = $ sign_ch 45 -1 0
+        . ? = $ sign 0 R -999999 0
+        L hh @3 parse_uint_digits ss $ tz_tok 1 2 2 2
+        L mm @3 parse_uint_digits ss $ tz_tok 3 2 2 2
+        . ? lt $ hh 0 R -999999 0
+        . ? lt $ mm 0 R -999999 0
+        . ? gt $ hh 23 R -999999 0
+        . ? gt $ mm 59 R -999999 0
+        R * $ sign + * $ hh 3600 * $ mm 60
+        0
+    L low @2 fold $ tz_tok 1
+    match > low 12
+        "ut" 0
+        "utc" 0
+        "gmt" 0
+        "z" 0
+        "est" -18000
+        "edt" -14400
+        "cst" -21600
+        "cdt" -18000
+        "mst" -25200
+        "mdt" -21600
+        "pst" -28800
+        "pdt" -25200
+        -999999
+
+// Prompt: Parse an RFC 822 time token (HH:MM or HH:MM:SS with 2-digit fields) into seconds since midnight (0..86399), returning -1 on malformed or out-of-range values.
+: parse_hms_secs:int tm_tok:str
+    . ? = $ tm_tok 0 R -1 0
+    L colons @2 count_char $ tm_tok 58
+    . ? lt $ colons 1 R -1 0
+    . ? gt $ colons 2 R -1 0
+    L hh @3 parse_uint_digits sp $ tm_tok ":" 0 2 2
+    L mm @3 parse_uint_digits sp $ tm_tok ":" 1 2 2
+    L ss_val ? = $ colons 2 @3 parse_uint_digits sp $ tm_tok ":" 2 2 2 0
+    . ? lt $ hh 0 R -1 0
+    . ? lt $ mm 0 R -1 0
+    . ? lt $ ss_val 0 R -1 0
+    . ? gt $ hh 23 R -1 0
+    . ? gt $ mm 59 R -1 0
+    . ? gt $ ss_val 59 R -1 0
+    + * $ hh 3600 + * $ mm 60 $ ss_val
+
+// Prompt: Resolve a 2-digit (00..49 -> 2000s, 50..99 -> 1900s) or 4-digit (>= 1) year string to a full year integer, returning -1 if invalid.
+: parse_rfc822_year:int yr_tok:str
+    . ? = $ yr_tok 0 R -1 0
+    L slen sl $ yr_tok
+    . ? = $ slen 2
+        L y2 @3 parse_uint_digits $ yr_tok 2 2
+        . ? lt $ y2 0 R -1 0
+        R ? lt $ y2 50 + 2000 $ y2 + 1900 $ y2
+        0
+    . ? = $ slen 4
+        L y4 @3 parse_uint_digits $ yr_tok 4 4
+        . ? lt $ y4 1 R -1 0
+        R $ y4
+        0
+    -1
+
+// Prompt: Parse an RFC 822 / RFC 2822 date-time string raw into a UTC TAI64 label, setting err code 400 and returning 0 on null, malformed, or out-of-range dates.
+: parse_rfc822_to_tai64:int raw:str
+    . ? = $ raw 0 R @2 fail 400 "rfc822: null input" 0
+    L cleaned @1 collapse_ws $ raw
+    . ? = sl $ cleaned 0 R @2 fail 400 "rfc822: empty input" 0
+    L commas @2 count_char $ cleaned 44
+    . ? gt $ commas 1 R @2 fail 400 "rfc822: multiple commas" 0
+    L body ? = $ commas 1
+        L wd @1 collapse_ws sp $ cleaned "," 0
+        . ? = @1 is_valid_weekday $ wd 0 R @2 fail 400 "rfc822: invalid weekday" 0
+        @1 collapse_ws sp $ cleaned "," 1
+        $ cleaned
+    . ? = @2 count_char $ body 32 4 0 R @2 fail 400 "rfc822: expected 5 date-time tokens"
+    L day @3 parse_uint_digits sp $ body " " 0 1 2
+    L mon @1 month_number sp $ body " " 1
+    L year @1 parse_rfc822_year sp $ body " " 2
+    L hms_secs @1 parse_hms_secs sp $ body " " 3
+    L tz_off @1 parse_tz_offset sp $ body " " 4
+    . ? lt $ day 1 R @2 fail 400 "rfc822: invalid day" 0
+    . ? = $ mon 0 R @2 fail 400 "rfc822: invalid month" 0
+    . ? lt $ year 1 R @2 fail 400 "rfc822: invalid year" 0
+    . ? gt $ day @2 days_in_month $ year $ mon R @2 fail 400 "rfc822: day out of range for month" 0
+    . ? lt $ hms_secs 0 R @2 fail 400 "rfc822: invalid time" 0
+    . ? = $ tz_off -999999 R @2 fail 400 "rfc822: invalid timezone" 0
+    L hh / $ hms_secs 3600
+    L rem % $ hms_secs 3600
+    L mm / $ rem 60
+    L ss_val % $ rem 60
+    . @0 clear
+    L wall ts $ year $ mon $ day $ hh $ mm $ ss_val
+    . ? = @0 code 0 0 R 0
+    . @0 clear
+    tn- $ wall $ tz_off
+
+// Prompt: Verify RFC 822 to TAI64 parsing on valid and invalid examples, print results to stdout, and return 0 (panicking on assertion mismatch).
+: main:int
+    L s1 "Wed, 23 Dec 2026 14:28:00 -0700"
+    L t1 @1 parse_rfc822_to_tai64 $ s1
+    L exp1 ts 2026 12 23 21 28 0
+    . ? = $ t1 $ exp1 0 ! "rfc822 -0700 mismatch"
+    . ? = @0 code 0 0 ! "rfc822 should clear err code on success"
+    . ? = tg $ t1 0 2026 0 ! "tg year mismatch"
+    . ? = tg $ t1 1 12 0 ! "tg month mismatch"
+    . ? = tg $ t1 2 23 0 ! "tg day mismatch"
+    . ? = tg $ t1 3 21 0 ! "tg hour mismatch"
+    . ? = tg $ t1 4 28 0 ! "tg minute mismatch"
+    . ? = tg $ t1 5 0 0 ! "tg second mismatch"
+
+    L t2 @1 parse_rfc822_to_tai64 "Wed, 23 Dec 2026 21:28:00 GMT"
+    . ? = $ t2 $ exp1 0 ! "rfc822 GMT mismatch"
+
+    L t3 @1 parse_rfc822_to_tai64 "Thu, 01 Jan 1970 00:00:00 +0000"
+    . ? = $ t3 4611686018427387914 0 ! "rfc822 epoch TAI64 mismatch"
+
+    L t4 @1 parse_rfc822_to_tai64 "23 Dec 26 16:28 EST"
+    . ? = $ t4 $ exp1 0 ! "rfc822 2-digit year + named TZ mismatch"
+
+    L t5 @1 parse_rfc822_to_tai64 "Thu, 29 Feb 2024 23:59:59 +0530"
+    . ? = $ t5 ts 2024 2 29 18 29 59 0 ! "rfc822 leap-day +0530 mismatch"
+
+    . ? = @1 parse_rfc822_to_tai64 "Fri, 29 Feb 2026 12:00:00 GMT" 0 0 ! "non-leap Feb 29 should return 0"
+    . ? = @0 code 400 0 ! "non-leap Feb 29 should set err 400"
+    . ? = @1 parse_rfc822_to_tai64 "Bad, 23 Dec 2026 12:00:00 GMT" 0 0 ! "bad weekday should return 0"
+    . ? = @0 code 400 0 ! "bad weekday should set err 400"
+    . ? = @1 parse_rfc822_to_tai64 "23 Dec 2026 12:00:00 +2500" 0 0 ! "bad tz should return 0"
+    . ? = @0 code 400 0 ! "bad tz should set err 400"
+    . ? = @1 parse_rfc822_to_tai64 "" 0 0 ! "empty string should return 0"
+    . ? = @0 code 400 0 ! "empty string should set err 400"
+
+    . ) @0 stdout sc "Parsed \"" sc $ s1 sc "\" -> TAI64 " sc str $ t1 "\n"
+    0

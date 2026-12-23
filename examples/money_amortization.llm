@@ -1,0 +1,150 @@
+// Prompt: Write an llmlang program defining AmortRow (month:int, payment:money, interest:money, principal:money, balance:money) and AmortSummary (regular_pmt:money, final_pmt:money, total_paid:money, total_interest:money, residual_diff:money) shapes that build full loan amortization schedules using f64 compound interest formulas with explicit to_money/to_float conversions, absorb rounding residuals into the final payment so ending balance is 💰0.00, and compare against a sub-cent interest carry ledger, with main verifying a 30-year mortgage, 0% APR loan, conservation, and err 400 cases.
+// money_amortization.llm
+// Compound interest amortization schedule with final-payment residual absorption and sub-cent ledger
+
+I io stdout
+I err code
+I err fail
+I err clear
+I num to_float
+I num to_money
+
+# AmortRow month:int payment:money interest:money principal:money balance:money
+# AmortSummary regular_pmt:money final_pmt:money total_paid:money total_interest:money residual_diff:money
+
+// Prompt: Recursively raise f64 base to non-negative integer power exp using exponentiation by squaring.
+: pow_f64:f64 base:f64 exp:int
+    . ? lt $ exp 1 R 1.0 0
+    . ? = % $ exp 2 0
+        L half @2 pow_f64 $ base / $ exp 2
+        R * $ half $ half
+        0
+    * $ base @2 pow_f64 $ base - $ exp 1
+
+// Prompt: Round a non-negative f64 dollar amount half-away-from-zero to whole cents represented in money (4-decimal scale), avoiding double rounding.
+: round_f64_to_cents_money:money dollars:f64
+    L cents @1 to_money / $ dollars 100.0
+    * $ cents 100
+
+// Prompt: Round non-negative integer division numer / denom half-away-from-zero.
+: round_div_half_up:int numer:int denom:int
+    L q / $ numer $ denom
+    L r % $ numer $ denom
+    ? lt * $ r 2 $ denom $ q + $ q 1
+
+// Prompt: Compute the fixed monthly payment M = P * r*(1+r)^n / ((1+r)^n - 1) rounded to whole cents (or P/months when annual_rate == 0.0), returning 0 with err 400 on invalid inputs.
+: calc_monthly_payment:money principal:money annual_rate:f64 months:int
+    . ? lt $ principal 💰0.01 R @2 fail 400 "amort: principal must be > 0" 0
+    . ? = % $ principal 100 0 0 R @2 fail 400 "amort: principal must be whole cents"
+    . ? lt $ months 1 R @2 fail 400 "amort: months must be >= 1" 0
+    . ? lt $ annual_rate 0.0 R @2 fail 400 "amort: annual_rate must be >= 0.0" 0
+    . ? = $ annual_rate 0.0
+        L p_c / $ principal 100
+        . @0 clear
+        R * @2 round_div_half_up $ p_c $ months 100
+        0
+    L r_mo / $ annual_rate 12.0
+    L factor @2 pow_f64 + 1.0 $ r_mo $ months
+    L p_f @1 to_float $ principal
+    L pmt_f / * $ p_f * $ r_mo $ factor - $ factor 1.0
+    . @0 clear
+    @1 round_f64_to_cents_money $ pmt_f
+
+// Prompt: Recursively populate AmortRow rows from month_idx to total_months, absorbing residual balance into the final payment so ending balance reaches 💰0.00.
+: fill_amort_loop:int out:AmortRow month_idx:int total_months:int reg_pmt:money r_mo:f64 bal:money
+    . ? = lt $ month_idx $ total_months 0 R 0 0
+    L int_m @1 round_f64_to_cents_money * @1 to_float $ bal $ r_mo
+    L is_last ? = + $ month_idx 1 $ total_months 1 0
+    L prin_m ? $ is_last $ bal 💰- $ reg_pmt $ int_m
+    L pmt_m ? $ is_last 💰+ $ bal $ int_m $ reg_pmt
+    L next_bal ? $ is_last 0 💰- $ bal $ prin_m
+    . S $ out month $ month_idx + $ month_idx 1
+    . S $ out payment $ month_idx $ pmt_m
+    . S $ out interest $ month_idx $ int_m
+    . S $ out principal $ month_idx $ prin_m
+    . S $ out balance $ month_idx $ next_bal
+    @6 fill_amort_loop $ out + $ month_idx 1 $ total_months $ reg_pmt $ r_mo $ next_bal
+
+// Prompt: Build a complete AmortRow schedule for principal, annual_rate, and months, returning 0 with err 400 on invalid inputs.
+: build_amort_schedule:AmortRow principal:money annual_rate:f64 months:int
+    L reg_pmt @3 calc_monthly_payment $ principal $ annual_rate $ months
+    . ? = @0 code 0 0 R 0
+    L out N AmortRow $ months
+    . @6 fill_amort_loop $ out 0 $ months $ reg_pmt / $ annual_rate 12.0 $ principal
+    . @0 clear
+    $ out
+
+// Prompt: Recursively accumulate total_paid and total_interest across AmortRow rows[idx..total), storing the completed summary at completion.
+: summarize_schedule_loop:int sched:AmortRow idx:int total:int acc_paid:money acc_int:money out:AmortSummary
+    . ? = lt $ idx $ total 0
+        L reg_p G $ sched payment 0
+        L fin_p G $ sched payment - $ total 1
+        . S $ out regular_pmt 0 $ reg_p
+        . S $ out final_pmt 0 $ fin_p
+        . S $ out total_paid 0 $ acc_paid
+        . S $ out total_interest 0 $ acc_int
+        . S $ out residual_diff 0 💰- $ fin_p $ reg_p
+        R 0
+        0
+    @6 summarize_schedule_loop $ sched + $ idx 1 $ total 💰+ $ acc_paid G $ sched payment $ idx 💰+ $ acc_int G $ sched interest $ idx $ out
+
+// Prompt: Compute an AmortSummary (regular/final payments, totals, and residual difference) for sched, returning 0 with err 400 if sched is null or empty.
+: summarize_schedule:AmortSummary sched:AmortRow
+    . ? = $ sched 0
+        . @2 fail 400 "amort: null schedule"
+        R 0
+        0
+    L total sl $ sched
+    . ? = $ total 0
+        . @2 fail 400 "amort: empty schedule"
+        R 0
+        0
+    L out N AmortSummary 1
+    . @6 summarize_schedule_loop $ sched 0 $ total 0 0 $ out
+    . @0 clear
+    $ out
+
+// Prompt: Recursively track total interest using a sub-cent fractional-cent carry ledger across month_idx..total_months without dropping fractional-cent accruals between periods.
+: subcent_ledger_loop:money month_idx:int total_months:int reg_pmt:money r_mo:f64 bal:money carry_c:f64 acc_int:money
+    . ? = lt $ month_idx $ total_months 0 R $ acc_int 0
+    L raw_c + * @1 to_float $ bal * $ r_mo 100.0 $ carry_c
+    L whole_c @1 to_money / $ raw_c 10000.0
+    L next_carry - $ raw_c @1 to_float * $ whole_c 10000
+    L int_m * $ whole_c 100
+    L is_last ? = + $ month_idx 1 $ total_months 1 0
+    L prin_m ? $ is_last $ bal 💰- $ reg_pmt $ int_m
+    L next_bal ? $ is_last 0 💰- $ bal $ prin_m
+    @7 subcent_ledger_loop + $ month_idx 1 $ total_months $ reg_pmt $ r_mo $ next_bal $ next_carry 💰+ $ acc_int $ int_m
+
+// Prompt: Verify a 30-year $200,000 mortgage at 6% APR, residual absorption, principal+interest conservation, sub-cent ledger comparison, 0% APR schedule, and err 400 checks.
+: main:int
+    L sched @3 build_amort_schedule 💰200000.00 0.06 360
+    . ? = $ sched 0 ! "30-year mortgage build failed" 0
+    . ? = sl $ sched 360 0 ! "expected 360 rows"
+    . ? = G $ sched balance 359 💰0.00 0 ! "final balance must be 0.00"
+    L sum @1 summarize_schedule $ sched
+    . ? = G $ sum regular_pmt 0 💰1199.10 0 ! "regular 30y payment mismatch"
+    . ? = 💰- G $ sum total_paid 0 G $ sum total_interest 0 💰200000.00 0 ! "principal conservation failed"
+    . ? = G $ sum residual_diff 0 0 ! "360-month residual diff should be non-zero" 0
+
+    L sub_int @7 subcent_ledger_loop 0 360 G $ sum regular_pmt 0 / 0.06 12.0 💰200000.00 0.0 0
+    L int_gap 💰- $ sub_int G $ sum total_interest 0
+    L abs_gap ? lt $ int_gap 0 - 0 $ int_gap $ int_gap
+    . ? gt $ abs_gap 💰5.00 ! "sub-cent ledger diverged unexpectedly" 0
+
+    L zero_s @3 build_amort_schedule 💰100.00 0.0 3
+    . ? = G $ zero_s payment 0 💰33.33 0 ! "0% APR month 1 mismatch"
+    . ? = G $ zero_s payment 1 💰33.33 0 ! "0% APR month 2 mismatch"
+    . ? = G $ zero_s payment 2 💰33.34 0 ! "0% APR final month mismatch"
+    . ? = G $ zero_s balance 2 💰0.00 0 ! "0% APR ending balance mismatch"
+
+    . ? = @3 build_amort_schedule 💰0.00 0.06 12 0 0 ! "zero principal should fail"
+    . ? = @0 code 400 0 ! "zero principal should set err 400"
+    . ? = @3 build_amort_schedule 💰100.00 -0.01 12 0 0 ! "negative rate should fail"
+    . ? = @0 code 400 0 ! "negative rate should set err 400"
+    . ? = @3 build_amort_schedule 💰100.00 0.06 0 0 0 ! "zero months should fail"
+    . ? = @0 code 400 0 ! "zero months should set err 400"
+
+    . ) @0 stdout sc "30y $200k @ 6%: reg=" sc 💰str G $ sum regular_pmt 0 sc ", final=" sc 💰str G $ sum final_pmt 0 sc ", total_int=" sc 💰str G $ sum total_interest 0 "\n"
+    . ) @0 stdout sc "Sub-cent ledger total_int=" sc 💰str $ sub_int "\n"
+    0

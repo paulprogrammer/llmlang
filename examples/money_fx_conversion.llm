@@ -1,0 +1,148 @@
+// Prompt: Write an llmlang program implementing high-precision FX conversion with 6-decimal integer exchange rates across currencies with 0, 2, and 3 minor-unit exponents (JPY/KRW, USD/EUR/GBP, KWD/BHD), explicit settlement rounding (half_even, half_up, trunc), overflow-safe cross-rate composition, and currency formatting, with main verifying exponent quantization, round-trip irreversibility, triangular pivot drift, and err code 400 errors.
+// money_fx_conversion.llm
+// Multi-exponent FX conversion, cross-rate composition, and settlement rounding
+
+I io stdout
+I err code
+I err fail
+I err clear
+
+// Prompt: Return the decimal minor-unit exponent (0, 2, or 3) for supported ISO currency codes, or -1 if unsupported.
+: currency_exponent:int ccy:str
+    . ? = $ ccy 0 R -1 0
+    match $ ccy 7
+        "JPY" 0
+        "KRW" 0
+        "USD" 2
+        "EUR" 2
+        "GBP" 2
+        "KWD" 3
+        "BHD" 3
+        -1
+
+// Prompt: Return the money-scale step (in 10^-4 units) for one minor unit of exponent exp (10000 for 0, 100 for 2, 10 for 3), or 0 if invalid.
+: minor_step_money:money exp:int
+    match $ exp 3
+        0 10000
+        2 100
+        3 10
+        0
+
+// Prompt: Round non-negative rational (q + rem/denom) to an integer using mode ("half_even", "half_up", or "trunc"), returning -1 on unknown mode.
+: round_quot_rem:int q:int rem:int denom:int mode:str
+    . ? = $ mode "trunc" R $ q 0
+    L cmp2 * $ rem 2
+    . ? = $ mode "half_up"
+        R ? lt $ cmp2 $ denom $ q + $ q 1
+        0
+    . ? = $ mode "half_even"
+        . ? lt $ cmp2 $ denom R $ q 0
+        . ? gt $ cmp2 $ denom R + $ q 1 0
+        R ? = % $ q 2 0 $ q + $ q 1
+        0
+    -1
+
+// Prompt: Convert money amount using a positive 10^-6 scaled exchange rate rate_e6 into target_ccy with settlement rounding mode ("half_even", "half_up", "trunc"), setting err 400 and returning 0 on invalid arguments.
+: fx_convert:money amount:money rate_e6:int target_ccy:str mode:str
+    . ? lt $ rate_e6 1 R @2 fail 400 "fx: rate_e6 must be > 0" 0
+    L exp @1 currency_exponent $ target_ccy
+    . ? lt $ exp 0 R @2 fail 400 "fx: unsupported target currency" 0
+    L step @1 minor_step_money $ exp
+    L sign ? lt $ amount 0 -1 1
+    L mag ? lt $ amount 0 - 0 $ amount $ amount
+    L a_hi / $ mag 1000000
+    L a_lo % $ mag 1000000
+    L b_hi / $ rate_e6 1000000
+    L b_lo % $ rate_e6 1000000
+    L p_mid + * $ a_hi $ b_lo * $ a_lo $ b_hi
+    L p_lo * $ a_lo $ b_lo
+    L q1 + * * $ a_hi $ b_hi 1000000 + $ p_mid / $ p_lo 1000000
+    L r1 % $ p_lo 1000000
+    L q_min / $ q1 $ step
+    L r_q % $ q1 $ step
+    L rem_tot + * $ r_q 1000000 $ r1
+    L denom_tot * $ step 1000000
+    L rounded @4 round_quot_rem $ q_min $ rem_tot $ denom_tot $ mode
+    . ? lt $ rounded 0 R @2 fail 400 "fx: unknown rounding mode" 0
+    . @0 clear
+    * * $ sign $ rounded $ step
+
+// Prompt: Multiply two positive 10^-6 scaled exchange rates r1_e6 and r2_e6 into a 10^-6 cross-rate rounded half-up, returning 0 with err 400 if either rate is <= 0.
+: compose_rates_e6:int r1_e6:int r2_e6:int
+    . ? lt $ r1_e6 1 R @2 fail 400 "fx: r1_e6 must be > 0" 0
+    . ? lt $ r2_e6 1 R @2 fail 400 "fx: r2_e6 must be > 0" 0
+    L a_hi / $ r1_e6 1000000
+    L a_lo % $ r1_e6 1000000
+    L b_hi / $ r2_e6 1000000
+    L b_lo % $ r2_e6 1000000
+    L p_mid + * $ a_hi $ b_lo * $ a_lo $ b_hi
+    L p_lo * $ a_lo $ b_lo
+    L q1 + * * $ a_hi $ b_hi 1000000 + $ p_mid / $ p_lo 1000000
+    L r1 % $ p_lo 1000000
+    . @0 clear
+    @4 round_quot_rem $ q1 $ r1 1000000 "half_up"
+
+// Prompt: Zero-pad a non-negative integer minor fraction val to width (2 or 3) digits.
+: pad_digits:str val:int width:int
+    . ? = $ width 2
+        R ? lt $ val 10 sc "0" str $ val str $ val
+        0
+    . ? lt $ val 10 R sc "00" str $ val 0
+    . ? lt $ val 100 R sc "0" str $ val 0
+    str $ val
+
+// Prompt: Format money amt according to currency ccy's minor-unit decimals (0, 2, or 3), setting err 400 and returning "" if ccy is unsupported.
+: format_currency:str amt:money ccy:str
+    L exp @1 currency_exponent $ ccy
+    . ? lt $ exp 0
+        . @2 fail 400 "fx: unsupported currency"
+        R ""
+        0
+    L step @1 minor_step_money $ exp
+    L sign ? lt $ amt 0 "-" ""
+    L mag ? lt $ amt 0 - 0 $ amt $ amt
+    L minor / $ mag $ step
+    . @0 clear
+    . ? = $ exp 0
+        R sc $ sign sc str $ minor sc " " $ ccy
+        0
+    L pow10 ? = $ exp 2 100 1000
+    L whole / $ minor $ pow10
+    L frac % $ minor $ pow10
+    sc $ sign sc str $ whole sc "." sc @2 pad_digits $ frac $ exp sc " " $ ccy
+
+// Prompt: Verify multi-exponent FX conversion, half-even vs half-up ties, round-trip irreversibility, triangular pivot drift, and err 400 checks, printing results to stdout and returning 0.
+: main:int
+    L jpy_even @4 fx_convert 💰100.00 154365000 "JPY" "half_even"
+    L jpy_up @4 fx_convert 💰100.00 154365000 "JPY" "half_up"
+    . ? = $ jpy_even 💰15436.00 0 ! "JPY half_even tie mismatch"
+    . ? = $ jpy_up 💰15437.00 0 ! "JPY half_up tie mismatch"
+    . ? = @2 format_currency $ jpy_up "JPY" "15437 JPY" 0 ! "JPY format mismatch"
+
+    L kwd @4 fx_convert 💰100.00 307455 "KWD" "half_even"
+    . ? = $ kwd 💰30.7460 0 ! "KWD 3-decimal conversion mismatch"
+    . ? = @2 format_currency $ kwd "KWD" "30.746 KWD" 0 ! "KWD format mismatch"
+
+    L eur_rt @4 fx_convert 💰1.00 854701 "EUR" "half_up"
+    L usd_rt @4 fx_convert $ eur_rt 1170000 "USD" "half_up"
+    . ? = $ eur_rt 💰0.85 0 ! "USD->EUR mismatch"
+    . ? = $ usd_rt 💰0.99 0 ! "EUR->USD non-reversible check mismatch"
+
+    L via_usd @4 fx_convert 💰10.00 1084500 "USD" "half_up"
+    L pivot_gbp @4 fx_convert $ via_usd 789500 "GBP" "half_up"
+    L cross_rate @2 compose_rates_e6 1084500 789500
+    L direct_gbp @4 fx_convert 💰10.00 $ cross_rate "GBP" "half_up"
+    . ? = $ pivot_gbp 💰8.57 0 ! "triangular pivot GBP mismatch"
+    . ? = $ direct_gbp 💰8.56 0 ! "direct cross-rate GBP mismatch"
+
+    . ? = @4 fx_convert 💰10.00 1000000 "XXX" "half_up" 0 0 ! "bad currency should return 0"
+    . ? = @0 code 400 0 ! "bad currency should set err 400"
+    . ? = @4 fx_convert 💰10.00 0 "USD" "half_up" 0 0 ! "zero rate should return 0"
+    . ? = @0 code 400 0 ! "zero rate should set err 400"
+    . ? = @4 fx_convert 💰10.00 1000000 "USD" "bogus" 0 0 ! "bad mode should return 0"
+    . ? = @0 code 400 0 ! "bad mode should set err 400"
+
+    . ) @0 stdout sc "100 USD -> JPY (even/up): " sc @2 format_currency $ jpy_even "JPY" sc " / " sc @2 format_currency $ jpy_up "JPY" "\n"
+    . ) @0 stdout sc "100 USD -> KWD: " sc @2 format_currency $ kwd "KWD" "\n"
+    . ) @0 stdout sc "10 EUR -> GBP (pivot vs direct): " sc @2 format_currency $ pivot_gbp "GBP" sc " vs " sc @2 format_currency $ direct_gbp "GBP" "\n"
+    0

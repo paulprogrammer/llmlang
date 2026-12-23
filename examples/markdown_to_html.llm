@@ -1,0 +1,222 @@
+// Prompt: Write an llmlang program that compiles a subset of Markdown (ATX headings #..######, fenced ``` code blocks, unordered - / * lists, paragraphs, and inline `code`, **bold**, *italic*, and scheme-validated [label](url) links) to HTML using raw multiline """...""" test input, neutralizing unsafe URL schemes like javascript: and escaping HTML special characters, with main verifying rendered HTML and edge cases to stdout.
+// markdown_to_html.llm
+// Mini-Markdown to HTML compiler with block state machine and recursive inline parsing
+
+I io stdout
+I str fold
+I bytes from_str
+I bytes at
+I bytes len
+
+// Prompt: Recursively HTML-escape &, <, >, ", and ' in s/buf from pos to blen using chunk slicing into acc.
+: html_escape_loop:str s:str buf:bytes blen:int seg_start:int pos:int acc:str
+    . ? = lt $ pos $ blen 0 R sc $ acc ss $ s $ seg_start - $ pos $ seg_start 0
+    L ch @2 at $ buf $ pos
+    L esc match $ ch 5
+        38 "&amp;"
+        60 "&lt;"
+        62 "&gt;"
+        34 "&quot;"
+        39 "&#39;"
+        ""
+    ? gt sl $ esc 0
+        L chunk ss $ s $ seg_start - $ pos $ seg_start
+        @6 html_escape_loop $ s $ buf $ blen + $ pos 1 + $ pos 1 sc $ acc sc > chunk $ esc
+        @6 html_escape_loop $ s $ buf $ blen $ seg_start + $ pos 1 $ acc
+
+// Prompt: Escape &, <, >, ", and ' in s as HTML entities, returning "" if s is null.
+: html_escape:str s:str
+    . ? = $ s 0 R "" 0
+    L buf @1 from_str $ s
+    @6 html_escape_loop $ s $ buf @1 len $ buf 0 0 ""
+
+// Prompt: Return 1 if string s begins with literal prefix pfx, and 0 otherwise.
+: starts_with:bool s:str pfx:str
+    L plen sl $ pfx
+    . ? lt sl $ s $ plen R 0 0
+    = ss $ s 0 $ plen $ pfx
+
+// Prompt: Return 1 if url uses a safe scheme (http://, https://, /, or #) after case-folding, rejecting javascript: or data: URLs.
+: is_safe_url:bool url:str
+    . ? = $ url 0 R 0 0
+    . ? = sl $ url 0 R 0 0
+    L low @2 fold $ url 1
+    . ? @2 starts_with $ low "https://" R 1 0
+    . ? @2 starts_with $ low "http://" R 1 0
+    . ? @2 starts_with $ low "/" R 1 0
+    @2 starts_with $ low "#"
+
+// Prompt: Recursively count leading '#' characters in buf starting at pos up to 6.
+: count_hashes_loop:int buf:bytes blen:int pos:int acc:int
+    . ? = lt $ pos $ blen 0 R $ acc 0
+    . ? = lt $ acc 6 0 R $ acc 0
+    ? = @2 at $ buf $ pos 35
+        @4 count_hashes_loop $ buf $ blen + $ pos 1 + $ acc 1
+        $ acc
+
+// Prompt: Return the ATX heading level (1..6) if line starts with 1..6 '#' characters followed by a space, or 0 otherwise.
+: heading_level:int line:str
+    L slen sl $ line
+    . ? lt $ slen 2 R 0 0
+    L buf @1 from_str $ line
+    L lvl @4 count_hashes_loop $ buf $ slen 0 0
+    . ? = $ lvl 0 R 0 0
+    . ? lt $ lvl $ slen 0 R 0
+    ? = @2 at $ buf $ lvl 32 $ lvl 0
+
+// Prompt: Return 1 if line begins with an unordered list marker ("- " or "* "), and 0 otherwise.
+: is_list_line:bool line:str
+    . ? @2 starts_with $ line "- " R 1 0
+    @2 starts_with $ line "* "
+
+// Prompt: Scan balanced parentheses in a Markdown link URL starting at pos after '(' with depth 1, returning the index of the matching ')' or -1 if unbalanced.
+: scan_link_url_end:int buf:bytes end_pos:int pos:int depth:int
+    . ? = lt $ pos $ end_pos 0 R -1 0
+    L ch @2 at $ buf $ pos
+    . ? = $ ch 40 R @4 scan_link_url_end $ buf $ end_pos + $ pos 1 + $ depth 1 0
+    . ? = $ ch 41
+        L next_d - $ depth 1
+        ? = $ next_d 0
+            R $ pos
+            R @4 scan_link_url_end $ buf $ end_pos + $ pos 1 $ next_d
+        0
+    @4 scan_link_url_end $ buf $ end_pos + $ pos 1 $ depth
+
+// Prompt: Recursively parse inline Markdown (`code`, **bold**, *italic*, [label](url), and plain HTML-escaped text) across s[pos..end_pos) into acc.
+: render_inline_loop:str s:str buf:bytes pos:int end_pos:int acc:str
+    . ? = lt $ pos $ end_pos 0 R $ acc 0
+    L ch @2 at $ buf $ pos
+    . ? = $ ch 96
+        L rest ss $ s + $ pos 1 - $ end_pos + $ pos 1
+        L close_rel sf $ rest "`"
+        . ? gt $ close_rel -1
+            L code_html sc "<code>" sc @1 html_escape ss $ s + $ pos 1 $ close_rel "</code>"
+            R @5 render_inline_loop $ s $ buf + $ pos + $ close_rel 2 $ end_pos sc $ acc > code_html
+            0
+        R @5 render_inline_loop $ s $ buf + $ pos 1 $ end_pos sc $ acc "`"
+        0
+    . ? = $ ch 42
+        L is_bold ? lt + $ pos 1 $ end_pos ? = @2 at $ buf + $ pos 1 42 1 0 0
+        . ? $ is_bold
+            L rest ss $ s + $ pos 2 - $ end_pos + $ pos 2
+            L close_rel sf $ rest "**"
+            . ? gt $ close_rel 0
+                L inner @5 render_inline_loop $ s $ buf + $ pos 2 + + $ pos 2 $ close_rel ""
+                R @5 render_inline_loop $ s $ buf + $ pos + $ close_rel 4 $ end_pos sc $ acc sc "<strong>" sc > inner "</strong>"
+                0
+            R @5 render_inline_loop $ s $ buf + $ pos 2 $ end_pos sc $ acc "**"
+            0
+        L rest ss $ s + $ pos 1 - $ end_pos + $ pos 1
+        L close_rel sf $ rest "*"
+        . ? gt $ close_rel 0
+            L inner @5 render_inline_loop $ s $ buf + $ pos 1 + + $ pos 1 $ close_rel ""
+            R @5 render_inline_loop $ s $ buf + $ pos + $ close_rel 2 $ end_pos sc $ acc sc "<em>" sc > inner "</em>"
+            0
+        R @5 render_inline_loop $ s $ buf + $ pos 1 $ end_pos sc $ acc "*"
+        0
+    . ? = $ ch 91
+        L rest ss $ s + $ pos 1 - $ end_pos + $ pos 1
+        L mid_rel sf $ rest "]("
+        . ? gt $ mid_rel -1
+            L url_start + $ pos + $ mid_rel 3
+            L rparen_abs @4 scan_link_url_end $ buf $ end_pos $ url_start 1
+            ? gt $ rparen_abs -1
+                L lbl_html @5 render_inline_loop $ s $ buf + $ pos 1 + + $ pos 1 $ mid_rel ""
+                L url_raw ss $ s $ url_start - $ rparen_abs $ url_start
+                L link_html ? @1 is_safe_url $ url_raw
+                    sc "<a href=\"" sc @1 html_escape $ url_raw sc "\">" sc > lbl_html "</a>"
+                    > lbl_html
+                R @5 render_inline_loop $ s $ buf + $ rparen_abs 1 $ end_pos sc $ acc > link_html
+                0
+            0
+        R @5 render_inline_loop $ s $ buf + $ pos 1 $ end_pos sc $ acc "["
+        0
+    @5 render_inline_loop $ s $ buf + $ pos 1 $ end_pos sc $ acc @1 html_escape ss $ s $ pos 1
+
+// Prompt: Render inline Markdown spans within s to HTML, returning "" if s is null or empty.
+: render_inline:str s:str
+    . ? = $ s 0 R "" 0
+    L slen sl $ s
+    . ? = $ slen 0 R "" 0
+    L buf @1 from_str $ s
+    @5 render_inline_loop $ s $ buf 0 $ slen ""
+
+// Prompt: Append "</ul>\n" to acc if in_list is 1, otherwise return acc unchanged.
+: close_list_if_open:str acc:str in_list:bool
+    ? $ in_list sc $ acc "</ul>\n" $ acc
+
+// Prompt: Recursively scan src line-by-line from pos to slen, maintaining in_list and in_code states and emitting HTML blocks into acc.
+: render_blocks_loop:str src:str slen:int pos:int in_list:bool in_code:bool acc:str
+    . ? = lt $ pos $ slen 0
+        L closed_c ? $ in_code sc $ acc "</code></pre>\n" $ acc
+        R @2 close_list_if_open > closed_c $ in_list
+        0
+    L rest ss $ src $ pos - $ slen $ pos
+    L nl_rel sf $ rest "\n"
+    L line_len ? lt $ nl_rel 0 - $ slen $ pos $ nl_rel
+    L raw_line ss $ src $ pos $ line_len
+    L line ? gt $ line_len 0
+        ? = ss $ raw_line - $ line_len 1 1 "\r" ss $ raw_line 0 - $ line_len 1 $ raw_line
+        $ raw_line
+    L next_pos ? lt $ nl_rel 0 $ slen + $ pos + $ nl_rel 1
+    . ? @2 starts_with $ line "```"
+        ? $ in_code
+            R @6 render_blocks_loop $ src $ slen $ next_pos 0 0 sc $ acc "</code></pre>\n"
+            L base @2 close_list_if_open $ acc $ in_list
+            R @6 render_blocks_loop $ src $ slen $ next_pos 0 1 sc > base "<pre><code>"
+        0
+    . ? $ in_code
+        R @6 render_blocks_loop $ src $ slen $ next_pos 0 1 sc $ acc sc @1 html_escape $ line "\n"
+        0
+    . ? = sl $ line 0
+        R @6 render_blocks_loop $ src $ slen $ next_pos 0 0 @2 close_list_if_open $ acc $ in_list
+        0
+    L h_lvl @1 heading_level $ line
+    . ? gt $ h_lvl 0
+        L base @2 close_list_if_open $ acc $ in_list
+        L tag str $ h_lvl
+        L h_body @1 render_inline ss $ line + $ h_lvl 1 - sl $ line + $ h_lvl 1
+        L h_html sc "<h" sc $ tag sc ">" sc > h_body sc "</h" sc > tag ">\n"
+        R @6 render_blocks_loop $ src $ slen $ next_pos 0 0 sc > base > h_html
+        0
+    . ? @1 is_list_line $ line
+        L open_ul ? $ in_list $ acc sc $ acc "<ul>\n"
+        L item_html sc "<li>" sc @1 render_inline ss $ line 2 - sl $ line 2 "</li>\n"
+        R @6 render_blocks_loop $ src $ slen $ next_pos 1 0 sc > open_ul > item_html
+        0
+    L base @2 close_list_if_open $ acc $ in_list
+    L p_html sc "<p>" sc @1 render_inline $ line "</p>\n"
+    @6 render_blocks_loop $ src $ slen $ next_pos 0 0 sc > base > p_html
+
+// Prompt: Compile a Markdown document md to HTML, returning "" if md is null or empty.
+: markdown_to_html:str md:str
+    . ? = $ md 0 R "" 0
+    L slen sl $ md
+    . ? = $ slen 0 R "" 0
+    @6 render_blocks_loop $ md $ slen 0 0 0 ""
+
+// Prompt: Verify Markdown-to-HTML compilation on a multiline raw string document with headings, inline formatting, safe/unsafe links, lists, and fenced code, printing the HTML to stdout and returning 0.
+: main:int
+    L doc """
+# Release Notes
+See **bold**, *italic*, `code <x>`, [docs](https://example.com/docs), and [bad](javascript:alert(1)).
+
+- Item *one*
+- Item two
+
+```
+if a < b && c > 0 {}
+```
+"""
+    L html @1 markdown_to_html $ doc
+    L exp sc "<h1>Release Notes</h1>\n"
+        sc "<p>See <strong>bold</strong>, <em>italic</em>, <code>code &lt;x&gt;</code>, <a href=\"https://example.com/docs\">docs</a>, and bad.</p>\n"
+        sc "<ul>\n<li>Item <em>one</em></li>\n<li>Item two</li>\n</ul>\n"
+        "<pre><code>if a &lt; b &amp;&amp; c &gt; 0 {}\n</code></pre>\n"
+    . ? = $ html $ exp 0 ! sc "markdown HTML mismatch:\n" $ html
+
+    . ? = @1 markdown_to_html "" "" 0 ! "empty markdown should return empty string"
+    . ? = @1 render_inline "price *5" "price *5" 0 ! "unclosed italic should remain literal"
+
+    . ) @0 stdout $ html
+    0
