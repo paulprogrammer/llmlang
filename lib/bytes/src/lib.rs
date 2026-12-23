@@ -40,8 +40,11 @@ pub extern "C" fn llm_bytes_new(len: usize) -> *mut c_void {
 
 #[no_mangle]
 pub extern "C" fn llm_bytes_from(data: *const c_void, len: usize) -> *mut c_void {
-    if len == 0 || data.is_null() {
-        return llm_bytes_new(len);
+    if len == 0 {
+        return llm_bytes_new(0);
+    }
+    if data.is_null() {
+        return std::ptr::null_mut();
     }
     // SAFETY: caller provides `len` readable bytes at `data`.
     let src = unsafe { std::slice::from_raw_parts(data as *const u8, len) };
@@ -509,5 +512,13 @@ mod tests {
         assert!(ct_eq(b"secret", b"secret"));
         assert!(!ct_eq(b"secret", b"secreT"));
         assert!(!ct_eq(b"secret", b"sec"));
+    }
+
+    #[test]
+    fn bytes_from_null_with_nonzero_len_returns_null() {
+        assert!(llm_bytes_from(std::ptr::null(), 64).is_null());
+        let empty = llm_bytes_from(std::ptr::null(), 0);
+        assert!(!empty.is_null());
+        rt::drop_value(empty as i64);
     }
 }

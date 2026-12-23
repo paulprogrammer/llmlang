@@ -82,7 +82,11 @@ pub(crate) fn unpack_cell(
                     return Ok((v as c_long, false));
                 }
                 if let Some(d) = n.as_f64() {
-                    if d.is_finite() && d == (d as i64) as f64 {
+                    if d.is_finite()
+                        && d >= (i64::MIN as f64)
+                        && d < 9223372036854775808.0
+                        && d == (d as i64) as f64
+                    {
                         return Ok((d as i64 as c_long, false));
                     }
                 }
@@ -244,5 +248,10 @@ mod tests {
         assert!(err.contains("must be int, got a string"));
         let b_err = unpack_cell(FieldType::Bytes, "raw", Some(&serde_json::json!("not!b64!"))).unwrap_err();
         assert!(b_err.contains("must be base64 bytes"));
+        // Issue #54: 2^63 (9223372036854775808) must not silently saturate to i64::MAX
+        let u64_2_63: Value = serde_json::from_str("9223372036854775808").unwrap();
+        assert!(unpack_cell(FieldType::Int, "n", Some(&u64_2_63)).is_err());
+        let f64_2_63: Value = serde_json::from_str("9223372036854775808.0").unwrap();
+        assert!(unpack_cell(FieldType::Int, "n", Some(&f64_2_63)).is_err());
     }
 }

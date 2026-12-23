@@ -87,15 +87,17 @@ pub(crate) fn money_parse(s: &str) -> Option<i64> {
     if i >= b.len() || !b[i].is_ascii_digit() {
         return None;
     }
-    let mut whole: i64 = 0;
+    let limit: u64 = if neg {
+        (i64::MAX as u64) + 1
+    } else {
+        i64::MAX as u64
+    };
+    let mut whole: u64 = 0;
     while i < b.len() && b[i].is_ascii_digit() {
-        if whole > (i64::MAX / 10_000 - 9) / 10 {
-            return None;
-        }
-        whole = whole * 10 + (b[i] - b'0') as i64;
+        whole = whole.checked_mul(10)?.checked_add((b[i] - b'0') as u64)?;
         i += 1;
     }
-    let mut frac: i64 = 0;
+    let mut frac: u64 = 0;
     let mut places = 0usize;
     if i < b.len() && b[i] == b'.' {
         i += 1;
@@ -104,7 +106,7 @@ pub(crate) fn money_parse(s: &str) -> Option<i64> {
             if places > 4 {
                 return None;
             }
-            frac = frac * 10 + (b[i] - b'0') as i64;
+            frac = frac * 10 + (b[i] - b'0') as u64;
             i += 1;
         }
         if places == 0 {
@@ -118,8 +120,19 @@ pub(crate) fn money_parse(s: &str) -> Option<i64> {
         frac *= 10;
         places += 1;
     }
-    let mag = whole * 10_000 + frac;
-    Some(if neg { -mag } else { mag })
+    let mag = whole.checked_mul(10_000)?.checked_add(frac)?;
+    if mag > limit {
+        return None;
+    }
+    if neg {
+        if mag == (i64::MAX as u64) + 1 {
+            Some(i64::MIN)
+        } else {
+            Some(-(mag as i64))
+        }
+    } else {
+        Some(mag as i64)
+    }
 }
 
 #[cfg(test)]
@@ -137,6 +150,11 @@ mod tests {
         assert_eq!(money_parse("1250.00"), Some(12_500_000));
         assert_eq!(money_parse("-12"), Some(-120_000));
         assert_eq!(money_parse("0.5"), Some(5000));
+        // Issue #53: full [i64::MIN, i64::MAX] round-trip
+        assert_eq!(money_parse(&money_format(i64::MAX)), Some(i64::MAX));
+        assert_eq!(money_parse(&money_format(i64::MIN)), Some(i64::MIN));
+        assert_eq!(money_parse("922337203685477.5808"), None);
+        assert_eq!(money_parse("-922337203685477.5809"), None);
     }
 
     #[test]
