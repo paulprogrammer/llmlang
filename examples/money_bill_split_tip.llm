@@ -95,11 +95,10 @@ I err clear
     . ? = @0 code 400 0 ! "0 diners must set err 400"
     . ? = @3 compute_bill_total 💰-1.00 💰0.08 💰0.15 💰0.00 0 ! "negative subtotal must fail"
     . ? = @0 code 400 0 ! "negative subtotal must set err 400"
-    . S $ wb weight 0 💰0.00
-    . S $ wb weight 1 💰0.00
-    . S $ wb weight 2 💰0.00
-    . ? = @2 split_bill_weighted $ wb 💰10.00 0 0 ! "zero total weight must fail"
+    L wb0 N WeightedBill 1
+    . S $ wb0 weight 0 💰0.00
+    . ? = @2 split_bill_weighted > wb0 💰10.00 0 0 ! "zero total weight must fail"
     . ? = @0 code 400 0 ! "zero total weight must set err 400"
 
-    . ) @0 stdout sc "split3=" sc 💰str G $ eq3 per_person 0 sc "+rem " sc 💰str G $ eq3 remainder 0 sc " weighted=" sc 💰str G $ wb weight 0 "\n"
+    . ) @0 stdout sc "split3=" sc 💰str G $ eq3 per_person 0 sc "+rem " sc 💰str G $ eq3 remainder 0 sc " weighted=[" sc 💰str G $ wb share 0 sc ", " sc 💰str G $ wb share 1 sc ", " sc 💰str G $ wb share 2 "]\n"
     0
