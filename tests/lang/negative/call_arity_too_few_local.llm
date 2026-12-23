@@ -1,0 +1,7 @@
+// expect: E024
+// Calling a local function with fewer arguments than declared must fail.
+: add:int a:int b:int
+    + $ a $ b
+
+: main:int
+    @1 add 3

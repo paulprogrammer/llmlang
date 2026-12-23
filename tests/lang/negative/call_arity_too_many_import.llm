@@ -1,0 +1,7 @@
+// expect: E024
+// Calling an imported function with more arguments than declared must fail.
+I str fold
+
+: main:int
+    L s @3 fold "AbC" 1 9
+    0

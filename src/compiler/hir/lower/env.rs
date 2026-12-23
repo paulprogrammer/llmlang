@@ -12,6 +12,7 @@ pub struct ModuleLowerEnv {
     pub shape_types: HashMap<String, Vec<FieldType>>,
     pub functions: HashMap<String, usize>,
     pub param_types: HashMap<String, Vec<ParamType>>,
+    pub param_names: HashMap<String, Vec<String>>,
     pub fn_returns: HashMap<String, ParamType>,
     pub fn_final_names: HashMap<String, String>,
     pub fn_max_fork_depth: HashMap<String, usize>,
@@ -30,6 +31,7 @@ impl ModuleLowerEnv {
         let mut shape_types = HashMap::new();
         let mut functions = HashMap::new();
         let mut param_types = opts.imported_params.clone();
+        let mut param_names = HashMap::new();
         let mut fn_returns = opts.imported_returns.clone();
         let mut imports = HashMap::new();
         let mut db_helpers = HashSet::new();
@@ -61,6 +63,7 @@ impl ModuleLowerEnv {
                 Expr::Define(name, params, body, exported, ret_ty) => {
                     functions.insert(name.clone(), params.len());
                     param_types.insert(name.clone(), params.iter().map(|p| p.ty.clone()).collect());
+                    param_names.insert(name.clone(), params.iter().map(|p| p.name.clone()).collect());
                     fn_returns.insert(name.clone(), ret_ty.clone());
 
                     let final_name = compute_final_name(
@@ -95,6 +98,7 @@ impl ModuleLowerEnv {
             shape_types,
             functions,
             param_types,
+            param_names,
             fn_returns,
             fn_final_names,
             fn_max_fork_depth,
@@ -129,6 +133,26 @@ impl ModuleLowerEnv {
             .get(name)
             .or_else(|| self.param_types.get(final_name))
             .map(Vec::as_slice)
+    }
+
+    pub fn format_call_signature(&self, name: &str, final_name: &str) -> Option<String> {
+        let types = self.lookup_param_types(name, final_name)?;
+        if types.is_empty() {
+            return None;
+        }
+        let names = self
+            .param_names
+            .get(name)
+            .or_else(|| self.param_names.get(final_name));
+        let parts: Vec<String> = match names {
+            Some(ns) if ns.len() == types.len() => ns
+                .iter()
+                .zip(types.iter())
+                .map(|(n, t)| format!("{}:{}", n, t.name()))
+                .collect(),
+            _ => types.iter().map(|t| t.name().into_owned()).collect(),
+        };
+        Some(parts.join(" "))
     }
 
     pub fn lookup_return_type(&self, name: &str, final_name: &str) -> Option<&ParamType> {

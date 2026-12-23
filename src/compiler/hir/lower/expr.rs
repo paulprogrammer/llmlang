@@ -1746,6 +1746,28 @@ impl<'a> FnLowerer<'a> {
                 "only named function calls are supported in '@'",
             ));
         };
+        let Some(&expected_arity) = self.env.functions.get(name) else {
+            return Err(self.err_msg("E010", format!("unknown function '{}' (not defined or imported)", name)));
+        };
+        let resolved = self.env.resolve_func_name(name);
+        if args.len() != expected_arity {
+            let noun = if expected_arity == 1 { "argument" } else { "arguments" };
+            let sig = match self.env.format_call_signature(name, &resolved) {
+                Some(s) => format!(" ({})", s),
+                None => String::new(),
+            };
+            return Err(self.err_msg(
+                "E024",
+                format!(
+                    "'{}' takes {} {}{}; called with @{}",
+                    name,
+                    expected_arity,
+                    noun,
+                    sig,
+                    args.len()
+                ),
+            ));
+        }
         if self.env.db_helpers.contains(name) {
             self.verify_db_helper(name, args)?;
         }
@@ -1767,9 +1789,6 @@ impl<'a> FnLowerer<'a> {
                 }
             }
         }
-        if !self.env.functions.contains_key(name) {
-            return Err(self.err_msg("E010", format!("unknown function '{}' (not defined or imported)", name)));
-        }
 
         // Rewrite DB helper SQL / column-list string args before lowering operands.
         let effective_args = self.rewrite_db_args(name, args, is_db_mod, is_db_query, is_db_call, params_idx);
@@ -1778,7 +1797,6 @@ impl<'a> FnLowerer<'a> {
         let lowered_args = self.lower_call_args(&effective_args)?;
 
         // Type-check lowered arguments against callee parameter types (E024).
-        let resolved = self.env.resolve_func_name(name);
         if let Some(types) = self.env.lookup_param_types(name, &resolved) {
             self.check_call_arg_types(name, args, &lowered_args, types)?;
         }

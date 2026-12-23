@@ -474,3 +474,49 @@ fn test_e012_names_shadowed_local() {
     assert_eq!(err.code, "E012", "{}", msg);
     assert!(msg.contains("'foo'") && msg.contains("local value"), "{}", msg);
 }
+
+#[test]
+fn test_call_arity_mismatch_reports_signature() {
+    let check_err = |src: &str, needle: &str| {
+        let mut parser = new_parser(Lexer::new(src), "test.llm".to_string());
+        let exprs = parser.parse_module().unwrap();
+        let context = Context::create();
+        let codegen = CodeGen::new(&context, "test.llm", llmlang::Config::default());
+        let imp_p: std::collections::HashMap<_, _> = parser
+            .imported_params
+            .iter()
+            .map(|(s, (_, t))| (s.clone(), t.clone()))
+            .collect();
+        let imp_r: std::collections::HashMap<_, _> = parser
+            .imported_returns
+            .iter()
+            .map(|(s, (_, t))| (s.clone(), t.clone()))
+            .collect();
+        let opts = codegen.lower_options(false, imp_p, imp_r);
+        let err = llmlang::compiler::hir::lower::lower_module(&exprs, &opts).unwrap_err();
+        let msg = err.to_string();
+        assert_eq!(err.code, "E024", "{}: {}", src, msg);
+        assert!(msg.contains(needle), "expected '{}' in '{}'", needle, msg);
+    };
+
+    check_err(
+        ": add:int a:int b:int\n    + $ a $ b\n: main:int\n    @1 add 3\n",
+        "'add' takes 2 arguments (a:int b:int); called with @1",
+    );
+    check_err(
+        ": add:int a:int b:int\n    + $ a $ b\n: main:int\n    @3 add 3 4 5\n",
+        "'add' takes 2 arguments (a:int b:int); called with @3",
+    );
+    check_err(
+        ": zero:int\n    0\n: main:int\n    @1 zero 1\n",
+        "'zero' takes 0 arguments; called with @1",
+    );
+    check_err(
+        "I str fold\n: main:int\n    L s @1 fold \"AbC\"\n    0\n",
+        "'fold' takes 2 arguments (str int); called with @1",
+    );
+    check_err(
+        "I str fold\n: main:int\n    L s @3 fold \"AbC\" 1 9\n    0\n",
+        "'fold' takes 2 arguments (str int); called with @3",
+    );
+}

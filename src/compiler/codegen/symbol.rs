@@ -416,6 +416,7 @@ impl<'ctx> CodeGen<'ctx> {
             shape_types: self.shape_types.borrow().clone(),
             functions,
             param_types,
+            param_names: HashMap::new(),
             fn_returns,
             fn_final_names,
             fn_max_fork_depth: self.fn_max_fork_depth.borrow().clone(),

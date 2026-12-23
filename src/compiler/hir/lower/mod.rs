@@ -291,6 +291,7 @@ pub fn verify_single_expr(
         shape_types: ctx.shape_types.clone(),
         functions: ctx.functions.clone(),
         param_types: ctx.param_types.clone(),
+        param_names: HashMap::new(),
         fn_returns: ctx.fn_returns.clone(),
         fn_final_names: HashMap::new(),
         fn_max_fork_depth: HashMap::new(),
