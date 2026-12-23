@@ -7,6 +7,7 @@
 * **Comments:** `//` (Line comment only; no `/* */`).
 * **Operators:** 
   * `+`, `-`, `*`, `/` : Binary Math.
+  * `%` : Modulo. `% a b` (`% 10 3` is `1`, `% + $ a $ b 3` is `(a + b) % 3`). Truncates like `/`, so the sign follows `a` (`% -7 3` is `-1`). Operands are `int` or `money`; `f64` is E024. Traps on a zero divisor and on `INT64_MIN % -1`. `%` is never money; money is `💰` (below). Always write the space: `%5`, `%+`, `%-`, `%*`, `%/`, and `%str` are the removed money syntax (E033).
   * `@` / `@N` : Apply (Function call). `@0 fn`, `@ fn a` or `@1 fn a` (`@` defaults to arity 1), `@N fn a1 ... aN`. Call imported symbols by bare symbol name (`I db connect` → `@2 connect ...`, never `@2 db connect`).
   * `>` : Move (Consume). `> x` or `> ^idx`
   * `$` : Borrow (Read). `$ x` or `$ ^idx`
@@ -48,8 +49,8 @@
   * `flt` : Filter (Iterator). `flt inst func` -> new inst (`func` takes ALL fields of the shape in declared order and returns non-zero to keep the row).
   * `jn` : Join (In-memory inner hash join). `jn left right "key" "Out"` (or `"lkey=rkey"`) -> new `Out` inst (§3d).
   * **Loop-Fork Guard Metadata:** `M "max_fork_depth" N : fn ...` (`1 <= N <= 16`) explicitly opts a recursive function into bounded divide-and-conquer forking; unannotated call-graph cycles crossing `par`/`fan`/`pmap` fail at compile time with `E031`. Once `fork_depth >= max_depth` (runtime default `LLM_MAX_FORK_DEPTH=8`), nested scopes execute sequentially on the caller thread.
-  * `%` : Money. Literals `%12.50`, `%5` (scaled by 10000, 4 fixed decimals) and ops `%+`, `%-`, `%*`, `%/` (`%` is money, NOT modulo; rejects `f64`, convert explicitly via `I num to_money` / `to_float`).
-  * `% str` / `%str` : Money to String. `% str money` -> `"X.XXXX"` (or `"-X.XXXX"`).
+  * `💰` : Money. Literals `💰12.50`, `💰5` (scaled by 10000, 4 fixed decimals) and ops `💰+`, `💰-`, `💰*`, `💰/` (`%` is modulo, NOT money; rejects `f64`, convert explicitly via `I num to_money` / `to_float`).
+  * `💰str` : Money to String. `💰str money` -> `"X.XXXX"` (or `"-X.XXXX"`).
   * `!` : Panic (NOT logical NOT). `! message` (Unwinds to nearest trap or aborts task/process).
   * `tn` / `tn+` / `tn-` : Time Now & arithmetic. `tn` returns TAI64 label (`i64`); `tn+ t secs` and `tn- t1 t2` add/subtract seconds (space after `+`/`-`).
   * `tns` : Time Nano. Returns TAI64 nanoseconds (`i64`).
@@ -89,7 +90,7 @@
 ## 3a. Typed Shape Fields
 * **Syntax:** `field:type` (mandatory on every field, no spaces). Types: `int`, `money` (fixed-point, 4 decimals), `f64`, `bool`, `str`, `bytes`, `json` (raw JSON text stored as a string column and spliced verbatim in `jp`/`jpo`/`jpa`, or `null` when `0`/unset/invalid JSON).
 * **Layout:** unchanged. Every column is still 64 bits; the type is checked at compile time.
-* **Checked (E024):** `S` of a value whose kind is known and incompatible; arithmetic on `str`/`bytes`/`json`; `sc`, `ss`, `sp`, `sf`, `sr` on numbers; `str`/`% str` on text/`json`; `)`/`(`/ `!` on incompatible operands. Kinds come from literals, operators (`sc`→str, `+`→int, `%+`→money, `=`→bool), typed fields read with `G`, parameters, declared function returns, and `L` bindings of those.
+* **Checked (E024):** `S` of a value whose kind is known and incompatible; arithmetic on `str`/`bytes`/`json`; `sc`, `ss`, `sp`, `sf`, `sr` on numbers; `str`/`💰str` on text/`json`; `)`/`(`/ `!` on incompatible operands. Kinds come from literals, operators (`sc`→str, `+`→int, `💰+`→money, `=`→bool), typed fields read with `G`, parameters, declared function returns, and `L` bindings of those.
 * **Compatible kinds:** `int` with `money` and `bool`. `str` with `json` (so `jpo`/`jpa`/strings store into `:json` and `G` of `:json` can be passed to `sc`/`reply`/etc.). `f64` only with `f64`; `bytes` and `handle` are distinct (literal `0` is accepted as null sentinel for pointer parameters and refcounted `str`/`bytes`/`json` fields).
 * **Errors:** missing or unknown type or annotation outside a shape E022; duplicate field E023.
 * **Interfaces:** `.llmi` shape lines take the same mandatory syntax: `# Row id:int label:str`.
@@ -124,7 +125,7 @@
 * **Return types:** `: fn:type` is checked against the body (E024 on mismatch, E006 on unknown shape; literal `0` is allowed as null sentinel for pointer return types).
 * **f64 FFI:** functions taking or returning `f64` (including `I json get_float`, `I num float`, `I num to_money`, `I num to_float`) use true IEEE 754 `double` ABI rather than `i64`.
 * **Shape parameters** are borrowed and carry their shape inside the body: `G`/`S` fields are checked (E007), and `jn`, `insert` and `get` accept them.
-* **Checked (E024):** inside the body, the parameter has its declared kind (arithmetic on a `str` parameter fails; `f64` in `%+`/`% str` fails). At a call, an argument whose kind, handle, or shape is known and does not match fails: text to `money`, `f64` to `money`, a `Vendor` to `b:Bill`, non-zero `int`/`str`/`f64`/`Shape` to `handle`, raw fds `0`/`1`/`2` in `(`/`)`, an instance to a scalar, a scalar to a shape.
+* **Checked (E024):** inside the body, the parameter has its declared kind (arithmetic on a `str` parameter fails; `f64` in `💰+`/`💰str` fails). At a call, an argument whose kind, handle, or shape is known and does not match fails: text to `money`, `f64` to `money`, a `Vendor` to `b:Bill`, non-zero `int`/`str`/`f64`/`Shape` to `handle`, raw fds `0`/`1`/`2` in `(`/`)`, an instance to a scalar, a scalar to a shape.
 * **Errors:** missing or unknown type E022 (`rate:float`); unknown shape E006 (`r:Reciept`).
 * **Interfaces:** `.llmi` function lines require `-> ret_type` and `name:type` per parameter: `: late_fee 2 -> money b:Bill i:int`, `: get_float 2 -> f64 h:handle key:str`, `: wire_ref 1 -> str ref:str`. Importers check calls, result types/shapes, and match LLVM `f64`/`i64` ABI directly from them.
 * Example: `: post:money ref:str cents:money` then `@2 post "PAY-1001" 12.50` fails with E024 (use `@1 to_money 12.50`).
@@ -212,7 +213,7 @@ Always prefer columnar access. Instead of an array of objects, use a single inst
 **Financial Calculation:**
 ```llm
 : calc_interest:money bal:money rate:money
-    %* $ bal $ rate
+    💰* $ bal $ rate
 ```
 
 **Auto-Instrumented Function:**

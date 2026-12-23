@@ -33,7 +33,7 @@ I json arr_len
     . S $ rows title 0 "Fix \"quote\"\nline"
     . S $ rows count 0 7
     . S $ rows active 0 1
-    . S $ rows price 0 %12.50
+    . S $ rows price 0 💰12.50
     . S $ rows fx 0 1.5
     . S $ rows raw 0 @1 from_str "hi"
     . S $ rows meta 0 "{\"ok\":true}"
@@ -44,7 +44,7 @@ I json arr_len
     . S $ rows title 1 "Second"
     . S $ rows count 1 0
     . S $ rows active 1 0
-    . S $ rows price 1 %0.00
+    . S $ rows price 1 💰0.00
     . S $ rows fx 1 2.0
     . S $ rows meta 1 "{invalid json"
     . S $ rows tags 1 "[]"

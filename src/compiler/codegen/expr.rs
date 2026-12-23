@@ -174,7 +174,7 @@ impl<'ctx> CodeGen<'ctx> {
                     Token::Add => Ok(Some(self.builder.build_int_add(l, r, "add").unwrap().into())),
                     Token::Sub => Ok(Some(self.builder.build_int_sub(l, r, "sub").unwrap().into())),
                     Token::Mul => Ok(Some(self.builder.build_int_mul(l, r, "mul").unwrap().into())),
-                    Token::Div => {
+                    Token::Div | Token::Rem => {
                         let const_safe = r.get_sign_extended_constant().is_some_and(|rv| {
                             rv != 0 && (rv != -1 || l.get_sign_extended_constant().is_some_and(|lv| lv != i64::MIN))
                         });
@@ -216,7 +216,12 @@ impl<'ctx> CodeGen<'ctx> {
                                 &[],
                             );
                         }
-                        Ok(Some(self.builder.build_int_signed_div(l, r, "div").unwrap().into()))
+                        let res = if *op == Token::Div {
+                            self.builder.build_int_signed_div(l, r, "div").unwrap()
+                        } else {
+                            self.builder.build_int_signed_rem(l, r, "rem").unwrap()
+                        };
+                        Ok(Some(res.into()))
                     }
                     Token::Eq => {
                         let cmp = self

@@ -23,6 +23,7 @@ fn format_token(token: &Token) -> &str {
         Token::Sub => "-",
         Token::Mul => "*",
         Token::Div => "/",
+        Token::Rem => "%",
         Token::Eq => "=",
         Token::Lt => "<",
         Token::Gt => "gt",
@@ -135,8 +136,8 @@ impl<'a> fmt::Display for PrettyExpr<'a> {
             Expr::Join(l, r, key, out) => write!(f, "jn {} {} \"{}\" \"{}\"", PrettyExpr::new(l, self.depth), PrettyExpr::new(r, self.depth), key, out),
             Expr::Map(inst, field, func) => write!(f, "map {} \"{}\" {}", PrettyExpr::new(inst, self.depth), field, PrettyExpr::new(func, self.depth)),
             Expr::Filter(inst, func) => write!(f, "flt {} {}", PrettyExpr::new(inst, self.depth), PrettyExpr::new(func, self.depth)),
-            Expr::MoneyOp(tok, a, b) => write!(f, "% {} {} {}", format_token(tok), PrettyExpr::new(a, self.depth), PrettyExpr::new(b, self.depth)),
-            Expr::MoneyStr(expr) => write!(f, "% str {}", PrettyExpr::new(expr, self.depth)),
+            Expr::MoneyOp(tok, a, b) => write!(f, "💰{} {} {}", format_token(tok), PrettyExpr::new(a, self.depth), PrettyExpr::new(b, self.depth)),
+            Expr::MoneyStr(expr) => write!(f, "💰str {}", PrettyExpr::new(expr, self.depth)),
             Expr::TimeOp(tok, a, b) => write!(f, "tn {} {} {}", format_token(tok), PrettyExpr::new(a, self.depth), PrettyExpr::new(b, self.depth)),
             Expr::TimeZone => write!(f, "tz"),
             Expr::Panic(expr) => write!(f, "! {}", PrettyExpr::new(expr, self.depth)),
@@ -285,7 +286,7 @@ mod tests {
     #[test]
     fn roundtrip_exported_define_and_shape() {
         assert_roundtrip("X : pub_fn:int x:int\n    $ x");
-        assert_roundtrip("X : typed_fn:money db:handle x:f64\n    %0.00");
+        assert_roundtrip("X : typed_fn:money db:handle x:f64\n    💰0.00");
         assert_roundtrip("X # Point x:int y:int");
         assert_roundtrip("# Private a:int b:str");
     }
@@ -330,8 +331,13 @@ mod tests {
         assert_roundtrip("# P v:int\nL p N P 3\nG $ p v 0");
         assert_roundtrip("map x \"f\" g");
         assert_roundtrip("flt x g");
-        assert_roundtrip("% + 1 2");
-        assert_roundtrip("% str 5");
+        assert_roundtrip("💰+ 1 2");
+        assert_roundtrip("💰12.50");
+        assert_roundtrip("% 10 3");
+        assert_roundtrip("% + 1 2 3");
+        assert_roundtrip("% 💰+ 1 2 3");
+        assert_roundtrip("💰+ % 10 3 2");
+        assert_roundtrip("💰str 5");
         assert_roundtrip("tn + tn 5");
         assert_roundtrip("sl \"abc\"");
         assert_roundtrip("sc \"a\" \"b\"");

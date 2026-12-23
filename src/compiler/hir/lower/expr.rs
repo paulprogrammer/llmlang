@@ -374,7 +374,7 @@ impl<'a> FnLowerer<'a> {
         match expr {
             Expr::MoneyStr(e) => {
                 let v = self.lower_expr(e)?;
-                self.expect_not(&v, &NOT_MONEY, "% str (money to text)", e)?;
+                self.expect_not(&v, &NOT_MONEY, "💰str (money to text)", e)?;
                 self.emit_runtime_owned(RuntimeOp::MoneyToStr, vec![v], HirType::Str)
             }
             Expr::TimeNow => self.emit_runtime_scalar(RuntimeOp::TimeNow, vec![], HirType::Int),
@@ -648,6 +648,7 @@ impl<'a> FnLowerer<'a> {
             | Token::Sub
             | Token::Mul
             | Token::Div
+            | Token::Rem
             | Token::BitAnd
             | Token::BitOr
             | Token::BitXor
@@ -666,12 +667,17 @@ impl<'a> FnLowerer<'a> {
                 | Token::Sub
                 | Token::Mul
                 | Token::Div
+                | Token::Rem
                 | Token::BitAnd
                 | Token::BitOr
                 | Token::BitXor
         ) {
             self.expect_not(&lhs, &TEXTUAL, "arithmetic", left)?;
             self.expect_not(&rhs, &TEXTUAL, "arithmetic", right)?;
+        }
+        if *op == Token::Rem {
+            self.expect_not(&lhs, &[FieldType::F64], "modulo (money is 💰)", left)?;
+            self.expect_not(&rhs, &[FieldType::F64], "modulo (money is 💰)", right)?;
         }
 
         if matches!(op, Token::Eq) && !(lhs.is_null_sentinel || rhs.is_null_sentinel) {
@@ -712,7 +718,7 @@ impl<'a> FnLowerer<'a> {
             let rf = self.coerce_to_f64(rhs.clone());
             self.emit_let(res_ty.clone(), HirRvalue::FloatBinOp { op: op.clone(), lhs: lf, rhs: rf })
         } else {
-            let unwind_drops = if *op == Token::Div {
+            let unwind_drops = if matches!(op, Token::Div | Token::Rem) {
                 self.live_owned.clone()
             } else {
                 Vec::new()

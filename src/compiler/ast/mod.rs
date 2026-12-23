@@ -273,7 +273,7 @@ pub enum Expr {
     Map(Box<Expr>, String, Box<Expr>),      // map inst "field" func
     Filter(Box<Expr>, Box<Expr>),           // flt inst func
     MoneyOp(Token, Box<Expr>, Box<Expr>),   // % op a b
-    MoneyStr(Box<Expr>),                    // % str expr
+    MoneyStr(Box<Expr>),                    // 💰str expr
     TimeOp(Token, Box<Expr>, Box<Expr>),    // tn op T seconds
     TimeZone,                               // tz
     Panic(Box<Expr>),                       // ! message

@@ -446,6 +446,7 @@ impl Parser {
             | Token::Sub
             | Token::Mul
             | Token::Div
+            | Token::Rem
             | Token::Eq
             | Token::Lt
             | Token::Gt
@@ -794,7 +795,7 @@ impl Parser {
             }
             other => Err(self.error_msg(
                 "E002",
-                format!("expected '+', '-', '*', '/', 'str', or numeric literal after '%', got {}", Self::describe_token(&other)),
+                format!("expected '+', '-', '*', '/', 'str', or numeric literal after '💰', got {}", Self::describe_token(&other)),
             )),
         }
     }

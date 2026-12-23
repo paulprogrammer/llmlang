@@ -1,0 +1,5 @@
+// expect: E024
+// Modulo is integer/money only; f64 operands are rejected.
+: main:int
+    L r % 10.5 3
+    0

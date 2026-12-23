@@ -27,6 +27,52 @@ fn test_positive_div() {
 }
 
 #[test]
+fn test_positive_rem() {
+    let context = Context::create();
+    let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
+    if let Expr::Define(name, params, body, exported, rt) =
+        parse_module("X : main:int x:int y:int % $ x $ y")[0].clone()
+    {
+        codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
+    }
+    let ir = codegen.module.print_to_string().to_string();
+    assert!(ir.contains("srem i64 %0, %1"), "{}", ir);
+    assert!(ir.contains("div_bad"), "missing zero/overflow guard: {}", ir);
+}
+
+#[test]
+fn test_percent_money_vs_modulo_lexing() {
+    let first = |src: &str| Lexer::new(src).next_token().unwrap();
+    for src in ["💰5", "💰 5", "💰12.50", "💰+ a b", "💰 + a b", "💰- a b", "💰* a b", "💰/ a b", "💰str m"] {
+        assert_eq!(first(src), Token::Money, "{}", src);
+    }
+    for src in ["% 10 3", "% $ a $ b", "%$ a $ b", "% + a b 3", "% -7 3", "% strength 3", "%// c\n 7 3", "%"] {
+        assert_eq!(first(src), Token::Rem, "{}", src);
+    }
+}
+
+#[test]
+fn test_legacy_money_syntax_names_replacement() {
+    for (src, new, hint) in [
+        ("%12.50", "'💰12.50'", None),
+        ("%10 3", "'💰10'", Some("'% 10'")),
+        ("%+ $ a $ b", "'💰+'", Some("'% +'")),
+        ("%-7 3", "'💰-'", Some("'% -'")),
+        ("%* a b", "'💰*'", Some("'% *'")),
+        ("%/ a b", "'💰/'", Some("'% /'")),
+        ("%str m", "'💰str'", None),
+        ("% str m", "'💰str'", None),
+    ] {
+        let err = Lexer::new(src).next_token().unwrap_err();
+        let msg = err.to_string();
+        assert_eq!(err.code, "E033", "{}: {}", src, msg);
+        assert!(msg.contains(new), "{}: {}", src, msg);
+        assert_eq!(msg.contains("for modulo"), hint.is_some(), "{}: {}", src, msg);
+        assert!(hint.is_none_or(|h| msg.contains(h)), "{}: {}", src, msg);
+    }
+}
+
+#[test]
 fn test_positive_comparisons() {
     let context = Context::create();
     let input = "X : main:int x:int y:int < $ ^1 $ ^0";
@@ -262,7 +308,7 @@ fn test_positive_env() {
 #[test]
 fn test_positive_money() {
     let context = Context::create();
-    let input = "X : main:str x:money y:money %str %+ $ ^1 $ ^0";
+    let input = "X : main:str x:money y:money 💰str 💰+ $ ^1 $ ^0";
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
     if let Expr::Define(name, params, body, exported, rt) = parse_module(input)[0].clone() {
         codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();

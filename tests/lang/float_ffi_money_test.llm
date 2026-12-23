@@ -60,12 +60,12 @@ I err code
                             L eur @1 money "1000.00"
                             ? = @0 code 0
                                 L usd @2 usd_from_eur $ eur $ fx
-                                ? = $ usd %1082.50
-                                    ? @2 same %str $ usd "1082.5000"
+                                ? = $ usd 💰1082.50
+                                    ? @2 same 💰str $ usd "1082.5000"
                                         // 4. Negative sub-dollar money formatting & rounding.
                                         L neg_m @1 to_money $ neg_f
                                         ? = $ neg_m -5000
-                                            ? @2 same %str $ neg_m "-0.5000"
+                                            ? @2 same 💰str $ neg_m "-0.5000"
                                                 // Half away from zero: 0.00005 -> 1, -0.00005 -> -1, 12.34566 -> 123457.
                                                 L r_pos @1 to_money 0.00005
                                                 L r_neg @1 to_money -0.00005

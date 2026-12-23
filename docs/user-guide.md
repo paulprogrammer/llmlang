@@ -146,10 +146,10 @@ Every function return type, parameter, and shape field must declare its type (`i
 
 ### Money and Floating-Point Conversions
 `money` and `f64` are **separate, non-interchangeable types** in `llmlang`:
-* **`money`** is a signed 64-bit integer scaled by `10000` (4 fixed decimal places, range roughly ±$922 trillion). Arithmetic with `%+`, `%-`, `%*`, `%/` and formatting with `% str` stay exact in base 10.
+* **`money`** is a signed 64-bit integer scaled by `10000` (4 fixed decimal places, range roughly ±$922 trillion). Arithmetic with `💰+`, `💰-`, `💰*`, `💰/` and formatting with `💰str` stay exact in base 10.
 * **`f64`** is an IEEE 754 binary64 floating-point value (passed and returned in hardware FP registers across both `llmlang` functions and `@ffi` calls such as `I json get_float`).
 
-Passing an `f64` to a `money` parameter, storing an `f64` in a `money` field, or passing an `f64` to `%+`/`%-`/`%*`/`%/`/`% str` fails at compile time with **E024**. Convert explicitly at the boundary using the built-in `num` FFI module:
+Passing an `f64` to a `money` parameter, storing an `f64` in a `money` field, or passing an `f64` to `💰+`/`💰-`/`💰*`/`💰/`/`💰str` fails at compile time with **E024**. Convert explicitly at the boundary using the built-in `num` FFI module:
 
 | Function (`I num ...`) | Signature | Behavior |
 | :--- | :--- | :--- |
@@ -159,7 +159,7 @@ Passing an `f64` to a `money` parameter, storing an `f64` in a `money` field, or
 | `num to_float` | `money -> f64` | Converts `money` to `f64` (`(double)m / 10000.0`). |
 
 **Best practices for financial code:**
-1. **Prefer exact decimal ingestion when available.** Use `%12.50` literals, `I num money` for decimal strings, or typed `ju` (`# Line amount:money`) for JSON payloads so amounts never pass through binary floating-point.
+1. **Prefer exact decimal ingestion when available.** Use `💰12.50` literals, `I num money` for decimal strings, or typed `ju` (`# Line amount:money`) for JSON payloads so amounts never pass through binary floating-point.
 2. **Use `I json get_float` + `I num to_money` when integrating with float APIs** (FX feeds, telemetry, scientific/ML scores, or untyped JSON numbers):
    ```llm
    I io stdout
@@ -179,12 +179,12 @@ Passing an `f64` to a `money` parameter, storing an `f64` in a `money` field, or
        L invoice @1 money "1000.00"
        L usd @2 eur_to_usd $ invoice $ fx
        ? = @0 code 0
-           . ) @0 stdout sc "USD " sc %str $ usd "\n"
+           . ) @0 stdout sc "USD " sc 💰str $ usd "\n"
              0
            1
    ```
 3. **Accumulate totals in `money`, not `f64`.** Convert to `f64` only for non-decimal math (FX multiplication, ratios, compound interest) and round back to `money` once via `num to_money`. `f64` represents integers exactly up to ±2⁵³ (~$900 billion at 4 decimals before sub-cent rounding); always check `I err code` after `num to_money` on untrusted float inputs.
-4. **Formatting:** use `% str` for `money` (always 4 decimal places, e.g. `"-0.5000"`) and `str` for `int` or `f64` (e.g. `str 1.25` → `"1.25"`).
+4. **Formatting:** use `💰str` for `money` (always 4 decimal places, e.g. `"-0.5000"`) and `str` for `int` or `f64` (e.g. `str 1.25` → `"1.25"`).
 
 ### Control Flow: Early Return (`R`) and Multi-Way `match`
 Deeply nested `?` validation chains can be flattened with `R` (early return) and `match`:
@@ -265,6 +265,7 @@ For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://
 | **Let** | `L name val body` | Create a local binding (type inferred from `val`; do not write `:type`). |
 | **Import** | `I mod symbol` | Import external symbol (resolved via built-in modules or `<mod>.llmi`). |
 | **Compare** | `=`, `lt`, `gt` | Compare values (`1`/`0`). `<` aliases `lt`. `=` checks value equality on numbers, `str`/`json`, and `bytes`, and `= $ ref 0` checks null (see §4 *String & Bytes Equality* and `I str`). |
+| **Modulo** | `% a b` | Truncated remainder on `int`/`money` (`% 10 3` is `1`, `% -7 3` is `-1`). Traps on zero; rejects `f64`. |
 | **Bitwise** | `&`, `\|`, `xor` | Bitwise AND, OR, XOR. |
 | **String** | `"text"` / `"""..."""` | Escaped single-line string (`\n`, `\t`, `\r`, `\\`, `\"`) or raw multiline string (no backslash escaping; strips one leading newline). |
 | **Len** | `sl str\|inst` | Byte length of `str`, or row count of `<Shape>` (use `I bytes len` for `bytes`). |
@@ -284,8 +285,8 @@ For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://
 | **Map** | `map inst "f" func` | Map 1-arg function over SoA column `"f"`. |
 | **Filter** | `flt inst func` | Filter SoA instance by predicate taking all shape fields in declared order. |
 | **Join** | `jn l r "key" "Out"` | In-memory inner equi-join of two SoA instances (`"lkey=rkey"` for differing names). |
-| **Money** | `%12.50`, `%+`, `%-`, `%*`, `%/` | 4-decimal fixed-point literals and math (`%` is money, not modulo; rejects raw `f64`). |
-| **MoneyStr**| `%str money` / `% str money` | Format `money` value to string (`"-0.5000"`). |
+| **Money** | `💰12.50`, `💰+`, `💰-`, `💰*`, `💰/` | 4-decimal fixed-point literals and math (rejects raw `f64`). |
+| **MoneyStr**| `💰str money` | Format `money` value to string (`"-0.5000"`). |
 | **Panic** | `! message` | Unwind to nearest trap (or abort task/process) with error message (`!` is NOT logical negation). |
 | **Trap**  | `^ try fall` | Catch panic and run fallback (when not a De Bruijn index). |
 | **Time**  | `tn`, `tn+`, `tn-`, `tg`, `ts` | TAI64 (`tn`, `tn+ t s`, `tn- a b`) and Calendar primitives. |
@@ -304,6 +305,7 @@ For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://
 * **Reserved lowercase keywords:** `match par fan pmap chan csend csend_to crecv crecv_to cclose map flt http srv rt hdr env fo jp jpo jpa ju jn oe sl sc ss sf sr sp tn tns tz tg ts str gt lt xor` cannot be used as identifiers.
 * **Function bodies cannot start with a bare variable:** write `: id:int x:int $ x` or `> x`, never `: id:int x:int x` (the latter fails with `E022`).
 * **Negative numbers:** write `-1` / `-2.5` with no space; `- 5 3` (with a space) is subtraction. Booleans are `1` and `0` (`true`/`false` are not keywords).
+* **Money vs. modulo:** `💰` is money and `%` is always modulo. Put a space after `%`: the pre-2.0 money spellings (`%5`, `%+ a b`, `%str m`) fail with **E033**, which names the `💰` replacement.
 
 ## 6. Business Logic Example
 
@@ -313,15 +315,15 @@ I io stdout
 # Bill id:int amount:money
 
 : process_tax:money amt:money
-    %* $ amt %1.15  // 15% Tax
+    💰* $ amt 💰1.15  // 15% Tax
 
 : main:int
     L b N Bill 1
     . S $ b id 0 101
-    . S $ b amount 0 %1000.00
+    . S $ b amount 0 💰1000.00
     L taxed map > b "amount" process_tax
     L total G $ taxed amount 0
-    L msg sc "Total with Tax: " %str > total
+    L msg sc "Total with Tax: " 💰str > total
     . ) @0 stdout sc > msg "\n"
     0
 ```

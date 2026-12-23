@@ -26,7 +26,7 @@ It compiles directly to highly-optimized LLVM IR via its native Rust backend, ac
 - **Pluggable Database Stack & Kubernetes Service Bindings:**
   - **Opt-In & 3rd-Party Drivers:** Pure-Rust async PostgreSQL (`pg` with verify-full TLS, connection pooling, and pinned transactions), SQLite (`sqlite`), and DuckDB analytics (`duckdb`) — all auto-linked from literal `connect` / `connect_binding` driver names — Kubernetes Service Bindings (`connect_binding`), plus dynamic 3rd-party `LlmDriverV1` C ABI plugins (`include/llmlang_driver.h`) via `I db load_driver`, `LLM_DB_DRIVER_PATH`, or `-I` `component.toml` `plugin`.
   - **Ergonomic Data Operations:** Named SQL parameters (`:name`), raw multiline SQL literals (`"""..."""`), row helpers (`db insert`, `db get`), row JSON (`jpo`/`jpa`, `:json` fields), and in-memory inner hash joins (`jn`), with raw SQL always available as the escape hatch.
-- **Business-First Primitives:** Exact 4-decimal fixed-point `money` arithmetic (`%+`, `%-`, `%*`, `%/`) kept strictly separate from IEEE 754 `f64` (with true `f64` FFI and explicit `I num to_money` / `to_float` conversions), value equality (`=`) on `str`/`bytes` plus `I str` Unicode case/diacritic folding (`eq_ci`, `eq_flat`, `eq_opts`, `fold`), functional pipelines (`map`, `flt`, `jn`), and TAI64 temporal logic.
+- **Business-First Primitives:** Exact 4-decimal fixed-point `money` arithmetic (`💰+`, `💰-`, `💰*`, `💰/`) kept strictly separate from IEEE 754 `f64` (with true `f64` FFI and explicit `I num to_money` / `to_float` conversions), value equality (`=`) on `str`/`bytes` plus `I str` Unicode case/diacritic folding (`eq_ci`, `eq_flat`, `eq_opts`, `fold`), functional pipelines (`map`, `flt`, `jn`), and TAI64 temporal logic.
 - **Native OpenTelemetry Auto-Instrumentation:** Tag any function with `M "otel" "span_name"` for automatic span entry/exit, timing, trace context propagation, and lock-free async MPSC emission to stdout or `OTEL_EXPORTER_OTLP_ENDPOINT`.
 - **AI-Agentic Ecosystem & Built-In Test Harness:** Ships a lightweight ~1 MB `llm-mcp` Model Context Protocol server (`--no-default-features`, no LLVM dependency) for structural AST search and deterministic semantic patching, plus colocated `M "test"` unit tests via `llmlang test`.
 
@@ -82,13 +82,13 @@ Precision math types (`money`) and automatic Struct-of-Arrays (SoA) layout mappi
 
 // Multiply price by 2
 : double_price:money p:money
-    %* $ p %2.00
+    💰* $ p 💰2.00
 
 : main:int
     // Allocate an SoA buffer for 3 products
     L p N Product 3
     . S $ p id 0 1
-    . S $ p price 0 %10.00
+    . S $ p price 0 💰10.00
 
     // Apply functional map and consume the original memory linearly
     L doubled map > p "price" double_price

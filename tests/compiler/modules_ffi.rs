@@ -292,8 +292,8 @@ X : read_fx:f64 doc:handle
 : main:int
     L doc @1 parse "{\"fx\":1.0825}"
     L r @1 read_fx $ doc
-    L usd @2 fx_usd %100.00 $ r
-    ? = $ usd %108.25 0 1
+    L usd @2 fx_usd 💰100.00 $ r
+    ? = $ usd 💰108.25 0 1
 "#;
     let mut parser = new_parser(Lexer::new(input), "fx.llm".to_string());
     let exprs = parser.parse_module().unwrap();

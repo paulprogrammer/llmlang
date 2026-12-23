@@ -26,7 +26,7 @@ I db query
     L bill N Bill 1
     . S $ bill number 0 "INV-7731"
     . S $ bill vendor 0 sc "Acme " "Industrial"
-    . S $ bill cents 0 %+ 612345 0
+    . S $ bill cents 0 💰+ 612345 0
     . S $ bill qty 0 * 3 4
     . S $ bill paid 0 = 1 0
     . S $ bill fx 0 1.0825

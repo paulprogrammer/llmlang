@@ -178,7 +178,7 @@ fn test_interface_ownership_markers() {
 fn test_return_types_declared_inferred_and_llmi() {
     use llmlang::compiler::ast::{FieldType, ParamType};
     // Declared return type parses and round-trips through PrettyExpr.
-    let module = parse_module("# Bill cents:money\nX : fee:money b:Bill rate:f64\n    %0.00\n");
+    let module = parse_module("# Bill cents:money\nX : fee:money b:Bill rate:f64\n    💰0.00\n");
     match &module[1] {
         Expr::Define(name, params, _, exported, ret_ty) => {
             assert_eq!(name, "fee");

@@ -27,12 +27,12 @@ I io stdout
     
     // 3. Money: 10.50 * 2
     L m1 105000 // 10.5000
-    L m2 %* $ m1 20000 // * 2.0000
-    . ) @0 stdout sc "Money (10.5 * 2): " sc %str $ m2 "\n"
+    L m2 💰* $ m1 20000 // * 2.0000
+    . ) @0 stdout sc "Money (10.5 * 2): " sc 💰str $ m2 "\n"
     
     // 4. Money Sum: 10.50 + 20.00
-    L m3 %+ $ m1 200000 // + 20.0000
-    . ) @0 stdout sc "Money Sum: " sc %str > m3 "\n"
+    L m3 💰+ $ m1 200000 // + 20.0000
+    . ) @0 stdout sc "Money Sum: " sc 💰str > m3 "\n"
     
     // 5. Time: Now + 3 days
     L t1 tn

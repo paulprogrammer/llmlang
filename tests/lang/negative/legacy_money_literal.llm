@@ -1,0 +1,5 @@
+// expect: E033
+// Pre-2.0 money literal; the error names the 💰 replacement.
+: main:int
+    L p %12.50
+    0

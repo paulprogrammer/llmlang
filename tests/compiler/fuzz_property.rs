@@ -81,15 +81,15 @@ fn gen_random_utf8(rng: &mut Rng, max_len: usize) -> String {
     const CHUNKS: &[&str] = &[
         " ", "\n", "\t", ":", "#", "X", "I", "L", "?", "match", "R", "N", "G", "S", "M", ".",
         "+", "-", "*", "/", "=", "<", "gt", "lt", "&", "|", "xor", "@0", "@1", "@2", "$", ">",
-        "~", "^", "!", "%", "jp", "jpo", "jpa", "ju", "jn", "map", "flt", "rt", "sr", "sc",
+        "~", "^", "!", "%", "💰", "jp", "jpo", "jpa", "ju", "jn", "map", "flt", "rt", "sr", "sc",
         "sp", "str", "int", "f64", "money", "bool", "bytes", "json", "handle", "\"", "\\",
-        "\"\"\"", "//", "`", "0", "42", "-1", "3.14", "%1.25", "foo", "bar_1", "a:int",
+        "\"\"\"", "//", "`", "0", "42", "-1", "3.14", "💰1.25", "foo", "bar_1", "a:int",
         "ü", "€", "\r",
     ];
     let count = 1 + rng.gen_range(max_len.max(1));
     let mut out = String::new();
     for _ in 0..count {
-        out.push_str(rng.pick(CHUNKS));
+        out.push_str(*rng.pick(CHUNKS));
         if rng.gen_range(4) == 0 {
             out.push(' ');
         }
@@ -101,10 +101,10 @@ fn gen_token_stream(rng: &mut Rng, len: usize) -> String {
     const TOKS: &[&str] = &[
         ":", "#", "X", "I", "L", "?", "match", "R", "N", "G", "S", "M", ".", "+", "-", "*", "/",
         "=", "<", "gt", "lt", "&", "|", "xor", "@0", "@1", "@2", "@3", "@4", "$", ">", "~", "^",
-        "!", "%", "jp", "jpo", "jpa", "ju", "jn", "map", "flt", "rt", "sr", "sc", "sp", "str",
+        "!", "%", "💰", "jp", "jpo", "jpa", "ju", "jn", "map", "flt", "rt", "sr", "sc", "sp", "str",
         "tn", "tns", "tg", "ts", "tz", "env", "fo", "hdr", "http", "srv",
         "main", "f", "x", "y", "z", "Row", "a",
-        "0", "1", "-7", "2.5", "\"ok\"", "\"\"\"raw\nline\"\"\"", "%0.50",
+        "0", "1", "-7", "2.5", "\"ok\"", "\"\"\"raw\nline\"\"\"", "💰0.50",
         "x:int", "s:str", "r:Row", "b:bytes", "j:json", "m:money", "d:f64",
     ];
     let mut out = String::new();
@@ -112,7 +112,7 @@ fn gen_token_stream(rng: &mut Rng, len: usize) -> String {
         if i > 0 {
             out.push(if rng.gen_range(6) == 0 { '\n' } else { ' ' });
         }
-        out.push_str(rng.pick(TOKS));
+        out.push_str(*rng.pick(TOKS));
     }
     out
 }
@@ -298,7 +298,7 @@ fn gen_valid_int_expr(rng: &mut Rng, locals: &[String], depth: usize) -> String 
     }
     match rng.gen_range(7) {
         0..=2 => {
-            let op = *rng.pick(&["+", "-", "*", "=", "<", "gt", "&", "|", "xor"]);
+            let op = *rng.pick(&["+", "-", "*", "%", "=", "<", "gt", "&", "|", "xor"]);
             let l = gen_valid_int_expr(rng, locals, depth + 1);
             let r = gen_valid_int_expr(rng, locals, depth + 1);
             format!("{} {} {}", op, l, r)
@@ -365,7 +365,7 @@ fn pretty_expr_roundtrip_properties() {
         // jpo, jpa, jn, flt, map
         "# Lhs k:int a:str\n# Rhs k:int b:str\n# Joined k:int a:str b:str\n: row_ops:str l:Lhs r:Rhs\n    L j jn $ l $ r \"k\" \"Joined\"\n    L one jpo $ j 0\n    . ? = sl $ one 0 \"empty\" $ one\n    jpa > j",
         // floats, money ops, trap/panic
-        ": fin:money p:f64\n    ^ + %12.50 %0.25 ! \"fail\"",
+        ": fin:money p:f64\n    ^ + 💰12.50 💰0.25 ! \"fail\"",
     ];
     for s in showcases {
         roundtrip_module(s);
@@ -399,7 +399,7 @@ fn fuzz_sql_params_never_panics() {
         let len = 1 + rng.gen_range(30);
         let mut sql = String::new();
         for _ in 0..len {
-            sql.push_str(rng.pick(TOKENS));
+            sql.push_str(*rng.pick(TOKENS));
         }
         let scan = sql_params::scan(&sql);
         let _ = sql_params::rewrite(&sql, "Params", &fields);

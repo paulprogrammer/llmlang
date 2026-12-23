@@ -21,17 +21,20 @@ I num money
 : div_int:int a:int b:int
     / $ a $ b
 
+: rem_int:int a:int b:int
+    % $ a $ b
+
 : add_money:money a:money b:money
-    %+ $ a $ b
+    💰+ $ a $ b
 
 : sub_money:money a:money b:money
-    %- $ a $ b
+    💰- $ a $ b
 
 : mul_money:money a:money b:money
-    %* $ a $ b
+    💰* $ a $ b
 
 : div_money:money a:money b:money
-    %/ $ a $ b
+    💰/ $ a $ b
 
 : main:int
     L p N Item 2
@@ -62,7 +65,16 @@ I num money
     L min64 - -9223372036854775807 1
     . ? = ^ @2 div_int $ min64 -1 -999 -999 0 ! "INT64_MIN / -1 did not trap"
 
-    // 5. Money %* must not wrap in 64 bits for $500,000 * $500,000
+    // 4b. Modulo truncates toward zero, matching `/`, and shares its traps
+    . ? = % 10 3 1 0 ! "10 % 3 failed"
+    . ? = @2 rem_int -7 3 -1 0 ! "-7 % 3 failed"
+    . ? = @2 rem_int 7 -3 1 0 ! "7 % -3 failed"
+    . ? = % + 4 6 4 2 0 ! "(4 + 6) % 4 failed"
+    . ? = % 💰10.50 💰3.00 💰1.50 0 ! "money modulo failed"
+    . ? = ^ @2 rem_int 10 0 -999 -999 0 ! "int rem 0 did not trap"
+    . ? = ^ @2 rem_int $ min64 -1 -999 -999 0 ! "INT64_MIN % -1 did not trap"
+
+    // 5. Money 💰* must not wrap in 64 bits for $500,000 * $500,000
     L m_500k @1 money "500000.00"
     L m_250b @1 money "250000000000.00"
     . ? = @2 mul_money $ m_500k $ m_500k $ m_250b 0 ! "money 128-bit mul failed"
@@ -72,10 +84,10 @@ I num money
     L m_max_near @1 money "922337203685477.5800"
     L m_min_near @1 money "-922337203685477.5800"
     L m_100b @1 money "100000000000.00"
-    . ? = ^ @2 add_money $ m_max_near %100.00 -999 -999 0 ! "money add overflow did not trap"
-    . ? = ^ @2 sub_money $ m_min_near %100.00 -999 -999 0 ! "money sub overflow did not trap"
+    . ? = ^ @2 add_money $ m_max_near 💰100.00 -999 -999 0 ! "money add overflow did not trap"
+    . ? = ^ @2 sub_money $ m_min_near 💰100.00 -999 -999 0 ! "money sub overflow did not trap"
     . ? = ^ @2 mul_money $ m_100b $ m_100b -999 -999 0 ! "money mul overflow did not trap"
-    . ? = ^ @2 div_money %10.00 %0.00 -999 -999 0 ! "money div 0 did not trap"
+    . ? = ^ @2 div_money 💰10.00 💰0.00 -999 -999 0 ! "money div 0 did not trap"
 
     // 7. Strict ju money unpack: reject saturation & excess precision
     . @0 clear
@@ -91,7 +103,7 @@ I num money
     . @0 clear
     L m_ok ju "{\"amt\":[1.5e2]}" "Amt"
     . ? = sl $ m_ok 1 0 ! "1.5e2 should unpack"
-    . ? = G $ m_ok amt 0 %150.00 0 ! "1.5e2 != 150.00"
+    . ? = G $ m_ok amt 0 💰150.00 0 ! "1.5e2 != 150.00"
 
     // 8. Async emission (oe 2) with dynamic heap strings must not UAF/double-free
     . oe 2 sc "security-test-span-" str 1 0 0

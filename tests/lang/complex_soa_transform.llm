@@ -3,7 +3,7 @@
 # Asset id:int qty:int price:money
 
 : discount_price:money p:money
-    %* $ p %0.90
+    💰* $ p 💰0.90
 
 : is_low_stock:bool id:int qty:int price:money
     < $ qty 10
@@ -12,13 +12,13 @@
     L inv N Asset 3
     . S $ inv id 0 101
     . S $ inv qty 0 5
-    . S $ inv price 0 %100.00
+    . S $ inv price 0 💰100.00
     . S $ inv id 1 102
     . S $ inv qty 1 20
-    . S $ inv price 1 %200.00
+    . S $ inv price 1 💰200.00
     . S $ inv id 2 103
     . S $ inv qty 2 8
-    . S $ inv price 2 %150.00
+    . S $ inv price 2 💰150.00
 
     L discounted map > inv "price" discount_price
     L low_stock flt > discounted is_low_stock
@@ -27,10 +27,10 @@
         0
         ! "Filter count mismatch"
 
-    . ? sr %str G $ low_stock price 0 "90.0000"
+    . ? sr 💰str G $ low_stock price 0 "90.0000"
         0
         ! "Item 101 price mismatch"
-    . ? sr %str G $ low_stock price 1 "135.0000"
+    . ? sr 💰str G $ low_stock price 1 "135.0000"
         0
         ! "Item 103 price mismatch"
     0

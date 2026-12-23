@@ -3,7 +3,7 @@
 # Product id:int score:int price:money
 
 : double_price:money p:money
-    %* $ p %2.00
+    💰* $ p 💰2.00
 
 : is_high_score:bool id:int score:int price:money
     gt $ score 500
@@ -12,15 +12,15 @@
     L p N Product 3
     . S $ p id 0 1
     . S $ p score 0 100
-    . S $ p price 0 %10.00
+    . S $ p price 0 💰10.00
     . S $ p id 1 2
     . S $ p score 1 600
-    . S $ p price 1 %20.00
+    . S $ p price 1 💰20.00
     . S $ p id 2 3
     . S $ p score 2 400
-    . S $ p price 2 %30.00
+    . S $ p price 2 💰30.00
     L doubled map > p "price" double_price
-    . ? = G $ doubled price 1 %40.00
+    . ? = G $ doubled price 1 💰40.00
         0
         ! "Map failed"
     L high flt > doubled is_high_score
@@ -30,7 +30,7 @@
     . ? = G $ high id 0 2
         0
         ! "Filter content failed"
-    . ? sr %str G $ high price 0 "40.0000"
+    . ? sr 💰str G $ high price 0 "40.0000"
         0
         ! "MoneyStr failed"
     L home env "HOME"

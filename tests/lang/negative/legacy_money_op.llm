@@ -1,0 +1,7 @@
+// expect: E033
+// Pre-2.0 money operator; the error names the 💰 replacement.
+: total:money a:money b:money
+    %+ $ a $ b
+
+: main:int
+    0

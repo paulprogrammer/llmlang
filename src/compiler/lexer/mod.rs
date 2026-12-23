@@ -54,7 +54,8 @@ pub enum Token {
     ChanRecv,  // crecv
     ChanRecvTimeout, // crecv_to
     ChanClose, // cclose
-    Money,     // %
+    Money,     // 💰
+    Rem,       // % (truncated remainder)
     Panic,     // !
     Trap,      // ^
     TimeNow,   // tn
@@ -150,7 +151,11 @@ impl Lexer {
             '`' => Token::Bang,
             '(' => Token::Read,
             ')' => Token::Write,
-            '%' => Token::Money,
+            '💰' => Token::Money,
+            '%' => {
+                self.reject_legacy_money()?;
+                Token::Rem
+            }
             '^' => self.lex_trap_or_debruijn()?,
             '"' => self.lex_string()?,
             '0'..='9' => self.lex_number(ch)?,
@@ -159,6 +164,44 @@ impl Lexer {
         };
         self.token_end = self.byte_offset(self.pos);
         Ok(tok)
+    }
+
+    /// Before 2.0, `%` was the money prefix. Read as modulo, `%+ a b` would take
+    /// `+ a b` as its dividend and run on into the next expression, so the glued
+    /// forms are errors that name the replacement. `str` is caught when spaced
+    /// too, since text is never a valid modulo operand.
+    fn reject_legacy_money(&self) -> Result<(), CompileError> {
+        let rest = &self.input[self.pos..];
+        let form: String = match rest.first() {
+            Some('/') if rest.get(1) == Some(&'/') => return Ok(()), // `%// comment`
+            Some(c) if matches!(c, '+' | '-' | '*' | '/') => c.to_string(),
+            Some(c) if c.is_ascii_digit() => {
+                rest.iter().take_while(|c| c.is_ascii_digit() || **c == '.').collect()
+            }
+            _ => {
+                let word: String = rest
+                    .iter()
+                    .skip_while(|c| c.is_whitespace())
+                    .take_while(|c| c.is_alphanumeric() || **c == '_')
+                    .collect();
+                if word != "str" {
+                    return Ok(());
+                }
+                word
+            }
+        };
+        // No modulo hint where the spaced form would be invalid too (text, f64).
+        let modulo_hint = if form == "str" || form.contains('.') {
+            String::new()
+        } else {
+            format!("; for modulo, put a space after '%': '% {}'", form)
+        };
+        Err(CompileError::with_message(
+            "E033",
+            format!("'%{}' is pre-2.0 money syntax; money is now '💰{}'{}", form, form, modulo_hint),
+            &self.filename,
+            self.token_line,
+        ))
     }
 
     fn lex_arity_token(&mut self, default: Token) -> Result<Token, CompileError> {

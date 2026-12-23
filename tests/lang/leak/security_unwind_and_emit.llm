@@ -13,6 +13,11 @@
     L q / 100 $ denom
     + $ q sl $ tmp
 
+: rem_with_temp:int denom:int i:int
+    L tmp sc "held-before-rem-" str $ i
+    L q % 100 $ denom
+    + $ q sl $ tmp
+
 : main:int
     L n N Note 1
     . S $ n label 0 sc "initial-" str 0
@@ -24,6 +29,10 @@
     // Trap div-by-zero with a live heap string in the same frame
     L b ^ @2 div_with_temp 0 2 88
     . ? = $ b 88 0 ! "expected div trap"
+
+    // Same for modulo-by-zero
+    L c ^ @2 rem_with_temp 0 2 77
+    . ? = $ c 77 0 ! "expected rem trap"
 
     // Exercise oe (file target /dev/null) with dynamic heap strings (0 reachable bytes at exit)
     . oe 4 "/dev/null" sc "audit-span-" str 1 0
