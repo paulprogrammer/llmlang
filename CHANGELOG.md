@@ -2,6 +2,11 @@
 
 All notable changes to llmlang. Versions follow [SemVer](https://semver.org/) (see `docs/design/release-and-soak.md`); entries are grouped by kind, newest release first. Commit hashes point at the change itself.
 
+## [2.0.1] - 2026-12-23
+
+### Fixed
+- **Exact decimal parsing for `💰` money literals.** Parsed decimal money literals directly from source digits into 4-decimal fixed-point `i64` values instead of multiplying an `f64` by `10000.0` and truncating (which compiled values like `💰19.99`, `💰0.57`, and `💰1.13` to `19.9899`, `0.5699`, and `1.1299`). Literals with more than 4 decimal places or exceeding `i64` bounds now fail at compile time with `E001`. (`f05cff2`)
+
 ## [2.0.0] - 2026-12-22
 
 Major release adding a modulo operator on `%` and moving `money` syntax to `💰`. Everything else frozen in `1.x` carries over unchanged into the `2.x` contract (`STABILITY.md`).
