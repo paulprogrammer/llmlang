@@ -1,0 +1,107 @@
+// Prompt: Write an llmlang program parsing [section] INI files line-by-line via sf and ss, stripping full-line and inline ';'/'#' comments, tracking active section headers, looking up section+key values cleanly, and rejecting unclosed/empty section headers, orphan keys, missing '=', or missing keys with err code 400.
+
+I io stdout
+I err code
+I err fail
+I err clear
+
+// Prompt: Return the substring of s immediately after delimiter at idx of byte length dlen.
+: sf_tail:str s:str idx:int dlen:int
+    L start + $ idx $ dlen
+    ss $ s $ start - sl $ s $ start
+
+// Prompt: Recursively trim leading spaces, tabs, and carriage returns from s.
+: trim_left:str s:str
+    . ? = sl $ s 0 R "" 0
+    L c0 ss $ s 0 1
+    . ? | = $ c0 " " | = $ c0 "\t" = $ c0 "\r" R @1 trim_left ss $ s 1 - sl $ s 1 0
+    $ s
+
+// Prompt: Recursively trim trailing spaces, tabs, and carriage returns from s.
+: trim_right:str s:str
+    L n sl $ s
+    . ? = $ n 0 R "" 0
+    L cl ss $ s - $ n 1 1
+    . ? | = $ cl " " | = $ cl "\t" = $ cl "\r" R @1 trim_right ss $ s 0 - $ n 1 0
+    $ s
+
+// Prompt: Trim leading and trailing ASCII spaces, tabs, and carriage returns from s.
+: trim_ws:str s:str
+    @1 trim_right @1 trim_left $ s
+
+// Prompt: Trim line s and strip full-line ';'/'#' comments or inline " ;" / " #" comments via sf.
+: strip_inline_comment:str s:str
+    L t @1 trim_ws $ s
+    . ? = sl $ t 0 R "" 0
+    L lead ss $ t 0 1
+    . ? | = $ lead ";" = $ lead "#" R "" 0
+    L c_semi sf $ t " ;"
+    L c_hash sf $ t " #"
+    L cut ? lt $ c_semi 0 $ c_hash ? lt $ c_hash 0 $ c_semi ? lt $ c_semi $ c_hash $ c_semi $ c_hash
+    . ? lt $ cut 0 R $ t 0
+    @1 trim_ws ss $ t 0 $ cut
+
+// Prompt: Parse a "[name]" section header line using sf "]", returning trimmed section name or "" with err 400 on malformed syntax.
+: parse_section_header:str line:str
+    L cl sf $ line "]"
+    . ? = $ cl - sl $ line 1 0 . @2 fail 400 "ini: unclosed or trailing text in section header" R ""
+    L inner @1 trim_ws ss $ line 1 - $ cl 1
+    . ? = sl $ inner 0 . @2 fail 400 "ini: empty section name" R "" 0
+    . ? gt sf $ inner "[" -1 . @2 fail 400 "ini: nested '[' in section name" R "" 0
+    . @0 clear
+    R $ inner
+
+// Prompt: Recursively split INI doc on "\n" via sf, tracking cur_sec, stripping comments, and returning value for want_sec/want_key or "" with err 400.
+: lookup_ini_loop:str doc:str cur_sec:str want_sec:str want_key:str
+    L nl sf $ doc "\n"
+    L has_more gt $ nl -1
+    L raw_line ? $ has_more ss $ doc 0 $ nl $ doc
+    L line @1 strip_inline_comment $ raw_line
+    L rest_doc ? $ has_more @3 sf_tail $ doc $ nl 1 ""
+    . ? = sl $ line 0
+        ? $ has_more R @4 lookup_ini_loop $ rest_doc $ cur_sec $ want_sec $ want_key . @2 fail 400 "ini: key not found" R ""
+        0
+    . ? = ss $ line 0 1 "["
+        L nxt_sec @1 parse_section_header $ line
+        . ? gt @0 code 0 R "" 0
+        ? $ has_more R @4 lookup_ini_loop $ rest_doc $ nxt_sec $ want_sec $ want_key . @2 fail 400 "ini: key not found" R ""
+        0
+    . ? = sl $ cur_sec 0 . @2 fail 400 "ini: key before any section header" R "" 0
+    L eq_i sf $ line "="
+    . ? lt $ eq_i 0 . @2 fail 400 "ini: missing '=' in entry" R "" 0
+    L k @1 trim_ws ss $ line 0 $ eq_i
+    . ? = sl $ k 0 . @2 fail 400 "ini: empty key name" R "" 0
+    L v @1 trim_ws @3 sf_tail $ line $ eq_i 1
+    . ? & = $ cur_sec $ want_sec = $ k $ want_key . @0 clear R $ v 0
+    ? $ has_more @4 lookup_ini_loop $ rest_doc $ cur_sec $ want_sec $ want_key . @2 fail 400 "ini: key not found" ""
+
+// Prompt: Look up key want_key under section want_sec in INI document doc, setting err 400 and returning "" on invalid inputs or malformed INI.
+: lookup_ini:str doc:str want_sec:str want_key:str
+    . ? | = $ doc 0 | = $ want_sec 0 = $ want_key 0 . @2 fail 400 "ini: null input" R "" 0
+    . @0 clear
+    @4 lookup_ini_loop $ doc "" $ want_sec $ want_key
+
+// Prompt: Verify multi-section INI lookup, inline/full comment stripping, disambiguated section keys, and err 400 error cases, returning 0.
+: main:int
+    L ini "; service config\n[server]\nhost = 0.0.0.0 ; bind all\nport = 8080 # default\n\n[database]\ndsn = postgres://user:pass@localhost/app?ssl=true\n[alpha]\nmode = fast\n[beta]\nmode = safe\n"
+    L h @3 lookup_ini $ ini "server" "host"
+    . ? = $ h "0.0.0.0" 0 ! sc "host mismatch: " $ h
+    . ? = @3 lookup_ini $ ini "server" "port" "8080" 0 ! "port mismatch"
+    L dsn @3 lookup_ini $ ini "database" "dsn"
+    . ? = $ dsn "postgres://user:pass@localhost/app?ssl=true" 0 ! sc "dsn mismatch: " $ dsn
+    . ? = @3 lookup_ini $ ini "alpha" "mode" "fast" 0 ! "alpha mode mismatch"
+    . ? = @3 lookup_ini $ ini "beta" "mode" "safe" 0 ! "beta mode mismatch"
+
+    . ? = @3 lookup_ini "[broken\nk=v" "broken" "k" "" 0 ! "unclosed header must fail"
+    . ? = @0 code 400 0 ! "unclosed header must set err 400"
+    . ? = @3 lookup_ini "[]\nk=v" "" "k" "" 0 ! "empty section must fail"
+    . ? = @0 code 400 0 ! "empty section must set err 400"
+    . ? = @3 lookup_ini "orphan = 1" "s" "orphan" "" 0 ! "orphan key must fail"
+    . ? = @0 code 400 0 ! "orphan key must set err 400"
+    . ? = @3 lookup_ini "[s]\nbadline" "s" "badline" "" 0 ! "missing '=' must fail"
+    . ? = @0 code 400 0 ! "missing '=' must set err 400"
+    . ? = @3 lookup_ini $ ini "server" "missing" "" 0 ! "missing key must fail"
+    . ? = @0 code 400 0 ! "missing key must set err 400"
+
+    . ) @0 stdout sc "host=" sc > h sc " dsn=" sc > dsn "\n"
+    0

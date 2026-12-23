@@ -1,0 +1,124 @@
+// Prompt: Write an llmlang program defining a PasswdEntry shape (user:str, pass:str, uid:int, gid:int, gecos:str, home:str, shell:str) that parses colon-delimited /etc/passwd lines and looks up entries across multi-line documents using sf and ss (skipping blank and # comment lines), setting err code 400 on missing/extra fields, empty username, invalid uid/gid, or missing user, and verifying all cases in main.
+
+I io stdout
+I err code
+I err fail
+I err clear
+I num int
+
+# PasswdEntry user:str pass:str uid:int gid:int gecos:str home:str shell:str
+
+// Prompt: Return the substring of s immediately after delimiter at idx of byte length dlen.
+: sf_tail:str s:str idx:int dlen:int
+    L start + $ idx $ dlen
+    ss $ s $ start - sl $ s $ start
+
+// Prompt: Remove a single trailing carriage return ('\r') from line s if present.
+: strip_cr:str s:str
+    L n sl $ s
+    . ? = $ n 0 R "" 0
+    ? = ss $ s - $ n 1 1 "\r" ss $ s 0 - $ n 1 $ s
+
+// Prompt: Parse a single 7-field colon-delimited /etc/passwd line into PasswdEntry, returning 0 with err 400 if malformed.
+: parse_passwd_line:PasswdEntry raw_line:str
+    . ? = $ raw_line 0 . @2 fail 400 "passwd: null line" R 0 0
+    L line @1 strip_cr $ raw_line
+    . ? = sl $ line 0 . @2 fail 400 "passwd: empty line" R 0 0
+
+    L c0 sf $ line ":"
+    . ? lt $ c0 0 . @2 fail 400 "passwd: missing field 1" R 0 0
+    L user ss $ line 0 $ c0
+    . ? = sl $ user 0 . @2 fail 400 "passwd: empty username" R 0 0
+    L r1 @3 sf_tail $ line $ c0 1
+
+    L c1 sf $ r1 ":"
+    . ? lt $ c1 0 . @2 fail 400 "passwd: missing field 2" R 0 0
+    L pass ss $ r1 0 $ c1
+    L r2 @3 sf_tail $ r1 $ c1 1
+
+    L c2 sf $ r2 ":"
+    . ? lt $ c2 0 . @2 fail 400 "passwd: missing field 3" R 0 0
+    L uid_s ss $ r2 0 $ c2
+    . ? = sl $ uid_s 0 . @2 fail 400 "passwd: empty uid" R 0 0
+    L uid @1 int $ uid_s
+    . ? | gt @0 code 0 lt $ uid 0 . @2 fail 400 "passwd: invalid uid" R 0 0
+    L r3 @3 sf_tail $ r2 $ c2 1
+
+    L c3 sf $ r3 ":"
+    . ? lt $ c3 0 . @2 fail 400 "passwd: missing field 4" R 0 0
+    L gid_s ss $ r3 0 $ c3
+    . ? = sl $ gid_s 0 . @2 fail 400 "passwd: empty gid" R 0 0
+    L gid @1 int $ gid_s
+    . ? | gt @0 code 0 lt $ gid 0 . @2 fail 400 "passwd: invalid gid" R 0 0
+    L r4 @3 sf_tail $ r3 $ c3 1
+
+    L c4 sf $ r4 ":"
+    . ? lt $ c4 0 . @2 fail 400 "passwd: missing field 5" R 0 0
+    L gecos ss $ r4 0 $ c4
+    L r5 @3 sf_tail $ r4 $ c4 1
+
+    L c5 sf $ r5 ":"
+    . ? lt $ c5 0 . @2 fail 400 "passwd: missing field 6" R 0 0
+    L home ss $ r5 0 $ c5
+    L shell @3 sf_tail $ r5 $ c5 1
+    . ? gt sf $ shell ":" -1 . @2 fail 400 "passwd: extra colon in record" R 0 0
+
+    . @0 clear
+    L out N PasswdEntry 1
+    . S $ out user 0 $ user
+    . S $ out pass 0 $ pass
+    . S $ out uid 0 $ uid
+    . S $ out gid 0 $ gid
+    . S $ out gecos 0 $ gecos
+    . S $ out home 0 $ home
+    . S $ out shell 0 $ shell
+    R $ out
+
+// Prompt: Recursively scan lines of multi-line /etc/passwd doc via sf "\n", skipping blank and '#' comment lines, returning the PasswdEntry for want_user or 0 with err 400.
+: find_user_loop:PasswdEntry doc:str want_user:str
+    . ? | = $ doc 0 = $ want_user 0 . @2 fail 400 "passwd: null input" R 0 0
+    L nl sf $ doc "\n"
+    L has_more gt $ nl -1
+    L raw_line ? $ has_more ss $ doc 0 $ nl $ doc
+    L line @1 strip_cr $ raw_line
+    L rest_doc ? $ has_more @3 sf_tail $ doc $ nl 1 ""
+    L skip | = sl $ line 0 = ss $ line 0 1 "#"
+    . ? $ skip
+        ? $ has_more R @2 find_user_loop $ rest_doc $ want_user . @2 fail 400 "passwd: user not found" R 0
+        0
+    L ent @1 parse_passwd_line $ line
+    . ? = $ ent 0 R 0 0
+    . ? = G $ ent user 0 $ want_user R $ ent 0
+    ? $ has_more @2 find_user_loop $ rest_doc $ want_user . @2 fail 400 "passwd: user not found" 0
+
+// Prompt: Verify single-line parsing, empty GECOS, multi-line comment-skipping lookup, and err 400 malformed/missing-user rejections, returning 0.
+: main:int
+    L r1 @1 parse_passwd_line "root:x:0:0:root:/root:/bin/bash"
+    . ? = G $ r1 user 0 "root" 0 ! "root user mismatch"
+    . ? = G $ r1 uid 0 0 0 ! "root uid mismatch"
+    . ? = G $ r1 shell 0 "/bin/bash" 0 ! "root shell mismatch"
+
+    L r2 @1 parse_passwd_line "nobody:x:65534:65534::/nonexistent:/usr/sbin/nologin"
+    . ? = G $ r2 gecos 0 "" 0 ! "nobody empty gecos mismatch"
+    . ? = G $ r2 uid 0 65534 0 ! "nobody uid mismatch"
+
+    L doc "# system users\n\nroot:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000:Alice Smith,,,:/home/alice:/bin/zsh\r\nnobody:x:65534:65534::/nonexistent:/usr/sbin/nologin"
+    L al @2 find_user_loop $ doc "alice"
+    . ? = G $ al uid 0 1000 0 ! "alice uid mismatch"
+    . ? = G $ al gecos 0 "Alice Smith,,," 0 ! "alice gecos mismatch"
+    . ? = G $ al home 0 "/home/alice" 0 ! "alice home mismatch"
+    . ? = G $ al shell 0 "/bin/zsh" 0 ! "alice shell mismatch"
+
+    . ? = @1 parse_passwd_line "root:x:0:0" 0 0 ! "too few fields must fail"
+    . ? = @0 code 400 0 ! "too few fields must set err 400"
+    . ? = @1 parse_passwd_line "a:b:1:2:c:d:e:extra" 0 0 ! "extra colon must fail"
+    . ? = @0 code 400 0 ! "extra colon must set err 400"
+    . ? = @1 parse_passwd_line "bob:x:abc:100::/home/bob:/bin/sh" 0 0 ! "non-numeric uid must fail"
+    . ? = @0 code 400 0 ! "non-numeric uid must set err 400"
+    . ? = @1 parse_passwd_line ":x:1:1::/:/bin/sh" 0 0 ! "empty username must fail"
+    . ? = @0 code 400 0 ! "empty username must set err 400"
+    . ? = @2 find_user_loop $ doc "ghost" 0 0 ! "missing user must fail"
+    . ? = @0 code 400 0 ! "missing user must set err 400"
+
+    . ) @0 stdout sc "alice uid=" sc str G $ al uid 0 sc " shell=" sc G $ al shell 0 "\n"
+    0
