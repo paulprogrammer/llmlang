@@ -1,0 +1,107 @@
+// Prompt: Write an llmlang program implementing a stack-based Reverse Polish Notation (RPN) integer calculator using an SoA IntStack shape, supporting +, -, *, /, %, neg, dup, swap, and signed integer literals, setting err code 400 on underflow, overflow, division by zero, bad tokens, or non-unit final depth, with main verifying expressions and error cases.
+
+I io stdout
+I err code
+I err fail
+I err clear
+I num int
+I bytes from_str
+I bytes at
+I bytes len
+
+# IntStack val:int
+
+// Prompt: Recursively advance pos past ASCII space bytes (32) in buf[pos..blen].
+: skip_spaces:int buf:bytes blen:int pos:int
+    . ? = lt $ pos $ blen 0 R $ pos 0
+    ? = @2 at $ buf $ pos 32 @3 skip_spaces $ buf $ blen + $ pos 1 $ pos
+
+// Prompt: Recursively advance pos to the next ASCII space byte (32) or blen in buf[pos..blen].
+: scan_tok_end:int buf:bytes blen:int pos:int
+    . ? = lt $ pos $ blen 0 R $ pos 0
+    . ? = @2 at $ buf $ pos 32 R $ pos 0
+    @3 scan_tok_end $ buf $ blen + $ pos 1
+
+// Prompt: Pop two operands from stk at depth, apply binary operator op (+, -, *, /, %), push result, and return new depth or -1 with err code 400.
+: apply_binop:int stk:IntStack depth:int op:str
+    . ? lt $ depth 2 . @2 fail 400 "rpn: stack underflow" R -1 0
+    L lhs G $ stk val - $ depth 2
+    L rhs G $ stk val - $ depth 1
+    . ? & | = $ op "/" = $ op "%" = $ rhs 0 . @2 fail 400 "rpn: division by zero" R -1 0
+    L res ? = $ op "+" + $ lhs $ rhs
+        ? = $ op "-" - $ lhs $ rhs
+        ? = $ op "*" * $ lhs $ rhs
+        ? = $ op "/" / $ lhs $ rhs
+        % $ lhs $ rhs
+    . S $ stk val - $ depth 2 $ res
+    R - $ depth 1
+
+// Prompt: Return 1 if tok is one of the supported binary RPN operators (+, -, *, /, %), and 0 otherwise.
+: is_binop:bool tok:str
+    | | = $ tok "+" = $ tok "-" | = $ tok "*" | = $ tok "/" = $ tok "%"
+
+// Prompt: Apply stack operator (neg, dup, swap) or push decimal integer tok onto stk at depth, returning new depth or -1 with err code 400.
+: apply_atom:int stk:IntStack depth:int tok:str
+    . ? = $ tok "neg"
+        . ? lt $ depth 1 . @2 fail 400 "rpn: neg underflow" R -1 0
+        . S $ stk val - $ depth 1 - 0 G $ stk val - $ depth 1
+        R $ depth
+        0
+    . ? = $ tok "dup"
+        . ? lt $ depth 1 . @2 fail 400 "rpn: dup underflow" R -1 0
+        . ? = lt $ depth 64 0 . @2 fail 400 "rpn: stack overflow" R -1 0
+        . S $ stk val $ depth G $ stk val - $ depth 1
+        R + $ depth 1
+        0
+    . ? = $ tok "swap"
+        . ? lt $ depth 2 . @2 fail 400 "rpn: swap underflow" R -1 0
+        L top_v G $ stk val - $ depth 1
+        . S $ stk val - $ depth 1 G $ stk val - $ depth 2
+        . S $ stk val - $ depth 2 > top_v
+        R $ depth
+        0
+    L parsed @1 int $ tok
+    . ? gt @0 code 0 R -1 0
+    . ? = lt $ depth 64 0 . @2 fail 400 "rpn: stack overflow" R -1 0
+    . S $ stk val $ depth $ parsed
+    R + $ depth 1
+
+// Prompt: Recursively scan and evaluate whitespace-delimited RPN tokens from expr/buf starting at pos, returning final value or 0 with err code 400.
+: eval_rpn_loop:int expr:str buf:bytes blen:int pos:int stk:IntStack depth:int
+    L tok_start @3 skip_spaces $ buf $ blen $ pos
+    . ? = lt $ tok_start $ blen 0
+        R ? = $ depth 1 G $ stk val 0 . @2 fail 400 "rpn: invalid final stack depth" 0
+        0
+    L tok_end @3 scan_tok_end $ buf $ blen $ tok_start
+    L tok ss $ expr $ tok_start - $ tok_end $ tok_start
+    L next_d ? @1 is_binop $ tok @3 apply_binop $ stk $ depth $ tok @3 apply_atom $ stk $ depth $ tok
+    . ? lt $ next_d 0 R 0 0
+    @6 eval_rpn_loop $ expr $ buf $ blen $ tok_end $ stk $ next_d
+
+// Prompt: Evaluate whitespace-delimited RPN expression expr, returning integer result or 0 with err code 400 on syntax, stack, or arithmetic errors.
+: eval_rpn:int expr:str
+    . ? = $ expr 0 . @2 fail 400 "rpn: null expression" R 0 0
+    . @0 clear
+    L stk N IntStack 64
+    L buf @1 from_str $ expr
+    @6 eval_rpn_loop $ expr $ buf @1 len $ buf 0 $ stk 0
+
+// Prompt: Verify RPN arithmetic, stack ops (neg/dup/swap), negative integers, and err 400 error handling, printing sample results and returning 0.
+: main:int
+    . ? = @1 eval_rpn "3 4 + 2 * 7 /" 2 0 ! "rpn(3 4 + 2 * 7 /) != 2"
+    . ? = @1 eval_rpn "5 1 2 + 4 * + 3 -" 14 0 ! "rpn(5 1 2 + 4 * + 3 -) != 14"
+    . ? = @1 eval_rpn "10 3 %" 1 0 ! "rpn(10 3 %) != 1"
+    . ? = @1 eval_rpn "7 dup * neg" -49 0 ! "rpn(7 dup * neg) != -49"
+    . ? = @1 eval_rpn "9 2 swap - -3 +" -10 0 ! "rpn(9 2 swap - -3 +) != -10"
+    . ? = @1 eval_rpn "" 0 0 ! "empty should fail"
+    . ? = @0 code 400 0 ! "empty should set err 400"
+    . ? = @1 eval_rpn "1 +" 0 0 ! "underflow should fail"
+    . ? = @0 code 400 0 ! "underflow should set err 400"
+    . ? = @1 eval_rpn "1 2" 0 0 ! "leftover operands should fail"
+    . ? = @0 code 400 0 ! "leftover operands should set err 400"
+    . ? = @1 eval_rpn "8 0 /" 0 0 ! "div zero should fail"
+    . ? = @0 code 400 0 ! "div zero should set err 400"
+    . ? = @1 eval_rpn "foo" 0 0 ! "bad token should fail"
+    . ? = @0 code 400 0 ! "bad token should set err 400"
+    . ) @0 stdout sc "rpn(5 1 2 + 4 * + 3 -)=" sc str @1 eval_rpn "5 1 2 + 4 * + 3 -" "\n"
+    0

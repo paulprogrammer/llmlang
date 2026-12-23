@@ -1,0 +1,89 @@
+// Prompt: Write an llmlang program demonstrating fixed-point money multiplication (💰*) and division (💰/) with 4 decimal places, 128-bit intermediate precision, truncation toward zero, symmetric half-away-from-zero cent rounding, ^ trap recovery for overflow and zero division via a MoneyBox shape, percent_of and ratio_percent helpers, and verifying all cases plus err 400 handling in main.
+
+I io stdout
+I err code
+I err fail
+I err clear
+
+# MoneyBox val:money
+
+// Prompt: Round a 4-decimal money value m to the nearest cent (💰0.01) half-away-from-zero using % modulo on money.
+: round_to_cent:money m:money
+    L rem % $ m 💰0.01
+    L base 💰- $ m $ rem
+    . ? lt $ m 💰0.00
+        R ? gt $ rem 💰-0.0050 $ base 💰- $ base 💰0.01
+        0
+    ? lt $ rem 💰0.0050 $ base 💰+ $ base 💰0.01
+
+// Prompt: Compute 💰* a b into out[0] and return 1, trapping on 64-bit signed money overflow.
+: try_mul_box:int a:money b:money out:MoneyBox
+    . S $ out val 0 💰* $ a $ b
+    1
+
+// Prompt: Compute 💰/ a b into out[0] and return 1, trapping on division by zero or 64-bit overflow.
+: try_div_box:int a:money b:money out:MoneyBox
+    . S $ out val 0 💰/ $ a $ b
+    1
+
+// Prompt: Multiply money values a and b safely using ^ trap recovery, clearing err on success or setting err 400 and returning 💰0.00 on overflow.
+: safe_mul:money a:money b:money
+    L box N MoneyBox 1
+    L ok ^ @3 try_mul_box $ a $ b $ box 0
+    . ? = $ ok 0 . @2 fail 400 "money: multiplication overflow" R 💰0.00 0
+    . @0 clear
+    G $ box val 0
+
+// Prompt: Divide money a by b safely using ^ trap recovery, clearing err on success or setting err 400 and returning 💰0.00 on zero divisor or overflow.
+: safe_div:money a:money b:money
+    L box N MoneyBox 1
+    L ok ^ @3 try_div_box $ a $ b $ box 0
+    . ? = $ ok 0 . @2 fail 400 "money: division by zero or overflow" R 💰0.00 0
+    . @0 clear
+    G $ box val 0
+
+// Prompt: Compute pct% of amt as 💰/ (💰* amt pct) 💰100.00 to preserve 4-decimal precision before dividing by 100, propagating err 400 on trap.
+: percent_of:money amt:money pct:money
+    L prod @2 safe_mul $ amt $ pct
+    . ? gt @0 code 0 R 💰0.00 0
+    @2 safe_div $ prod 💰100.00
+
+// Prompt: Express part as a percentage of whole using 💰/ (💰* part 💰100.00) whole to minimize truncation error, setting err 400 if whole is zero or overflow occurs.
+: ratio_percent:money part:money whole:money
+    L scaled @2 safe_mul $ part 💰100.00
+    . ? gt @0 code 0 R 💰0.00 0
+    @2 safe_div $ scaled $ whole
+
+// Prompt: Verify exact 💰*, 4th-decimal truncation toward zero, 💰/, 128-bit precision, cent rounding, precision order of ops, and ^ trap recovery with err 400, returning 0.
+: main:int
+    . ? = 💰* 💰19.99 💰3.00 💰59.97 0 ! "19.99 * 3.00 != 59.97"
+    . ? = 💰* 💰0.0003 💰0.50 💰0.0001 0 ! "positive sub-cent truncation failed"
+    . ? = 💰* 💰-0.0003 💰0.50 💰-0.0001 0 ! "negative sub-cent truncation failed"
+    . ? = 💰/ 💰100.00 💰3.00 💰33.3333 0 ! "100 / 3 != 33.3333"
+    . ? = 💰/ 💰108.25 💰1.0825 💰100.00 0 ! "108.25 / 1.0825 != 100.00"
+    . ? = 💰/ 💰-1.00 💰3.00 💰-0.3333 0 ! "-1 / 3 != -0.3333"
+    . ? = 💰* 💰500000.00 💰500000.00 💰250000000000.00 0 ! "128-bit mul failed"
+    . ? = 💰/ 💰250000000000.00 💰500000.00 💰500000.00 0 ! "128-bit div failed"
+
+    . ? = @1 round_to_cent 💰12.3450 💰12.35 0 ! "round_to_cent(12.3450)"
+    . ? = @1 round_to_cent 💰12.3449 💰12.34 0 ! "round_to_cent(12.3449)"
+    . ? = @1 round_to_cent 💰-12.3450 💰-12.35 0 ! "round_to_cent(-12.3450)"
+    . ? = @1 round_to_cent 💰-12.3449 💰-12.34 0 ! "round_to_cent(-12.3449)"
+
+    L tax_exact @2 percent_of 💰125.00 💰8.25
+    . ? = $ tax_exact 💰10.3125 0 ! "8.25% of 125.00 != 10.3125"
+    . ? = @1 round_to_cent $ tax_exact 💰10.31 0 ! "rounded tax != 10.31"
+    L pct_mul_first @2 ratio_percent 💰1.00 💰3.00
+    L pct_div_first 💰* 💰/ 💰1.00 💰3.00 💰100.00
+    . ? = $ pct_mul_first 💰33.3333 0 ! "ratio_percent(1, 3) != 33.3333"
+    . ? = $ pct_div_first 💰33.3300 0 ! "div-first contrast != 33.3300"
+
+    . ? = @2 safe_div 💰10.00 💰0.00 💰0.00 0 ! "div zero must return 0.00"
+    . ? = @0 code 400 0 ! "div zero must set err 400"
+    . ? = @2 safe_mul 💰100000000000.00 💰100000000000.00 💰0.00 0 ! "mul overflow must return 0.00"
+    . ? = @0 code 400 0 ! "mul overflow must set err 400"
+    . ? = @2 safe_div 💰1000000000000.00 💰0.0001 💰0.00 0 ! "div overflow must return 0.00"
+    . ? = @0 code 400 0 ! "div overflow must set err 400"
+
+    . ) @0 stdout sc "tax=" sc 💰str $ tax_exact sc " ratio=" sc 💰str $ pct_mul_first sc " (div_first=" sc 💰str $ pct_div_first ")\n"
+    0

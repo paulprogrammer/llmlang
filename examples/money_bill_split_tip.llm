@@ -1,0 +1,105 @@
+// Prompt: Write an llmlang program implementing restaurant bill tax/tip totals, exact equal-diners splitting into EqualSplit (per_person, remainder, grand_total), and proportional WeightedBill splitting using 💰* and 💰/ with exact cent conservation, setting err code 400 on invalid inputs and verifying all cases in main.
+
+I io stdout
+I err code
+I err fail
+I err clear
+
+# EqualSplit per_person:money remainder:money grand_total:money
+# WeightedBill weight:money share:money
+
+// Prompt: Convert a non-negative integer count n to a money scalar at scale 10000 (n * 💰1.00).
+: int_to_money:money n:int
+    💰+ * $ n 10000 💰0.00
+
+// Prompt: Round a money amount half-away-from-zero to whole cents (💰0.01).
+: round_cent:money m:money
+    L rem % $ m 💰0.01
+    L base 💰- $ m $ rem
+    . ? lt $ m 💰0.00
+        R ? gt $ rem 💰-0.0050 $ base 💰- $ base 💰0.01
+        0
+    ? lt $ rem 💰0.0050 $ base 💰+ $ base 💰0.01
+
+// Prompt: Compute grand total subtotal + round_cent(subtotal * tax_rate) + round_cent(subtotal * tip_rate), returning 💰0.00 with err 400 on negative inputs.
+: compute_bill_total:money subtotal:money tax_rate:money tip_rate:money
+    . ? | | lt $ subtotal 💰0.00 lt $ tax_rate 💰0.00 lt $ tip_rate 💰0.00 . @2 fail 400 "bill: negative input" R 💰0.00 0
+    . @0 clear
+    L tax @1 round_cent 💰* $ subtotal $ tax_rate
+    L tip @1 round_cent 💰* $ subtotal $ tip_rate
+    💰+ $ subtotal 💰+ $ tax $ tip
+
+// Prompt: Compute bill grand_total and divide equally among diners into EqualSplit preserving per_person * diners + remainder == grand_total, returning 0 with err 400 on invalid args.
+: split_bill_equal:EqualSplit subtotal:money tax_rate:money tip_rate:money diners:int
+    . ? lt $ diners 1 . @2 fail 400 "bill: diners must be >= 1" R 0 0
+    L total @3 compute_bill_total $ subtotal $ tax_rate $ tip_rate
+    . ? gt @0 code 0 R 0 0
+    L diners_m @1 int_to_money $ diners
+    L raw_share 💰/ $ total $ diners_m
+    L per_p 💰- $ raw_share % $ raw_share 💰0.01
+    L rem 💰- $ total 💰* $ per_p $ diners_m
+    L out N EqualSplit 1
+    . S $ out per_person 0 $ per_p
+    . S $ out remainder 0 $ rem
+    . S $ out grand_total 0 $ total
+    R $ out
+
+// Prompt: Recursively sum WeightedBill weights from idx..cnt-1, returning 💰-1.00 if any weight is negative.
+: sum_weights_loop:money wb:WeightedBill cnt:int idx:int acc:money
+    . ? = lt $ idx $ cnt 0 R $ acc 0
+    L w G $ wb weight $ idx
+    . ? lt $ w 💰0.00 R 💰-1.00 0
+    @4 sum_weights_loop $ wb $ cnt + $ idx 1 💰+ $ acc $ w
+
+// Prompt: Recursively assign cent-rounded proportional shares 💰/ (💰* total w) total_w for rows 0..cnt-2 and the conservation residual on the final row.
+: split_weighted_loop:int wb:WeightedBill cnt:int idx:int total:money total_w:money assigned:money
+    . ? = lt $ idx $ cnt 0 R 1 0
+    . ? = $ idx - $ cnt 1
+        . S $ wb share $ idx 💰- $ total $ assigned
+        R 1
+        0
+    L w G $ wb weight $ idx
+    L s @1 round_cent 💰/ 💰* $ total $ w $ total_w
+    . S $ wb share $ idx $ s
+    @6 split_weighted_loop $ wb $ cnt + $ idx 1 $ total $ total_w 💰+ $ assigned $ s
+
+// Prompt: Split total proportionally across WeightedBill rows preserving exact sum, returning 1 or 0 with err 400 on null/empty rows, negative total, or non-positive weight sum.
+: split_bill_weighted:int wb:WeightedBill total:money
+    . ? = $ wb 0 . @2 fail 400 "bill: null weighted bill" R 0 0
+    L cnt sl $ wb
+    . ? | lt $ cnt 1 lt $ total 💰0.00 . @2 fail 400 "bill: empty rows or negative total" R 0 0
+    L total_w @4 sum_weights_loop $ wb $ cnt 0 💰0.00
+    . ? gt $ total_w 💰0.00 0 . @2 fail 400 "bill: total weight must be positive" R 0
+    . @0 clear
+    @6 split_weighted_loop $ wb $ cnt 0 $ total $ total_w 💰0.00
+
+// Prompt: Verify equal dinner bill splits, 7-way cent conservation, 1:2:3 weighted split, and err 400 edge rejections, returning 0.
+: main:int
+    L eq3 @4 split_bill_equal 💰100.00 💰0.0825 💰0.18 3
+    . ? = G $ eq3 grand_total 0 💰126.25 0 ! "grand_total != 126.25"
+    . ? = G $ eq3 per_person 0 💰42.08 0 ! "3-way per_person != 42.08"
+    . ? = G $ eq3 remainder 0 💰0.01 0 ! "3-way remainder != 0.01"
+    L eq7 @4 split_bill_equal 💰50.00 💰0.00 💰0.00 7
+    . ? = 💰+ 💰* G $ eq7 per_person 0 💰7.00 G $ eq7 remainder 0 💰50.00 0 ! "7-way conservation failed"
+
+    L wb N WeightedBill 3
+    . S $ wb weight 0 💰1.00
+    . S $ wb weight 1 💰2.00
+    . S $ wb weight 2 💰3.00
+    . ? = @2 split_bill_weighted $ wb 💰100.00 1 0 ! "weighted split failed"
+    . ? = G $ wb share 0 💰16.67 0 ! "share[0] != 16.67"
+    . ? = G $ wb share 1 💰33.33 0 ! "share[1] != 33.33"
+    . ? = G $ wb share 2 💰50.00 0 ! "share[2] != 50.00"
+
+    . ? = @4 split_bill_equal 💰50.00 💰0.08 💰0.15 0 0 0 ! "0 diners must fail"
+    . ? = @0 code 400 0 ! "0 diners must set err 400"
+    . ? = @3 compute_bill_total 💰-1.00 💰0.08 💰0.15 💰0.00 0 ! "negative subtotal must fail"
+    . ? = @0 code 400 0 ! "negative subtotal must set err 400"
+    . S $ wb weight 0 💰0.00
+    . S $ wb weight 1 💰0.00
+    . S $ wb weight 2 💰0.00
+    . ? = @2 split_bill_weighted $ wb 💰10.00 0 0 ! "zero total weight must fail"
+    . ? = @0 code 400 0 ! "zero total weight must set err 400"
+
+    . ) @0 stdout sc "split3=" sc 💰str G $ eq3 per_person 0 sc "+rem " sc 💰str G $ eq3 remainder 0 sc " weighted=" sc 💰str G $ wb weight 0 "\n"
+    0

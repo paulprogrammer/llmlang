@@ -1,0 +1,97 @@
+// Prompt: Write an llmlang program computing Collatz (3n+1) next steps, stopping times, trajectory peak values, sequence traces, and longest-chain search over a range using a CollatzBest shape, setting err code 400 on non-positive inputs or inverted ranges and verifying all cases in main.
+
+I io stdout
+I err code
+I err fail
+I err clear
+
+# CollatzBest start_n:int steps:int peak:int
+
+// Prompt: Compute the next Collatz term after positive integer n (n/2 if even, 3n+1 if odd), returning 0 with err code 400 if n <= 0.
+: collatz_next:int n:int
+    . ? gt $ n 0 0 . @2 fail 400 "collatz_next: n must be positive" R 0
+    . @0 clear
+    ? = % $ n 2 0 / $ n 2 + * 3 $ n 1
+
+// Prompt: Recursively count Collatz steps from cur down to 1, accumulating step count in steps.
+: collatz_steps_loop:int cur:int steps:int
+    . ? = $ cur 1 R $ steps 0
+    @2 collatz_steps_loop @1 collatz_next $ cur + $ steps 1
+
+// Prompt: Return total Collatz stopping time for integer n >= 1 (0 when n == 1), returning -1 with err code 400 if n <= 0.
+: collatz_steps:int n:int
+    . ? gt $ n 0 0 . @2 fail 400 "collatz_steps: n must be positive" R -1
+    . @0 clear
+    @2 collatz_steps_loop $ n 0
+
+// Prompt: Recursively track the maximum trajectory value seen from cur down to 1 against best.
+: collatz_peak_loop:int cur:int best:int
+    L next_best ? gt $ cur $ best $ cur $ best
+    . ? = $ cur 1 R $ next_best 0
+    @2 collatz_peak_loop @1 collatz_next $ cur $ next_best
+
+// Prompt: Return the maximum integer visited during the Collatz trajectory starting at n >= 1, returning 0 with err code 400 if n <= 0.
+: collatz_peak:int n:int
+    . ? gt $ n 0 0 . @2 fail 400 "collatz_peak: n must be positive" R 0
+    . @0 clear
+    @2 collatz_peak_loop $ n $ n
+
+// Prompt: Recursively format the Collatz sequence from cur to 1 separated by "->" into acc.
+: collatz_trace_loop:str cur:int acc:str
+    L next_acc ? = sl $ acc 0 str $ cur sc sc $ acc "->" str $ cur
+    . ? = $ cur 1 R $ next_acc 0
+    @2 collatz_trace_loop @1 collatz_next $ cur > next_acc
+
+// Prompt: Format the complete Collatz trajectory from n >= 1 to 1 separated by "->", returning "" with err code 400 if n <= 0.
+: collatz_trace:str n:int
+    . ? gt $ n 0 0 . @2 fail 400 "collatz_trace: n must be positive" R ""
+    . @0 clear
+    @2 collatz_trace_loop $ n ""
+
+// Prompt: Recursively scan cur..=hi to find the smallest starting value achieving the longest Collatz stopping time.
+: best_in_range_loop:int cur:int hi:int best_n:int best_s:int
+    . ? gt $ cur $ hi R $ best_n 0
+    L s @1 collatz_steps $ cur
+    L win gt $ s $ best_s
+    @4 best_in_range_loop + $ cur 1 $ hi ? $ win $ cur $ best_n ? $ win $ s $ best_s
+
+// Prompt: Find the starting integer in lo..=hi with maximum Collatz stopping time (smallest n on ties), returning 0 with err code 400 on invalid bounds.
+: longest_collatz:CollatzBest lo:int hi:int
+    . ? gt $ lo 0 0 . @2 fail 400 "longest_collatz: lo must be positive" R 0
+    . ? lt $ hi $ lo . @2 fail 400 "longest_collatz: hi must be >= lo" R 0 0
+    . @0 clear
+    L winner @4 best_in_range_loop $ lo $ hi $ lo -1
+    L res N CollatzBest 1
+    . S $ res start_n 0 $ winner
+    . S $ res steps 0 @1 collatz_steps $ winner
+    . S $ res peak 0 @1 collatz_peak $ winner
+    R $ res
+
+// Prompt: Verify Collatz steps, peak values, sequence trace for 6, range search on 1..10 and 1..30 (n=27), and err 400 rejections, returning 0.
+: main:int
+    . ? = @1 collatz_steps 1 0 0 ! "steps(1) != 0"
+    . ? = @1 collatz_peak 1 1 0 ! "peak(1) != 1"
+    . ? = @1 collatz_trace 1 "1" 0 ! "trace(1) != 1"
+    . ? = @1 collatz_trace 6 "6->3->10->5->16->8->4->2->1" 0 ! "trace(6) mismatch"
+    . ? = @1 collatz_steps 27 111 0 ! "steps(27) != 111"
+    . ? = @1 collatz_peak 27 9232 0 ! "peak(27) != 9232"
+
+    L b10 @2 longest_collatz 1 10
+    . ? = G $ b10 start_n 0 9 0 ! "best(1..10) start_n != 9"
+    . ? = G $ b10 steps 0 19 0 ! "best(1..10) steps != 19"
+    . ? = G $ b10 peak 0 52 0 ! "best(1..10) peak != 52"
+
+    L b30 @2 longest_collatz 1 30
+    . ? = G $ b30 start_n 0 27 0 ! "best(1..30) start_n != 27"
+    . ? = G $ b30 steps 0 111 0 ! "best(1..30) steps != 111"
+    . ? = G $ b30 peak 0 9232 0 ! "best(1..30) peak != 9232"
+
+    . ? = @1 collatz_steps 0 -1 0 ! "steps(0) must fail"
+    . ? = @0 code 400 0 ! "steps(0) must set err 400"
+    . ? = @1 collatz_peak -3 0 0 ! "peak(-3) must fail"
+    . ? = @0 code 400 0 ! "peak(-3) must set err 400"
+    . ? = @2 longest_collatz 20 10 0 0 ! "inverted range must fail"
+    . ? = @0 code 400 0 ! "inverted range must set err 400"
+
+    . ) @0 stdout sc "best(1..30): n=" sc str G $ b30 start_n 0 sc " steps=" sc str G $ b30 steps 0 sc " peak=" sc str G $ b30 peak 0 "\n"
+    0

@@ -1,0 +1,95 @@
+// Prompt: Write an llmlang program converting integers 1..=3999 to canonical Roman numerals and parsing canonical Roman numerals back to integers (case-insensitively), setting err code 400 on out-of-range, empty, invalid-character, or non-canonical inputs, with main verifying round-trips 1..=100 and boundary/error cases.
+
+I io stdout
+I err code
+I err fail
+I err clear
+I str fold
+I bytes from_str
+I bytes at
+I bytes len
+
+// Prompt: Return the integer value for subtractive Roman table entry idx (0..12), or 0 if out of range.
+: roman_step_val:int idx:int
+    match $ idx 13 0 1000 1 900 2 500 3 400 4 100 5 90 6 50 7 40 8 10 9 9 10 5 11 4 12 1 0
+
+// Prompt: Return the Roman symbol string for subtractive table entry idx (0..12), or "" if out of range.
+: roman_step_sym:str idx:int
+    match $ idx 13 0 "M" 1 "CM" 2 "D" 3 "CD" 4 "C" 5 "XC" 6 "L" 7 "XL" 8 "X" 9 "IX" 10 "V" 11 "IV" 12 "I" ""
+
+// Prompt: Recursively build canonical uppercase Roman numeral string for rem using greedy table index idx into acc.
+: to_roman_loop:str rem:int idx:int acc:str
+    . ? = $ rem 0 R $ acc 0
+    . ? gt $ idx 12 R $ acc 0
+    L step_v @1 roman_step_val $ idx
+    ? = lt $ rem $ step_v 0
+        @3 to_roman_loop - $ rem $ step_v $ idx sc > acc @1 roman_step_sym $ idx
+        @3 to_roman_loop $ rem + $ idx 1 > acc
+
+// Prompt: Convert integer n in 1..=3999 to canonical uppercase Roman numeral string, returning "" with err code 400 if out of range.
+: to_roman:str n:int
+    . ? lt $ n 1 . @2 fail 400 "to_roman: value must be >= 1" R "" 0
+    . ? gt $ n 3999 . @2 fail 400 "to_roman: value must be <= 3999" R "" 0
+    . @0 clear
+    @3 to_roman_loop $ n 0 ""
+
+// Prompt: Return numeric value of lowercase Roman ASCII byte b ('i','v','x','l','c','d','m'), or -1 for any other byte.
+: roman_char_val:int b:int
+    match $ b 7 105 1 118 5 120 10 108 50 99 100 100 500 109 1000 -1
+
+// Prompt: Recursively scan lowercase Roman bytes right-to-left from pos down to 0, returning accumulated value or -1 on invalid bytes.
+: from_roman_loop:int buf:bytes pos:int prev:int acc:int
+    . ? lt $ pos 0 R $ acc 0
+    L cur @1 roman_char_val @2 at $ buf $ pos
+    . ? lt $ cur 0 R -1 0
+    L next_acc ? lt $ cur $ prev - $ acc $ cur + $ acc $ cur
+    @4 from_roman_loop $ buf - $ pos 1 $ cur $ next_acc
+
+// Prompt: Parse a case-insensitive canonical Roman numeral in 1..=3999 into an integer, returning -1 with err code 400 on empty, invalid, or non-canonical inputs.
+: from_roman:int txt:str
+    . ? = $ txt 0 . @2 fail 400 "from_roman: null input" R -1 0
+    L low @2 fold $ txt 1
+    L buf @1 from_str $ low
+    L blen @1 len $ buf
+    . ? = $ blen 0 . @2 fail 400 "from_roman: empty input" R -1 0
+    L raw_val @4 from_roman_loop $ buf - $ blen 1 0 0
+    . ? lt $ raw_val 1 . @2 fail 400 "from_roman: invalid symbol" R -1 0
+    . ? gt $ raw_val 3999 . @2 fail 400 "from_roman: exceeds 3999" R -1 0
+    L canon @2 fold @1 to_roman $ raw_val 1
+    . ? = $ low $ canon 0 . @2 fail 400 "from_roman: non-canonical numeral" R -1
+    . @0 clear
+    R $ raw_val
+
+// Prompt: Recursively verify to_roman followed by from_roman preserves every integer from cur through hi, returning 0 on success.
+: verify_roundtrip_loop:int cur:int hi:int
+    . ? gt $ cur $ hi R 0 0
+    L rom @1 to_roman $ cur
+    L back @1 from_roman $ rom
+    . ? = $ back $ cur 0 ! sc "roundtrip mismatch at " sc str $ cur sc ": " > rom
+    @2 verify_roundtrip_loop + $ cur 1 $ hi
+
+// Prompt: Verify Roman conversions, case-insensitivity, 1..=100 round-trips, and non-canonical/out-of-range err 400 rejections, returning 0.
+: main:int
+    . ? = @1 to_roman 1 "I" 0 ! "1 != I"
+    . ? = @1 to_roman 444 "CDXLIV" 0 ! "444 != CDXLIV"
+    . ? = @1 to_roman 1994 "MCMXCIV" 0 ! "1994 != MCMXCIV"
+    . ? = @1 to_roman 3999 "MMMCMXCIX" 0 ! "3999 != MMMCMXCIX"
+    . ? = @1 from_roman "mcmxciv" 1994 0 ! "lowercase mcmxciv failed"
+    . ? = @1 from_roman "MMMCMXCIX" 3999 0 ! "MMMCMXCIX failed"
+    . @2 verify_roundtrip_loop 1 100
+
+    . ? = @1 to_roman 0 "" 0 ! "0 should return empty"
+    . ? = @0 code 400 0 ! "0 should set err 400"
+    . ? = @1 to_roman 4000 "" 0 ! "4000 should return empty"
+    . ? = @0 code 400 0 ! "4000 should set err 400"
+    . ? = @1 from_roman "" -1 0 ! "empty should return -1"
+    . ? = @0 code 400 0 ! "empty should set err 400"
+    . ? = @1 from_roman "IIII" -1 0 ! "IIII must be rejected"
+    . ? = @0 code 400 0 ! "IIII should set err 400"
+    . ? = @1 from_roman "IC" -1 0 ! "IC must be rejected"
+    . ? = @0 code 400 0 ! "IC should set err 400"
+    . ? = @1 from_roman "XIZ" -1 0 ! "XIZ must be rejected"
+    . ? = @0 code 400 0 ! "XIZ should set err 400"
+
+    . ) @0 stdout sc "1994=" sc @1 to_roman 1994 sc " roundtrip(1..100)=ok (" sc @1 to_roman 444 ")\n"
+    0

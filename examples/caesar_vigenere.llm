@@ -1,0 +1,93 @@
+// Prompt: Write an llmlang program implementing ASCII Caesar and Vigenere ciphers preserving case and passing non-alphabetic characters unchanged, validating inputs and alphabetic keys with err code 400 and verifying encryption, decryption, wraparound, and error cases in main.
+
+I io stdout
+I err code
+I err fail
+I err clear
+I bytes from_str
+I bytes at
+I bytes len
+
+// Prompt: Normalize any integer n modulo 26 into the range 0..25.
+: mod26:int n:int
+    % + % $ n 26 26 26
+
+// Prompt: Return 0..25 if ASCII byte b is a letter ('A'..'Z' or 'a'..'z'), and -1 otherwise.
+: alpha_idx:int b:int
+    . ? = | lt $ b 65 gt $ b 90 0 R - $ b 65 0
+    . ? = | lt $ b 97 gt $ b 122 0 R - $ b 97 0
+    R -1
+
+// Prompt: Shift byte b at txt[pos] by delta positions preserving ASCII case, leaving non-letters unchanged.
+: shift_char:str txt:str pos:int b:int delta:int
+    L up_alph "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    L lo_alph "abcdefghijklmnopqrstuvwxyz"
+    . ? = | lt $ b 65 gt $ b 90 0 R ss $ up_alph @1 mod26 + - $ b 65 $ delta 1 0
+    . ? = | lt $ b 97 gt $ b 122 0 R ss $ lo_alph @1 mod26 + - $ b 97 $ delta 1 0
+    ss $ txt $ pos 1
+
+// Prompt: Recursively apply a fixed Caesar shift across txt/buf from pos to blen into acc.
+: caesar_loop:str txt:str buf:bytes blen:int pos:int shift:int acc:str
+    . ? = lt $ pos $ blen 0 R $ acc 0
+    L ch @4 shift_char $ txt $ pos @2 at $ buf $ pos $ shift
+    @6 caesar_loop $ txt $ buf $ blen + $ pos 1 $ shift sc > acc > ch
+
+// Prompt: Apply a Caesar cipher of shift positions (positive or negative) to txt, returning "" with err code 400 if txt is null.
+: caesar_cipher:str txt:str shift:int
+    . ? = $ txt 0 . @2 fail 400 "caesar_cipher: null input" R "" 0
+    . @0 clear
+    L buf @1 from_str $ txt
+    @6 caesar_loop $ txt $ buf @1 len $ buf 0 $ shift ""
+
+// Prompt: Recursively verify every byte in key buffer kbuf[pos..klen] is an ASCII letter ('A'..'Z' or 'a'..'z').
+: validate_key_loop:bool kbuf:bytes klen:int pos:int
+    . ? = lt $ pos $ klen 0 R 1 0
+    . ? lt @1 alpha_idx @2 at $ kbuf $ pos 0 R 0 0
+    @3 validate_key_loop $ kbuf $ klen + $ pos 1
+
+// Prompt: Recursively encrypt (dir=1) or decrypt (dir=-1) txt/tbuf using alphabetic key kbuf, advancing kpos only on letters.
+: vigenere_loop:str txt:str tbuf:bytes tlen:int kbuf:bytes klen:int tpos:int kpos:int dir:int acc:str
+    . ? = lt $ tpos $ tlen 0 R $ acc 0
+    L tb @2 at $ tbuf $ tpos
+    L tidx @1 alpha_idx $ tb
+    . ? lt $ tidx 0
+        R @9 vigenere_loop $ txt $ tbuf $ tlen $ kbuf $ klen + $ tpos 1 $ kpos $ dir sc > acc ss $ txt $ tpos 1
+        0
+    L kidx @1 alpha_idx @2 at $ kbuf % $ kpos $ klen
+    L ch @4 shift_char $ txt $ tpos $ tb * $ dir $ kidx
+    @9 vigenere_loop $ txt $ tbuf $ tlen $ kbuf $ klen + $ tpos 1 + $ kpos 1 $ dir sc > acc > ch
+
+// Prompt: Encrypt (dir=1) or decrypt (dir=-1) txt with alphabetic Vigenere key, returning "" with err code 400 on null text, bad dir, or invalid key.
+: vigenere_crypt:str txt:str key:str dir:int
+    . ? = $ txt 0 . @2 fail 400 "vigenere: null text" R "" 0
+    . ? = $ key 0 . @2 fail 400 "vigenere: null key" R "" 0
+    . ? & = = $ dir 1 0 = = $ dir -1 0 . @2 fail 400 "vigenere: dir must be 1 or -1" R "" 0
+    L kbuf @1 from_str $ key
+    L klen @1 len $ kbuf
+    . ? lt $ klen 1 . @2 fail 400 "vigenere: empty key" R "" 0
+    . ? @3 validate_key_loop $ kbuf $ klen 0 0 . @2 fail 400 "vigenere: key must be alphabetic" R ""
+    . @0 clear
+    L tbuf @1 from_str $ txt
+    @9 vigenere_loop $ txt $ tbuf @1 len $ tbuf $ kbuf $ klen 0 0 $ dir ""
+
+// Prompt: Verify Caesar wraparound/ROT13, Vigenere round-trip encryption/decryption with punctuation, and invalid key/dir err 400 handling, returning 0.
+: main:int
+    L c1 @2 caesar_cipher "Hello, World! 123" 3
+    . ? = $ c1 "Khoor, Zruog! 123" 0 ! sc "caesar(+3) mismatch: " $ c1
+    . ? = @2 caesar_cipher $ c1 -29 "Hello, World! 123" 0 ! "caesar(-29) failed wrap"
+    . ? = @2 caesar_cipher @2 caesar_cipher "Abc-XyZ" 13 13 "Abc-XyZ" 0 ! "ROT13 involution failed"
+
+    L pt "Attack at Dawn! 42"
+    L ct @3 vigenere_crypt $ pt "LEMON" 1
+    . ? = $ ct "Lxfopv ef Rnhr! 42" 0 ! sc "vigenere encrypt mismatch: " $ ct
+    . ? = @3 vigenere_crypt $ ct "lemon" -1 $ pt 0 ! "vigenere decrypt roundtrip failed"
+
+    . ? = @3 vigenere_crypt $ pt "" 1 "" 0 ! "empty key must fail"
+    . ? = @0 code 400 0 ! "empty key must set err 400"
+    . ? = @3 vigenere_crypt $ pt "A1B" 1 "" 0 ! "digit in key must fail"
+    . ? = @0 code 400 0 ! "digit in key must set err 400"
+    . ? = @3 vigenere_crypt $ pt "KEY" 2 "" 0 ! "bad dir must fail"
+    . ? = @0 code 400 0 ! "bad dir must set err 400"
+
+    . ) @0 stdout sc "caesar=" sc > c1 sc " vigenere=" sc > ct "\n"
+    0

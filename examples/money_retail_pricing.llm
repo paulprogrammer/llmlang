@@ -1,0 +1,91 @@
+// Prompt: Write an llmlang program implementing retail pricing over a CatalogItem shape using 💰* and 💰/ for SoA map discounts, quantity-weighted cart subtotals, unit-rate normalization, gross margin, markup, and target-margin reverse pricing, setting err code 400 on invalid inputs and verifying all cases in main.
+
+I io stdout
+I err code
+I err fail
+I err clear
+
+# CatalogItem sku:str unit_price:money qty:money
+
+// Prompt: Apply a 15% discount to unit_price p via 💰* p 💰0.85 for SoA column mapping.
+: discount_15_pct:money p:money
+    💰* $ p 💰0.85
+
+// Prompt: Recursively sum 💰* unit_price[idx] qty[idx] across CatalogItem rows idx..cnt-1 into acc.
+: subtotal_loop:money cat:CatalogItem cnt:int idx:int acc:money
+    . ? = lt $ idx $ cnt 0 R $ acc 0
+    L line 💰* G $ cat unit_price $ idx G $ cat qty $ idx
+    @4 subtotal_loop $ cat $ cnt + $ idx 1 💰+ $ acc $ line
+
+// Prompt: Compute the extended subtotal of all CatalogItem rows, setting err 400 and returning 💰0.00 if cat is null.
+: cart_subtotal:money cat:CatalogItem
+    . ? = $ cat 0 . @2 fail 400 "retail: null catalog" R 💰0.00 0
+    . @0 clear
+    @4 subtotal_loop $ cat sl $ cat 0 💰0.00
+
+// Prompt: Compute normalized per-unit price (💰/ pack_price pack_qty), setting err 400 and returning 💰0.00 if pack_price < 0 or pack_qty <= 0.
+: unit_rate:money pack_price:money pack_qty:money
+    . ? lt $ pack_price 💰0.00 . @2 fail 400 "retail: negative pack price" R 💰0.00 0
+    . ? gt $ pack_qty 💰0.00 0 . @2 fail 400 "retail: pack qty must be positive" R 💰0.00
+    . @0 clear
+    💰/ $ pack_price $ pack_qty
+
+// Prompt: Compute gross margin ratio 💰/ (💰- sell cost) sell, returning 💰0.00 with err 400 if cost < 0 or sell <= 0.
+: gross_margin_rate:money cost:money sell:money
+    . ? lt $ cost 💰0.00 . @2 fail 400 "retail: negative cost" R 💰0.00 0
+    . ? gt $ sell 💰0.00 0 . @2 fail 400 "retail: selling price must be positive" R 💰0.00
+    . @0 clear
+    💰/ 💰- $ sell $ cost $ sell
+
+// Prompt: Compute cost markup ratio 💰/ (💰- sell cost) cost, returning 💰0.00 with err 400 if cost <= 0 or sell < 0.
+: markup_rate:money cost:money sell:money
+    . ? gt $ cost 💰0.00 0 . @2 fail 400 "retail: cost must be positive" R 💰0.00
+    . ? lt $ sell 💰0.00 . @2 fail 400 "retail: negative selling price" R 💰0.00 0
+    . @0 clear
+    💰/ 💰- $ sell $ cost $ cost
+
+// Prompt: Compute selling price 💰/ cost (💰- 💰1.00 target_margin) to achieve target_margin, returning 💰0.00 with err 400 if cost < 0 or target_margin outside [0, 1).
+: price_for_margin:money cost:money target_margin:money
+    . ? lt $ cost 💰0.00 . @2 fail 400 "retail: negative cost" R 💰0.00 0
+    . ? | lt $ target_margin 💰0.00 = lt $ target_margin 💰1.00 0 . @2 fail 400 "retail: target_margin must be in [0, 1)" R 💰0.00 0
+    . @0 clear
+    💰/ $ cost 💰- 💰1.00 $ target_margin
+
+// Prompt: Populate a 3-item CatalogItem, verify subtotals before/after SoA 15% map discount, unit rates, margin/markup math, and err 400 rejections, returning 0.
+: main:int
+    L cat N CatalogItem 3
+    . S $ cat sku 0 "APPL"
+    . S $ cat unit_price 0 💰4.80
+    . S $ cat qty 0 💰2.50
+    . S $ cat sku 1 "COFF"
+    . S $ cat unit_price 1 💰14.00
+    . S $ cat qty 1 💰2.00
+    . S $ cat sku 2 "MILK"
+    . S $ cat unit_price 2 💰3.60
+    . S $ cat qty 2 💰1.50
+
+    . ? = @1 cart_subtotal $ cat 💰45.40 0 ! "initial cart subtotal != 45.40"
+    L disc_cat map > cat "unit_price" discount_15_pct
+    . ? = G $ disc_cat unit_price 0 💰4.08 0 ! "APPL discount != 4.08"
+    . ? = G $ disc_cat unit_price 1 💰11.90 0 ! "COFF discount != 11.90"
+    . ? = G $ disc_cat unit_price 2 💰3.06 0 ! "MILK discount != 3.06"
+    L disc_sub @1 cart_subtotal $ disc_cat
+    . ? = $ disc_sub 💰38.59 0 ! "discounted subtotal != 38.59"
+
+    L u12 @2 unit_rate 💰5.49 💰12.00
+    L u24 @2 unit_rate 💰8.99 💰24.00
+    . ? = $ u12 💰0.4575 0 ! "12-pack unit_rate != 0.4575"
+    . ? = $ u24 💰0.3745 0 ! "24-pack unit_rate != 0.3745"
+    . ? = @2 gross_margin_rate 💰60.00 💰80.00 💰0.2500 0 ! "margin(60, 80) != 0.25"
+    . ? = @2 markup_rate 💰60.00 💰80.00 💰0.3333 0 ! "markup(60, 80) != 0.3333"
+    . ? = @2 price_for_margin 💰60.00 💰0.25 💰80.00 0 ! "price_for_margin(60, 0.25) != 80"
+
+    . ? = @2 unit_rate 💰5.00 💰0.00 💰0.00 0 ! "zero pack_qty must fail"
+    . ? = @0 code 400 0 ! "zero pack_qty must set err 400"
+    . ? = @2 gross_margin_rate 💰60.00 💰0.00 💰0.00 0 ! "zero sell must fail"
+    . ? = @0 code 400 0 ! "zero sell must set err 400"
+    . ? = @2 price_for_margin 💰60.00 💰1.00 💰0.00 0 ! "100% margin must fail"
+    . ? = @0 code 400 0 ! "100% margin must set err 400"
+
+    . ) @0 stdout sc "disc_sub=" sc 💰str $ disc_sub sc " u24=" sc 💰str $ u24 sc " target80=" sc 💰str @2 price_for_margin 💰60.00 💰0.25 "\n"
+    0
