@@ -2,6 +2,11 @@
 
 All notable changes to llmlang. Versions follow [SemVer](https://semver.org/) (see `docs/design/release-and-soak.md`); entries are grouped by kind, newest release first. Commit hashes point at the change itself.
 
+## [2.0.3] - 2026-12-23
+
+### Fixed
+- **Compile-time call arity checking (#35).** Rejected calls whose `@N` argument count does not match the callee's declared parameter count (for both local and imported functions) with `E024`, including both counts and the declared parameter signature (e.g., `'add' takes 2 arguments (a:int b:int); called with @1`). (`af19d6a`)
+
 ## [2.0.2] - 2026-12-23
 
 ### Fixed
