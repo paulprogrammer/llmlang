@@ -21,6 +21,8 @@ use std::time::UNIX_EPOCH;
 /// Marker prefix for the result protocol line emitted by the generated harness main.
 const RESULT_MARKER: &str = "__LLMTEST__:";
 const RESULT_END_MARKER: &str = "__LLMTEST_END__";
+/// Reserved symbol prefix for runner locals and synthesized test entrypoints.
+const RESERVED_TEST_PREFIX: &str = "__llmtest_";
 
 pub const DEFAULT_TEST_DATA_DIR: &str = "./tests/data";
 
@@ -83,6 +85,12 @@ pub fn discover_tests(expressions: Vec<Expr>) -> Result<(Vec<DiscoveredTest>, Ve
                     inner = t;
                 }
                 if let Expr::Define(name, params, body, _, _) = inner {
+                    if name.starts_with(RESERVED_TEST_PREFIX) {
+                        return Err(format!(
+                            "E019: test function '{}' uses reserved '{}' prefix",
+                            name, RESERVED_TEST_PREFIX
+                        ));
+                    }
                     if !params.is_empty() {
                         return Err(format!(
                             "E019: test function '{}' must take no parameters",
@@ -115,19 +123,24 @@ pub fn discover_tests(expressions: Vec<Expr>) -> Result<(Vec<DiscoveredTest>, Ve
 /// protocol block to stdout:
 ///
 /// `__LLMTEST__:<1|0>:<duration_ns>:<panic_msg>__LLMTEST_END__`
+fn synth_test_symbol(idx: usize) -> String {
+    format!("{}fn_{}", RESERVED_TEST_PREFIX, idx)
+}
+
 fn generate_harness_main(test_names: &[String]) -> String {
     let mut src = String::from(
-        "I io stdout\nI io stderr\n: main:int\nL tname env \"LLM_TEST_NAME\"\n",
+        "I io stdout\nI io stderr\n: main:int\nL __llmtest_name env \"LLM_TEST_NAME\"\n",
     );
-    for name in test_names {
-        src.push_str(&format!("? = $ tname \"{}\"\n", name));
+    for (idx, name) in test_names.iter().enumerate() {
+        let sym = synth_test_symbol(idx);
+        src.push_str(&format!("? = $ __llmtest_name \"{}\"\n", name));
         src.push_str(&format!(
-            "L t0 tns\n\
-             L ok ^ . @0 {} 1 0\n\
-             L t1 tns\n\
-             . ) @0 stdout sc \"\\n{}\" sc str $ ok sc \":\" sc str - $ t1 $ t0 sc \":\" sc env \"LLM_PANIC_MSG\" \"{}\\n\"\n\
-             ? = $ ok 1 0 1\n",
-            name, RESULT_MARKER, RESULT_END_MARKER
+            "L __llmtest_t0 tns\n\
+             L __llmtest_ok ^ . @0 {} 1 0\n\
+             L __llmtest_t1 tns\n\
+             . ) @0 stdout sc \"\\n{}\" sc str $ __llmtest_ok sc \":\" sc str - $ __llmtest_t1 $ __llmtest_t0 sc \":\" sc env \"LLM_PANIC_MSG\" \"{}\\n\"\n\
+             ? = $ __llmtest_ok 1 0 1\n",
+            sym, RESULT_MARKER, RESULT_END_MARKER
         ));
     }
     src.push_str(". ) @0 stderr \"unknown test name\\n\" 1\n");
@@ -557,8 +570,20 @@ fn compile_harness(
         }
         exprs.push(expr.clone());
     }
-    for t in tests {
-        exprs.push(t.define.clone());
+    let mut synth_fn_lines: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for (idx, t) in tests.iter().enumerate() {
+        let sym = synth_test_symbol(idx);
+        if let Some(&line) = imports.fn_lines.get(&t.name) {
+            synth_fn_lines.insert(sym.clone(), line);
+        }
+        let renamed = match &t.define {
+            Expr::Define(_, params, body, exported, ret_ty) => {
+                Expr::Define(sym, params.clone(), body.clone(), *exported, ret_ty.clone())
+            }
+            other => other.clone(),
+        };
+        exprs.push(renamed);
     }
 
     let names: Vec<String> = tests.iter().map(|t| t.name.clone()).collect();
@@ -593,6 +618,7 @@ fn compile_harness(
     let mut lower_opts = codegen.lower_options(false, imported_params, imported_returns);
     lower_opts.expr_lines = imports.expr_lines.clone();
     lower_opts.fn_lines = imports.fn_lines.clone();
+    lower_opts.fn_lines.extend(synth_fn_lines);
     lower_opts.fn_lines.extend(main_fn_lines);
     lower_opts.expr_lines.extend(main_parser.expr_lines);
     let hir = crate::compiler::hir::lower::lower_module(&exprs, &lower_opts)
@@ -778,9 +804,19 @@ mod tests {
     }
 
     #[test]
+    fn rejects_reserved_llmtest_prefix() {
+        let exprs = parse("M \"test\" \"bad\" : __llmtest_x:int 0\n");
+        let err = discover_tests(exprs).unwrap_err();
+        assert!(err.contains("E019") && err.contains("__llmtest_"), "{}", err);
+    }
+
+    #[test]
     fn harness_main_parses_and_dispatches_all_tests() {
         let names = vec!["test_a".to_string(), "test_b".to_string()];
         let src = generate_harness_main(&names);
+        assert!(src.contains("__llmtest_name"));
+        assert!(src.contains("__llmtest_fn_0"));
+        assert!(src.contains("__llmtest_fn_1"));
         let mut parser = Parser::new(Lexer::new(&src), "<harness>".to_string()).unwrap();
         let exprs = parser.parse_module().unwrap();
         assert_eq!(exprs.len(), 3);

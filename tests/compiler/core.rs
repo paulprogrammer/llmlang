@@ -461,3 +461,16 @@ fn test_money_literal_exact_decimal_parsing() {
         assert_eq!(err.code, "E001", "{}: {}", bad, err);
     }
 }
+
+#[test]
+fn test_e012_names_shadowed_local() {
+    let src = ": foo:int\n    1\n: main:int\n    L foo 42\n    @0 foo\n";
+    let exprs = parse_module(src);
+    let context = Context::create();
+    let codegen = CodeGen::new(&context, "test.llm", llmlang::Config::default());
+    let opts = codegen.lower_options(false, Default::default(), Default::default());
+    let err = llmlang::compiler::hir::lower::lower_module(&exprs, &opts).unwrap_err();
+    let msg = err.to_string();
+    assert_eq!(err.code, "E012", "{}", msg);
+    assert!(msg.contains("'foo'") && msg.contains("local value"), "{}", msg);
+}

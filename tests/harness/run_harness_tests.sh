@@ -40,6 +40,11 @@ check "pass suite exits 0 with explicit --test-data-dir" \
     expect_exit 0 $LLMLANG test tests/harness/pass_suite.llm --test-data-dir tests/harness/data
 check "pass suite exits 0 with default ./tests/data fallback" \
     expect_exit 0 $LLMLANG test tests/harness/pass_suite.llm
+COLLIDE_OUT=$($LLMLANG test tests/harness/name_collision_suite.llm 2>&1); COLLIDE_RC=$?
+check "name collision suite (t0, tname, t1, ok, stdout, stderr, main) exits 0" \
+    test "$COLLIDE_RC" -eq 0
+check "name collision suite reports 7 passed" \
+    grep -q "Summary: 7 passed, 0 failed, 7 total" <<<"$COLLIDE_OUT"
 
 echo "== Failure path =="
 check "fail suite exits 1" \

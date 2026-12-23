@@ -205,7 +205,7 @@ impl<'a> FnLowerer<'a> {
             Expr::Move(inner) => self.lower_move(inner),
             Expr::Borrow(inner) | Expr::MutBorrow(inner) => self.lower_expr(inner),
             Expr::BinaryOp(op, left, right) => self.lower_binary_op(op, left, right),
-            Expr::Let(_name, val_expr, body_expr) => self.lower_let(val_expr, body_expr),
+            Expr::Let(name, val_expr, body_expr) => self.lower_let(name, val_expr, body_expr),
             Expr::Seq(e1, e2) => self.lower_seq(e1, e2),
             Expr::If(cond_expr, then_expr, else_expr) => {
                 self.lower_if(cond_expr, then_expr, else_expr)
@@ -746,13 +746,14 @@ impl<'a> FnLowerer<'a> {
         })
     }
 
-    fn lower_let(&mut self, val_expr: &Expr, body_expr: &Expr) -> Result<LoweredVal, CompileError> {
+    fn lower_let(&mut self, name: &str, val_expr: &Expr, body_expr: &Expr) -> Result<LoweredVal, CompileError> {
         let val = self.lower_expr(val_expr)?;
         if val.ty == HirType::Never {
             return Ok(val);
         }
         self.bindings.push(Binding {
             id: val.id,
+            name: Some(name.to_string()),
             ty: val.ty.clone(),
             own: val.own,
             state: VariableState::Available,
@@ -1719,7 +1720,31 @@ impl<'a> FnLowerer<'a> {
 
     fn lower_apply(&mut self, func_expr: &Expr, args: &[Expr]) -> Result<LoweredVal, CompileError> {
         let Expr::Identifier(name) = func_expr else {
-            return Err(self.err("E012"));
+            if let Expr::DeBruijn(idx) = func_expr {
+                let local_name = self
+                    .bindings
+                    .len()
+                    .checked_sub(1 + *idx)
+                    .and_then(|i| self.bindings.get(i))
+                    .and_then(|b| b.name.as_deref());
+                if let Some(local_name) = local_name {
+                    return Err(self.err_msg(
+                        "E012",
+                        format!(
+                            "cannot call '{}': '{}' is bound to a local value (only named functions can be called with '@')",
+                            local_name, local_name
+                        ),
+                    ));
+                }
+                return Err(self.err_msg(
+                    "E012",
+                    "cannot call a local value (only named functions can be called with '@')",
+                ));
+            }
+            return Err(self.err_msg(
+                "E012",
+                "only named function calls are supported in '@'",
+            ));
         };
         if self.env.db_helpers.contains(name) {
             self.verify_db_helper(name, args)?;
@@ -2088,6 +2113,7 @@ impl<'a> FnLowerer<'a> {
             }
             self.bindings.push(Binding {
                 id: val.id,
+                name: Some(param.name.clone()),
                 ty: val.ty,
                 own: val.own,
                 state: VariableState::Available,

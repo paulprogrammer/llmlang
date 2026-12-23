@@ -1,0 +1,23 @@
+// Regression test for issue #34: test functions whose names match runner
+// internals (t0, tname, t1, ok, stdout, stderr, main) must compile and pass.
+
+M "test" "collide_t0" : t0:int
+    ? = 1 1 0 ! "t0 failed"
+
+M "test" "collide_tname" : tname:int
+    ? = 2 2 0 ! "tname failed"
+
+M "test" "collide_t1" : t1:int
+    ? = 3 3 0 ! "t1 failed"
+
+M "test" "collide_ok" : ok:int
+    ? = 4 4 0 ! "ok failed"
+
+M "test" "collide_stdout" : stdout:int
+    ? = 5 5 0 ! "stdout failed"
+
+M "test" "collide_stderr" : stderr:int
+    ? = 6 6 0 ! "stderr failed"
+
+M "test" "collide_main" : main:int
+    ? = 7 7 0 ! "main failed"

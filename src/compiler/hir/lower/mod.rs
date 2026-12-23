@@ -38,6 +38,7 @@ pub struct LoweredVal {
 #[derive(Debug, Clone)]
 pub(super) struct Binding {
     pub id: LocalId,
+    pub name: Option<String>,
     pub ty: HirType,
     pub own: Ownership,
     pub state: VariableState,
@@ -181,6 +182,7 @@ pub fn lower_single_function(
         }
         lowerer.bindings.push(Binding {
             id,
+            name: Some(p.name.clone()),
             ty: ty.clone(),
             own,
             state: VariableState::Available,
@@ -325,6 +327,7 @@ pub fn verify_single_expr(
         };
         lowerer.bindings.push(Binding {
             id,
+            name: None,
             ty,
             own,
             state: *state,

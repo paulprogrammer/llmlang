@@ -27,6 +27,7 @@ impl<'a> FnLowerer<'a> {
             debug_assert_eq!(id, cap.inner);
             sub.bindings.push(Binding {
                 id,
+                name: None,
                 ty: cap.ty.clone(),
                 own: *own,
                 state: *state,
@@ -178,6 +179,7 @@ impl<'a> FnLowerer<'a> {
             }
             self.bindings.push(Binding {
                 id: result_locals[i],
+                name: None,
                 ty: val.ty.clone(),
                 own,
                 state: VariableState::Available,
@@ -272,6 +274,7 @@ impl<'a> FnLowerer<'a> {
             debug_assert_eq!(id, cap.inner);
             tsub.bindings.push(Binding {
                 id,
+                name: None,
                 ty: cap.ty.clone(),
                 own: *own,
                 state: *state,
@@ -281,6 +284,7 @@ impl<'a> FnLowerer<'a> {
         let t_idx_id = tsub.alloc_local();
         tsub.bindings.push(Binding {
             id: t_idx_id,
+            name: None,
             ty: HirType::Int,
             own: Ownership::Scalar,
             state: VariableState::Available,
@@ -327,6 +331,7 @@ impl<'a> FnLowerer<'a> {
             debug_assert_eq!(id, cap.inner);
             rsub.bindings.push(Binding {
                 id,
+                name: None,
                 ty: cap.ty.clone(),
                 own: *own,
                 state: *state,
@@ -336,6 +341,7 @@ impl<'a> FnLowerer<'a> {
         let r_idx_id = rsub.alloc_local();
         rsub.bindings.push(Binding {
             id: r_idx_id,
+            name: None,
             ty: HirType::Int,
             own: Ownership::Scalar,
             state: VariableState::Available,
@@ -350,6 +356,7 @@ impl<'a> FnLowerer<'a> {
         }
         rsub.bindings.push(Binding {
             id: acc_id,
+            name: None,
             ty: init.ty.clone(),
             own: acc_own,
             state: VariableState::Available,
@@ -364,6 +371,7 @@ impl<'a> FnLowerer<'a> {
         }
         rsub.bindings.push(Binding {
             id: val_id,
+            name: None,
             ty: task_val.ty.clone(),
             own: val_own,
             state: VariableState::Available,
