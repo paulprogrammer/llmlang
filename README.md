@@ -129,7 +129,7 @@ I str eq_flat
 - **[License](./LICENSE):** GPLv3 with the `llmlang` Runtime Exception (Free to use, unrestricted output).
 
 ## Versioning
-`llmlang` uses SemVer. Current version: **v2.0.1**
+`llmlang` uses SemVer. Current version: **v2.0.2**
 
 ## Getting Started
 From a release tarball (no Rust toolchain required) or a source checkout, compile and link a program in one command:

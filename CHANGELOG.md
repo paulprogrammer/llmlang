@@ -2,6 +2,12 @@
 
 All notable changes to llmlang. Versions follow [SemVer](https://semver.org/) (see `docs/design/release-and-soak.md`); entries are grouped by kind, newest release first. Commit hashes point at the change itself.
 
+## [2.0.2] - 2026-12-23
+
+### Fixed
+- **Test harness namespace isolation (#34).** Prefixed generated `llmlang test` runner locals with `__llmtest_`, emitted test entrypoints under synthetic `__llmtest_fn_<idx>` symbols so test functions named `t0`, `tname`, `t1`, `ok`, `stdout`, `stderr`, or `main` compile and run without colliding with the runner, and rejected user test names starting with `__llmtest_` with `E019`. (`cd7d292`)
+- **Actionable `E012` diagnostic for shadowed locals.** Tracked binding names in HIR lowering so calling a local value with `@` reports the shadowed identifier instead of a bare `E012`. (`cd7d292`)
+
 ## [2.0.1] - 2026-12-23
 
 ### Fixed

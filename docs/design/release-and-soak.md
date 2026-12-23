@@ -11,7 +11,7 @@ This guide combines llmlang's SemVer release workflow and its pre-release multi-
 - **MINOR** version for backwards-compatible additions (new operators, components, diagnostics `E034+`, or MCP tools).
 - **PATCH** version for backwards-compatible bug fixes.
 
-Current Version: **v2.0.1**
+Current Version: **v2.0.2**
 
 ### Step 1: Update Version & Changelog
 1. Update the `version` field in `Cargo.toml` (and sync `Cargo.lock`).
@@ -30,8 +30,8 @@ Current Version: **v2.0.1**
 Create and push a GPG-signed tag following `vX.Y.Z`:
 
 ```bash
-git tag -s v2.0.1 -m "Release v2.0.1"
-git push origin v2.0.1
+git tag -s v2.0.2 -m "Release v2.0.2"
+git push origin v2.0.2
 ```
 
 ### Step 3: Automated Release Assets
