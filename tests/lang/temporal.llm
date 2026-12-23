@@ -1,7 +1,21 @@
 // Temporal Logic
+I err code
 
 : main:int
     L t2 ts 2024 1 1 0 0 0
     . ? = tg $ t2 0 2024 0 ! "Year mismatch"
     . ? = tg $ t2 1 1 0 ! "Month mismatch"
-    ? = tg $ t2 2 1 0 ! "Day mismatch"
+    . ? = tg $ t2 2 1 0 ! "Day mismatch"
+    // Issue #46: out-of-range tg / ts must not read uninitialized stack or truncate 64-bit years
+    L bad_y tg 0 0
+    L c1 @0 code
+    . ? = $ bad_y 0 0 ! "tg 0 0 should return 0"
+    . ? = $ c1 400 0 ! "tg 0 0 should set err 400"
+    L bad_ov tg -5000000000000000000 0
+    L c2 @0 code
+    . ? = $ bad_ov 0 0 ! "tg overflow should return 0"
+    . ? = $ c2 400 0 ! "tg overflow should set err 400"
+    L bad_ts ts 4294969322 1 1 0 0 0
+    L c3 @0 code
+    . ? = $ bad_ts 0 0 ! "ts 64-bit year overflow should return 0"
+    ? = $ c3 400 0 ! "ts 64-bit year overflow should set err 400"

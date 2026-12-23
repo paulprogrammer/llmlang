@@ -303,6 +303,7 @@ impl<'a> FnLowerer<'a> {
                 } else if s.ty.is_shape() {
                     self.emit_let(HirType::Int, HirRvalue::SoaLen { inst: s.id })
                 } else {
+                    self.expect_text(&s, "sl (length)", e)?;
                     self.emit_let(
                         HirType::Int,
                         HirRvalue::RuntimeCall {
@@ -331,14 +332,18 @@ impl<'a> FnLowerer<'a> {
                 let sv = self.lower_expr(s)?;
                 self.expect_not(&sv, &NUMERIC, "ss/sp (substring)", s)?;
                 let bv = self.lower_expr(b)?;
+                self.expect_int_index(&bv, "ss start index", b)?;
                 let lv = self.lower_expr(l)?;
+                self.expect_int_index(&lv, "ss length", l)?;
                 self.emit_runtime_owned(RuntimeOp::StrSub, vec![sv, bv, lv], HirType::Str)
             }
             Expr::Split(s, d, i) => {
                 let sv = self.lower_expr(s)?;
                 self.expect_not(&sv, &NUMERIC, "ss/sp (substring)", s)?;
                 let dv = self.lower_expr(d)?;
+                self.expect_text(&dv, "sp delimiter", d)?;
                 let iv = self.lower_expr(i)?;
+                self.expect_int_index(&iv, "sp index", i)?;
                 self.emit_runtime_owned(RuntimeOp::StrSplit, vec![sv, dv, iv], HirType::Str)
             }
             Expr::Loc(s, p) => {
@@ -398,15 +403,17 @@ impl<'a> FnLowerer<'a> {
             }
             Expr::Env(k) => {
                 let kv = self.lower_expr(k)?;
+                self.expect_text(&kv, "env variable name", k)?;
                 self.emit_runtime_owned(RuntimeOp::EnvGet, vec![kv], HirType::Str)
             }
             Expr::HttpClient(method, url, body) => {
-                let vals = vec![
-                    self.lower_expr(method)?,
-                    self.lower_expr(url)?,
-                    self.lower_expr(body)?,
-                ];
-                self.emit_runtime_owned(RuntimeOp::HttpClient, vals, HirType::Str)
+                let mv = self.lower_expr(method)?;
+                self.expect_text(&mv, "http method", method)?;
+                let uv = self.lower_expr(url)?;
+                self.expect_text(&uv, "http url", url)?;
+                let bv = self.lower_expr(body)?;
+                self.expect_text(&bv, "http body", body)?;
+                self.emit_runtime_owned(RuntimeOp::HttpClient, vec![mv, uv, bv], HirType::Str)
             }
             Expr::HttpServer(op, arg) => {
                 let ov = self.lower_expr(op)?;
@@ -424,11 +431,14 @@ impl<'a> FnLowerer<'a> {
             Expr::HttpHeader(req, name) => {
                 let rv = self.lower_expr(req)?;
                 let nv = self.lower_expr(name)?;
+                self.expect_text(&nv, "hdr header name", name)?;
                 self.emit_runtime_owned(RuntimeOp::HttpHeader, vec![rv, nv], HirType::Str)
             }
             Expr::FileOpen(path, mode) => {
                 let pv = self.lower_expr(path)?;
+                self.expect_text(&pv, "fo file path", path)?;
                 let mv = self.lower_expr(mode)?;
+                self.expect_text(&mv, "fo file mode", mode)?;
                 self.emit_runtime_owned(RuntimeOp::FileOpen, vec![pv, mv], HirType::Handle)
             }
             Expr::OtelEmit(t, a1, a2, a3) => {
@@ -671,9 +681,11 @@ impl<'a> FnLowerer<'a> {
                 | Token::BitAnd
                 | Token::BitOr
                 | Token::BitXor
+                | Token::Lt
+                | Token::Gt
         ) {
-            self.expect_not(&lhs, &TEXTUAL, "arithmetic", left)?;
-            self.expect_not(&rhs, &TEXTUAL, "arithmetic", right)?;
+            self.expect_not(&lhs, &TEXTUAL, "arithmetic/comparison", left)?;
+            self.expect_not(&rhs, &TEXTUAL, "arithmetic/comparison", right)?;
         }
         if *op == Token::Rem {
             self.expect_not(&lhs, &[FieldType::F64], "modulo (money is 💰)", left)?;
@@ -747,9 +759,12 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn lower_let(&mut self, name: &str, val_expr: &Expr, body_expr: &Expr) -> Result<LoweredVal, CompileError> {
-        let val = self.lower_expr(val_expr)?;
+        let mut val = self.lower_expr(val_expr)?;
         if val.ty == HirType::Never {
             return Ok(val);
+        }
+        if val.own == Ownership::Borrowed && val.ty.is_refcounted() && !val.is_null_sentinel {
+            val = self.coerce_to_owned(val);
         }
         self.bindings.push(Binding {
             id: val.id,
@@ -1302,21 +1317,18 @@ impl<'a> FnLowerer<'a> {
             .copied()
             .unwrap_or(FieldType::Int);
         let is_ptr = matches!(ft, FieldType::Str | FieldType::Bytes | FieldType::Json);
-        if !(val.is_null_sentinel && is_ptr) {
-            if let Some(ParamType::Kind(given)) = val.ty.to_param_type() {
-                if !ft.accepts(given) {
-                    return Err(self.err_msg(
-                        "E024",
-                        format!(
-                            "field '{}' of shape '{}' is {}; cannot store {}",
-                            field_name,
-                            shape_name,
-                            ft.name(),
-                            given.name()
-                        ),
-                    ));
-                }
-            }
+        let want_hir = HirType::from_field_type(ft);
+        if !(val.is_null_sentinel && is_ptr) && val.ty != HirType::Never && !want_hir.accepts(&val.ty) {
+            return Err(self.err_msg(
+                "E024",
+                format!(
+                    "field '{}' of shape '{}' is {}; cannot store {}",
+                    field_name,
+                    shape_name,
+                    ft.name(),
+                    val.ty.name()
+                ),
+            ));
         }
 
         let stored_val = if ft == FieldType::F64 && !val.ty.is_f64() {
@@ -1453,6 +1465,7 @@ impl<'a> FnLowerer<'a> {
 
     fn lower_json_unpack(&mut self, e: &Expr, shape_name: &str) -> Result<LoweredVal, CompileError> {
         let json = self.lower_expr(e)?;
+        self.expect_text(&json, "ju (JSON unpack)", e)?;
         let csv = typed_fields_csv(&self.env.shapes, &self.env.shape_types, shape_name)
             .ok_or_else(|| self.err("E006"))?;
         let csv_id = self.emit_let(HirType::Str, HirRvalue::StrConst(csv));
@@ -1497,7 +1510,13 @@ impl<'a> FnLowerer<'a> {
             eprintln!("note: jn output shape '{}' is not declared", out);
             self.err("E027")
         })?;
-        let plan = join_plan(&lf, &lt, &rf, &rt, key, &of).map_err(|e| {
+        let ot = self
+            .env
+            .shape_types
+            .get(out)
+            .cloned()
+            .unwrap_or_else(|| vec![FieldType::Int; of.len()]);
+        let plan = join_plan(&lf, &lt, &rf, &rt, key, &of, &ot).map_err(|e| {
             eprintln!("note: {}", e);
             self.err("E027")
         })?;

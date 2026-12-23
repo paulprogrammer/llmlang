@@ -1,0 +1,7 @@
+// expect: E023
+// Duplicate shape definitions in the same module must be rejected.
+# Row a:int
+# Row b:str
+
+: main:int
+    0

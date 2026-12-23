@@ -189,7 +189,7 @@ I bytes from_str
     let ir = codegen.module.print_to_string().to_string();
     let caller_ir = extract_fn_ir(&ir, "caller");
     let dup_count = caller_ir.matches("call i64 @llm_dup(").count();
-    assert_eq!(dup_count, 3, "expected 3 llm_dup calls in caller, got {}:\n{}", dup_count, caller_ir);
+    assert_eq!(dup_count, 4, "expected 4 llm_dup calls in caller (1 for let-bound cell + 3 for borrowed args), got {}:\n{}", dup_count, caller_ir);
 }
 
 #[test]
@@ -234,7 +234,25 @@ fn test_soa_store_borrowed_cell_emits_dup_and_drop() {
         .filter(|bb| !bb.trim_start().starts_with("unwind_cleanup"))
         .map(|bb| bb.matches("call void @llm_drop(").count())
         .sum();
-    assert_eq!(dup_count, 2, "expected 2 llm_dup calls for cell stores:\n{}", fn_ir);
-    assert_eq!(normal_drop_count, 2, "expected 2 normal-path llm_drop calls for overwritten cells:\n{}", fn_ir);
+    assert_eq!(dup_count, 3, "expected 3 llm_dup calls (1 for let-bound cell + 2 for stores):\n{}", fn_ir);
+    assert_eq!(normal_drop_count, 3, "expected 3 normal-path llm_drop calls (2 overwritten cells + 1 let drop):\n{}", fn_ir);
     assert!(!fn_ir.contains("llm_soa_adopt"), "unexpected llm_soa_adopt:\n{}", fn_ir);
+}
+
+#[test]
+fn test_let_bound_borrow_emits_dup_and_drop() {
+    let input = r#"
+: uaf_move:int
+    L s sc "a" "b"
+    L t $ s
+    . > s
+    sl $ t
+"#;
+    let ir = compile_ir_module(input);
+    let fn_ir = extract_fn_ir(&ir, "uaf_move");
+    assert!(
+        fn_ir.contains("call i64 @llm_dup("),
+        "expected llm_dup when let-binding a borrowed value:\n{}",
+        fn_ir
+    );
 }

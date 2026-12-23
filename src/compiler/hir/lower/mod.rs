@@ -57,6 +57,8 @@ pub fn lower_module(exprs: &[Expr], opts: &LowerOptions) -> Result<HirModule, Co
     let mut imports = Vec::new();
     let mut functions = Vec::new();
     let mut exported_templates = Vec::new();
+    let mut seen_shapes = HashSet::new();
+    let mut seen_functions = HashSet::new();
 
     for expr in exprs {
         if opts.strip_tests {
@@ -70,6 +72,14 @@ pub fn lower_module(exprs: &[Expr], opts: &LowerOptions) -> Result<HirModule, Co
         let actual = unwrap_metadata(expr);
         match actual {
             Expr::Shape(name, fields, exported, types) => {
+                if !seen_shapes.insert(name.clone()) {
+                    return Err(CompileError::with_message(
+                        "E023",
+                        format!("duplicate shape definition '{}'", name),
+                        &opts.filename,
+                        1,
+                    ));
+                }
                 shapes.push(HirShape {
                     name: name.clone(),
                     fields: fields.clone(),
@@ -103,6 +113,37 @@ pub fn lower_module(exprs: &[Expr], opts: &LowerOptions) -> Result<HirModule, Co
             }
             Expr::Define(name, params, body, exported, ret_ty) => {
                 let fn_line = env.fn_lines.get(name).copied().unwrap_or(1);
+                if !seen_functions.insert(name.clone()) {
+                    return Err(CompileError::with_message(
+                        "E023",
+                        format!("duplicate function definition '{}'", name),
+                        &opts.filename,
+                        fn_line,
+                    ));
+                }
+                if name == "main" && ret_ty.is_f64() {
+                    return Err(CompileError::with_message(
+                        "E024",
+                        "'main' cannot return f64 (must return an integer/exit status)",
+                        &opts.filename,
+                        fn_line,
+                    ));
+                }
+                if *exported {
+                    let final_name =
+                        compute_final_name(&opts.module_name, &opts.mangle_prefix, name, true);
+                    if final_name.starts_with("llm_") || final_name.starts_with("__llm_") {
+                        return Err(CompileError::with_message(
+                            "E002",
+                            format!(
+                                "exported function '{}' uses reserved runtime symbol prefix ('llm_' or '__llm_')",
+                                name
+                            ),
+                            &opts.filename,
+                            fn_line,
+                        ));
+                    }
+                }
                 check_param_shapes(name, params, ret_ty, &env.shapes)
                     .map_err(|(code, msg)| CompileError::with_message(code, msg, &opts.filename, fn_line))?;
                 if params.iter().any(|p| p.expand) {
@@ -488,26 +529,89 @@ impl<'a> FnLowerer<'a> {
         what: &str,
         ast_expr: &Expr,
     ) -> Result<(), CompileError> {
-        if let Some(ParamType::Kind(k)) = val.ty.to_param_type() {
-            if bad.contains(&k) {
-                let line = self
-                    .env
-                    .expr_lines
-                    .get(&(ast_expr as *const Expr as usize))
-                    .copied()
-                    .unwrap_or(self.current_line);
-                return Err(CompileError::with_message(
-                    "E024",
-                    format!(
-                        "{} expected a compatible value, got {} ({})",
-                        what,
-                        k.name(),
-                        crate::compiler::ast::display::PrettyExpr::new(ast_expr, 0)
-                    ),
-                    &self.env.filename,
-                    line,
-                ));
-            }
+        let reject_ty = match val.ty.to_param_type() {
+            Some(ParamType::Kind(k)) if bad.contains(&k) => Some(k.name().to_string()),
+            Some(ParamType::Kind(_)) => None,
+            _ if matches!(val.ty, HirType::DynRef | HirType::Never) => None,
+            _ => Some(val.ty.name().into_owned()),
+        };
+        if let Some(got) = reject_ty {
+            let line = self
+                .env
+                .expr_lines
+                .get(&(ast_expr as *const Expr as usize))
+                .copied()
+                .unwrap_or(self.current_line);
+            return Err(CompileError::with_message(
+                "E024",
+                format!(
+                    "{} expected a compatible value, got {} ({})",
+                    what,
+                    got,
+                    crate::compiler::ast::display::PrettyExpr::new(ast_expr, 0)
+                ),
+                &self.env.filename,
+                line,
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn expect_int_index(
+        &self,
+        val: &LoweredVal,
+        what: &str,
+        ast_expr: &Expr,
+    ) -> Result<(), CompileError> {
+        if !matches!(val.ty, HirType::Int | HirType::Bool | HirType::Money | HirType::Never) {
+            let line = self
+                .env
+                .expr_lines
+                .get(&(ast_expr as *const Expr as usize))
+                .copied()
+                .unwrap_or(self.current_line);
+            return Err(CompileError::with_message(
+                "E024",
+                format!(
+                    "{} expected an integer, got {} ({})",
+                    what,
+                    val.ty.name(),
+                    crate::compiler::ast::display::PrettyExpr::new(ast_expr, 0)
+                ),
+                &self.env.filename,
+                line,
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn expect_text(
+        &self,
+        val: &LoweredVal,
+        what: &str,
+        ast_expr: &Expr,
+    ) -> Result<(), CompileError> {
+        if !matches!(
+            val.ty,
+            HirType::Str | HirType::Bytes | HirType::Json | HirType::DynRef | HirType::Never
+        ) {
+            let line = self
+                .env
+                .expr_lines
+                .get(&(ast_expr as *const Expr as usize))
+                .copied()
+                .unwrap_or(self.current_line);
+            return Err(CompileError::with_message(
+                "E024",
+                format!(
+                    "{} expected text, got {} ({})",
+                    what,
+                    val.ty.name(),
+                    crate::compiler::ast::display::PrettyExpr::new(ast_expr, 0)
+                ),
+                &self.env.filename,
+                line,
+            ));
         }
         Ok(())
     }
@@ -711,6 +815,19 @@ pub(super) fn merge_types(a: &LoweredVal, b: &LoweredVal) -> (HirType, bool, boo
         }
         (HirType::Json, HirType::Str) | (HirType::Str, HirType::Json) => {
             (HirType::Str, false, false, false)
+        }
+        (HirType::DynRef, HirType::Str | HirType::Json)
+        | (HirType::Str | HirType::Json, HirType::DynRef) => {
+            (HirType::Str, false, false, false)
+        }
+        (HirType::DynRef, HirType::Handle) | (HirType::Handle, HirType::DynRef) => {
+            (HirType::Handle, false, false, false)
+        }
+        (HirType::DynRef, HirType::Bytes) | (HirType::Bytes, HirType::DynRef) => {
+            (HirType::Bytes, false, false, false)
+        }
+        (HirType::DynRef, HirType::Shape(s)) | (HirType::Shape(s), HirType::DynRef) => {
+            (HirType::Shape(s.clone()), false, false, false)
         }
         _ => (a.ty.clone(), a.is_null_sentinel, a.is_null_sentinel, false),
     }

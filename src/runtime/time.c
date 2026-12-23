@@ -1,4 +1,6 @@
 #include "common.h"
+#include <errno.h>
+#include <limits.h>
 
 #define TAI_OFFSET 4611686018427387914LL
 
@@ -13,10 +15,18 @@ long llm_tai_nano() {
 }
 
 long llm_tai_get(long tai, long component) {
+    if (tai < (long)(INT64_MIN + TAI_OFFSET)) {
+        llm_set_error(400, "tg: timestamp out of range");
+        return 0;
+    }
     long s = tai - TAI_OFFSET;
-    struct tm tm;
+    struct tm tm = {0};
     time_t t = (time_t)s;
-    gmtime_r(&t, &tm);
+    if (!gmtime_r(&t, &tm)) {
+        llm_set_error(400, "tg: timestamp out of range");
+        return 0;
+    }
+    llm_clear_error();
 
     switch(component) {
         case 0: return (long)tm.tm_year + 1900;
@@ -30,14 +40,34 @@ long llm_tai_get(long tai, long component) {
 }
 
 long llm_tai_set(long y, long m, long d, long h, long mn, long s) {
+    if (y < (long)INT_MIN + 1900 || y > (long)INT_MAX + 1900 ||
+        m < (long)INT_MIN + 1 || m > (long)INT_MAX ||
+        d < (long)INT_MIN || d > (long)INT_MAX ||
+        h < (long)INT_MIN || h > (long)INT_MAX ||
+        mn < (long)INT_MIN || mn > (long)INT_MAX ||
+        s < (long)INT_MIN || s > (long)INT_MAX) {
+        llm_set_error(400, "ts: date/time component out of range");
+        return 0;
+    }
     struct tm tm = {0};
-    tm.tm_year = (int)y - 1900;
-    tm.tm_mon = (int)m - 1;
+    tm.tm_year = (int)(y - 1900);
+    tm.tm_mon = (int)(m - 1);
     tm.tm_mday = (int)d;
     tm.tm_hour = (int)h;
     tm.tm_min = (int)mn;
     tm.tm_sec = (int)s;
-    return TAI_OFFSET + (long)timegm(&tm);
+    errno = 0;
+    time_t t = timegm(&tm);
+    if (t == (time_t)-1 && errno != 0) {
+        llm_set_error(400, "ts: timestamp out of range");
+        return 0;
+    }
+    if ((int64_t)t > INT64_MAX - TAI_OFFSET || (int64_t)t < INT64_MIN + TAI_OFFSET) {
+        llm_set_error(400, "ts: timestamp out of range");
+        return 0;
+    }
+    llm_clear_error();
+    return TAI_OFFSET + (long)t;
 }
 
 long llm_timezone() {

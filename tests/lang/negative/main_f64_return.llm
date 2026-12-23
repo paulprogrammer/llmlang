@@ -1,0 +1,4 @@
+// expect: E024
+// main cannot return f64 (LLVM main ABI returns i64).
+: main:f64
+    + 1.0 @0 main

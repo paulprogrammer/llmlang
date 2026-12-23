@@ -1,0 +1,10 @@
+// expect: E023
+// Duplicate function definitions in the same module must be rejected.
+: foo:int a:int
+    $ a
+
+: foo:int a:int b:int
+    + $ a $ b
+
+: main:int
+    @1 foo 1

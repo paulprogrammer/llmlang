@@ -1,0 +1,11 @@
+// expect: E027
+// jn output field type must match source input field type.
+# Left id:int val:int
+# Right id:int
+# Out id:int val:str
+
+: bad_join:Out l:Left r:Right
+    jn $ l $ r "id" "Out"
+
+: main:int
+    0

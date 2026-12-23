@@ -52,7 +52,7 @@ I err msg
         @1 deny > req
         L first @2 file $ form "w9"
         L second @2 file $ form "w9"
-        @4 reply > req 200 "" sc "first=" sc str gt $ first 0 sc " second=" str $ second
+        @4 reply > req 200 "" sc "first=" sc str = = $ first 0 0 sc " second=" ? = $ second 0 "0" "1"
 
 // Raw body straight to a spool file (scanner appliances POST the PDF).
 : h_raw:int req:handle

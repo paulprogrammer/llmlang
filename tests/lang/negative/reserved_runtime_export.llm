@@ -1,0 +1,9 @@
+// expect: E002
+// Exported functions cannot collide with reserved llm_* runtime symbols.
+# Row x:int
+X : llm_soa_alloc:int
+    0
+
+: main:int
+    L r N Row 1
+    0

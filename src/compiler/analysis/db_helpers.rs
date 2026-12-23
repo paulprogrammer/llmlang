@@ -76,6 +76,7 @@ pub fn join_plan(
     right_types: &[FieldType],
     key: &str,
     out: &[String],
+    out_types: &[FieldType],
 ) -> Result<JoinPlan, String> {
     let (lk, rk) = match key.split_once('=') {
         Some((a, b)) => (a.trim(), b.trim()),
@@ -89,19 +90,46 @@ pub fn join_plan(
         .iter()
         .position(|f| f == rk)
         .ok_or_else(|| format!("jn key '{}' is not a field of the right input (fields: {})", rk, right.join(" ")))?;
-    let l_text = left_types.get(left_key).copied().is_some_and(is_text_or_bytes);
-    let r_text = right_types.get(right_key).copied().is_some_and(is_text_or_bytes);
-    if l_text != r_text {
-        return Err(format!("jn key '{}' has mismatched text vs scalar types across inputs", key));
+    let l_ty = left_types.get(left_key).copied().unwrap_or(FieldType::Int);
+    let r_ty = right_types.get(right_key).copied().unwrap_or(FieldType::Int);
+    let l_text = is_text_or_bytes(l_ty);
+    let r_text = is_text_or_bytes(r_ty);
+    if l_text != r_text
+        || (l_ty == FieldType::F64) != (r_ty == FieldType::F64)
+        || (l_ty == FieldType::Bytes) != (r_ty == FieldType::Bytes)
+    {
+        return Err(format!(
+            "jn key '{}' has incompatible types across inputs ({} vs {})",
+            key,
+            l_ty.name(),
+            r_ty.name()
+        ));
     }
     let mut columns = Vec::with_capacity(out.len());
-    for f in out {
+    for (out_idx, f) in out.iter().enumerate() {
+        let out_ty = out_types.get(out_idx).copied().unwrap_or(FieldType::Int);
         if let Some(i) = left.iter().position(|x| x == f) {
-            let is_ptr = left_types.get(i).copied().is_some_and(is_text_or_bytes);
-            columns.push((0, i, is_ptr));
+            let src_ty = left_types.get(i).copied().unwrap_or(FieldType::Int);
+            if !out_ty.accepts(src_ty) {
+                return Err(format!(
+                    "jn output field '{}' is {}; left input provides {}",
+                    f,
+                    out_ty.name(),
+                    src_ty.name()
+                ));
+            }
+            columns.push((0, i, is_text_or_bytes(src_ty)));
         } else if let Some(i) = right.iter().position(|x| x == f) {
-            let is_ptr = right_types.get(i).copied().is_some_and(is_text_or_bytes);
-            columns.push((1, i, is_ptr));
+            let src_ty = right_types.get(i).copied().unwrap_or(FieldType::Int);
+            if !out_ty.accepts(src_ty) {
+                return Err(format!(
+                    "jn output field '{}' is {}; right input provides {}",
+                    f,
+                    out_ty.name(),
+                    src_ty.name()
+                ));
+            }
+            columns.push((1, i, is_text_or_bytes(src_ty)));
         } else {
             return Err(format!("jn output field '{}' is on neither input", f));
         }
@@ -155,6 +183,7 @@ mod tests {
             &[Money, Str],
             "sku",
             &f(&["sku", "qty", "unit"]),
+            &[Str, Int, Money],
         )
         .unwrap();
         assert_eq!((p.left_key, p.right_key, p.key_is_text), (0, 1, true));
@@ -166,10 +195,12 @@ mod tests {
             &[Int, Str],
             "vendor_id=id",
             &f(&["name", "cents"]),
+            &[Str, Money],
         )
         .unwrap();
         assert_eq!((p.left_key, p.right_key, p.encode()), (0, 0, "K:i;R1:p,L1:s".to_string()));
-        assert!(join_plan(&f(&["a"]), &[Int], &f(&["b"]), &[Int], "a", &f(&["a"])).unwrap_err().contains("right input"));
-        assert!(join_plan(&f(&["a"]), &[Int], &f(&["a"]), &[Int], "a", &f(&["a", "z"])).unwrap_err().contains("'z'"));
+        assert!(join_plan(&f(&["a"]), &[Int], &f(&["b"]), &[Int], "a", &f(&["a"]), &[Int]).unwrap_err().contains("right input"));
+        assert!(join_plan(&f(&["a"]), &[Int], &f(&["a"]), &[Int], "a", &f(&["a", "z"]), &[Int, Int]).unwrap_err().contains("'z'"));
+        assert!(join_plan(&f(&["a", "v"]), &[Int, Int], &f(&["a"]), &[Int], "a", &f(&["a", "v"]), &[Int, Str]).unwrap_err().contains("left input provides int"));
     }
 }

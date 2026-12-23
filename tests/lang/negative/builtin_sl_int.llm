@@ -1,0 +1,4 @@
+// expect: E024
+// Builtin sl requires str/bytes/json/shape/chan, not int.
+: main:int
+    sl 42

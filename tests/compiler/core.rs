@@ -520,3 +520,82 @@ fn test_call_arity_mismatch_reports_signature() {
         "'fold' takes 2 arguments (str int); called with @3",
     );
 }
+
+#[test]
+fn test_duplicate_function_and_shape_definitions_rejected() {
+    let lower = |src: &str| {
+        let exprs = parse_module(src);
+        let context = Context::create();
+        let codegen = CodeGen::new(&context, "test.llm", llmlang::Config::default());
+        let opts = codegen.lower_options(false, Default::default(), Default::default());
+        llmlang::compiler::hir::lower::lower_module(&exprs, &opts)
+    };
+
+    let err1 = lower(": foo:int a:int\n    $ a\n: foo:int a:int b:int\n    + $ a $ b\n").unwrap_err();
+    assert_eq!(err1.code, "E023", "{}", err1);
+
+    let err2 = lower("# Row a:int\n# Row b:str\n: main:int\n    0\n").unwrap_err();
+    assert_eq!(err2.code, "E023", "{}", err2);
+}
+
+#[test]
+fn test_main_f64_return_rejected() {
+    let exprs = parse_module(": main:f64\n    + 1.0 @0 main\n");
+    let context = Context::create();
+    let codegen = CodeGen::new(&context, "test.llm", llmlang::Config::default());
+    let opts = codegen.lower_options(false, Default::default(), Default::default());
+    let err = llmlang::compiler::hir::lower::lower_module(&exprs, &opts).unwrap_err();
+    assert_eq!(err.code, "E024", "{}", err);
+}
+
+#[test]
+fn test_exported_runtime_symbol_collision_rejected() {
+    let exprs = parse_module("# Row x:int\nX : llm_soa_alloc:int\n    0\n: main:int\n    L r N Row 1\n    0\n");
+    let context = Context::create();
+    let codegen = CodeGen::new(&context, "main.llm", llmlang::Config::default());
+    let opts = codegen.lower_options(false, Default::default(), Default::default());
+    let err = llmlang::compiler::hir::lower::lower_module(&exprs, &opts).unwrap_err();
+    assert_eq!(err.code, "E002", "{}", err);
+}
+
+#[test]
+fn test_hir_soundness_criticals_39_to_42() {
+    let lower_err = |src: &str| {
+        let exprs = parse_module(src);
+        let context = Context::create();
+        let codegen = CodeGen::new(&context, "test.llm", llmlang::Config::default());
+        let opts = codegen.lower_options(false, Default::default(), Default::default());
+        llmlang::compiler::hir::lower::lower_module(&exprs, &opts)
+            .expect_err(&format!("expected error for:\n{}", src))
+    };
+
+    // #39: missing operand type checks in builtins & expect_not
+    for src in [
+        ": main:int\n    sl 42\n",
+        ": main:int\n    . env 42\n    0\n",
+        ": main:int\n    . fo 1 2\n    0\n",
+        ": main:int\n    . sp \"a,b\" 42 0\n    0\n",
+        "# Row x:int\n: main:int\n    . ju 42 \"Row\"\n    0\n",
+        ": main:bool\n    lt \"abc\" 1\n",
+        "# Row x:int\n: main:int\n    . sc N Row 1 \"x\"\n    0\n",
+    ] {
+        let err = lower_err(src);
+        assert_eq!(err.code, "E024", "{}: {}", src, err);
+    }
+
+    // #40: lower_soa_set rejects non-Kind values (Shape, Handle, etc.)
+    let err40a = lower_err("# Row price:f64\n# Other x:int\n: leak:f64 r:Row\n    S $ r price 0 N Other 1\n");
+    assert_eq!(err40a.code, "E024", "{}", err40a);
+    let err40b = lower_err("# Row name:str\n# Other x:int\n: bad:int r:Row o:Other\n    . S $ r name 0 $ o\n    sl G $ r name 0\n");
+    assert_eq!(err40b.code, "E024", "{}", err40b);
+
+    // #41: jn checks output field types against input field types
+    let err41 = lower_err("# Left id:int val:int\n# Right id:int\n# Out id:int val:str\n: bad:Out l:Left r:Right\n    jn $ l $ r \"id\" \"Out\"\n");
+    assert_eq!(err41.code, "E027", "{}", err41);
+
+    // #42: DynRef branch unification must narrow instead of allowing str <-> handle cast
+    let err42a = lower_err(": str_as_handle:handle h:handle c:int\n    ? $ c\n        ( $ h\n        \"not a handle\"\n");
+    assert_eq!(err42a.code, "E024", "{}", err42a);
+    let err42b = lower_err(": handle_as_str:str h:handle c:int\n    ? $ c\n        ( $ h\n        $ h\n");
+    assert_eq!(err42b.code, "E024", "{}", err42b);
+}

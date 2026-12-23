@@ -144,18 +144,22 @@ pub(crate) fn pack_cell(t: FieldType, actual_col_type: u8, v: c_long, out: &mut 
                 out.push_str("null");
                 return;
             }
-            let ok = rt::with_arg_bytes(v as i64, |bytes| {
-                let cut = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-                let s = String::from_utf8_lossy(&bytes[..cut]);
-                let trimmed = s.trim();
-                if !trimmed.is_empty() && serde_json::from_str::<Value>(trimmed).is_ok() {
-                    out.push_str(trimmed);
-                    true
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(false);
+            let ok = if actual_col_type == rt::SOA_COL_STR || actual_col_type == rt::SOA_COL_BYTES {
+                rt::with_arg_bytes(v as i64, |bytes| {
+                    let cut = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                    let s = String::from_utf8_lossy(&bytes[..cut]);
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() && serde_json::from_str::<Value>(trimmed).is_ok() {
+                        out.push_str(trimmed);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false)
+            } else {
+                false
+            };
             if !ok {
                 out.push_str("null");
             }
@@ -390,5 +394,13 @@ mod tests {
         pack_text_as(FieldType::Bool, "true", &mut s);
         pack_text_as(FieldType::Int, "bad", &mut s);
         assert_eq!(s, "truenull");
+    }
+
+    #[test]
+    fn pack_json_cell_on_numeric_column_does_not_deref() {
+        let mut s = String::new();
+        pack_cell(FieldType::Json, rt::SOA_COL_INT, 1000, &mut s);
+        pack_cell(FieldType::Json, rt::SOA_COL_F64, 1.5f64.to_bits() as c_long, &mut s);
+        assert_eq!(s, "nullnull");
     }
 }

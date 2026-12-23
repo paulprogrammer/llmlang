@@ -1,0 +1,9 @@
+// expect: E024
+// DynRef branch unification must not cast str to handle.
+: str_as_handle:handle h:handle c:int
+    ? $ c
+        ( $ h
+        "not a handle"
+
+: main:int
+    0

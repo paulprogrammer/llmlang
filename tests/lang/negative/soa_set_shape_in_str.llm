@@ -1,0 +1,10 @@
+// expect: E024
+// Cannot store a Shape instance into a str/f64 field via S.
+# Row name:str
+# Other x:int
+
+: main:int
+    L r N Row 1
+    L o N Other 1
+    . S $ r name 0 $ o
+    0
