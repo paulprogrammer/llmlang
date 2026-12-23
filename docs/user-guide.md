@@ -306,6 +306,20 @@ For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://
 * **Function bodies cannot start with a bare variable:** write `: id:int x:int $ x` or `> x`, never `: id:int x:int x` (the latter fails with `E022`).
 * **Negative numbers:** write `-1` / `-2.5` with no space; `- 5 3` (with a space) is subtraction. Booleans are `1` and `0` (`true`/`false` are not keywords).
 * **Money vs. modulo:** `💰` is money and `%` is always modulo. Put a space after `%`: the pre-2.0 money spellings (`%5`, `%+ a b`, `%str m`) fail with **E033**, which names the `💰` replacement.
+* **Porting Python `%` and `//`:** Python rounds division toward negative infinity, while `/` and `%` truncate toward zero. The results differ only when the operands have opposite signs and the division is inexact: Python's `-7 % 3` is `2` and `-7 // 3` is `-3`, while `% -7 3` is `-1` and `/ -7 3` is `-2`. If both operands are known to be non-negative, use `%` and `/` directly. Otherwise use these helpers, which do not overflow:
+
+  ```llm
+  : py_mod:int a:int b:int
+      L m % $ a $ b
+      ? = $ m 0 0 ? lt xor $ m $ b 0 + $ m $ b $ m
+
+  : py_floordiv:int a:int b:int
+      L m % $ a $ b
+      L q / $ a $ b
+      ? = $ m 0 $ q ? lt xor $ m $ b 0 - $ q 1 $ q
+  ```
+
+  Two differences remain: `INT64_MIN` with a divisor of `-1` traps (Python gives `0` for `%` and promotes `//` to a big integer), and `f64` operands to `%` are rejected with `E024`.
 
 ## 6. Business Logic Example
 

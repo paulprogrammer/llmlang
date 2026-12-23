@@ -7,7 +7,7 @@
 * **Comments:** `//` (Line comment only; no `/* */`).
 * **Operators:** 
   * `+`, `-`, `*`, `/` : Binary Math.
-  * `%` : Modulo. `% a b` (`% 10 3` is `1`, `% + $ a $ b 3` is `(a + b) % 3`). Truncates like `/`, so the sign follows `a` (`% -7 3` is `-1`). Operands are `int` or `money`; `f64` is E024. Traps on a zero divisor and on `INT64_MIN % -1`. `%` is never money; money is `💰` (below). Always write the space: `%5`, `%+`, `%-`, `%*`, `%/`, and `%str` are the removed money syntax (E033).
+  * `%` : Modulo. `% a b` (`% 10 3` is `1`, `% + $ a $ b 3` is `(a + b) % 3`). Truncates like `/`, so the sign follows `a` (`% -7 3` is `-1`). Operands are `int` or `money`; `f64` is E024. Traps on a zero divisor and on `INT64_MIN % -1`. `%` is never money; money is `💰` (below). Python `%`/`//` floor instead of truncating; when signs may differ, translate `a % b` as `L m % $ a $ b ? = $ m 0 0 ? lt xor $ m $ b 0 + $ m $ b $ m`, and `a // b` as `L m % $ a $ b L q / $ a $ b ? = $ m 0 $ q ? lt xor $ m $ b 0 - $ q 1 $ q`. Always write the space: `%5`, `%+`, `%-`, `%*`, `%/`, and `%str` are the removed money syntax (E033).
   * `@` / `@N` : Apply (Function call). `@0 fn`, `@ fn a` or `@1 fn a` (`@` defaults to arity 1), `@N fn a1 ... aN`. Call imported symbols by bare symbol name (`I db connect` → `@2 connect ...`, never `@2 db connect`).
   * `>` : Move (Consume). `> x` or `> ^idx`
   * `$` : Borrow (Read). `$ x` or `$ ^idx`

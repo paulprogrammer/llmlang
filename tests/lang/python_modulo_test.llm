@@ -1,0 +1,33 @@
+// Python floor semantics (`%`, `//`) built on truncated `%` and `/`, as documented
+// in docs/user-guide.md. Expected values come from CPython.
+: py_mod:int a:int b:int
+    L m % $ a $ b
+    ? = $ m 0 0 ? lt xor $ m $ b 0 + $ m $ b $ m
+
+: py_floordiv:int a:int b:int
+    L m % $ a $ b
+    L q / $ a $ b
+    ? = $ m 0 $ q ? lt xor $ m $ b 0 - $ q 1 $ q
+
+: main:int
+    . ? = @2 py_mod -7 3 2 0 ! "py_mod -7 3"
+    . ? = @2 py_floordiv -7 3 -3 0 ! "py_floordiv -7 3"
+    . ? = @2 py_mod 7 -3 -2 0 ! "py_mod 7 -3"
+    . ? = @2 py_floordiv 7 -3 -3 0 ! "py_floordiv 7 -3"
+    . ? = @2 py_mod -7 -3 -1 0 ! "py_mod -7 -3"
+    . ? = @2 py_floordiv -7 -3 2 0 ! "py_floordiv -7 -3"
+    . ? = @2 py_mod 7 3 1 0 ! "py_mod 7 3"
+    . ? = @2 py_floordiv 7 3 2 0 ! "py_floordiv 7 3"
+    . ? = @2 py_mod -6 3 0 0 ! "py_mod -6 3"
+    . ? = @2 py_floordiv -6 3 -2 0 ! "py_floordiv -6 3"
+    . ? = @2 py_mod 6 -3 0 0 ! "py_mod 6 -3"
+    . ? = @2 py_floordiv 6 -3 -2 0 ! "py_floordiv 6 -3"
+    . ? = @2 py_mod 0 -3 0 0 ! "py_mod 0 -3"
+    . ? = @2 py_floordiv 0 -3 0 0 ! "py_floordiv 0 -3"
+    . ? = @2 py_mod - -9223372036854775807 1 3 1 0 ! "py_mod -9223372036854775808 3"
+    . ? = @2 py_floordiv - -9223372036854775807 1 3 -3074457345618258603 0 ! "py_floordiv -9223372036854775808 3"
+    . ? = @2 py_mod -1 9223372036854775807 9223372036854775806 0 ! "py_mod -1 9223372036854775807"
+    . ? = @2 py_floordiv -1 9223372036854775807 -1 0 ! "py_floordiv -1 9223372036854775807"
+    . ? = @2 py_mod 9223372036854775807 - -9223372036854775807 1 -1 0 ! "py_mod 9223372036854775807 -9223372036854775808"
+    . ? = @2 py_floordiv 9223372036854775807 - -9223372036854775807 1 -1 0 ! "py_floordiv 9223372036854775807 -9223372036854775808"
+    0
