@@ -2,7 +2,9 @@
 
 All notable changes to llmlang. Versions follow [SemVer](https://semver.org/) (see `docs/design/release-and-soak.md`); entries are grouped by kind, newest release first. Commit hashes point at the change itself.
 
-## [Unreleased]
+## [2.0.0] - 2026-12-22
+
+Major release adding a modulo operator on `%` and moving `money` syntax to `💰`. Everything else frozen in `1.x` carries over unchanged into the `2.x` contract (`STABILITY.md`).
 
 ### Breaking
 - **Money is spelled `💰`; `%` is modulo.** Replace `%12.50`, `%+ a b`, `%- a b`, `%* a b`, `%/ a b`, and `%str m` with `💰12.50`, `💰+ a b`, `💰- a b`, `💰* a b`, `💰/ a b`, and `💰str m`. Whitespace after `💰` is optional. The old forms fail with `E033`, which names the replacement, so modulo needs a space before a digit or operator (`% 10 3`). One old form cannot be detected: a spaced `% + a b`, which the 1.x pretty-printer (`patch_symbol`) emitted, now reads as modulo. Search for `% +`, `% -`, `% *`, and `% /` when upgrading.

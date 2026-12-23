@@ -405,7 +405,7 @@ The harness's own validation suite lives at `tests/harness/run_harness_tests.sh`
 
 ## 8. Understanding Diagnostics
 
-Compiler and MCP `get_diagnostics` diagnostics emit structured messages of the form `CODE (file:line): <actionable explanation>` (for example `E024` type mismatches or `E002` reserved keyword hints). Refer to [diagnostics.md](./diagnostics.md) for the complete `E000`–`E032` mapping, [STABILITY.md](../STABILITY.md) for 1.0 SemVer compatibility guarantees, and [driver-sdk.md](./driver-sdk.md) for building 3rd-party `LlmDriverV1` database drivers.
+Compiler and MCP `get_diagnostics` diagnostics emit structured messages of the form `CODE (file:line): <actionable explanation>` (for example `E024` type mismatches or `E002` reserved keyword hints). Refer to [diagnostics.md](./diagnostics.md) for the complete `E000`–`E033` mapping, [STABILITY.md](../STABILITY.md) for 1.0 SemVer compatibility guarantees, and [driver-sdk.md](./driver-sdk.md) for building 3rd-party `LlmDriverV1` database drivers.
 
 ## 9. OpenTelemetry Auto-Instrumentation
 

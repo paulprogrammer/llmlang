@@ -75,9 +75,9 @@ fn builtin_and_core_component_llmi_signatures_are_stable() {
 }
 
 #[test]
-fn diagnostics_e000_through_e032_are_documented() {
+fn diagnostics_e000_through_e033_are_documented() {
     let diag = fs::read_to_string("docs/diagnostics.md").expect("docs/diagnostics.md must exist");
-    for code in 0..=32 {
+    for code in 0..=33 {
         let tag = format!("E{:03}", code);
         assert!(
             diag.contains(&tag),
@@ -88,7 +88,7 @@ fn diagnostics_e000_through_e032_are_documented() {
 }
 
 #[test]
-fn core_1_0_grammar_and_docs_remain_valid() {
+fn core_2_0_grammar_and_docs_remain_valid() {
     let src = "\
 I db load_driver\n\
 I str regex_cache_config\n\
@@ -96,6 +96,10 @@ I str regex_cache_stats\n\
 # Row id:int name:str payload:json\n\
 : allow:int r:handle\n\
     1\n\
+: cents:money m:money\n\
+    💰+ $ m 💰12.50\n\
+: rem3:int x:int\n\
+    % $ x 3\n\
 : deny_std:int r:handle\n\
     0\n\
 : inc:int x:int\n\

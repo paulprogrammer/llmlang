@@ -116,7 +116,7 @@ I str eq_flat
 
 ## Documentation
 - **[LLM Specification](./LLM_SPEC.md):** High-density language rules, syntax, ownership, HTTP `rt` router, and module signatures.
-- **[Stability Contract](./STABILITY.md):** `1.x` SemVer guarantees across grammar, `.llmi`/`component.toml`, `E000`–`E030`, `LlmDriverV1`, and `llm-mcp`.
+- **[Stability Contract](./STABILITY.md):** `2.x` SemVer guarantees across grammar, `.llmi`/`component.toml`, `E000`–`E033`, `LlmDriverV1`, and `llm-mcp`.
 - **[User Guide](./docs/user-guide.md):** CLI workflow, CPU/sanitizer flags, regex cache + companion wins, `money` ↔ `f64`, and testing.
 - **[Setup Guide](./docs/setup.md):** Installing release tarballs or building from source on Linux, macOS, and Alpine.
 - **[Component Libraries](./docs/components.md):** Opt-in components (`fetch`, `tls`, `crypto`, `jose`, `multipart`, `spool`, `store`, `store_gcs`) and `-I` discovery.
@@ -129,7 +129,7 @@ I str eq_flat
 - **[License](./LICENSE):** GPLv3 with the `llmlang` Runtime Exception (Free to use, unrestricted output).
 
 ## Versioning
-`llmlang` uses SemVer. Current version: **v1.1.1**
+`llmlang` uses SemVer. Current version: **v2.0.0**
 
 ## Getting Started
 From a release tarball (no Rust toolchain required) or a source checkout, compile and link a program in one command:

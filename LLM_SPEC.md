@@ -1,4 +1,4 @@
-# llmlang: LLM-Only Specification (v1.0)
+# llmlang: LLM-Only Specification (v2.0)
 [TOKEN_OPTIMIZED: HIGH_DENSITY]
 
 ## 1. Syntax & Grammar
