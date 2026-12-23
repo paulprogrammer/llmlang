@@ -10,6 +10,7 @@ I json get_arr
 I json arr_len
 I json arr_get
 
+// Prompt: Return 0 after verifying JSON parsing, field extraction, and array element stringification, or panic on any mismatch.
 : main:int
     L raw_json "{\"code\":200,\"status\":\"ok\",\"data\":{\"user\":\"Alice\",\"hobbies\":[\"reading\",\"coding\"]}}"
 

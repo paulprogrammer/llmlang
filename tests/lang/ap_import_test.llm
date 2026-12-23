@@ -10,6 +10,7 @@ I lib_ap bill_total
 I lib_ap memo_len
 I lib_ap fee_bp
 
+// Prompt: Return 0 when cross-module bill totals, borrowed string length, fee calculation, and decimal JSON formatting all pass, or return exit codes 1 through 5 for the first failing check.
 : main:int
     L b N Bill 2
     . S $ b number 0 "INV-7731"

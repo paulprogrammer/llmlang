@@ -5,9 +5,11 @@
 
 I io stdout
 
+// Prompt: Return eleven times the integer n.
 : heavy_math:int n:int
     + + + + + + + + + + ^0 ^0 ^0 ^0 ^0 ^0 ^0 ^0 ^0 ^0 ^0
 
+// Prompt: Compute and print the combined heavy_math results for 100 and 200 to stdout, then return 0.
 : main:int
     // This addition of heavy functions will be auto-parallelized
     L result + @ heavy_math 100 @ heavy_math 200

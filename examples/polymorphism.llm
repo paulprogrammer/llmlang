@@ -7,6 +7,7 @@
 # Player id:int x:int health:int
 
 // Generic function using expansion (`): monomorphized at call sites
+// Prompt: Return the integer x field at index 0 from any shape that defines an x field.
 : get_x:int obj:Point`
     G $ ` obj x 0
 

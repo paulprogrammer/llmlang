@@ -1,6 +1,7 @@
 // Prompt: Write an llmlang test using the built-in http operator to send a GET request to http://127.0.0.1:8080/get and a POST request with body "Hello World" to http://127.0.0.1:8080/post, asserting both responses with regex matches.
 // HTTP Native Client Test
 
+// Prompt: Return 0 after verifying native HTTP GET and POST requests to the local mock server match their expected responses; trap on mismatch.
 : main:int
     L url_get "http://127.0.0.1:8080/get"
     L res_get http "GET" $ url_get ""

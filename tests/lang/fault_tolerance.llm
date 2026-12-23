@@ -1,7 +1,9 @@
 // Prompt: Write an llmlang program with a failing function risky_failure and main checks that verify trap recovery (^), pass-through on non-failing expressions, and nested trap recovery.
+// Prompt: Always trap with an intentional failure message and never return normally.
 : risky_failure:int
     ! "Intentional failure"
 
+// Prompt: Return 0 after verifying trap recovery, pass-through on non-failing values, and nested trap recovery; trap if any check fails.
 : main:int
     . L caught ^ @0 risky_failure 0
       ? $ caught ! "Trap failed" 0

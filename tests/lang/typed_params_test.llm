@@ -16,6 +16,7 @@ I db query
 # CountRow n:int
 # Ddl unused:int
 
+// Prompt: Return 1 if strings s and want are identical, otherwise return 0.
 : same:int s:str want:str
     ? = sl $ s sl $ want
         ? = sf $ s $ want 0
@@ -23,6 +24,7 @@ I db query
             0
         0
 
+// Prompt: Return a 3-row Bill shape populated with sample accounts-payable invoice records.
 : bills:Bill
     L b N Bill 3
     . S $ b number 0 "INV-7731"
@@ -39,6 +41,7 @@ I db query
     . S $ b days_late 2 90
     > b
 
+// Prompt: Return a 2-row Vendor shape populated with sample vendor records.
 : vendors:Vendor
     L v N Vendor 2
     . S $ v id 0 17
@@ -51,12 +54,14 @@ I db query
 
 // Recursion over a shape parameter: the instance is borrowed all the way
 // down and never freed by a callee.
+// Prompt: Return the accumulated sum of bill cents from index i to n, returning acc unchanged once i reaches n.
 : total_from:money b:Bill i:int n:int acc:money
     ? = $ i $ n
         $ acc
         @4 total_from $ b + $ i 1 $ n + $ acc G $ b cents $ i
 
 // 1.5% per started 30 days late on row i (fixed point, truncated).
+// Prompt: Return the truncated 1.5% late fee per started 30-day period for row i of b, or 0 if days_late is not positive.
 : late_fee:money b:Bill i:int
     L days G $ b days_late $ i
     ? gt $ days 0
@@ -65,27 +70,33 @@ I db query
 
 // jn on two shape parameters: before typed parameters this was E027-style
 // guesswork (the rows' shapes were unknown inside a helper).
+// Prompt: Return the inner join of Bill shape b and Vendor shape v on vendor_id = id as a BillVendor shape.
 : with_vendor:BillVendor b:Bill v:Vendor
     jn $ b $ v "vendor_id=id" "BillVendor"
 
 // insert from a shape parameter.
+// Prompt: Insert all rows of Bill shape b into the bills table and return the inserted row count.
 : archive:int db:handle b:Bill
     @3 insert $ db "bills" $ b
 
 // A label from a string and an int: the int is never treated as a
 // pointer, however large.
+// Prompt: Return a formatted "who/n" string combining prefix who and integer n.
 : label:str who:str n:int
     sc $ who sc "/" str $ n
 
 // The memo is a string the body never reads; it is still released here.
+// Prompt: Consume and release the unused memo string and return the given status code.
 : ack:int memo:str code:int
     $ code
 
+// Prompt: Return string a when flag is non-zero, otherwise return string b.
 : pick:str flag:int a:str b:str
     ? $ flag
         $ a
         $ b
 
+// Prompt: Return 0 if all typed parameter summation, late-fee, shape-join, SQLite archival, formatting, and ownership checks pass, or a non-zero exit code identifying the first failure.
 : main:int
     L b @0 bills
     L v @0 vendors

@@ -1,11 +1,13 @@
 // Prompt: Write an llmlang program with a risky_div function that divides 100 by x or panics with ! when x is 0, and a main function that catches the panic using a trap (^), logs a fallback message to stdout, prints the fallback value 42, and returns 0.
 I io stdout
 
+// Prompt: Return 100 divided by x, or panic with a division-by-zero error when x is 0.
 : risky_div:int x:int
     ? = $ x 0
         . ! "Division by zero`" > x
         / 100 > x
 
+// Prompt: Catch a division-by-zero panic by falling back to 42, print the fallback message and final result to stdout, and return 0.
 : main:int
     L res ^
         @ risky_div 0

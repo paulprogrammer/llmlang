@@ -4,15 +4,18 @@
 
 # Pair left:int tag:str
 
+// Prompt: Return a single-row Pair shape with left set to k and tag set to "t-" followed by k.
 : make_pair:Pair k:int
     L p N Pair 1
     . S $ p left 0 $ k
     . S $ p tag 0 sc "t-" str $ k
     > p
 
+// Prompt: Return integer x scaled by 1.5 as a floating-point number.
 : scale_f64:f64 x:int
     * $ x 1.5
 
+// Prompt: Return 49 from a two-branch parallel join, taking an early return path when flag is non-zero.
 : early_par:int flag:int
     par 2 2
         a sc "alpha-" "1"
@@ -20,11 +23,13 @@
         . ? $ flag R + sl > a > b 0
         + sl $ a > b
 
+// Prompt: Return mode plus 10, or panic with "par sibling boom" when mode equals 1.
 : panic_branch:int mode:int
     ? = $ mode 1
         ! "par sibling boom"
         + $ mode 10
 
+// Prompt: Return 0 if all bounded heterogeneous par, nested sequential par, early-return cleanup, and sibling panic trap checks pass, or a non-zero exit code identifying the first failure.
 : main:int
     // 1. Heterogeneous 4-branch par bounded to 2 workers
     L r1 par 2 4

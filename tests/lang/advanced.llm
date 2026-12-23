@@ -1,6 +1,7 @@
 // Prompt: Write an llmlang program that defines a Data shape (val:int) and tests mutable borrowing, timezone lookup (tz), floating-point comparison, and allocating a 1000-element SoA buffer in main, trapping with an error message if any check fails.
 # Data val:int
 
+// Prompt: Return 0 after verifying mutable borrows, timezone lookup, float comparison, and a 1000-element SoA allocation; trap with a diagnostic message if any check fails.
 : main:int
     L x 10
     L _ ~ $ x

@@ -2,6 +2,7 @@
 // panic_test.llm
 I io stdout
 
+// Prompt: Print a startup message to stdout and terminate with an unhandled critical-failure panic.
 : main:int
     . ) @0 stdout "Testing panic...\n"
     ! "Critical Failure`"

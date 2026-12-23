@@ -12,6 +12,7 @@ I json get_arr
 I json arr_len
 I json arr_get
 
+// Prompt: Return 0 after posting a nested JSON form payload to the local mock server and verifying the echoed integer, string, object, and array fields; trap if parsing or any assertion fails.
 : main:int
     L url "http://127.0.0.1:8080/json/post"
     L payload "data={\"code\":200,\"status\":\"ok\",\"data\":{\"user\":\"Alice\",\"hobbies\":[\"reading\",\"coding\"]}}"

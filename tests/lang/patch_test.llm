@@ -1,5 +1,6 @@
 // Prompt: Write a minimal llmlang program defining a Point shape (x:int, y:int) and a main function taking x:int and y:int that returns their product.
 # Point x:int y:int
 
+// Prompt: Return the product of integers x and y.
 : main:int x:int y:int
     * $ x $ y

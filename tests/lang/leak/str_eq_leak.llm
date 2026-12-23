@@ -3,6 +3,7 @@ I str eq_flat
 I str fold
 I bytes from_str
 
+// Prompt: Return 1 if equality, case-folded comparison, and byte-buffer equality all match for accented string index i, or 0 otherwise.
 : loop_step:int i:int
     L s sc "Crème_" str $ i
     L folded @2 fold $ s 3
@@ -16,6 +17,7 @@ I bytes from_str
         $ ok
         0
 
+// Prompt: Run loop_step for n down to 1 and return 1 if every step succeeds (or when n is 0), or 0 on the first failure.
 : check_n:int n:int
     ? = $ n 0
         1
@@ -23,6 +25,7 @@ I bytes from_str
             @1 check_n - $ n 1
             0
 
+// Prompt: Return 0 if all 200 string equality leak check iterations pass, or panic otherwise.
 : main:int
     ? = @1 check_n 200 1
         0

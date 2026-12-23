@@ -7,6 +7,7 @@ I lib_math add
 I lib_math triple
 I lib_math greet
 
+// Prompt: Return 0 after verifying imported Point construction and lib_math add, triple, and greet results; trap if any assertion fails.
 : main:int
     L p N Point 1
     . S $ p x 0 10

@@ -18,6 +18,7 @@ I err msg
 # EmptyArgs unused:int
 
 // 1 when `s` is exactly `want`.
+// Prompt: Return 1 if strings s and want are identical, otherwise return 0.
 : same:int s:str want:str
     ? = sl $ s sl $ want
         ? = sf $ s $ want 0
@@ -25,16 +26,20 @@ I err msg
             0
         0
 
+// Prompt: Create the payments table in the database and return the execution result.
 : setup:int db:handle
     @3 exec $ db "CREATE TABLE payments (ref TEXT PRIMARY KEY, vendor TEXT, payee TEXT, cents INTEGER, urgent INTEGER)" N EmptyArgs 1
 
 // payee repeats :vendor; the SQL lists fields in its own order.
+// Prompt: Insert a single payment request into the payments table and return the affected row count.
 : record:int db:handle req:PayReq
     @3 exec $ db "INSERT INTO payments (urgent, cents, ref, vendor, payee) VALUES (:urgent, :cents, :ref, :vendor, :vendor)" $ req
 
+// Prompt: Return matching payment rows for the filtered vendor and minimum cents threshold, ordered by ref.
 : for_vendor:PayRow db:handle filter:VendorFilter
     @4 query $ db "SELECT vendor, cents, ref, urgent FROM payments WHERE vendor = :vendor AND payee = :vendor AND cents >= :min_cents ORDER BY ref" "PayRow" $ filter
 
+// Prompt: Return 0 if all typed JSON unpack, named-parameter SQLite round-trip, and 400 error checks pass, or a non-zero exit code identifying the first failure.
 : main:int
     L db @2 connect "sqlite" ":memory:"
     L t @1 setup $ db

@@ -5,6 +5,7 @@ I http https_serve
 I http accept
 I http respond
 
+// Prompt: Start an HTTPS server on port 8443 using an embedded EC certificate and key, accept and respond to two requests while logging their paths, and return 0.
 : main:int
     L cert "-----BEGIN CERTIFICATE-----\nMIIBfDCCASOgAwIBAgIUMO2ww7NqAp+Zkk2dwuT2Xy+6lXQwCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MDUyMTE5NTUyOVoXDTI3MDUyMTE5\nNTUyOVowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D\nAQcDQgAEA0E3pBZk8bnFQ7ePcuDWMIkGt1UFz3gM1Ny2xjm2ge4UJdP1a5aoGx8J\n5MkRXrEraFtaNlkbyVuOcd+QLGuEmqNTMFEwHQYDVR0OBBYEFKL/ivt02KkBEY/e\naxLuZ9GT5XKCMB8GA1UdIwQYMBaAFKL/ivt02KkBEY/eaxLuZ9GT5XKCMA8GA1Ud\nEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDRwAwRAIgcDtZA2AsFPh+WoWRk/vd9ZjN\n35DyyXSixheuEqReQzICIHrmrdPBG4l7d8a9c7YunO+JzgKu+ETI0jIqzpcGKrt3\n-----END CERTIFICATE-----\n"
     L key "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQghqdH9u3l7FeQZsko\n2CIUVsO/2c/3MDjf24nqsd6QyKuhRANCAAQDQTekFmTxucVDt49y4NYwiQa3VQXP\neAzU3LbGObaB7hQl0/VrlqgbHwnkyRFesStoW1o2WRvJW45x35Asa4Sa\n-----END PRIVATE KEY-----\n"

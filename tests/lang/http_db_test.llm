@@ -12,6 +12,7 @@ X # User id:int name:str age:int
 X # QueryParams min_age:int
 X # DummyParams val:int
 
+// Prompt: Populate and query a SQLite users table, verify unlinked Redis sets error 501 and K8s service binding returns matching rows, and write the summary response to the request handle.
 : h_db:int req:handle
     L conn @2 connect "sqlite" "sqlite://test.db"
     
@@ -60,9 +61,11 @@ X # DummyParams val:int
     
     ) > req $ body
 
+// Prompt: Write a "404 Not Found" response to the request handle and return the write result.
 : h_fallback:int req:handle
     ) > req "404 Not Found"
 
+// Prompt: Start the HTTP router on port 8085 serving GET /test-db with a 404 fallback and return 0 when it stops.
 : main:int
     rt "8085" 1 "GET" "/test-db" h_db h_fallback
     0

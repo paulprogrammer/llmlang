@@ -10,6 +10,7 @@ I db query
 # DummyParam x:int
 # KeyParam key:str
 
+// Prompt: Return 0 if all raw multiline string literal and multiline SQLite query checks pass, or panic on the first failure.
 : main:int
     // 1. Single leading newline after opening """ is stripped
     L s1 """

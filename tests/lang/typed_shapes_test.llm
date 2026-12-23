@@ -11,11 +11,13 @@ I db query
 # KeyRow pdf_key:str
 # OneParam val:int
 
+// Prompt: Query the database for the bill PDF key and return it as a KeyRow shape.
 : lookup:KeyRow db:handle
     L p N OneParam 1
     . S $ p val 0 0
     @4 query $ db "SELECT 'bills/INV-7731.pdf'" "KeyRow" $ p
 
+// Prompt: Return a single-row Approval shape for bill by who with level 2 when cents exceeds 500000 and level 1 otherwise.
 : approve:Approval bill:Bill who:str
     L a N Approval 1
     . S $ a approver 0 $ who
@@ -23,6 +25,7 @@ I db query
     . S $ a note 0 "auto"
     > a
 
+// Prompt: Return 0 if all typed shape field store, copy, approval, and database lookup checks pass, or a non-zero exit code identifying the first failure.
 : main:int
     L bill N Bill 1
     . S $ bill number 0 "INV-7731"

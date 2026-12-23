@@ -4,11 +4,14 @@
 
 X # Point x:int y:int
 
+// Prompt: Return the sum of two integers x and y.
 X : add:int x:int y:int
     + $ x $ y
 
+// Prompt: Return the integer x multiplied by 3.
 X : triple:int x:int
     * $ x 3
 
+// Prompt: Return a greeting string prefixing "Hello, " to the given name.
 X : greet:str name:str
     sc "Hello, " $ name

@@ -11,6 +11,7 @@
 # Pay ref:str cents:money
 
 // 1 when s and want have the same length and s contains want.
+// Prompt: Return 1 if s and want are equal strings, or 0 otherwise.
 : same:int s:str want:str
     ? = sl $ s sl $ want
         ? = sf $ s $ want 0
@@ -19,14 +20,17 @@
         0
 
 // Audit hook: ignores the reference it is given.
+// Prompt: Ignore ref and return note incremented by 1.
 : audited:int ref:str note:int
     + $ note 1
 
+// Prompt: Sum p cents from index i to n - 1 and return the total added to acc, returning acc when i reaches n.
 : total:money p:Pay n:int i:int acc:money
     ? lt $ i $ n
         @4 total $ p $ n + $ i 1 + $ acc G $ p cents $ i
         $ acc
 
+// Prompt: Run remaining user-function borrow checks from i up to 200 and return the cumulative pass count, returning hits when i reaches 200.
 : round:int i:int hits:int
     ? lt $ i 200
         L ref sc "PAY-" str + 1000 $ i
@@ -45,6 +49,7 @@
         @2 round + $ i 1 + $ hits + + + $ a $ d $ f ? = $ e 129100 1 0
         $ hits
 
+// Prompt: Return 0 if all 401 user-function borrow checks pass across 200 rounds, or 1 otherwise.
 : main:int
     L hits @2 round 0 0
     // a matches once (i = 0), d and e every round; f never matches (the

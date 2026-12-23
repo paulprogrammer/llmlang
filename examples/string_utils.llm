@@ -5,12 +5,14 @@
 I io stdout
 I io stderr
 
+// Prompt: Validate email format, log whether it is valid to stdout or invalid to stderr, and return the original email string.
 : check_email:str email:str
     . ? sr $ ^0 "^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$"
             ) @0 stdout sc $ ^0 " is a valid email.\n"
             ) @0 stderr sc $ ^0 " is INVALID.\n"
       > ^0
 
+// Prompt: Run string split, search, length, and email validation checks, print the results, and return 0.
 : main:int
     L s "User:paul programmer:1234"
     L user sp $ ^0 ":" 0

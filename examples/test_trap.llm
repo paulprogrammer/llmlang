@@ -1,6 +1,7 @@
 // Prompt: Write a minimal llmlang program using a trap (^) in main that prints "Try\n" and panics with "Error" in the try branch, then prints "Catch\n" and returns 0 in the catch branch.
 I io stdout
 
+// Prompt: Print "Try" before raising a trapped error, print "Catch" in the recovery handler, and return 0.
 : main:int
     ^
         . ) @0 stdout "Try\n"

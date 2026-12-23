@@ -12,6 +12,7 @@ I err code
 
 # Quote fx:f64
 
+// Prompt: Return true if both strings have equal length and identical contents, or false otherwise.
 : same:bool s:str want:str
     ? = sl $ s sl $ want
         ? = sf $ s $ want 0
@@ -20,26 +21,32 @@ I err code
         0
 
 // Forward-called below to exercise forward LLVM f64 declaration.
+// Prompt: Return the floating-point value for the given key from the JSON document handle, or 0.0 if missing or non-numeric.
 : read_rate:f64 doc:handle key:str
     @2 get_float $ doc $ key
 
 // Declared f64 helper return type.
+// Prompt: Return half of the given floating-point rate.
 : half_rate:f64 rate:f64
     / $ rate 2.0
 
 // Declared money return type taking money and f64 explicitly.
+// Prompt: Convert the given euro monetary amount to USD using the exchange rate, returning the rounded money value.
 : usd_from_eur:money eur:money fx:f64
     L eur_f @1 to_float $ eur
     @1 to_money * $ eur_f $ fx
 
+// Prompt: Return the given exchange rate increased by 0.25.
 : bump_fx:f64 x:f64
     + $ x 0.25
 
+// Prompt: Return the "fx" rate from the JSON document when ok is true, or 0.0 when false.
 : choose_rate:f64 ok:bool doc:handle
     ? $ ok
         @2 read_rate $ doc "fx"
         0
 
+// Prompt: Return 0 after verifying f64 FFI calls, money/float conversions and rounding, NaN/Inf/overflow 400 errors, strict parsing, f64 SoA mapping, and trap recovery, or return a non-zero code on failure.
 : main:int
     L doc @1 parse "{\"fx\":1.0825,\"neg\":-0.5,\"whole\":42,\"big\":12345.6789,\"text\":\"nope\"}"
 

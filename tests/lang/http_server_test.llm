@@ -2,6 +2,7 @@
 // HTTP Native Server Test
 I io stdout
 
+// Prompt: Start an HTTP server on port 8081, accept and respond to two sequential requests while logging their paths, close the server handle, and return 0.
 : main:int
     L server srv 0 "8081"
     . ) @0 stdout "Server started on 8081\n"

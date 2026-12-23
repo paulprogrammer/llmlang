@@ -2,18 +2,22 @@
 // HTTP Native Router Test
 I io stdout
 
+// Prompt: Log the first handler invocation to stdout, write its text response to the request handle, and return the write result.
 : h_first:int req:handle
     . ) @0 stdout "Handler first called\n"
     ) > req "Response from first handler"
 
+// Prompt: Log the second handler invocation to stdout, write its JSON response to the request handle, and return the write result.
 : h_second:int req:handle
     . ) @0 stdout "Handler second called\n"
     ) > req "{\"route\":\"second\"}"
 
+// Prompt: Log the fallback handler invocation to stdout, write a "404 Not Found" response to the request handle, and return the write result.
 : h_fallback:int req:handle
     . ) @0 stdout "Fallback handler called\n"
     ) > req "404 Not Found"
 
+// Prompt: Start the HTTP router on port 8082 serving GET /first, POST /second, and a 404 fallback, returning 0 when it stops.
 : main:int
     rt "8082" 2 "GET" "/first" h_first "POST" "/second" h_second h_fallback
     0

@@ -6,6 +6,7 @@ I lib_remit wire_ref
 I lib_remit stamp
 I lib_remit ref_len
 
+// Prompt: Return 1 if strings s and want are identical, otherwise return 0.
 : same:int s:str want:str
     ? = sl $ s sl $ want
         ? = sf $ s $ want 0
@@ -13,6 +14,7 @@ I lib_remit ref_len
             0
         0
 
+// Prompt: Run remittance reference encoding, stamping, and length checks from round i through 199 and return the total count of passing rounds.
 : round:int i:int ok:int
     ? lt $ i 200
         L ref sc "INV-" str + 4400 $ i
@@ -39,6 +41,7 @@ I lib_remit ref_len
         @2 round + $ i 1 + $ ok $ hit
         $ ok
 
+// Prompt: Return 0 if all 200 remittance import rounds pass, otherwise return 1.
 : main:int
     ? = @2 round 0 0 200
         0

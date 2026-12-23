@@ -5,9 +5,11 @@ I io stdout
 
 X # Data val:int
 
+// Prompt: Return the integer x incremented by 1.
 : add_one:int x:int
     + x 1
 
+// Prompt: Print whether mapping add_one over 20,000 Data elements yields 1 at index 0 and 20000 at index 19999, then return 0.
 : main:int
     // Create large dataset of 20,000 elements
     L size 20000
@@ -32,6 +34,7 @@ X # Data val:int
     L out str $ success
     . ) @0 stdout $ out 0
 
+// Prompt: Populate data.val[idx..count] with each element's own index and return the populated Data shape.
 : fill_impl:Data data:Data idx:int count:int
     L cond lt $ idx $ count
     ? $ cond

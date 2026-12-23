@@ -3,6 +3,7 @@
 I io stdout
 # User id:int age:int
 
+// Prompt: Serialize two User records to JSON, deserialize them back, print the JSON and unpacked fields to stdout, and return 0.
 : main:int
     L u N User 2
     . S $ u id 0 101

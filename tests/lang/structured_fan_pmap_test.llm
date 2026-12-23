@@ -4,20 +4,25 @@
 
 # Item id:int score:f64 label:str
 
+// Prompt: Return the integer x plus 10.
 : inc_id:int x:int
     + $ x 10
 
+// Prompt: Return the float x plus 2.5.
 : boost_score:f64 x:f64
     + $ x 2.5
 
+// Prompt: Return the string s wrapped in square brackets, consuming s.
 : tag_label:str s:str
     sc "[" sc > s "]"
 
+// Prompt: Return "item-" followed by i, or panic with "fan task 5 boom" when i equals 5.
 : fan_work:str i:int
     ? = $ i 5
         ! "fan task 5 boom"
         sc "item-" str $ i
 
+// Prompt: Return 0 if all structured fan, pmap, panic cleanup, and zero-limit par trap checks pass, or a non-zero exit code identifying the first failure.
 : main:int
     // 1. fan count=0 returns init unchanged without launching tasks
     L z fan 4 0 i + $ i 1 acc v 42 + $ acc $ v

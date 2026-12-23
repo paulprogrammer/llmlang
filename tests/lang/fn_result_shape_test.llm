@@ -9,11 +9,13 @@ I db query
 # KeyRow pdf_key:str
 # OneParam val:int
 
+// Prompt: Query a single KeyRow containing a sample invoice PDF key from the given database handle.
 : lookup:KeyRow db:handle
     L p N OneParam 1
     . S $ p val 0 0
     @4 query $ db "SELECT 'invoices/INV-7.pdf'" "KeyRow" $ p
 
+// Prompt: Return 0 if reading pdf_key from the returned KeyRow resolves to the 18-byte sample key rather than colliding with FilingIn, or 1 on failure.
 : main:int
     L db @2 connect "sqlite" ":memory:"
     L f N FilingIn 1

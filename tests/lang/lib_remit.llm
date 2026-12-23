@@ -5,11 +5,14 @@
 I bytes b64url
 I bytes from_str
 
+// Prompt: Return the base64url-encoded form of the remittance reference string.
 X : wire_ref:str ref:str
     @1 b64url @1 from_str $ ref
 
+// Prompt: Return the remittance reference prefixed with "RMT-", consuming the input string.
 X : stamp:str ref:str
     sc "RMT-" > ref
 
+// Prompt: Return the byte length of the remittance reference string.
 X : ref_len:int ref:str
     sl $ ref

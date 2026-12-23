@@ -3,12 +3,15 @@
 
 # Asset id:int qty:int price:money
 
+// Prompt: Return the monetary price discounted by 10 percent.
 : discount_price:money p:money
     💰* $ p 💰0.90
 
+// Prompt: Return true if the asset quantity is less than 10, otherwise false.
 : is_low_stock:bool id:int qty:int price:money
     < $ qty 10
 
+// Prompt: Return 0 after applying a 10 percent price discount and low-stock filter to an asset inventory and verifying the filtered count and formatted prices; trap on mismatch.
 : main:int
     L inv N Asset 3
     . S $ inv id 0 101

@@ -2,6 +2,7 @@
 // Explicit Structured Parallelism Test
 I io stdout
 
+// Prompt: Return the nth Fibonacci number computed in parallel, returning n directly for n less than 2.
 M "max_fork_depth" 8
 : fib:int n:int
     ? < $ n 2
@@ -11,6 +12,7 @@ M "max_fork_depth" 8
             b @ fib - $ n 2
             + > a > b
 
+// Prompt: Print the 20th Fibonacci number to stdout and return 0 if it equals 6765, otherwise return 1.
 : main:int
     L res @ fib 20
     . ) @0 stdout sc "Fib 20: " sc str $ res "\n"

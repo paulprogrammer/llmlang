@@ -14,12 +14,15 @@ I db is_null
 # EmptyArgs unused_field:int
 
 // Drops its pointer parameter on return.
+// Prompt: Return s prefixed with "vendor: ".
 : label:str s:str
     sc "vendor: " $ s
 
+// Prompt: Open and return a handle to an in-memory SQLite database.
 : open:handle
     @2 connect "sqlite" ":memory:"
 
+// Prompt: Return 0 if all queried vendor cell ownership and null-handling checks pass, or a nonzero error code (1 to 6) on mismatch.
 : main:int
     L db @0 open
     L ddl @3 exec $ db "CREATE TABLE vendors (id INTEGER, name TEXT, note TEXT)" N EmptyArgs 1

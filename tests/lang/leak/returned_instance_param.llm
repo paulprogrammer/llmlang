@@ -7,23 +7,27 @@
 // Daily ledger: 31 day totals filled, then the month summed, 50 times.
 # DayBook cents:money
 
+// Prompt: Populate rows cents from index i to n - 1 with (index + 1) * 1000 and return rows, leaving rows unchanged when i is at least n.
 : fill_days:DayBook rows:DayBook i:int n:int
     ? lt $ i $ n
         . S $ rows cents $ i * + $ i 1 1000
         @3 fill_days $ rows + $ i 1 $ n
         $ rows
 
+// Prompt: Populate rows cents from index i to n - 1 with 500 and return rows, leaving rows unchanged when i is at least n.
 : fill_typed:DayBook rows:DayBook i:int n:int
     ? lt $ i $ n
         . S $ rows cents $ i 500
         @3 fill_typed $ rows + $ i 1 $ n
         $ rows
 
+// Prompt: Sum rows cents from index i to n - 1 and return the total added to acc, returning acc when i reaches n.
 : month_total:money rows:DayBook i:int n:int acc:money
     ? lt $ i $ n
         @4 month_total $ rows + $ i 1 $ n + $ acc G $ rows cents $ i
         $ acc
 
+// Prompt: Run remaining 31-day ledger fill and sum rounds from k up to 50 and return the cumulative pass count, returning ok when k reaches 50.
 : round:int k:int ok:int
     ? lt $ k 50
         L month N DayBook 31
@@ -36,6 +40,7 @@
         @2 round + $ k 1 + $ ok $ hit
         $ ok
 
+// Prompt: Return 0 if all 50 daily ledger rounds total 496000, or 1 otherwise.
 : main:int
     ? = @2 round 0 0 50
         0

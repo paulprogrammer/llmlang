@@ -7,14 +7,17 @@ I bytes concat
 I bytes slice
 
 // Parameter used only by an FFI call: borrowed by the caller.
+// Prompt: Return the byte length of borrowed buffer b.
 : size_of:int b:bytes
     @1 len $ b
 
+// Prompt: Return the byte length of buffer b.
 : consume_size:int b:bytes
     @1 len $ b
 
 // A carry buffer moved into each recursive step, as in a streaming scan:
 // keep the last 4 bytes of (carry + chunk) for the next round.
+// Prompt: Append fixed invoice chunks to carry for n steps while keeping the last 4 bytes each step, returning the final carry byte length (or carry's length immediately when n is 0).
 : fold:int carry:bytes n:int
     ? = $ n 0
         @1 len $ carry
@@ -25,9 +28,11 @@ I bytes slice
         @2 fold > rest - $ n 1
 
 // String parameter used by a string builtin (already inferred as a pointer).
+// Prompt: Return s prefixed with "invoice ".
 : label:str s:str
     sc "invoice " $ s
 
+// Prompt: Return 0 if all byte-buffer ownership and label length checks pass, or 1 or 2 on mismatch.
 : main:int
     L b @1 from_str "remittance batch 2026-12"
     L n1 @1 size_of $ b

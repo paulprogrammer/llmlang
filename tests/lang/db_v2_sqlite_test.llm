@@ -17,6 +17,7 @@ I bytes len
 # BlobRow image:bytes
 # OneParam val:int
 
+// Prompt: Return 0 after verifying SQLite typed queries, NULL detection, 409 duplicate-key errors, REAL text formatting, large integer lookups, and BLOB storage, or return codes 1 through 8 on failure.
 : main:int
     L db @2 connect "sqlite" ":memory:"
     L z N OneParam 1

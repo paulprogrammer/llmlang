@@ -3,12 +3,15 @@
 I io stdout
 # User id:int age:int
 
+// Prompt: Return twice the integer x.
 : double:int x:int
     * > x 2
 
+// Prompt: Return true if age is greater than 35 and false otherwise, ignoring id.
 : is_old:bool id:int age:int
     gt > age 35
 
+// Prompt: Exercise SoA mapping, filtering, fixed-point money arithmetic, and time utilities, print the results to stdout, and return 0.
 : main:int
     L u N User 2
     . S $ u id 0 101

@@ -1,4 +1,4 @@
-// Prompt: Write an llmlang program whose main function verifies basic integer arithmetic (+, *, /) and comparisons (<, gt) using assertions that panic on mismatch.
+// Prompt: Return 0 after verifying basic integer arithmetic and comparisons, or panic on any mismatch.
 // Basic Math and Comparisons
 
 : main:int

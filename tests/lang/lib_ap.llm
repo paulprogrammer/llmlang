@@ -5,19 +5,23 @@
 
 X # Bill number:str vendor_id:int cents:money
 
+// Prompt: Return the running sum of bill cents from index i up to n, returning acc unchanged once i reaches n.
 : sum_from:money b:Bill i:int n:int acc:money
     ? = $ i $ n
         $ acc
         @4 sum_from $ b + $ i 1 $ n + $ acc G $ b cents $ i
 
 // Total of the first n bills.
+// Prompt: Return the total cents of the first n bills, or 0 when n is 0.
 X : bill_total:money b:Bill n:int
     @4 sum_from $ b 0 $ n 0
 
 // Length of a remittance memo; the memo belongs to this function.
+// Prompt: Return the byte length of the given remittance memo string.
 X : memo_len:int memo:str
     sl $ memo
 
 // Fee in basis points of an amount.
+// Prompt: Return the fee for the given cents amount at bp basis points, truncated to whole units.
 X : fee_bp:money cents:money bp:int
     / * $ cents $ bp 10000

@@ -7,19 +7,24 @@
 //   - returning a borrowed Shape parameter (duped on return)
 # Row name:str qty:int
 
+// Prompt: Return q incremented by 1.
 : bump_qty:int q:int
     + $ q 1
 
+// Prompt: Return s prefixed with "v2:".
 : prefix_name:str s:str
     sc "v2:" $ s
 
+// Prompt: Return true if qty is greater than 2, or false otherwise.
 : keep_item:bool name:str qty:int
     gt $ qty 2
 
+// Prompt: Replace the first name in rows with "static-replaced" and return rows.
 : borrow_and_return:Row rows:Row
     . S $ rows name 0 "static-replaced"
     $ rows
 
+// Prompt: Run remaining SoA refcounting checks from i up to 50 and return the cumulative pass count, returning hits when i reaches 50.
 : round:int i:int hits:int
     ? lt $ i 50
         L items N Row 2
@@ -39,6 +44,7 @@
         @2 round + $ i 1 + $ hits + + + $ ok1 $ ok2 $ ok3 $ ok4
         $ hits
 
+// Prompt: Return 0 if all 200 SoA refcounting assertions pass across 50 rounds, or 1 otherwise.
 : main:int
     ? = @2 round 0 0 200
         0

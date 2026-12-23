@@ -5,6 +5,7 @@
 
 # Row name:str
 
+// Prompt: Return 0 if a borrowed local string remains valid after the source is moved, or panic on corruption.
 : check_move:int
     L s sc "hello_" "world"
     L t $ s
@@ -13,6 +14,7 @@
         0
         ! "uaf after move"
 
+// Prompt: Return 0 if a borrowed SoA string cell remains valid after the cell is overwritten, or panic on corruption.
 : check_soa:int
     L r N Row 1
     . S $ r name 0 sc "alpha_" "beta"
@@ -22,6 +24,7 @@
         0
         ! "uaf after soa overwrite"
 
+// Prompt: Return 0 if both borrowed-string use-after-free checks pass, or panic on failure.
 : main:int
     . @0 check_move
     @0 check_soa

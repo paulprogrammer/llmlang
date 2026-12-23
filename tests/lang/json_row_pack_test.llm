@@ -20,6 +20,7 @@ I json arr_len
 # ParamAuthor author:str
 # DbItemRow id:str title:str count:int
 
+// Prompt: Return 0 after verifying single-row and array JSON packing, verbatim and null JSON fields, string escaping, out-of-bounds and empty-shape null/array defaults, jp/ju round-tripping, and SQLite query packing; trap on any mismatch.
 : main:int
     L tags N TagItem 2
     . S $ tags code 0 "bug"

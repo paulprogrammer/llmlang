@@ -25,6 +25,7 @@ I err msg
 # BillVendor ref:str name:str cents:money
 # Pick sku:str
 
+// Prompt: Return 1 if both strings have equal length and identical contents, or 0 otherwise.
 : same:int s:str want:str
     ? = sl $ s sl $ want
         ? = sf $ s $ want 0
@@ -32,11 +33,13 @@ I err msg
             0
         0
 
+// Prompt: Create the po_lines SQLite table on the given database handle and return the execution result code.
 : schema:int db:handle
     L z N Ddl 1
     . S $ z unused 0 0
     @3 exec $ db "CREATE TABLE po_lines (po TEXT NOT NULL, line_no INTEGER NOT NULL, sku TEXT NOT NULL, qty INTEGER NOT NULL CHECK (qty > 0), unit_cents INTEGER NOT NULL, PRIMARY KEY (po, line_no))" $ z
 
+// Prompt: Return a three-row PoLine table populated with sample purchase-order items.
 : order_lines:PoLine
     L l N PoLine 3
     . S $ l po 0 "PO-24017"
@@ -57,6 +60,7 @@ I err msg
     > l
 
 // Batch insert, then fetch by PO and by (PO, line).
+// Prompt: Return 0 after verifying batch insert, single-key and composite-key lookups, and empty results for missing POs, or return codes 11 through 17 on failure.
 : inserts_and_gets:int db:handle
     L n @3 insert $ db "po_lines" @0 order_lines
     L k N ByPo 1
@@ -88,6 +92,7 @@ I err msg
 // Dock receipt (JSON) joined to the ordered lines by SKU. An unknown SKU
 // and an unreceived line both drop out (inner join); output follows the
 // receipt's order.
+// Prompt: Return 0 after verifying an inner join of received JSON quantities against ordered lines by SKU while dropping unmatched rows, or return codes 21 through 27 on failure.
 : receiving:int db:handle
     L k N ByPo 1
     . S $ k po 0 "PO-24017"
@@ -112,6 +117,7 @@ I err msg
 
 // Integer keys with differently named fields ("vendor_id=id"); several
 // bills for one vendor keep their order; vendor 0 (unset) never matches.
+// Prompt: Return 0 after verifying an integer-key join with renamed fields preserves bill order and excludes unset vendor IDs, or return codes 31 through 36 on failure.
 : vendor_join:int
     L v N Vendor 2
     . S $ v id 0 7
@@ -148,6 +154,7 @@ I err msg
 
 // Text keys compare by content, not by pointer: keys built at runtime
 // match literals.
+// Prompt: Return 0 after verifying that runtime-constructed string keys match string literals in a join, or return 41 or 42 on failure.
 : content_keys:int
     L wid sc "WID-" "100"
     L a N Pick 1
@@ -164,6 +171,7 @@ I err msg
 
 // Line 2 of this batch duplicates (PO-24017, 1): rows before it stay, the
 // call reports the failing row with the driver's 409.
+// Prompt: Return 0 after verifying a mid-batch duplicate key fails with code 409 naming row 1 while retaining earlier rows, or return codes 52 through 56 on failure.
 : duplicate_mid_batch:int db:handle
     L l N PoLine 3
     . S $ l po 0 "PO-24018"
@@ -199,6 +207,7 @@ I err msg
 
 // The same failure inside BEGIN/ROLLBACK leaves nothing behind. The CHECK
 // (qty > 0) rejects row 1.
+// Prompt: Return 0 after verifying a CHECK constraint failure inside a rolled-back transaction leaves zero inserted rows, or return 61 or 62 on failure.
 : atomic_batch:int db:handle
     L z N Ddl 1
     . S $ z unused 0 0
@@ -225,6 +234,7 @@ I err msg
             62
         61
 
+// Prompt: Return 0 when all database helper and join tests pass on an in-memory SQLite database, or propagate the first non-zero failure code.
 : main:int
     L db @2 connect "sqlite" ":memory:"
     . @1 schema $ db

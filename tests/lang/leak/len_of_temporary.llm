@@ -2,11 +2,13 @@
 // sl on a fresh string (a concatenation, a header read, a stringified
 // number) must free it: guards measure header values this way on every
 // request. Exits 0 with an empty heap.
+// Prompt: Sum the byte lengths of formatted invoice strings for indices i up to 200 and return the total added to acc, returning acc when i reaches 200.
 : count_up:int i:int acc:int
     ? lt $ i 200
         @2 count_up + $ i 1 + $ acc sl sc "invoice-" str $ i
         $ acc
 
+// Prompt: Return 0 if the summed length of all 200 temporary invoice strings equals 2090, or 1 otherwise.
 : main:int
     L total @2 count_up 0 0
     ? = $ total 2090

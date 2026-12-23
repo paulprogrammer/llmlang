@@ -5,6 +5,7 @@ I bytes from_str
 # ChildRow code:str val:int
 # ParentDto id:str raw:bytes meta:json items:json
 
+// Prompt: Return a two-row ParentDto for step i containing serialized child JSON object and array fields alongside a static second row.
 : build_parent:ParentDto i:int
     L ch N ChildRow 2
     . S $ ch code 0 sc "c-" str $ i
@@ -25,6 +26,7 @@ I bytes from_str
     . S $ p items 1 "[]"
     > p
 
+// Prompt: Run remaining JSON row-pack serialization checks from i up to 40 and return the cumulative pass count, returning hits when i reaches 40.
 : round:int i:int hits:int
     ? lt $ i 40
         L p @1 build_parent $ i
@@ -38,6 +40,7 @@ I bytes from_str
         @2 round + $ i 1 + $ hits + $ ok1 $ ok2
         $ hits
 
+// Prompt: Return 0 if all 80 JSON row-pack checks pass across 40 rounds, or 1 otherwise.
 : main:int
     ? = @2 round 0 0 80
         0

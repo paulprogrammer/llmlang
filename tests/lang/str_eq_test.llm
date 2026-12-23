@@ -6,6 +6,7 @@ I str eq_opts
 I str fold
 I bytes from_str
 
+// Prompt: Return 0 if all string, bytes, case-insensitive, diacritic-folded, and fold equality checks pass, or panic on any mismatch.
 : main:int
     L a sc "ad" "min"
     . ? = $ a "admin"

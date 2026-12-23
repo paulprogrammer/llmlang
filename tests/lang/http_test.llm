@@ -4,6 +4,7 @@
 I http get
 I http post
 
+// Prompt: Return 0 after sending imported HTTP GET and POST requests to the local mock server and verifying both responses match; trap on mismatch.
 : main:int
     L url_get "http://127.0.0.1:8080/get"
     L res_get @1 get $ url_get

@@ -8,35 +8,45 @@ I num money
 # Item id:int tag:str
 # Amt amt:money
 
+// Prompt: Return the id at index idx of Item shape p, trapping on null shape or out-of-bounds index.
 : read_oob:int p:Item idx:int
     G $ p id $ idx
 
+// Prompt: Store val into the id field at index idx of Item shape p and return 1, trapping on null shape or out-of-bounds index.
 : write_oob:int p:Item idx:int val:int
     . S $ p id $ idx $ val
     1
 
+// Prompt: Allocate an Item shape of length cnt and return its length, trapping if cnt is negative.
 : bad_new:int cnt:int
     L q N Item $ cnt
     sl > q
 
+// Prompt: Return the truncated integer quotient of a divided by b, trapping on division by zero or INT64_MIN divided by -1.
 : div_int:int a:int b:int
     / $ a $ b
 
+// Prompt: Return the truncated integer remainder of a divided by b, trapping on division by zero or INT64_MIN modulo -1.
 : rem_int:int a:int b:int
     % $ a $ b
 
+// Prompt: Return the sum of money values a and b, trapping on 64-bit overflow.
 : add_money:money a:money b:money
     💰+ $ a $ b
 
+// Prompt: Return the difference of money values a minus b, trapping on 64-bit overflow.
 : sub_money:money a:money b:money
     💰- $ a $ b
 
+// Prompt: Return the product of money values a and b using 128-bit intermediate precision, trapping on 64-bit overflow.
 : mul_money:money a:money b:money
     💰* $ a $ b
 
+// Prompt: Return the quotient of money values a divided by b, trapping on division by zero or overflow.
 : div_money:money a:money b:money
     💰/ $ a $ b
 
+// Prompt: Return 0 if all bounds, null-shape, arithmetic trap, 128-bit money, strict JSON unpack, and async telemetry checks pass, or panic on any failure.
 : main:int
     L p N Item 2
     . S $ p id 0 11

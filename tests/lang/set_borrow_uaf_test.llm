@@ -4,6 +4,7 @@
 // code reported invalid reads of freed memory.
 # Draft title:str body:str
 
+// Prompt: Return 0 if borrowed strings remain valid after storing into a Draft shape and reading back, or return 1, 2, or 3 on length mismatch.
 : main:int
     L t sc "Quarterly " "close"
     L b sc "Accrual " "review"

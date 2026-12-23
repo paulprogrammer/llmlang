@@ -8,6 +8,7 @@ I json parse
 I json get_str
 I json get_obj
 
+// Prompt: Return 0 after sending GET and POST requests to the local mock server and verifying the parsed JSON url and form data fields; trap if parsing or field matching fails.
 : main:int
     // Bind constant strings to ensure zero memory leaks under auto-drop
     L get_url "http://127.0.0.1:8080/json/get"

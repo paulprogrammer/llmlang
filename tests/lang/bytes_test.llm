@@ -18,9 +18,11 @@ I bytes read_file
 I bytes write_file
 I io stdout
 
+// Prompt: Return 0 when the condition is true, or trap with the provided error message when false.
 : check:int ok:bool msg:str
     ? $ ok 0 ! $ msg
 
+// Prompt: Return 0 after verifying binary-safe buffer round-trips, size-cap enforcement, base64/base64url/hex encoding, slicing, concatenation, equality, and invalid-input rejection; trap on any failed check.
 : main:int
     // 1. Binary payload with embedded NULs survives write/read/encode.
     //    89 50 4E 47 0D 0A 1A 0A 00 00 00 0D is a PNG signature + chunk length.

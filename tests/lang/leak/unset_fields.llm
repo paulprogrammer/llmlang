@@ -5,6 +5,7 @@
 // source file has: no tax id, no credit limit.
 # Vendor id:int name:str tax_id:str credit:money active:bool note:int
 
+// Prompt: Return 0 if unset Vendor fields read as 0 and serialize as null or 0, or a nonzero error code (1 to 5) on mismatch.
 : main:int
     L v N Vendor 3
     . S $ v id 0 17

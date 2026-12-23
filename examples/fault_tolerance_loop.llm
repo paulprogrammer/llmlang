@@ -1,11 +1,13 @@
 // Prompt: Write an llmlang program with a risky function that panics on input 3 and a recursive loop function from 0 to 4 that wraps each risky call in a trap (^), substituting 0 on panic and printing each iteration's value to stdout.
 I io stdout
 
+// Prompt: Return i unchanged, or panic with an error message when i is 3.
 : risky:int i:int
     ? = $ i 3
         . ! "Failure at 3" $ i
         $ i
 
+// Prompt: Print the result of risky for each integer from i up to 4, substituting 0 on any panic, and return 0 when i reaches 5 or more.
 : loop:int i:int
     ? < $ i 5
         L res ^
@@ -15,5 +17,6 @@ I io stdout
             @ loop + $ i 1
         0
 
+// Prompt: Run the fault-tolerant loop starting at 0 and return its exit code 0.
 : main:int
     @ loop 0

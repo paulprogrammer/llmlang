@@ -6,6 +6,7 @@
 # Row name:str
 # Box name:str
 
+// Prompt: Return 1 if s and want are equal strings, or 0 otherwise.
 : same:int s:str want:str
     ? = sl $ s sl $ want
         ? = sf $ s $ want 0
@@ -14,28 +15,34 @@
         0
 
 // Typed :str param (drops s on return), returns its length.
+// Prompt: Return the byte length of s.
 : take_str_len:int s:str
     sl $ s
 
 // String param via sc (drops s on return).
+// Prompt: Return s prefixed with "hi ".
 : greet:str s:str
     sc "hi " $ s
 
 // Returning $ s from a :str function dup's before dropping s.
+// Prompt: Return a duplicate of s.
 : id_str:str s:str
     $ s
 
 // Returning $ local from a Let block dup's before dropping local.
+// Prompt: Return s prefixed with "copy-".
 : id_let:str s:str
     L copy sc "copy-" $ s
     $ copy
 
+// Prompt: Return a single-row Box containing the first name copied from src.
 : copy_via_shape:Box src:Row
     L b N Box 1
     L cell G $ src name 0
     . S $ b name 0 $ cell
     > b
 
+// Prompt: Run remaining borrowed-to-owned string ownership checks from i up to 200 and return the cumulative pass count, returning hits when i reaches 200.
 : round:int i:int hits:int
     ? lt $ i 200
         L expected sc "item-" str + 3000 $ i
@@ -63,6 +70,7 @@
         @2 round + $ i 1 + $ hits $ hit
         $ hits
 
+// Prompt: Return 0 if all 200 borrowed-to-owned parameter safety rounds pass, or 1 otherwise.
 : main:int
     ? = @2 round 0 0 200
         0

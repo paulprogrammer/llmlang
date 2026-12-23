@@ -4,6 +4,7 @@
 I io stdin
 I io stdout
 
+// Prompt: Prompt for a name on stdout, read a line from stdin, print a greeting to stdout, and return 0.
 : main:int
     . ) @0 stdout "Enter your name: "
     L name ( @0 stdin

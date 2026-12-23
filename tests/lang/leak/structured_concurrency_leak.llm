@@ -5,27 +5,33 @@ I err code
 
 # Packet id:int body:str
 
+// Prompt: Return a formatted payload string for i, or panic when i equals 4.
 : make_str_task:str i:int
     ? = $ i 4
         ! "panic at 4"
         sc "str-" sc str $ i "-payload"
 
+// Prompt: Return acc concatenated with val, or panic when i equals 3.
 : reduce_panic_at_3:str i:int acc:str val:str
     ? = $ i 3
         ! "reducer boom"
         sc > acc > val
 
+// Prompt: Return "ok-" followed by the string form of i.
 : ok_str_task:str i:int
     sc "ok-" str $ i
 
+// Prompt: Return s wrapped in angle brackets.
 : upper_wrap:str s:str
     sc "<" sc > s ">"
 
+// Prompt: Return s prefixed with "ok-", or panic when s equals "hit".
 : map_str_panic:str s:str
     ? = $ s "hit"
         ! "pmap boom"
         sc "ok-" > s
 
+// Prompt: Return 0 if all structured concurrency panic-cleanup, channel timeout, and parallel map checks pass, or a nonzero error code (1 to 7) on failure.
 : main:int
     // 1. Par sibling panic frees completed owned sibling strings
     L p1 ^

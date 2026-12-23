@@ -5,9 +5,11 @@ I bytes from_str
 # StoredFile key:str size:int
 # Ledger ref:str cents:money
 
+// Prompt: Return the byte length of the consumed string.
 : take_owned:int s:str
     sl $ s
 
+// Prompt: Return "zero:prefix:<s>" when code is 0, "neg:prefix:<s>" when code is negative, "empty-consumed" if the prefixed string has length 0, or "ok" otherwise.
 M "otel" "flat_check"
 : flat_validate:str s:str code:int
     L tag sc "prefix:" $ s
@@ -25,6 +27,7 @@ M "otel" "flat_check"
     . S $ files size 0 $ code
     G $ files key 0
 
+// Prompt: Return the text label for HTTP status codes 200, 400, 404, or 409, or "internal-error" for any other code.
 : status_text:str status:int
     match $ status 4
         200 "ok"
@@ -33,6 +36,7 @@ M "otel" "flat_check"
         409 "conflict"
         "internal-error"
 
+// Prompt: Return a numeric permission level for "viewer", "editor", or "admin" combining byte and string matching, or 0 for unknown roles.
 : role_level:int role:str
     L b @1 from_str $ role
     L blevel match $ b 2
@@ -45,19 +49,23 @@ M "otel" "flat_check"
         sc "ad" "min" + 1 $ blevel
         0
 
+// Prompt: Return 10 for input 1, 20 for input 2, or 99 for any other integer via early returns.
 : all_return:int x:int
     match $ x 2
         1 R 10
         2 R 20
         R 99
 
+// Prompt: Return 7.0 early when flag equals 1, or 2.5 otherwise.
 : to_f64_early:f64 flag:int
     . ? = $ flag 1 R + 3.5 3.5 0
     2.5
 
+// Prompt: Return the reference string from row 0 of the given Ledger.
 : ledger_ref:str l:Ledger
     G $ l ref 0
 
+// Prompt: Return 0 after verifying early returns, match expressions, float coercion, and Ledger shape access; trap if any assertion fails.
 : main:int
     . ? = @2 flat_validate "alpha" 0 "zero:prefix:alpha"
         0

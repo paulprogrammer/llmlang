@@ -1,15 +1,18 @@
 // Prompt: Write an llmlang program implementing Python-style floor modulo (py_mod) and floor division (py_floordiv) on top of truncated % and /, and asserting their outputs across positive, negative, zero, and 64-bit signed integer boundary cases.
 // Python floor semantics (`%`, `//`) built on truncated `%` and `/`, as documented
 // in docs/user-guide.md. Expected values come from CPython.
+// Prompt: Return the Python-style floor modulo of a by b, returning 0 when a is evenly divisible by b.
 : py_mod:int a:int b:int
     L m % $ a $ b
     ? = $ m 0 0 ? lt xor $ m $ b 0 + $ m $ b $ m
 
+// Prompt: Return the Python-style floor division quotient of a by b, rounding toward negative infinity when the remainder is non-zero and signs differ.
 : py_floordiv:int a:int b:int
     L m % $ a $ b
     L q / $ a $ b
     ? = $ m 0 $ q ? lt xor $ m $ b 0 - $ q 1 $ q
 
+// Prompt: Return 0 if all floor modulo and floor division cases across positive, negative, zero, and 64-bit boundary inputs match CPython, or panic on mismatch.
 : main:int
     . ? = @2 py_mod -7 3 2 0 ! "py_mod -7 3"
     . ? = @2 py_floordiv -7 3 -3 0 ! "py_floordiv -7 3"

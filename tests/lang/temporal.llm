@@ -2,6 +2,7 @@
 // Temporal Logic
 I err code
 
+// Prompt: Return 0 if timestamp construction, field extraction, and out-of-range 400 error checks pass, or panic on any mismatch.
 : main:int
     L t2 ts 2024 1 1 0 0 0
     . ? = tg $ t2 0 2024 0 ! "Year mismatch"

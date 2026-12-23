@@ -12,6 +12,7 @@
 # Vendor id:int name:str
 # BillVendor number:str name:str cents:money
 
+// Prompt: Return 1 if s and want are equal strings, or 0 otherwise.
 : same:int s:str want:str
     ? = sl $ s sl $ want
         ? = sf $ s $ want 0
@@ -20,21 +21,26 @@
         0
 
 // Audit hook: records nothing, returns the code it was given.
+// Prompt: Ignore memo and return code.
 : audited:int memo:str code:int
     $ code
 
+// Prompt: Return true if cents is greater than limit, or false otherwise.
 : over_limit:bool cents:money limit:money
     gt $ cents $ limit
 
+// Prompt: Sum b cents from index i to n - 1 and return the total added to acc, returning acc when i equals n.
 : total_from:money b:Bill i:int n:int acc:money
     ? = $ i $ n
         $ acc
         @4 total_from $ b + $ i 1 $ n + $ acc G $ b cents $ i
 
+// Prompt: Join b with v by vendor id and return 1 if the first joined vendor name is "Acme Industrial", or 0 otherwise.
 : matched:int b:Bill v:Vendor
     L bv jn $ b $ v "vendor_id=id" "BillVendor"
     @2 same G $ bv name 0 "Acme Industrial"
 
+// Prompt: Run remaining typed-parameter ownership checks from i up to 200 and return the cumulative pass count, returning hits when i reaches 200.
 : round:int i:int hits:int
     ? lt $ i 200
         L ref sc "INV-" str + 7000 $ i
@@ -57,6 +63,7 @@
         @2 round + $ i 1 + $ hits + + + + + $ a $ c $ d $ e $ f $ g
         $ hits
 
+// Prompt: Return 0 if all 1001 typed-parameter checks pass across 200 rounds, or 1 otherwise.
 : main:int
     L hits @2 round 0 0
     // a matches once (i = 0); c, d, e, f and g every round.

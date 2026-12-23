@@ -3,11 +3,13 @@
 I file open
 I file close
 
+// Prompt: Return the input string repeated 2^n times, or the original string unchanged when n is zero or negative.
 : double_str:str s:str n:int
     ? gt $ n 0
         @2 double_str sc $ s $ s - $ n 1
         $ s
 
+// Prompt: Return 0 after verifying file write/read round-trips via both native and explicit file handles, including an untruncated 16384-byte line; trap on any mismatch.
 : main:int
     L path "test_file.txt"
     . L wh fo $ path "w"

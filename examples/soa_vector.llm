@@ -6,6 +6,7 @@
 # Vector3 x:int y:int z:int
 
 // Define a function to initialize a vector at index 0
+// Prompt: Allocate a Vector3 buffer of length n, initialize index 0 to (10, 20, 30), and return the x coordinate (10).
 : init_vec:int n:int
     L v N Vector3 > ^0
     . S $ v x 0 10

@@ -9,6 +9,7 @@
 //   - a moved string handed to the instance
 # Remit ref:str memo:str cents:money note:str
 
+// Prompt: Return a single-row Remit populated with the vendor memo, formatted reference and note for n, and cents equal to n times 100.
 : remit_for:Remit vendor:str n:int
     L ref sc "RMT-" str $ n
     L tag sc "RMT-" str $ n
@@ -22,6 +23,7 @@
     . S $ r note 0 > tag
     > r
 
+// Prompt: Return 1 if s and want are equal strings, or 0 otherwise.
 : same:int s:str want:str
     ? = sl $ s sl $ want
         ? = sf $ s $ want 0
@@ -29,6 +31,7 @@
             0
         0
 
+// Prompt: Run remaining remittance cell ownership checks from i up to 200 and return the cumulative pass count, returning hits when i reaches 200.
 : round:int i:int hits:int
     ? lt $ i 200
         L r @2 remit_for "Acme Industrial" + 5000 $ i
@@ -38,6 +41,7 @@
         @2 round + $ i 1 + $ hits + + $ a $ b $ c
         $ hits
 
+// Prompt: Return 0 if all 600 remittance cell checks pass across 200 rounds, or 1 otherwise.
 : main:int
     ? = @2 round 0 0 600
         0

@@ -4,6 +4,7 @@ I http fetch
 I err code
 I err msg
 
+// Prompt: Return 0 after verifying that loopback and cloud metadata HTTP requests fail closed with empty bodies, error code 403, and a blocked-address message; trap on mismatch.
 : main:int
     L r1 http "GET" "http://127.0.0.1:8080/" ""
     L c1 @0 code

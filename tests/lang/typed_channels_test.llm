@@ -6,18 +6,21 @@ I err code
 
 # Job seq:int payload:str
 
+// Prompt: Return a single-row Job shape with seq set to i and payload set to "job-" followed by i.
 : make_job:Job i:int
     L j N Job 1
     . S $ j seq 0 $ i
     . S $ j payload 0 sc "job-" str $ i
     > j
 
+// Prompt: Send n jobs numbered down to 1 into channel q, then close q and return 1.
 : producer:int q:chan:Job n:int
     ? lt $ n 1
         . cclose > q 1
         . csend $ q @ make_job $ n
         @2 producer > q - $ n 1
 
+// Prompt: Drain jobs from channel q until closed (error 410) and return the sum of their sequence numbers, returning -999 on payload mismatch or panicking on receive error.
 : consumer:int q:chan:Job acc:int
     L j crecv $ q
     ? = @0 code 410
@@ -28,13 +31,16 @@ I err code
             @2 consumer $ q + $ acc $ s
             -999
 
+// Prompt: Send 3.25 through float channel q and return the received value.
 : send_f64:f64 q:chan:f64
     . csend $ q 3.25
     crecv > q
 
+// Prompt: Unconditionally panic with "producer failed mid-flight" to test sibling channel cancellation.
 : panicking_prod:int q:chan:int
     ! "producer failed mid-flight"
 
+// Prompt: Return 0 if all typed channel FIFO, timeout (408), close/drain (410), backpressure, and sibling panic cancellation checks pass, or a non-zero exit code identifying the first failure.
 : main:int
     // 1. chan:int FIFO, non-blocking csend_to/crecv_to (408), sl, cclose & drain (410)
     L qi chan int 2

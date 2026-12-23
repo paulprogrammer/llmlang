@@ -13,21 +13,25 @@ I json arr_get
 I json get_int
 I json get_str
 
+// Prompt: Parse the JSON string doc and return a handle to its "lines" array.
 : invoice_lines:handle doc:str
     L root @1 parse $ doc
     @2 get_arr $ root "lines"
 
+// Prompt: Parse the JSON string doc and return the vendor's name string.
 : vendor_name:str doc:str
     L root @1 parse $ doc
     L vendor @2 get_obj $ root "vendor"
     @2 get_str $ vendor "name"
 
+// Prompt: Sum qty times unit_cents for elements i through n - 1 of lines and return the total added to acc, returning acc when i reaches n.
 : line_total:int lines:handle i:int n:int acc:int
     ? lt $ i $ n
         L line @2 arr_get $ lines $ i
         @4 line_total $ lines + $ i 1 $ n + $ acc * @2 get_int $ line "qty" @2 get_int $ line "unit_cents"
         $ acc
 
+// Prompt: Run remaining JSON child handle checks from i up to 200 and return the cumulative pass count, returning ok when i reaches 200.
 : round:int i:int ok:int
     ? lt $ i 200
         L doc "{\"vendor\":{\"name\":\"Acme Industrial\",\"id\":17},\"lines\":[{\"sku\":\"BR-12\",\"qty\":3,\"unit_cents\":1250},{\"sku\":\"GS-4\",\"qty\":2,\"unit_cents\":899}]}"
@@ -42,6 +46,7 @@ I json get_str
         @2 round + $ i 1 + $ ok $ hit
         $ ok
 
+// Prompt: Return 0 if all 200 JSON child lifetime rounds pass, or 1 otherwise.
 : main:int
     ? = @2 round 0 0 200
         0

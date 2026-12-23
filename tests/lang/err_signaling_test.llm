@@ -7,6 +7,7 @@ I err code
 I err msg
 I err clear
 
+// Prompt: Return 0 after verifying error codes and messages for missing files (404), error clearing (0), invalid regex (400), malformed JSON (400), and unlinked DB drivers (501); trap on mismatch.
 : main:int
     // 1. Missing file sets 404
     L f @2 open "/nonexistent_llmlang_path_xyz.txt" "r"

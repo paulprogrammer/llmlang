@@ -3,12 +3,15 @@
 
 # Product id:int score:int price:money
 
+// Prompt: Return the given monetary amount doubled.
 : double_price:money p:money
     💰* $ p 💰2.00
 
+// Prompt: Return true if the product score is greater than 500, otherwise false.
 : is_high_score:bool id:int score:int price:money
     gt $ score 500
 
+// Prompt: Return 0 after verifying product price mapping, high-score filtering, money formatting, and a non-empty HOME environment variable; trap if any assertion fails.
 : main:int
     L p N Product 3
     . S $ p id 0 1

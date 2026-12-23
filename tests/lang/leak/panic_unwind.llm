@@ -22,36 +22,45 @@
 //      held (the trap body is a function of its own)
 # Bill cents:int
 
+// Prompt: Return cents if non-negative, or panic if cents is negative.
 : check_amount:int cents:int
     ? lt $ cents 0
         ! "invoice amount is negative"
         $ cents
 
+// Prompt: Return cents plus the length of the formatted AP memo label for ref, or panic if cents is negative.
 : post_line:int ref:str cents:int
     L memo sc "AP memo " $ ref
     L label sc $ memo " / 6100"
     + @1 check_amount $ cents sl $ label
 
+// Prompt: Return the posted line result for invoice index i and cents, or panic if cents is negative.
 : post_invoice:int i:int cents:int
     L ref sc "INV-" str $ i
     @2 post_line $ ref $ cents
 
+// Prompt: Return the byte length of the formatted invoice string with validated cents, or panic if cents is negative.
 : describe:int i:int cents:int
     sl sc sc "INV-" str $ i str @1 check_amount $ cents
 
+// Prompt: Return the byte length of a plus b.
 : two_args:int a:str b:int
     + sl $ a $ b
 
+// Prompt: Return the length of the formatted vendor string for i plus validated cents, or panic if cents is negative.
 : held_arg:int i:int cents:int
     @2 two_args sc "VENDOR-" str $ i @1 check_amount $ cents
 
+// Prompt: Ignore note and return cents if non-negative, or panic if cents is negative.
 : ignore_then_check:int note:str cents:int
     @1 check_amount $ cents
 
+// Prompt: Return cents after passing a moved review note for i to an ignoring validator, or panic if cents is negative.
 : moved_arg:int i:int cents:int
     L note sc "hold for review " str $ i
     @2 ignore_then_check > note $ cents
 
+// Prompt: Validate two Bill rows with 100 and cents via mapping and return the first row's cents, or panic if cents is negative.
 : map_panics:int cents:int
     L p N Bill 2
     . S $ p cents 0 100
@@ -59,6 +68,7 @@
     L q map $ p "cents" check_amount
     G $ q cents 0
 
+// Prompt: Filter two Bill rows with 100 and cents by non-negative validation and return the first kept row's cents, or panic if cents is negative.
 : filter_panics:int cents:int
     L p N Bill 2
     . S $ p cents 0 100
@@ -66,17 +76,21 @@
     L q flt $ p check_amount
     G $ q cents 0
 
+// Prompt: Return the segment at index cents of the slash-delimited invoice path for i, or panic if cents is negative.
 : segment:str i:int cents:int
     sp sc "AP/INV-" str $ i "/" @1 check_amount $ cents
 
+// Prompt: Return a single-row Bill with its cents column set to cents.
 : make_bill:Bill cents:int
     L p N Bill 1
     . S $ p cents 0 $ cents
     > p
 
+// Prompt: Return the cents cell at index cents of a single-row Bill, or panic if cents is negative or out of bounds.
 : read_bill:int cents:int
     G @1 make_bill 250 cents @1 check_amount $ cents
 
+// Prompt: Run remaining panic-unwinding ownership traps from i up to 300 and return the cumulative pass count, returning hits when i reaches 300.
 : round:int i:int hits:int
     ? lt $ i 300
         L a ^ @2 post_invoice $ i - 0 500 999
@@ -94,6 +108,7 @@
         @2 round + $ i 1 + $ hits $ ok
         $ hits
 
+// Prompt: Return 0 if all 3300 panic-unwinding trap checks pass across 300 rounds, or 1 otherwise.
 : main:int
     L hits @2 round 0 0
     ? = $ hits 3300

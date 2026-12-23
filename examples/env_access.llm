@@ -5,6 +5,7 @@
 I io stdout
 I io stderr
 
+// Prompt: Read the API_KEY environment variable, print it to stdout if non-empty or an error to stderr if unset or empty, and return the output status code.
 : main:int
     L api_key env "API_KEY"
     ? sl $ api_key

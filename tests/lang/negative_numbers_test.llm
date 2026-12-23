@@ -7,6 +7,7 @@
 # Entry ref:int cents:money
 
 // Index of the first of the n entries with `cents`, or -1.
+// Prompt: Return the index of the first entry from index i to n matching cents, or -1 if none is found.
 : find_amount:int e:Entry n:int i:int cents:money
     ? lt $ i $ n
         ? = G $ e cents $ i $ cents
@@ -14,11 +15,13 @@
             @4 find_amount $ e $ n + $ i 1 $ cents
         -1
 
+// Prompt: Return the accumulated balance of entry cents from index i to n, returning acc unchanged once i reaches n.
 : balance:money e:Entry n:int i:int acc:money
     ? lt $ i $ n
         @4 balance $ e $ n + $ i 1 + $ acc G $ e cents $ i
         $ acc
 
+// Prompt: Return 0 if all negative literal, sentinel lookup, ledger balance, and subtraction checks pass, or a non-zero exit code identifying the first failure.
 : main:int
     L e N Entry 3
     . S $ e ref 0 1001

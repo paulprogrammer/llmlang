@@ -5,6 +5,7 @@ I bytes from_str
 
 # StoredFile key:str payload:bytes
 
+// Prompt: Return "done" when i is 0, or a tagged string based on i's parity otherwise.
 : step:str i:int
     L f N StoredFile 1
     L txt sc "item-" str $ i
@@ -21,6 +22,7 @@ I bytes from_str
         "other"
     R > kind
 
+// Prompt: Run step for n down to 1 and return 1 if every result is non-empty (or when n is 0), or 0 on an empty result.
 : run_n:int n:int
     ? = $ n 0
         1
@@ -29,6 +31,7 @@ I bytes from_str
             0
             @1 run_n - $ n 1
 
+// Prompt: Return 0 if all 100 early-return and match leak check iterations succeed, or panic otherwise.
 : main:int
     ? = @1 run_n 100 1
         0

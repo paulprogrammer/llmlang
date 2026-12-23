@@ -3,16 +3,19 @@
 // Ensures values like 💰19.99, 💰0.57, and 💰1.13 never lose precision
 // through binary f64 conversion. Exits 0 on pass.
 
+// Prompt: Return 0 if money values a and b are equal, otherwise return the given failure exit code.
 : check_eq:int a:money b:money code:int
     ? = $ a $ b
         0
         $ code
 
+// Prompt: Return 0 if the formatted string of money value m matches want, otherwise return the given failure exit code.
 : check_str:int m:money want:str code:int
     ? = 💰str $ m $ want
         0
         $ code
 
+// Prompt: Return 0 if all exact decimal money literal parsing, formatting, boundary, and addition checks pass, or a non-zero exit code identifying the first failure.
 : main:int
     L e1 @3 check_eq 💰19.99 199900 1
     ? = $ e1 0

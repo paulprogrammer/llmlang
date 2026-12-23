@@ -4,12 +4,14 @@ I str regex_cache_clear
 I str regex_cache_stats
 I err code
 
+// Prompt: Populate the regex cache with patterns from index i up to 63 and return 0 once complete.
 : fill_64:int i:int
     ? lt $ i 64
         . sr sc "v" str $ i sc "^v" sc str $ i "$"
           @1 fill_64 + $ i 1
         0
 
+// Prompt: Return 0 if all regex cache LRU, FIFO, invalid-config 400 error, and off-policy checks pass, or panic on any mismatch.
 : main:int
     . ? @0 regex_cache_clear 0 ! "clear failed"
     . @1 fill_64 0

@@ -4,21 +4,25 @@
 // 2. Async emission (`oe`) with dynamic heap strings does not UAF, double-free, or leak.
 # Note id:int label:str
 
+// Prompt: Store a dynamic label for i at idx in n and return 1, panicking if idx is out of bounds.
 : set_oob_with_temp:int n:Note idx:int i:int
     L msg sc "dynamic-label-" str $ i
     . S $ n label $ idx > msg
     1
 
+// Prompt: Return 100 divided by denom plus the length of a dynamic string for i, panicking if denom is zero.
 : div_with_temp:int denom:int i:int
     L tmp sc "held-before-div-" str $ i
     L q / 100 $ denom
     + $ q sl $ tmp
 
+// Prompt: Return 100 modulo denom plus the length of a dynamic string for i, panicking if denom is zero.
 : rem_with_temp:int denom:int i:int
     L tmp sc "held-before-rem-" str $ i
     L q % 100 $ denom
     + $ q sl $ tmp
 
+// Prompt: Return 0 if out-of-bounds set, division by zero, and modulo by zero traps all trigger as expected and dynamic emits complete, or panic otherwise.
 : main:int
     L n N Note 1
     . S $ n label 0 sc "initial-" str 0
