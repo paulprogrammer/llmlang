@@ -1,0 +1,131 @@
+// Prompt: Write an llmlang program defining a PropEntry shape (full_key:str, root_ns:str, leaf_key:str, depth:int, value:str) that parses dot.path.key=value (and ':') Java .properties lines using sf and ss, validates non-empty whitespace-free dot segments, looks up keys across comment-bearing documents, and sets err code 400 on invalid inputs.
+
+I io stdout
+I err code
+I err fail
+I err clear
+
+# PropEntry full_key:str root_ns:str leaf_key:str depth:int value:str
+
+// Prompt: Return the substring of s immediately after delimiter at idx of byte length dlen.
+: sf_tail:str s:str idx:int dlen:int
+    L start + $ idx $ dlen
+    ss $ s $ start - sl $ s $ start
+
+// Prompt: Recursively trim leading spaces, tabs, and carriage returns from s.
+: trim_left:str s:str
+    . ? = sl $ s 0 R "" 0
+    L c0 ss $ s 0 1
+    . ? | = $ c0 " " | = $ c0 "\t" = $ c0 "\r" R @1 trim_left ss $ s 1 - sl $ s 1 0
+    $ s
+
+// Prompt: Recursively trim trailing spaces, tabs, and carriage returns from s.
+: trim_right:str s:str
+    L n sl $ s
+    . ? = $ n 0 R "" 0
+    L cl ss $ s - $ n 1 1
+    . ? | = $ cl " " | = $ cl "\t" = $ cl "\r" R @1 trim_right ss $ s 0 - $ n 1 0
+    $ s
+
+// Prompt: Trim leading and trailing ASCII spaces, tabs, and carriage returns from s.
+: trim_ws:str s:str
+    @1 trim_right @1 trim_left $ s
+
+// Prompt: Return the smaller non-negative sf index of '=' or ':' in s, or -1 if neither separator appears.
+: first_sep_idx:int s:str
+    L eq sf $ s "="
+    L col sf $ s ":"
+    . ? lt $ eq 0 R $ col 0
+    . ? lt $ col 0 R $ eq 0
+    ? lt $ eq $ col $ eq $ col
+
+// Prompt: Recursively split rem on "." via sf, returning segment count (>= 1) or -1 if any segment is empty or contains spaces/tabs.
+: validate_dot_path_loop:int rem:str segs:int
+    L d sf $ rem "."
+    . ? lt $ d 0
+        . ? | = sl $ rem 0 | gt sf $ rem " " -1 gt sf $ rem "\t" -1 R -1 0
+        R + $ segs 1
+        0
+    L seg ss $ rem 0 $ d
+    . ? | = sl $ seg 0 | gt sf $ seg " " -1 gt sf $ seg "\t" -1 R -1 0
+    @2 validate_dot_path_loop @3 sf_tail $ rem $ d 1 + $ segs 1
+
+// Prompt: Recursively advance past "." delimiters via sf to return the final leaf segment of dot-separated key.
+: last_dot_segment:str key:str
+    L d sf $ key "."
+    . ? lt $ d 0 R $ key 0
+    @1 last_dot_segment @3 sf_tail $ key $ d 1
+
+// Prompt: Parse a single dot.path.key=value (or ':') line into PropEntry, setting err 400 and returning 0 on missing separator or invalid dot path.
+: parse_property_line:PropEntry raw_line:str
+    . ? = $ raw_line 0 . @2 fail 400 "props: null line" R 0 0
+    L line @1 trim_ws $ raw_line
+    L sep @1 first_sep_idx $ line
+    . ? lt $ sep 0 . @2 fail 400 "props: missing '=' or ':' separator" R 0 0
+    L key @1 trim_ws ss $ line 0 $ sep
+    L depth @2 validate_dot_path_loop $ key 0
+    . ? lt $ depth 1 . @2 fail 400 "props: invalid dot.path key" R 0 0
+    L val @1 trim_ws @3 sf_tail $ line $ sep 1
+    L first_d sf $ key "."
+    L root_ns ? lt $ first_d 0 $ key ss $ key 0 $ first_d
+    L leaf @1 last_dot_segment $ key
+    . @0 clear
+    L out N PropEntry 1
+    . S $ out full_key 0 $ key
+    . S $ out root_ns 0 $ root_ns
+    . S $ out leaf_key 0 $ leaf
+    . S $ out depth 0 $ depth
+    . S $ out value 0 $ val
+    R $ out
+
+// Prompt: Recursively split .properties doc on "\n" via sf, skipping blank and '#'/ '!' comment lines, returning PropEntry matching want_key or 0 with err 400.
+: find_property_loop:PropEntry doc:str want_key:str
+    . ? | = $ doc 0 = $ want_key 0 . @2 fail 400 "props: null input" R 0 0
+    L nl sf $ doc "\n"
+    L has_more gt $ nl -1
+    L line @1 trim_ws ? $ has_more ss $ doc 0 $ nl $ doc
+    L rest_doc ? $ has_more @3 sf_tail $ doc $ nl 1 ""
+    L lead ss $ line 0 1
+    L skip | = sl $ line 0 | = $ lead "#" = $ lead "!"
+    . ? $ skip
+        ? $ has_more R @2 find_property_loop $ rest_doc $ want_key . @2 fail 400 "props: key not found" R 0
+        0
+    L ent @1 parse_property_line $ line
+    . ? = $ ent 0 R 0 0
+    . ? = G $ ent full_key 0 $ want_key R $ ent 0
+    ? $ has_more @2 find_property_loop $ rest_doc $ want_key . @2 fail 400 "props: key not found" 0
+
+// Prompt: Verify dot.path properties parsing ('=' and ':', root/leaf/depth extraction, comments, empty values) and err 400 rejections, returning 0.
+: main:int
+    L doc "# DB config\n! optional comment\ndb.pool.primary.url = jdbc:postgresql://host:5432/app?ssl=true\r\ncache.dsn: redis://127.0.0.1:6379?db=0\napp.feature.beta =\ntimeout=30"
+    L p_url @2 find_property_loop $ doc "db.pool.primary.url"
+    . ? = G $ p_url root_ns 0 "db" 0 ! "root_ns mismatch"
+    . ? = G $ p_url leaf_key 0 "url" 0 ! "leaf_key mismatch"
+    . ? = G $ p_url depth 0 4 0 ! "depth mismatch"
+    . ? = G $ p_url value 0 "jdbc:postgresql://host:5432/app?ssl=true" 0 ! "url value mismatch"
+
+    L p_dsn @2 find_property_loop $ doc "cache.dsn"
+    . ? = G $ p_dsn depth 0 2 0 ! "cache depth mismatch"
+    . ? = G $ p_dsn value 0 "redis://127.0.0.1:6379?db=0" 0 ! "cache dsn value mismatch"
+    L p_beta @2 find_property_loop $ doc "app.feature.beta"
+    . ? = G $ p_beta value 0 "" 0 ! "empty property value mismatch"
+    L p_to @2 find_property_loop $ doc "timeout"
+    . ? = G $ p_to root_ns 0 "timeout" 0 ! "single-seg root_ns mismatch"
+    . ? = G $ p_to leaf_key 0 "timeout" 0 ! "single-seg leaf mismatch"
+    . ? = G $ p_to depth 0 1 0 ! "single-seg depth mismatch"
+
+    . ? = @1 parse_property_line "no.sep.here" 0 0 ! "missing sep must fail"
+    . ? = @0 code 400 0 ! "missing sep must set err 400"
+    . ? = @1 parse_property_line "=val" 0 0 ! "empty key must fail"
+    . ? = @0 code 400 0 ! "empty key must set err 400"
+    . ? = @1 parse_property_line "db..url=x" 0 0 ! "empty mid segment must fail"
+    . ? = @0 code 400 0 ! "empty mid segment must set err 400"
+    . ? = @1 parse_property_line ".lead=x" 0 0 ! "leading dot must fail"
+    . ? = @0 code 400 0 ! "leading dot must set err 400"
+    . ? = @1 parse_property_line "bad key=x" 0 0 ! "space in key must fail"
+    . ? = @0 code 400 0 ! "space in key must set err 400"
+    . ? = @2 find_property_loop $ doc "missing.key" 0 0 ! "missing key must fail"
+    . ? = @0 code 400 0 ! "missing key must set err 400"
+
+    . ) @0 stdout sc "db.root=" sc G $ p_url root_ns 0 sc " leaf=" sc G $ p_url leaf_key 0 sc " depth=" sc str G $ p_url depth 0 "\n"
+    0

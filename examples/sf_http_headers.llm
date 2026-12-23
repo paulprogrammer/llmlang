@@ -1,0 +1,102 @@
+// Prompt: Write an llmlang program defining an HttpHeader shape (name:str, value:str) that splits HTTP header blocks on "\n", separates header names from values on the first ":" via sf (preserving colons inside values), performs case-insensitive lookups, extracts semicolon-delimited key=value header parameters, and rejects malformed lines or missing items with err code 400.
+
+I io stdout
+I err code
+I err fail
+I err clear
+I str fold
+
+# HttpHeader name:str value:str
+
+// Prompt: Return the substring of s immediately after delimiter at idx of byte length dlen.
+: sf_tail:str s:str idx:int dlen:int
+    L start + $ idx $ dlen
+    ss $ s $ start - sl $ s $ start
+
+// Prompt: Recursively trim leading spaces, tabs, and carriage returns from s.
+: trim_left:str s:str
+    . ? = sl $ s 0 R "" 0
+    L c0 ss $ s 0 1
+    . ? | = $ c0 " " | = $ c0 "\t" = $ c0 "\r" R @1 trim_left ss $ s 1 - sl $ s 1 0
+    $ s
+
+// Prompt: Recursively trim trailing spaces, tabs, and carriage returns from s.
+: trim_right:str s:str
+    L n sl $ s
+    . ? = $ n 0 R "" 0
+    L cl ss $ s - $ n 1 1
+    . ? | = $ cl " " | = $ cl "\t" = $ cl "\r" R @1 trim_right ss $ s 0 - $ n 1 0
+    $ s
+
+// Prompt: Trim leading and trailing ASCII spaces, tabs, and carriage returns from s.
+: trim_ws:str s:str
+    @1 trim_right @1 trim_left $ s
+
+// Prompt: Parse a single "Name: value" HTTP header line on the first ":" via sf, returning 0 with err 400 if ":" is missing or header name is empty or contains whitespace.
+: parse_header_line:HttpHeader raw_line:str
+    . ? = $ raw_line 0 . @2 fail 400 "http: null line" R 0 0
+    L line @1 trim_ws $ raw_line
+    L col sf $ line ":"
+    . ? lt $ col 0 . @2 fail 400 "http: missing ':' in header" R 0 0
+    L hname ss $ line 0 $ col
+    . ? = sl $ hname 0 . @2 fail 400 "http: empty header name" R 0 0
+    . ? | gt sf $ hname " " -1 gt sf $ hname "\t" -1 . @2 fail 400 "http: whitespace in header name" R 0 0
+    L hval @1 trim_ws @3 sf_tail $ line $ col 1
+    . @0 clear
+    L out N HttpHeader 1
+    . S $ out name 0 $ hname
+    . S $ out value 0 $ hval
+    R $ out
+
+// Prompt: Recursively split header block on "\n" via sf, validate each non-empty line, and return trimmed value for case-insensitive want_name, or "" with err 400.
+: lookup_header_loop:str block:str want_low:str
+    . ? | = $ block 0 = $ want_low 0 . @2 fail 400 "http: null input" R "" 0
+    L nl sf $ block "\n"
+    L has_more gt $ nl -1
+    L line @1 trim_ws ? $ has_more ss $ block 0 $ nl $ block
+    L rest_b ? $ has_more @3 sf_tail $ block $ nl 1 ""
+    . ? = sl $ line 0
+        ? $ has_more R @2 lookup_header_loop $ rest_b $ want_low . @2 fail 400 "http: header not found" R ""
+        0
+    L parsed_hdr @1 parse_header_line $ line
+    . ? = $ parsed_hdr 0 R "" 0
+    . ? = @2 fold G $ parsed_hdr name 0 1 @2 fold $ want_low 1 R G $ parsed_hdr value 0 0
+    ? $ has_more @2 lookup_header_loop $ rest_b $ want_low . @2 fail 400 "http: header not found" ""
+
+// Prompt: Recursively split ';'-delimited header value segments via sf and extract the value of parameter want_key on '=', returning "" with err 400 if absent.
+: extract_param_loop:str raw_val:str want_key:str
+    . ? | = $ raw_val 0 = $ want_key 0 . @2 fail 400 "http: null parameter input" R "" 0
+    L sc_i sf $ raw_val ";"
+    L has_more gt $ sc_i -1
+    L seg @1 trim_ws ? $ has_more ss $ raw_val 0 $ sc_i $ raw_val
+    L rest_v ? $ has_more @3 sf_tail $ raw_val $ sc_i 1 ""
+    L eq_i sf $ seg "="
+    . ? gt $ eq_i -1
+        L pk @1 trim_ws ss $ seg 0 $ eq_i
+        ? = $ pk $ want_key . @0 clear R @1 trim_ws @3 sf_tail $ seg $ eq_i 1 0
+        0
+    ? $ has_more @2 extract_param_loop $ rest_v $ want_key . @2 fail 400 "http: parameter not found" ""
+
+// Prompt: Verify multi-line HTTP header parsing, colon preservation in values, case-insensitive lookup, parameter splitting, and err 400 rejections, returning 0.
+: main:int
+    L blk "Host: api.example.com:8443\r\nAuthorization: Bearer tok=abc:123\r\n\r\nContent-Type: application/json; charset=utf-8; version=2\r\n"
+    L host @2 lookup_header_loop $ blk "HOST"
+    . ? = $ host "api.example.com:8443" 0 ! sc "host mismatch: " $ host
+    L auth @2 lookup_header_loop $ blk "authorization"
+    . ? = $ auth "Bearer tok=abc:123" 0 ! sc "auth mismatch: " $ auth
+    L ct @2 lookup_header_loop $ blk "Content-Type"
+    L cs @2 extract_param_loop $ ct "charset"
+    . ? = $ cs "utf-8" 0 ! sc "charset mismatch: " $ cs
+    . ? = @2 extract_param_loop $ ct "version" "2" 0 ! "version param mismatch"
+
+    . ? = @1 parse_header_line "MissingColon" 0 0 ! "missing colon must fail"
+    . ? = @0 code 400 0 ! "missing colon must set err 400"
+    . ? = @1 parse_header_line ": value" 0 0 ! "empty name must fail"
+    . ? = @0 code 400 0 ! "empty name must set err 400"
+    . ? = @1 parse_header_line "Bad Name: value" 0 0 ! "space in name must fail"
+    . ? = @0 code 400 0 ! "space in name must set err 400"
+    . ? = @2 lookup_header_loop $ blk "x-missing" "" 0 ! "missing header must fail"
+    . ? = @0 code 400 0 ! "missing header must set err 400"
+
+    . ) @0 stdout sc "host=" sc > host sc " charset=" sc > cs "\n"
+    0
