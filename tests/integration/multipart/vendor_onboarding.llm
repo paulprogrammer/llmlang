@@ -1,3 +1,4 @@
+// Prompt: Vendor onboarding HTTP service handling multipart document uploads, duplicate part access checks, and raw scan spooling.
 // Vendor onboarding: the server under test for test_multipart.py.
 // Suppliers upload a W-9 (required) and an insurance certificate
 // (optional) with their name and tax id as multipart/form-data.
@@ -16,6 +17,7 @@ I bytes b64
 I err code
 I err msg
 
+// Prompt: Respond with the current error code and message as plain text, and return the reply status.
 : deny:int req:handle
     L c @0 code
     L m @0 msg
@@ -23,6 +25,7 @@ I err msg
 
 // {"filename":..,"type":..,"size":..,"b64":..} for one file part. Small
 // files are echoed back in full so the test can compare every byte.
+// Prompt: Return a JSON object describing a multipart file part with its filename, content type, size, and base64 content (or empty base64 if unreadable), or "null" if the part is missing.
 : describe:str form:handle name:str
     L f @2 file $ form $ name
     ? = $ f 0
@@ -33,6 +36,7 @@ I err msg
         L ftype @2 content_type $ form $ name
         sc "{\"filename\":\"" sc $ fname sc "\",\"type\":\"" sc $ ftype sc "\",\"size\":" sc str @2 part_size $ form $ name sc ",\"b64\":\"" sc $ enc "\"}"
 
+// Prompt: Parse vendor onboarding multipart documents and reply 201 JSON with vendor metadata and file descriptions, denying on parse failure or replying 422 if the required w9 part is missing.
 : h_documents:int req:handle vendor_id:str
     L form @1 parse $ req
     ? = $ form 0
@@ -46,6 +50,7 @@ I err msg
             @4 reply > req 201 "Content-Type: application/json" sc "{\"vendor\":\"" sc $ vendor_id sc "\",\"name\":\"" sc $ name sc "\",\"tax_id\":\"" sc $ tax sc "\",\"parts\":" sc str @1 count $ form sc ",\"w9\":" sc $ w9 sc ",\"insurance\":" sc $ ins "}"
 
 // Second take of the same file part must fail cleanly.
+// Prompt: Parse a multipart form, report whether the first and second reads of the w9 file part succeeded, or deny the request if parsing fails.
 : h_double_take:int req:handle
     L form @1 parse $ req
     ? = $ form 0
@@ -55,15 +60,18 @@ I err msg
         @4 reply > req 200 "" sc "first=" sc str = = $ first 0 0 sc " second=" ? = $ second 0 "0" "1"
 
 // Raw body straight to a spool file (scanner appliances POST the PDF).
+// Prompt: Spool the raw request body and reply 200 with its byte size, or deny the request if spooling fails.
 : h_raw:int req:handle
     L scan @1 from_body $ req
     ? = $ scan 0
         @1 deny > req
         @4 reply > req 200 "" str @1 size $ scan
 
+// Prompt: Respond with 404 for unmatched routes and return the reply status.
 : h_fallback:int req:handle
     @4 reply > req 404 "" "no such route"
 
+// Prompt: Start the vendor onboarding HTTP router on APP_PORT and return 0.
 : main:int
     .
         rt env "APP_PORT" 3

@@ -1,3 +1,4 @@
+// Prompt: HTTP accounts-payable spend analytics service backed by DuckDB for recording payments, importing CSVs, storing receipts, and querying vendor and monthly spend.
 // Accounts-payable spend analytics on DuckDB: the server under test for
 // test_duckdb.py. Payments arrive one at a time or as a bank CSV export;
 // finance reads vendor totals, top vendors and monthly spend.
@@ -33,17 +34,21 @@ I num int
 # FromMonthQ note:str vendor:str since:str
 # VendorSince paid_count:int paid_total:money
 
+// Prompt: Reply to the HTTP request with the current error code and plain-text error message.
 : deny:int req:handle
     L c @0 code
     L m @0 msg
     @4 reply > req $ c "Content-Type: text/plain" $ m
 
+// Prompt: Open and return a DuckDB database handle using the DUCK_URL environment variable.
 : db_open:handle
     @2 connect "duckdb" env "DUCK_URL"
 
+// Prompt: Execute a parameterless DDL statement on the DuckDB handle, returning the affected row count or a negative value on database error.
 : run_ddl:int db:handle sql:str
     @3 exec $ db $ sql N EmptyQ 1
 
+// Prompt: Create the payments and receipts tables if missing, replying 201 when ready or denying with the database error on failure.
 : h_setup:int req:handle
     L db @0 db_open
     L a @2 run_ddl $ db "CREATE TABLE IF NOT EXISTS payments (id INTEGER PRIMARY KEY, vendor VARCHAR NOT NULL, amount DECIMAL(14,2) NOT NULL CHECK (amount > 0), paid_on DATE NOT NULL, memo VARCHAR)"
@@ -56,6 +61,7 @@ I num int
 
 // Amounts arrive as decimal text ("6123.45") and are stored as
 // DECIMAL(14,2); an empty X-Memo is stored as NULL.
+// Prompt: Record a single payment from request headers (storing an empty memo as NULL), replying 201 on success or denying on invalid integer ID or database error.
 : h_payment:int req:handle
     L db @0 db_open
     L id @1 int hdr $ req "X-Id"
@@ -74,6 +80,7 @@ I num int
             @4 reply > req 201 "" "payment recorded"
 
 // A batch is all-or-nothing: two payments in one transaction.
+// Prompt: Insert two fixed Globex Freight payments atomically in a transaction using header IDs, replying 201 on commit or denying with the database error if any step fails.
 : h_batch:int req:handle
     L db @0 db_open
     L b @3 exec $ db "BEGIN TRANSACTION" N EmptyQ 1
@@ -101,6 +108,7 @@ I num int
                 @4 reply > req 201 "" "batch recorded"
 
 // Bulk load from a bank export (CSV with a header row).
+// Prompt: Bulk-import payments from the CSV path in X-Path, replying 201 with the imported row count or denying on database error.
 : h_import:int req:handle
     L db @0 db_open
     L p N PathQ 1
@@ -112,22 +120,26 @@ I num int
 
 // Result sets render as one "a|b|c" line per row (jp would print text
 // cells as numbers until typed jp lands).
+// Prompt: Format vendor spend rows from index i to n as pipe-delimited newline-terminated lines appended to acc, returning acc unchanged when i >= n.
 : spend_lines:str rows:VendorSpend i:int n:int acc:str
     ? lt $ i $ n
         @4 spend_lines $ rows + $ i 1 $ n sc > acc sc G $ rows supplier $ i sc "|" sc str G $ rows payments $ i sc "|" sc G $ rows total $ i sc "|" sc G $ rows last_paid $ i "\n"
         > acc
 
+// Prompt: Format monthly spend rows from index i to n as pipe-delimited newline-terminated lines appended to acc, returning acc unchanged when i >= n.
 : month_lines:str rows:PerMonth i:int n:int acc:str
     ? lt $ i $ n
         @4 month_lines $ rows + $ i 1 $ n sc > acc sc G $ rows month $ i sc "|" sc str G $ rows payments $ i sc "|" sc G $ rows total $ i "\n"
         > acc
 
 // NULL memos render as <null>; an empty memo cannot be stored (it becomes NULL).
+// Prompt: Format payment rows from index i to n as pipe-delimited lines with NULL memos rendered as <null>, returning acc unchanged when i >= n.
 : payment_lines:str rows:PaymentRow i:int n:int acc:str
     ? lt $ i $ n
         @4 payment_lines $ rows + $ i 1 $ n sc > acc sc str G $ rows id $ i sc "|" sc G $ rows payee $ i sc "|" sc G $ rows amount $ i sc "|" sc G $ rows paid_on $ i sc "|" sc ? @1 is_null G $ rows memo $ i "<null>" G $ rows memo $ i "\n"
         > acc
 
+// Prompt: Return a URL-decoded vendor's spend summary with status 200, replying 404 if no payments exist or denying on database error.
 : h_vendor:int req:handle vendor:str
     L db @0 db_open
     L p N ByVendor 1
@@ -139,6 +151,7 @@ I num int
             @4 reply > req 404 "" "no payments for vendor"
             @4 reply > req 200 "" @4 spend_lines $ rows 0 sl $ rows ""
 
+// Prompt: Return JSON payment count and total for a URL-decoded vendor from the given YYYY-MM month onward with status 200, or deny on database error.
 : h_since:int req:handle vendor:str since:str
     L db @0 db_open
     L p N FromMonthQ 1
@@ -149,6 +162,7 @@ I num int
         @1 deny > req
         @4 reply > req 200 "Content-Type: application/json" jp $ rows
 
+// Prompt: Return the top n vendors by total spend with status 200, or deny on invalid integer limit or database error.
 : h_top:int req:handle n:str
     L db @0 db_open
     L limit @1 int $ n
@@ -161,6 +175,7 @@ I num int
             @1 deny > req
             @4 reply > req 200 "" @4 spend_lines $ rows 0 sl $ rows ""
 
+// Prompt: Return monthly spend totals ordered by month with status 200, or deny on database error.
 : h_monthly:int req:handle
     L db @0 db_open
     L rows @4 query $ db "SELECT strftime(paid_on, '%Y-%m'), count(*), sum(amount) FROM payments GROUP BY 1 ORDER BY 1" "PerMonth" N EmptyQ 1
@@ -168,6 +183,7 @@ I num int
         @1 deny > req
         @4 reply > req 200 "" @4 month_lines $ rows 0 sl $ rows ""
 
+// Prompt: Return all payments ordered by ID as pipe-delimited lines with status 200, or deny on database error.
 : h_all:int req:handle
     L db @0 db_open
     L rows @4 query $ db "SELECT id, vendor, amount, paid_on, memo FROM payments ORDER BY id" "PaymentRow" N EmptyQ 1
@@ -175,6 +191,7 @@ I num int
         @1 deny > req
         @4 reply > req 200 "" @4 payment_lines $ rows 0 sl $ rows ""
 
+// Prompt: Store the raw request body as a receipt image for the given ID and reply 201, or reply 400 on unreadable body or deny on database error.
 : h_put_receipt:int req:handle id:str
     L db @0 db_open
     L img @1 body $ req
@@ -188,6 +205,7 @@ I num int
             @1 deny > req
             @4 reply > req 201 "" "receipt stored"
 
+// Prompt: Return the stored PNG receipt bytes for the given ID with status 200, replying 404 if absent or denying on database error.
 : h_get_receipt:int req:handle id:str
     L db @0 db_open
     L p N ByIdQ 1
@@ -201,6 +219,7 @@ I num int
 
 // A deliberately heavy aggregation (reconciliation-sized), used for the
 // timeout and blocking-pool tests.
+// Prompt: Compute and return a heavy range-aggregation checksum with status 200, or deny on database error.
 : h_work:int req:handle rows:str
     L db @0 db_open
     L p N WorkQ 1
@@ -210,12 +229,15 @@ I num int
         @1 deny > req
         @4 reply > req 200 "" G $ out checksum 0
 
+// Prompt: Reply 200 with "ok" for health check requests.
 : h_health:int req:handle
     @4 reply > req 200 "" "ok"
 
+// Prompt: Reply 404 with "no such route" for unmatched HTTP routes.
 : h_fallback:int req:handle
     @4 reply > req 404 "" "no such route"
 
+// Prompt: Start the DuckDB spend analytics HTTP server on APP_PORT with all API and health routes registered, returning 0 on exit.
 : main:int
     .
         rt env "APP_PORT" 13

@@ -1,3 +1,4 @@
+// Prompt: Invoice archive HTTP service backed by object storage supporting PDF uploads, range/tail/pinned reads, streaming export search, metadata, listing, deletion, and signed URLs.
 // Accounts-payable invoice archive: the server under test for
 // test_store.py. The same program runs on file:// (dev, CI) and gs://
 // (production); only STORE_URL differs.
@@ -35,15 +36,18 @@ I err code
 I err msg
 I num int
 
+// Prompt: Respond with the current error code and message as plain text, and return the reply status.
 : deny:int req:handle
     L c @0 code
     L m @0 msg
     @4 reply > req $ c "Content-Type: text/plain" $ m
 
+// Prompt: Return the object storage key for an invoice PDF by id.
 : inv_key:str id:str
     sc "invoices/" sc $ id ".pdf"
 
 // Scanner appliances PUT the PDF as the raw body.
+// Prompt: Store a raw PDF request body under the invoice key and reply 201, or deny if spooling or storage fails.
 : h_put:int req:handle id:str
     L st @1 open env "STORE_URL"
     L scan @1 from_body $ req
@@ -55,6 +59,7 @@ I num int
             @4 reply > req 201 "" "stored"
 
 // Browser uploads: multipart form with a "pdf" file part.
+// Prompt: Store the "pdf" file part from a multipart upload under the invoice key and reply 201, or deny if parsing or storage fails.
 : h_upload:int req:handle id:str
     L st @1 open env "STORE_URL"
     L form @1 parse $ req
@@ -66,6 +71,7 @@ I num int
             @1 deny > req
             @4 reply > req 201 "" "stored"
 
+// Prompt: Return 200 with the stored invoice PDF bytes, or deny if the object cannot be read.
 : h_get:int req:handle id:str
     L st @1 open env "STORE_URL"
     L data @3 get_bytes $ st @1 inv_key $ id 0
@@ -73,6 +79,7 @@ I num int
         @1 deny > req
         @4 reply_bytes > req 200 "Content-Type: application/pdf" $ data
 
+// Prompt: Return 206 with the requested byte range of an invoice PDF, or deny on storage or parameter error.
 : h_range:int req:handle id:str off:str n:str
     L st @1 open env "STORE_URL"
     L data @4 get_range $ st @1 inv_key $ id @1 int $ off @1 int $ n
@@ -80,6 +87,7 @@ I num int
         @1 deny > req
         @4 reply_bytes > req 206 "Content-Type: application/octet-stream" $ data
 
+// Prompt: Return 206 with a byte range of an invoice PDF pinned to the X-Generation header, or deny on generation mismatch or read error.
 : h_pinned:int req:handle id:str off:str n:str
     L st @1 open env "STORE_URL"
     L data @5 get_range_at $ st @1 inv_key $ id @1 int $ off @1 int $ n hdr $ req "X-Generation"
@@ -87,6 +95,7 @@ I num int
         @1 deny > req
         @4 reply_bytes > req 206 "Content-Type: application/octet-stream" $ data
 
+// Prompt: Return 206 with the trailing n bytes of an invoice PDF, or deny on storage error.
 : h_tail:int req:handle id:str n:str
     L st @1 open env "STORE_URL"
     L data @3 get_tail $ st @1 inv_key $ id @1 int $ n
@@ -98,6 +107,7 @@ I num int
 // gives the offset of the xref table. Both reads come from one pinned
 // version, so a concurrent re-upload cannot pair one file's trailer with
 // another file's body.
+// Prompt: Read the PDF trailer and xref header from a single pinned generation and reply 200 with the offset, generation, and bytes, or reply 422 if startxref is absent or deny on read or parse error.
 : h_xref:int req:handle id:str
     L st @1 open env "STORE_URL"
     L r @2 reader $ st @1 inv_key $ id
@@ -130,6 +140,7 @@ I num int
 // Streams an export looking for needle, one chunk in memory at a time.
 // carry holds the end of the previous window so a match spanning a chunk
 // boundary is found. Returns the offset, -1 when absent, -2 on a read error.
+// Prompt: Return the byte offset of needle in a streamed reader, -1 if not found, or -2 on a read error.
 : find_in:int r:handle needle:bytes carry:bytes base:int
     L chunk @1 next_chunk $ r
     ? = $ chunk 0
@@ -146,6 +157,7 @@ I num int
                 @4 find_in $ r $ needle > rest + $ base - $ wl $ k
                 + $ base $ pos
 
+// Prompt: Search a streamed CSV export for the URL-decoded needle and reply 200 with its offset, 404 if absent, or deny on reader or read error.
 : h_find:int req:handle id:str needle:str
     L st @1 open env "STORE_URL"
     L r @2 reader $ st sc "exports/" sc $ id ".csv"
@@ -159,6 +171,7 @@ I num int
                 @4 reply > req 404 "Content-Type: text/plain" "not found"
                 @4 reply > req 200 "Content-Type: text/plain" sc "offset " str $ pos
 
+// Prompt: Return the total byte length remaining in a streamed reader added to acc, or -1 on a read error.
 : total_of:int r:handle acc:int
     L chunk @1 next_chunk $ r
     ? = $ chunk 0
@@ -169,6 +182,7 @@ I num int
             @2 total_of $ r + $ acc $ cl
 
 // Reads a whole export chunk by chunk; returns the byte count.
+// Prompt: Stream a CSV export and reply 200 with its total byte count, or deny on reader or read error.
 : h_total:int req:handle id:str
     L st @1 open env "STORE_URL"
     L r @2 reader $ st sc "exports/" sc $ id ".csv"
@@ -179,6 +193,7 @@ I num int
             @1 deny > req
             @4 reply > req 200 "Content-Type: text/plain" str $ total
 
+// Prompt: Return 200 JSON with metadata for an invoice object, or deny if stat fails.
 : h_meta:int req:handle id:str
     L st @1 open env "STORE_URL"
     L meta @2 stat $ st @1 inv_key $ id
@@ -186,6 +201,7 @@ I num int
         @1 deny > req
         @4 reply > req 200 "Content-Type: application/json" $ meta
 
+// Prompt: Return 200 JSON listing stored objects filtered by X-Prefix and X-Page-Token headers, or deny on storage error.
 : h_list:int req:handle
     L st @1 open env "STORE_URL"
     L page @3 list $ st hdr $ req "X-Prefix" hdr $ req "X-Page-Token"
@@ -193,6 +209,7 @@ I num int
         @1 deny > req
         @4 reply > req 200 "Content-Type: application/json" $ page
 
+// Prompt: Delete an invoice object and reply 204, or deny on storage error.
 : h_delete:int req:handle id:str
     L st @1 open env "STORE_URL"
     L ok @2 delete $ st @1 inv_key $ id
@@ -200,6 +217,7 @@ I num int
         @1 deny > req
         @4 reply > req 204 "" ""
 
+// Prompt: Return 200 with a 900-second GET signed URL for an invoice object, or deny if signing fails.
 : h_link:int req:handle id:str
     L st @1 open env "STORE_URL"
     L url @4 signed_url $ st @1 inv_key $ id "GET" 900
@@ -208,6 +226,7 @@ I num int
         @4 reply > req 200 "" $ url
 
 // Arbitrary keys from a header: used to probe key validation.
+// Prompt: Write a probe object using the X-Key header and reply 201, or deny if the key is rejected or storage fails.
 : h_raw_key:int req:handle
     L st @1 open env "STORE_URL"
     L ok @4 put_bytes $ st hdr $ req "X-Key" @1 from_str "probe" "text/plain"
@@ -215,9 +234,11 @@ I num int
         @1 deny > req
         @4 reply > req 201 "" "stored"
 
+// Prompt: Respond with 404 for unmatched routes and return the reply status.
 : h_fallback:int req:handle
     @4 reply > req 404 "" "no such route"
 
+// Prompt: Start the invoice archive HTTP router on APP_PORT and return 0.
 : main:int
     .
         rt env "APP_PORT" 14

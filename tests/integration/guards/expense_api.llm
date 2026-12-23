@@ -1,3 +1,4 @@
+// Prompt: Internal expense approval HTTP API demonstrating layered request guards, custom and global deny hooks, and request context propagation.
 // Internal expense approvals, the server under test for test_guards.py.
 // Every business route sits behind guards (SPEC-guards.md):
 //   svc     service-to-service API key (x-api-key = API_KEY); records the
@@ -18,6 +19,7 @@ I err fail
 I num int
 
 // 1 when `s` is exactly `want`.
+// Prompt: Return 1 if s is identical to want, or 0 otherwise.
 : same:int s:str want:str
     ? = sl $ s sl $ want
         ? = sf $ s $ want 0
@@ -27,6 +29,7 @@ I num int
 
 // A malformed x-caller-id is tolerated (stored as 0): it leaves error 400
 // set, which must not leak into a later guard's denial.
+// Prompt: Authenticate the x-api-key header against API_KEY and populate caller and caller_id context fields (defaulting missing caller to anonymous and invalid caller_id to 0), failing with 401 when the key is missing or invalid.
 : svc:int req:handle
     L key hdr $ req "x-api-key"
     ? = sl $ key 0
@@ -44,6 +47,7 @@ I num int
             @2 fail 401 "invalid API key"
 
 // Denies without setting an error: the response is the default 403.
+// Prompt: Validate x-tenant against the comma-separated TENANTS list and store it in request context, returning 0 without setting an error to trigger the default 403 when missing or disallowed.
 : tenant:int req:handle
     L t hdr $ req "x-tenant"
     ? = sl $ t 0
@@ -53,6 +57,7 @@ I num int
             @3 set_ctx_str $ req "tenant" $ t
 
 // x-roles is a comma list; "approvers" does not grant "approver".
+// Prompt: Check that the comma-separated x-roles header contains the exact wanted role, returning 1 if present or failing with 403 otherwise.
 : role:int req:handle wanted:str
     L roles sc sc "," hdr $ req "x-roles" ","
     ? lt sf $ roles sc sc "," $ wanted "," 0
@@ -61,6 +66,7 @@ I num int
 
 // Per-handler custom deny (M "deny" "custom_deny"): emits a custom problem+json
 // type with connection metadata and WWW-Authenticate on 401.
+// Prompt: Reply with a problem+json auth error including peer_ip and WWW-Authenticate on 401, defaulting status codes below 400 to 403 and empty messages to "forbidden".
 : custom_deny:int req:handle
     L c @0 code
     L status ? lt $ c 400 403 $ c
@@ -72,6 +78,7 @@ I num int
 
 // Process-wide deny hook (installed when GLOBAL_DENY=1): customizes 401 with
 // WWW-Authenticate and delegates all other codes back to built-in guard_deny.
+// Prompt: Reply with a custom 401 problem+json API-key error and WWW-Authenticate header when the error code is 401, or delegate all other error codes to the built-in guard_deny.
 : global_deny:int req:handle
     L c @0 code
     ? = $ c 401
@@ -79,10 +86,12 @@ I num int
         @4 reply > req 401 "Content-Type: application/problem+json\nWWW-Authenticate: ApiKey" > body
         @1 guard_deny > req
 
+// Prompt: Reply 200 with "ok" for health check requests.
 : h_health:int req:handle
     @4 reply > req 200 "" "ok"
 
 // Exposes read-only conn.* metadata and verifies set_ctx cannot overwrite it.
+// Prompt: Reply 200 with pipe-delimited connection metadata and results of attempting to overwrite conn.peer_ip and read conn.unknown.
 : h_conn:int req:handle
     L spoof @3 set_ctx_str $ req "conn.peer_ip" "9.9.9.9"
     L bogus @2 ctx_int $ req "conn.unknown"
@@ -96,18 +105,21 @@ I num int
         sc "|" str $ bogus
     @4 reply > req 200 "" > body
 
+// Prompt: Reply 200 with the authenticated caller and expense ID separated by a pipe, using custom_deny on guard failure.
 M "guard" "svc"
 M "deny" "custom_deny"
 : h_custom:int req:handle id:str
     L body sc @2 ctx_str $ req "caller" sc "|" $ id
     @4 reply > req 200 "" > body
 
+// Prompt: Reply 200 with the authenticated tenant, caller, and expense ID separated by pipes.
 M "guard" "svc"
 M "guard" "tenant"
 : h_expense:int req:handle id:str
     L body sc @2 ctx_str $ req "tenant" sc "|" sc @2 ctx_str $ req "caller" sc "|" $ id
     @4 reply > req 200 "" > body
 
+// Prompt: Reply 200 confirming approval of the expense ID by the authenticated approver for the validated tenant.
 M "otel" "approve_expense"
 M "guard" "svc"
 M "guard" "tenant"
@@ -117,14 +129,17 @@ M "guard" "role:approver"
     @4 reply > req 200 "" > msg
 
 // Typed :str helper exercising borrowed ctx local -> owned param (issue #18).
+// Prompt: Return the byte length of the given caller identifier string.
 : ctx_helper_len:int uid:str
     sl $ uid
 
+// Prompt: Reply 200 with the authenticated caller name and numeric caller_id formatted as caller#id.
 M "guard" "svc"
 : h_whoami:int req:handle
     L who sc @2 ctx_str $ req "caller" sc "#" str @2 ctx_int $ req "caller_id"
     @4 reply > req 200 "" > who
 
+// Prompt: Reply 200 with the original caller string, its length, and whether overwriting the caller context succeeded.
 M "guard" "svc"
 : h_ctx_helper:int req:handle
     L uid @2 ctx_str $ req "caller"
@@ -135,12 +150,15 @@ M "guard" "svc"
     @4 reply > req 200 "" > body
 
 // Unguarded route calling a guarded handler: the guards still run.
+// Prompt: Delegate to the guarded h_expense handler for the given expense ID and return its result.
 : h_summary:int req:handle id:str
     @2 h_expense > req $ id
 
+// Prompt: Reply 404 with "not found" for unmatched HTTP routes.
 : h_fallback:int req:handle
     @4 reply > req 404 "" "not found"
 
+// Prompt: Optionally register global_deny when GLOBAL_DENY is "1", start the expense API HTTP server on APP_PORT, and return 0 on exit.
 : main:int
     .
         ? @2 same env "GLOBAL_DENY" "1"

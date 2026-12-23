@@ -1,3 +1,4 @@
+// Prompt: Accounts-payable PostgreSQL HTTP service managing vendors, invoices, transactional approvals, PDF scans, remittances, and pool/query diagnostics.
 // Accounts-payable ledger on PostgreSQL: the server under test for
 // test_pg.py. Schema is created by the test (see SCHEMA there).
 I http reply
@@ -44,14 +45,17 @@ I bytes to_str
 # RemitKey vendor_id:int ref:str
 # RemitView number:str paid_cents:int
 
+// Prompt: Respond with the current error code and message as plain text, and return the reply status.
 : deny:int req:handle
     L c @0 code
     L m @0 msg
     @4 reply > req $ c "Content-Type: text/plain" $ m
 
+// Prompt: Return a PostgreSQL database connection handle opened from PG_URL.
 : db_open:handle
     @2 connect "postgresql" env "PG_URL"
 
+// Prompt: Insert a vendor record and reply 201, or deny the request if the database insert fails.
 : h_vendor:int req:handle id:str
     L db @0 db_open
     L p N VendorRow 1
@@ -63,6 +67,7 @@ I bytes to_str
         @4 reply > req 201 "" "vendor created"
 
 // An empty X-Note is stored as SQL NULL.
+// Prompt: Record a new invoice (storing an empty note as SQL NULL) and reply 201, or deny the request on invalid amount parsing or database error.
 : h_invoice:int req:handle
     L db @0 db_open
     L note hdr $ req "X-Note"
@@ -79,6 +84,7 @@ I bytes to_str
             @1 deny > req
             @4 reply > req 201 "" "invoice recorded"
 
+// Prompt: Return a 200 pipe-delimited invoice summary (rendering NULL notes as "<null>"), 404 if not found, or deny on database error.
 : h_get_invoice:int req:handle no:str
     L db @0 db_open
     L p N ByNumber 1
@@ -96,6 +102,7 @@ I bytes to_str
 // Approval: mark the invoice approved, draw down the vendor's budget (a
 // CHECK keeps it non-negative) and write an audit row, atomically. Any
 // failure returns early; dropping tx rolls the whole thing back.
+// Prompt: Atomically approve an invoice, deduct the vendor budget, and log an audit entry returning 200, or reply 409 if not found, already approved, or unbudgeted, or deny on any transaction error.
 : h_approve:int req:handle no:str
     L db @0 db_open
     L tx @1 begin $ db
@@ -126,6 +133,7 @@ I bytes to_str
                                 @4 reply > req 200 "" "approved"
                                 @1 deny > req
 
+// Prompt: Store a PDF scan on an invoice and reply 204, 404 if the invoice does not exist, or deny on database error.
 : h_put_scan:int req:handle no:str
     L db @0 db_open
     L data @1 body $ req
@@ -139,6 +147,7 @@ I bytes to_str
             @4 reply > req 404 "" "no such invoice"
             @4 reply > req 204 "" ""
 
+// Prompt: Return 200 with the stored PDF bytes for an invoice, 404 if no scan is on file, or deny on database error.
 : h_get_scan:int req:handle no:str
     L db @0 db_open
     L p N ByNumber 1
@@ -150,6 +159,7 @@ I bytes to_str
             @4 reply > req 404 "" "no scan on file"
             @4 reply_bytes > req 200 "Content-Type: application/pdf" G $ rows scan 0
 
+// Prompt: Return 200 with a vendor's invoice count and total cents, or deny on database error.
 : h_totals:int req:handle vendor:str
     L db @0 db_open
     L p N ByVendor 1
@@ -159,6 +169,7 @@ I bytes to_str
         @1 deny > req
         @4 reply > req 200 "" sc str G $ rows invoices 0 sc " " str G $ rows cents 0
 
+// Prompt: Return 200 JSON of a vendor's invoices at or above the minimum amount (or "{}" when empty with no error), or deny on database error.
 : large_for:int req:handle vendor:str min:int
     L db @0 db_open
     L p N BigFilter 1
@@ -172,6 +183,7 @@ I bytes to_str
         @4 reply > req 200 "Content-Type: application/json" jp $ rows
 
 // Invoices of a vendor at or above an amount, as typed JSON.
+// Prompt: Parse the minimum amount and return a vendor's matching large invoices as 200 JSON, or deny if parsing fails.
 : h_large:int req:handle vendor:str min:str
     L m @1 int $ min
     ? @0 code
@@ -179,6 +191,7 @@ I bytes to_str
         @3 large_for > req $ vendor $ m
 
 // Simulates a slow report query; used for pool and timeout behavior.
+// Prompt: Run a delayed database query for the requested milliseconds and reply 200, or deny on database or timeout error.
 : h_slow:int req:handle ms:str
     L db @0 db_open
     L p N DelayIn 1
@@ -189,6 +202,7 @@ I bytes to_str
         @4 reply > req 200 "" "slept"
 
 // Arbitrary SQL from a header: probes error mapping and transaction guard.
+// Prompt: Execute SQL from the X-SQL header and reply 200 with the affected row count, or deny on database error.
 : h_raw:int req:handle
     L db @0 db_open
     L n @3 exec $ db hdr $ req "X-SQL" 0
@@ -196,6 +210,7 @@ I bytes to_str
         @1 deny > req
         @4 reply > req 200 "" str $ n
 
+// Prompt: Return 200 JSON containing PostgreSQL connection pool statistics.
 : h_stats:int req:handle
     L db @0 db_open
     @4 reply > req 200 "Content-Type: application/json" @1 stats $ db
@@ -205,6 +220,7 @@ I bytes to_str
 // the batch is all-or-nothing (a CHECK or duplicate failure rolls it back).
 // Rows passed as a parameter have no known shape, so the JSON is decoded
 // here, next to the jn that needs its fields.
+// Prompt: Decode remittance JSON, validate all lines against the vendor's invoices, insert them in a transaction returning 201 JSON, or reply 422 on unmatched lines or deny on decode or database errors.
 : remit_for:int req:handle vendor:int text:str
     L lines ju $ text "RemitLine"
     ? = $ lines 0
@@ -228,6 +244,7 @@ I bytes to_str
                             @1 deny > req
                 @4 reply > req 422 "" sc str - sl $ lines sl $ matched " line(s) do not match an invoice of this vendor"
 
+// Prompt: Parse the vendor id and process the remittance JSON body, or deny if the vendor id is invalid.
 : h_remit:int req:handle vendor:str
     L v @1 int $ vendor
     ? @0 code
@@ -237,6 +254,7 @@ I bytes to_str
         @3 remit_for > req $ v $ text
 
 // GET /vendors/:vendor/remittances/:ref: a two-field key lookup.
+// Prompt: Return 200 JSON of remittance records matching a vendor and reference, or deny on database error.
 : h_remitted:int req:handle vendor:str ref:str
     L db @0 db_open
     L k N RemitKey 1
@@ -247,12 +265,15 @@ I bytes to_str
         @1 deny > req
         @4 reply > req 200 "Content-Type: application/json" jp $ rows
 
+// Prompt: Respond with 200 "pong" and return the reply status.
 : h_ping:int req:handle
     @4 reply > req 200 "" "pong"
 
+// Prompt: Respond with 404 for unmatched routes and return the reply status.
 : h_fallback:int req:handle
     @4 reply > req 404 "" "no such route"
 
+// Prompt: Start the accounts-payable HTTP router on APP_PORT and return 0.
 : main:int
     .
         rt env "APP_PORT" 14

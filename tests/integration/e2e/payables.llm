@@ -1,3 +1,4 @@
+// Prompt: End-to-end accounts-payable HTTP service with Google IAP authentication, PostgreSQL ledger transactions, and object storage for invoice PDFs.
 // Accounts-payable intake, end to end: the server under test for
 // test_e2e_payables.py. Every request is authenticated by Google IAP
 // (jose); clerks upload invoice PDFs as multipart forms (multipart, spool);
@@ -38,6 +39,7 @@ I num int
 # ByNumber number:str
 # KeyRow key:str
 
+// Prompt: Reply to the HTTP request with the current error code and plain-text error message.
 : deny:int req:handle
     L c @0 code
     L m @0 msg
@@ -46,6 +48,7 @@ I num int
 // Guard for every route (M "guard" "iap"): verifies the IAP assertion and
 // stores the caller's email in the request context. A missing or invalid
 // assertion denies with jose's error (401) before any handler code runs.
+// Prompt: Verify the Google IAP JWT assertion and store the caller's email in request context, returning 0 to deny when the token or email claim is missing or invalid.
 : iap:int req:handle
     L claims @2 verify_iap hdr $ req "x-goog-iap-jwt-assertion" env "IAP_AUDIENCE"
     ? = $ claims 0
@@ -55,6 +58,7 @@ I num int
             0
             @3 set_ctx_str $ req "email" $ email
 
+// Prompt: Submit a multipart invoice filing and upload its PDF under a PostgreSQL transaction, replying 201 with the storage key, 400 if the PDF part is missing, or denying on parse, database, or storage errors (deleting the uploaded PDF if commit fails).
 M "guard" "iap"
 : h_submit:int req:handle
     L who @2 ctx_str $ req "email"
@@ -96,6 +100,7 @@ M "guard" "iap"
 
 // Approval draws down the vendor budget and writes the audit trail in one
 // transaction. The approver comes from IAP, never from the request body.
+// Prompt: Approve an invoice, deduct its amount from the vendor budget, and log an audit entry atomically, replying 200 on success, 409 if not found, already approved, or missing a budget, or denying on database error.
 M "guard" "iap"
 : h_approve:int req:handle no:str
     L who @2 ctx_str $ req "email"
@@ -128,12 +133,14 @@ M "guard" "iap"
                                 @4 reply > req 200 "" "approved"
                                 @1 deny > req
 
+// Prompt: Query PostgreSQL for the PDF storage key row matching the invoice number, returning a KeyRow result or 0 on database error.
 : pdf_key_of:KeyRow no:str
     L db @2 connect "postgresql" env "PG_URL"
     L p N ByNumber 1
     . S $ p number 0 $ no
     @4 query $ db "SELECT pdf_key FROM submissions WHERE number = ?" "KeyRow" $ p
 
+// Prompt: Fetch and return an invoice's PDF bytes with status 200, replying 404 if the invoice does not exist or denying on database or storage error.
 M "guard" "iap"
 : h_pdf:int req:handle no:str
     L rows @1 pdf_key_of $ no
@@ -148,6 +155,7 @@ M "guard" "iap"
                 @4 reply_bytes > req 200 "Content-Type: application/pdf" $ data
 
 // A 15-minute V4 signed URL, for handing the document to an auditor.
+// Prompt: Generate and return a 15-minute signed GET URL for an invoice PDF with status 200, replying 404 if the invoice does not exist or denying on database or storage error.
 M "guard" "iap"
 : h_link:int req:handle no:str
     L rows @1 pdf_key_of $ no
@@ -161,9 +169,11 @@ M "guard" "iap"
                 @1 deny > req
                 @4 reply > req 200 "" $ url
 
+// Prompt: Reply 404 with "no such route" for unmatched HTTP routes.
 : h_fallback:int req:handle
     @4 reply > req 404 "" "no such route"
 
+// Prompt: Start the payables HTTP server on APP_PORT with the IAP-guarded invoice routes registered, returning 0 on exit.
 : main:int
     .
         rt env "APP_PORT" 4

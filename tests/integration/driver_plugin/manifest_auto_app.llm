@@ -1,3 +1,4 @@
+// Prompt: Integration test app verifying manifest-based automatic database driver loading and querying.
 I io stdout
 I db connect
 I db exec
@@ -6,6 +7,7 @@ I db query
 # Row k:str v:str n:int raw:bytes
 # KeyFilter k:str
 
+// Prompt: Connect to the auto-loaded mock3p driver, query by key, print MANIFEST_AUTO_OK with the row count, and return 0, or panic if connecting fails.
 : main:int
     L conn @2 connect "mock3p" "mem://manifest-auto"
     . ? = $ conn 0 ! "manifest auto connect failed" 0

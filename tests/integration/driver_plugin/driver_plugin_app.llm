@@ -1,3 +1,4 @@
+// Prompt: Integration test harness exercising dynamic database driver plugin loading, CRUD operations, error propagation, and negative probes.
 I io stdout
 I db connect
 I db query
@@ -18,6 +19,7 @@ I bytes to_str
 # BadRow k:str
 # Dummy x:int
 
+// Prompt: Run the positive database driver plugin verification suite, printing POSITIVE_OK and returning 0 on success or panicking on any assertion failure.
 : run_positive:int use_load:int
     . ? $ use_load
         . ? = @1 load_driver env "MOCK3P_SO" 1 0 ! sc "load_driver failed: " @0 msg
@@ -95,6 +97,7 @@ I bytes to_str
     . ) @0 stdout "POSITIVE_OK\n"
     0
 
+// Prompt: Run the negative driver probe selected by PROBE_KIND, returning 1 on success, 0 on failure or unknown probe kind, or panicking if the first load in double_load fails.
 : run_negative_probe:int
     L kind env "PROBE_KIND"
     match $ kind 3
@@ -107,6 +110,7 @@ I bytes to_str
             ? = $ c 0 0 1
         0
 
+// Prompt: Dispatch the driver plugin test mode from DRIVER_TEST_MODE, returning 0 on success, 1 when a negative probe fails, or panicking on an unknown mode.
 : main:int
     L mode env "DRIVER_TEST_MODE"
     match $ mode 3
