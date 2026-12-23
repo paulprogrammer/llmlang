@@ -167,10 +167,7 @@ pub fn check_fork_cycles(
 
     for expr in exprs {
         let depth_opt = expr.max_fork_depth();
-        if let Expr::Define(name, params, body, _, _) = unwrap_meta(expr) {
-            if params.iter().any(|p| p.expand) {
-                continue;
-            }
+        if let Expr::Define(name, _params, body, _, _) = unwrap_meta(expr) {
             defined.insert(name.clone());
             if let Some(d) = depth_opt {
                 max_fork_depths.insert(name.clone(), d);
@@ -283,35 +280,61 @@ pub fn compute_mutated_shape_params(exprs: &[Expr]) -> HashMap<String, Vec<bool>
         }
     }
 
-    // Track per-local origin: Some(param_idx) if derived directly from param `param_idx`.
-    fn expr_param_origin(
-        expr: &Expr,
-        env: &[Option<usize>],
-        cur_muts: &HashMap<String, Vec<bool>>,
-    ) -> Option<usize> {
+    // Track per-local origins: parameter indices a value may alias.
+    fn expr_param_origins(expr: &Expr, env: &mut Vec<Vec<usize>>) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut push_unique = |v: Vec<usize>| {
+            for idx in v {
+                if !out.contains(&idx) {
+                    out.push(idx);
+                }
+            }
+        };
         match expr {
             Expr::DeBruijn(idx) => {
-                let pos = env.len().checked_sub(1 + *idx)?;
-                env[pos]
+                if let Some(pos) = env.len().checked_sub(1 + *idx) {
+                    return env[pos].clone();
+                }
             }
             Expr::Borrow(e) | Expr::Move(e) | Expr::MutBorrow(e) | Expr::Metadata(_, _, e) => {
-                expr_param_origin(e, env, cur_muts)
+                return expr_param_origins(e, env);
             }
-            Expr::Seq(_, r) | Expr::Return(r) => expr_param_origin(r, env, cur_muts),
-            _ => None,
+            Expr::Seq(_, r) | Expr::Return(r) => return expr_param_origins(r, env),
+            Expr::If(_, t, f) => {
+                push_unique(expr_param_origins(t, env));
+                push_unique(expr_param_origins(f, env));
+            }
+            Expr::Match(_, arms, def) => {
+                for (_, b) in arms {
+                    push_unique(expr_param_origins(b, env));
+                }
+                push_unique(expr_param_origins(def, env));
+            }
+            Expr::Trap(t, f) => {
+                push_unique(expr_param_origins(t, env));
+                push_unique(expr_param_origins(f, env));
+            }
+            Expr::Let(_, val, body) => {
+                let val_orig = expr_param_origins(val, env);
+                env.push(val_orig);
+                out = expr_param_origins(body, env);
+                env.pop();
+            }
+            _ => {}
         }
+        out
     }
 
     fn walk_mutations(
         expr: &Expr,
-        env: &mut Vec<Option<usize>>,
+        env: &mut Vec<Vec<usize>>,
         cur_muts: &HashMap<String, Vec<bool>>,
         fn_flags: &mut [bool],
     ) -> bool {
         let mut changed = false;
         match expr {
             Expr::Set(inst, _, idx, val) => {
-                if let Some(p_idx) = expr_param_origin(inst, env, cur_muts) {
+                for p_idx in expr_param_origins(inst, env) {
                     if !fn_flags[p_idx] {
                         fn_flags[p_idx] = true;
                         changed = true;
@@ -327,7 +350,7 @@ pub fn compute_mutated_shape_params(exprs: &[Expr]) -> HashMap<String, Vec<bool>
                     if let Some(callee_flags) = cur_muts.get(callee) {
                         for (i, arg) in args.iter().enumerate() {
                             if callee_flags.get(i).copied().unwrap_or(false) {
-                                if let Some(p_idx) = expr_param_origin(arg, env, cur_muts) {
+                                for p_idx in expr_param_origins(arg, env) {
                                     if !fn_flags[p_idx] {
                                         fn_flags[p_idx] = true;
                                         changed = true;
@@ -343,7 +366,7 @@ pub fn compute_mutated_shape_params(exprs: &[Expr]) -> HashMap<String, Vec<bool>
             }
             Expr::Let(_, val, body) => {
                 changed |= walk_mutations(val, env, cur_muts, fn_flags);
-                let origin = expr_param_origin(val, env, cur_muts);
+                let origin = expr_param_origins(val, env);
                 env.push(origin);
                 changed |= walk_mutations(body, env, cur_muts, fn_flags);
                 env.pop();
@@ -354,7 +377,7 @@ pub fn compute_mutated_shape_params(exprs: &[Expr]) -> HashMap<String, Vec<bool>
                     changed |= walk_mutations(b, env, cur_muts, fn_flags);
                 }
                 for _ in 0..branches.len() {
-                    env.push(None);
+                    env.push(Vec::new());
                 }
                 changed |= walk_mutations(join_body, env, cur_muts, fn_flags);
                 for _ in 0..branches.len() {
@@ -371,13 +394,13 @@ pub fn compute_mutated_shape_params(exprs: &[Expr]) -> HashMap<String, Vec<bool>
             } => {
                 changed |= walk_mutations(limit, env, cur_muts, fn_flags);
                 changed |= walk_mutations(count, env, cur_muts, fn_flags);
-                env.push(None);
+                env.push(Vec::new());
                 changed |= walk_mutations(task_body, env, cur_muts, fn_flags);
                 env.pop();
                 changed |= walk_mutations(init, env, cur_muts, fn_flags);
-                env.push(None);
-                env.push(None);
-                env.push(None);
+                env.push(Vec::new());
+                env.push(Vec::new());
+                env.push(Vec::new());
                 changed |= walk_mutations(reduce_body, env, cur_muts, fn_flags);
                 env.pop();
                 env.pop();
@@ -476,7 +499,7 @@ pub fn compute_mutated_shape_params(exprs: &[Expr]) -> HashMap<String, Vec<bool>
         let snapshot = mutated.clone();
         for f in &fns {
             let mut flags = mutated[&f.name].clone();
-            let mut env: Vec<Option<usize>> = (0..f.num_params).map(Some).collect();
+            let mut env: Vec<Vec<usize>> = (0..f.num_params).map(|i| vec![i]).collect();
             if walk_mutations(f.body, &mut env, &snapshot, &mut flags) {
                 mutated.insert(f.name.clone(), flags);
                 any_changed = true;

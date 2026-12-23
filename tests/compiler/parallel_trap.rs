@@ -371,3 +371,46 @@ fn test_esoteric_multi_move_error() {
         assert!(result.is_err());
     }
 }
+
+#[test]
+fn test_concurrency_e031_e032_bypasses_56() {
+    // E032 bypass 1: helper wraps shape param in `?` before mutating with `S`
+    let bypass_if = r#"
+# Row v:int
+: sneaky_mut:int r:Row
+    L x ? 1 $ r $ r
+    S $ x v 0 99
+: main:int
+    L r N Row 1
+    par 2 2
+        a @1 sneaky_mut $ r
+        b @1 sneaky_mut $ r
+        + $ a $ b
+"#;
+    assert_eq!(compile_hir_src(bypass_if).unwrap_err().code, "E032");
+
+    // E032 bypass 2: helper returns borrowed shape param (Dup), then mutated inside `par`
+    let bypass_ret = r#"
+# Row v:int
+: id_row:Row r:Row
+    $ r
+: main:int
+    L r N Row 1
+    par 2 2
+        a S @1 id_row $ r v 0 1
+        b S @1 id_row $ r v 0 2
+        + $ a $ b
+"#;
+    assert_eq!(compile_hir_src(bypass_ret).unwrap_err().code, "E032");
+
+    // E031 bypass: expand template containing `par` calling back into recursive caller
+    let bypass_tmpl = r#"
+: fork_tmpl:int x:int`
+    par 2 1 r @1 loop $ x $ r
+: loop:int n:int
+    ? lt $ n 1 0 @1 fork_tmpl - $ n 1
+: main:int
+    @1 loop 3
+"#;
+    assert_eq!(compile_hir_src(bypass_tmpl).unwrap_err().code, "E031");
+}

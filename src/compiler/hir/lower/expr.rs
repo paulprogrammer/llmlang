@@ -1901,6 +1901,7 @@ impl<'a> FnLowerer<'a> {
         }
 
         // User / llmlang function call
+        let any_shared_arg = self.in_concurrent_task && lowered_args.iter().any(|a| a.is_shared_borrow);
         let mut arg_ids = Vec::with_capacity(lowered_args.len());
         let mut drop_after: Vec<LoweredVal> = Vec::new();
 
@@ -1946,12 +1947,13 @@ impl<'a> FnLowerer<'a> {
         } else {
             Ownership::Scalar
         };
+        let is_shared_borrow = any_shared_arg && ret_ty.is_shape();
         let res = LoweredVal {
             id: call_id,
             ty: ret_ty,
             own: res_own,
             is_null_sentinel: false,
-            is_shared_borrow: false,
+            is_shared_borrow,
         };
         self.push_live_owned_if_needed(&res);
         Ok(res)
