@@ -72,8 +72,9 @@ pub fn desugar(
     if sites.is_empty() && deny_sites.is_empty() {
         return Ok(exprs);
     }
-    // Arity of everything callable: local definitions and imports.
+    // Arity and import origin of everything callable: local definitions and imports.
     let mut arity: HashMap<String, usize> = HashMap::new();
+    let mut import_origin: HashMap<String, String> = HashMap::new();
     for e in &exprs {
         let mut inner = e;
         while let Expr::Metadata(_, _, t) = inner {
@@ -83,8 +84,9 @@ pub fn desugar(
             Expr::Define(name, params, _, _, _) => {
                 arity.insert(name.clone(), params.len());
             }
-            Expr::Import(_, symbol, a) => {
+            Expr::Import(module, symbol, a) => {
                 arity.insert(symbol.clone(), *a);
+                import_origin.insert(symbol.clone(), module.clone());
             }
             _ => {}
         }
@@ -219,6 +221,17 @@ pub fn desugar(
         let n = params.len();
         let req = n - 1; // De Bruijn index of the first parameter
         let inner_name = format!("{}__guarded", name);
+        if arity.contains_key(&inner_name) {
+            return Err(CompileError::with_message(
+                "E026",
+                format!(
+                    "guarded handler '{}' conflicts with existing symbol '{}'",
+                    name, inner_name
+                ),
+                filename,
+                sites.iter().find(|s| s.handler == name).map(|s| s.line).unwrap_or(1),
+            ));
+        }
         let mut call_args = vec![Expr::Move(Box::new(Expr::DeBruijn(req)))];
         for i in 1..n {
             call_args.push(Expr::Borrow(Box::new(Expr::DeBruijn(n - 1 - i))));
@@ -242,11 +255,45 @@ pub fn desugar(
         }
         out.push(outer);
     }
-    if used_reset && !arity.contains_key("guard_reset") {
-        out.insert(0, Expr::Import("http".to_string(), "guard_reset".to_string(), 0));
+    if used_reset {
+        if let Some(&a) = arity.get("guard_reset") {
+            let bad_origin = import_origin
+                .get("guard_reset")
+                .is_some_and(|m| m != "http");
+            if a != 0 || bad_origin {
+                return Err(CompileError::with_message(
+                    "E026",
+                    format!(
+                        "M \"guard\" requires 'http.guard_reset' (0 args), which conflicts with existing symbol 'guard_reset' ({} args)",
+                        a
+                    ),
+                    filename,
+                    sites.first().map(|s| s.line).unwrap_or(1),
+                ));
+            }
+        } else {
+            out.insert(0, Expr::Import("http".to_string(), "guard_reset".to_string(), 0));
+        }
     }
-    if used_default_deny && !arity.contains_key("guard_deny") {
-        out.insert(0, Expr::Import("http".to_string(), "guard_deny".to_string(), 1));
+    if used_default_deny {
+        if let Some(&a) = arity.get("guard_deny") {
+            let bad_origin = import_origin
+                .get("guard_deny")
+                .is_some_and(|m| m != "http");
+            if a != 1 || bad_origin {
+                return Err(CompileError::with_message(
+                    "E026",
+                    format!(
+                        "M \"guard\" requires 'http.guard_deny' (1 arg), which conflicts with existing symbol 'guard_deny' ({} args)",
+                        a
+                    ),
+                    filename,
+                    sites.first().map(|s| s.line).unwrap_or(1),
+                ));
+            }
+        } else {
+            out.insert(0, Expr::Import("http".to_string(), "guard_deny".to_string(), 1));
+        }
     }
     Ok(out)
 }

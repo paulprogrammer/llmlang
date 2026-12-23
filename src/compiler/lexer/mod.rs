@@ -405,6 +405,7 @@ impl Lexer {
             self.pos += 2;
             return self.lex_raw_multiline_string();
         }
+        let start_line = self.line;
         let mut s = String::new();
         while self.pos < self.input.len() && self.input[self.pos] != '"' {
             if self.input[self.pos] == '\\' {
@@ -434,9 +435,15 @@ impl Lexer {
                 self.pos += 1;
             }
         }
-        if self.pos < self.input.len() {
-            self.pos += 1; // consume "
+        if self.pos >= self.input.len() {
+            return Err(CompileError::with_message(
+                "E000",
+                "unterminated string literal",
+                &self.filename,
+                start_line,
+            ));
         }
+        self.pos += 1; // consume "
         Ok(Token::String(s))
     }
 

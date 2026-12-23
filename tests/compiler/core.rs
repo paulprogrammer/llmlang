@@ -599,3 +599,55 @@ fn test_hir_soundness_criticals_39_to_42() {
     let err42b = lower_err(": handle_as_str:str h:handle c:int\n    ? $ c\n        ( $ h\n        $ h\n");
     assert_eq!(err42b.code, "E024", "{}", err42b);
 }
+
+#[test]
+fn test_lexer_router_guards_highs_47_48_50_51() {
+    // #51: unterminated double-quoted string must fail with E000
+    let err51a = Lexer::new(": main:str\n    \"unterminated").next_token();
+    assert!(err51a.is_ok()); // ':'
+    let mut p51 = new_parser(Lexer::new(": main:str\n    \"unterminated"), "test.llm".to_string());
+    let e51 = p51.parse_module().unwrap_err();
+    assert_eq!(e51.code, "E000", "{}", e51);
+
+    let mut p51b = new_parser(Lexer::new(": main:str\n    \"trailing\\"), "test.llm".to_string());
+    let e51b = p51b.parse_module().unwrap_err();
+    assert_eq!(e51b.code, "E000", "{}", e51b);
+
+    // #47: multiple rt routers in separate functions must get distinct dispatcher names
+    let src47 = ": nf:int r:handle\n    0\n: api:int\n    rt \"8080\" 0 nf\n: admin:int\n    rt \"8081\" 0 nf\n";
+    let exprs47 = parse_module(src47);
+    let context = Context::create();
+    let codegen = CodeGen::new(&context, "test.llm", llmlang::Config::default());
+    let opts = codegen.lower_options(false, Default::default(), Default::default());
+    let hir47 = llmlang::compiler::hir::lower::lower_module(&exprs47, &opts).unwrap();
+    let dispatchers: Vec<&str> = hir47
+        .functions
+        .iter()
+        .map(|f| f.name.as_str())
+        .filter(|n| n.starts_with("_rt_dispatch_"))
+        .collect();
+    assert_eq!(dispatchers, vec!["_rt_dispatch_1", "_rt_dispatch_2"]);
+
+    // #48: rt must reject local variable / non-identifier handler or fallback
+    let mut p48 = new_parser(
+        Lexer::new(": start:int h:int\n    rt \"8080\" 0 h\n"),
+        "test.llm".to_string(),
+    );
+    let e48 = p48.parse_module().unwrap_err();
+    assert_eq!(e48.code, "E012", "{}", e48);
+
+    // #50: guards.rs collisions with h__guarded and guard_reset
+    let mut p50a = new_parser(
+        Lexer::new(": allow:int r:handle\n    1\n: h__guarded:int r:handle\n    99\nM \"guard\" \"allow\" : h:int r:handle\n    0\n"),
+        "test.llm".to_string(),
+    );
+    let e50a = p50a.parse_module().unwrap_err();
+    assert_eq!(e50a.code, "E026", "{}", e50a);
+
+    let mut p50b = new_parser(
+        Lexer::new(": allow:int r:handle\n    1\n: guard_reset:int x:int\n    $ x\nM \"guard\" \"allow\" : h:int r:handle\n    0\n"),
+        "test.llm".to_string(),
+    );
+    let e50b = p50b.parse_module().unwrap_err();
+    assert_eq!(e50b.code, "E026", "{}", e50b);
+}

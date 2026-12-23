@@ -57,16 +57,28 @@ impl Parser {
             let method = self.parse_expr()?;
             let path = self.parse_expr()?;
             let handler = self.parse_expr()?;
+            if !matches!(handler, Expr::Identifier(_)) {
+                return Err(self.error_msg(
+                    "E012",
+                    "rt route handler must be a top-level function identifier",
+                ));
+            }
             routes.push((method, path, handler));
         }
 
         let fallback = self.parse_expr()?;
+        if !matches!(fallback, Expr::Identifier(_)) {
+            return Err(self.error_msg(
+                "E012",
+                "rt fallback handler must be a top-level function identifier",
+            ));
+        }
 
         // Generate a unique name for the per-request dispatcher. core-http-server
         // calls it once per request, each on its own task: the dispatcher
         // matches method and path and calls the handler, which consumes req.
-        let loop_idx = self.generated_funcs.len() + 1;
-        let loop_name = format!("_rt_dispatch_{}", loop_idx);
+        self.rt_dispatch_counter += 1;
+        let loop_name = format!("_rt_dispatch_{}", self.rt_dispatch_counter);
 
         // Stack inside the dispatcher (De Bruijn): method 0, path 1,
         // raw_path 2, req 3.

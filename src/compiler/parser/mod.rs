@@ -31,6 +31,7 @@ pub struct Parser {
     pub imported_shapes: Vec<(String, String)>,
     pub resolver: Box<dyn SignatureResolver>,
     pub generated_funcs: Vec<Expr>,
+    rt_dispatch_counter: usize,
     /// Modules whose `.llmi` declares `@ffi`: C component libraries that
     /// borrow their arguments (the caller keeps ownership and drops).
     pub ffi_modules: std::collections::HashSet<String>,
@@ -80,6 +81,7 @@ impl Parser {
             imported_shapes: Vec::new(),
             resolver: Box::new(FsSignatureResolver),
             generated_funcs: Vec::new(),
+            rt_dispatch_counter: 0,
             body_depth: 0,
             expr_depth: 0,
             ffi_modules: std::collections::HashSet::new(),
@@ -254,7 +256,16 @@ impl Parser {
     }
 
     fn ensure_builtin_import(&mut self, module: &str, symbol: &str) -> Result<Option<Expr>, CompileError> {
-        if self.imported_fns.contains_key(symbol) {
+        if let Some(prev) = self.imported_fns.get(symbol) {
+            if prev != module {
+                return Err(self.error_msg(
+                    "E028",
+                    format!(
+                        "synthesized '{}.{}' conflicts with '{}' already imported from '{}'",
+                        module, symbol, symbol, prev
+                    ),
+                ));
+            }
             return Ok(None);
         }
         Ok(Some(self.import_symbol(module.to_string(), symbol.to_string())?))
