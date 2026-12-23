@@ -138,7 +138,7 @@ impl<'a> fmt::Display for PrettyExpr<'a> {
             Expr::Filter(inst, func) => write!(f, "flt {} {}", PrettyExpr::new(inst, self.depth), PrettyExpr::new(func, self.depth)),
             Expr::MoneyOp(tok, a, b) => write!(f, "💰{} {} {}", format_token(tok), PrettyExpr::new(a, self.depth), PrettyExpr::new(b, self.depth)),
             Expr::MoneyStr(expr) => write!(f, "💰str {}", PrettyExpr::new(expr, self.depth)),
-            Expr::TimeOp(tok, a, b) => write!(f, "tn {} {} {}", format_token(tok), PrettyExpr::new(a, self.depth), PrettyExpr::new(b, self.depth)),
+            Expr::TimeOp(tok, a, b) => write!(f, "tn{} {} {}", format_token(tok), PrettyExpr::new(a, self.depth), PrettyExpr::new(b, self.depth)),
             Expr::TimeZone => write!(f, "tz"),
             Expr::Panic(expr) => write!(f, "! {}", PrettyExpr::new(expr, self.depth)),
             Expr::Trap(try_b, fall_b) => write!(f, "^ {} {}", PrettyExpr::new(try_b, self.depth), PrettyExpr::new(fall_b, self.depth)),
@@ -338,7 +338,7 @@ mod tests {
         assert_roundtrip("% 💰+ 1 2 3");
         assert_roundtrip("💰+ % 10 3 2");
         assert_roundtrip("💰str 5");
-        assert_roundtrip("tn + tn 5");
+        assert_roundtrip("tn+ tn 5");
         assert_roundtrip("sl \"abc\"");
         assert_roundtrip("sc \"a\" \"b\"");
         assert_roundtrip("ss \"abc\" 0 1");

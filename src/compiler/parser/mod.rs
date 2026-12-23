@@ -1292,7 +1292,9 @@ impl Parser {
             }
             Token::TimeNow => {
                 self.consume()?;
-                if let Token::Add | Token::Sub = self.current_token {
+                if self.cur_start_byte == self.prev_end_byte
+                    && matches!(self.current_token, Token::Add | Token::Sub)
+                {
                     let op = self.consume()?;
                     let left = self.parse_box()?;
                     let right = self.parse_box()?;

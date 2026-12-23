@@ -1566,64 +1566,76 @@ impl<'a> FnLowerer<'a> {
             .get(shape_name)
             .map(|ts| ts.iter().copied().map(field_type_to_soa_col).collect())
             .unwrap_or_else(|| vec![crate::compiler::hir::SOA_COL_INT; fields.len()]);
-        let mut func_name = None;
-        if let Expr::Identifier(name) = func_expr {
-            if !self.env.functions.contains_key(name) {
-                return Err(self.err("E010"));
-            }
-            let resolved = self.env.resolve_func_name(name);
-            let field_ft = self
-                .env
-                .shape_types
-                .get(shape_name)
-                .and_then(|ts| ts.get(pos))
-                .copied()
-                .unwrap_or(FieldType::Int);
-            let field_hir = HirType::from_field_type(field_ft);
-            if let Some(ptys) = self.env.lookup_param_types(name, &resolved) {
-                if ptys.len() != 1 {
-                    return Err(self.err_msg(
-                        "E024",
-                        format!("map callback '{}' must take 1 parameter, got {}", name, ptys.len()),
-                    ));
-                }
-                let p_hir = HirType::from_param_type(&ptys[0]);
-                let arg_ok = p_hir.accepts(&field_hir)
-                    || (p_hir.is_f64() && matches!(field_hir, HirType::Int | HirType::Money | HirType::Bool))
-                    || (field_hir.is_f64() && matches!(p_hir, HirType::Int | HirType::Money | HirType::Bool));
-                if !arg_ok {
-                    return Err(self.err_msg(
-                        "E024",
-                        format!(
-                            "map callback '{}' parameter is {}, incompatible with field '{}' ({})",
-                            name,
-                            p_hir.name(),
-                            field_name,
-                            field_hir.name()
-                        ),
-                    ));
-                }
-            }
-            if let Some(ret_pt) = self.env.lookup_return_type(name, &resolved) {
-                let r_hir = HirType::from_param_type(ret_pt);
-                let ret_ok = field_hir.accepts(&r_hir)
-                    || (field_hir.is_f64() && matches!(r_hir, HirType::Int | HirType::Money | HirType::Bool))
-                    || (r_hir.is_f64() && matches!(field_hir, HirType::Int | HirType::Money | HirType::Bool));
-                if !ret_ok {
-                    return Err(self.err_msg(
-                        "E024",
-                        format!(
-                            "map callback '{}' returns {}, incompatible with field '{}' ({})",
-                            name,
-                            r_hir.name(),
-                            field_name,
-                            field_hir.name()
-                        ),
-                    ));
-                }
-            }
-            func_name = Some(resolved);
+        let Expr::Identifier(name) = func_expr else {
+            return Err(self.err_msg("E012", "map expects a named function identifier"));
+        };
+        let Some(&fn_arity) = self.env.functions.get(name) else {
+            return Err(self.err("E010"));
+        };
+        let resolved = self.env.resolve_func_name(name);
+        if self.env.templates.contains_key(&resolved) || self.env.templates.contains_key(name) {
+            return Err(self.err_msg(
+                "E024",
+                format!("map callback '{}' cannot be an expand template", name),
+            ));
         }
+        if fn_arity != 1 {
+            return Err(self.err_msg(
+                "E024",
+                format!("map callback '{}' must take 1 parameter, got {}", name, fn_arity),
+            ));
+        }
+        let field_ft = self
+            .env
+            .shape_types
+            .get(shape_name)
+            .and_then(|ts| ts.get(pos))
+            .copied()
+            .unwrap_or(FieldType::Int);
+        let field_hir = HirType::from_field_type(field_ft);
+        if let Some(ptys) = self.env.lookup_param_types(name, &resolved) {
+            if ptys.len() != 1 {
+                return Err(self.err_msg(
+                    "E024",
+                    format!("map callback '{}' must take 1 parameter, got {}", name, ptys.len()),
+                ));
+            }
+            let p_hir = HirType::from_param_type(&ptys[0]);
+            let arg_ok = p_hir.accepts(&field_hir)
+                || (p_hir.is_f64() && matches!(field_hir, HirType::Int | HirType::Money | HirType::Bool))
+                || (field_hir.is_f64() && matches!(p_hir, HirType::Int | HirType::Money | HirType::Bool));
+            if !arg_ok {
+                return Err(self.err_msg(
+                    "E024",
+                    format!(
+                        "map callback '{}' parameter is {}, incompatible with field '{}' ({})",
+                        name,
+                        p_hir.name(),
+                        field_name,
+                        field_hir.name()
+                    ),
+                ));
+            }
+        }
+        if let Some(ret_pt) = self.env.lookup_return_type(name, &resolved) {
+            let r_hir = HirType::from_param_type(ret_pt);
+            let ret_ok = field_hir.accepts(&r_hir)
+                || (field_hir.is_f64() && matches!(r_hir, HirType::Int | HirType::Money | HirType::Bool))
+                || (r_hir.is_f64() && matches!(field_hir, HirType::Int | HirType::Money | HirType::Bool));
+            if !ret_ok {
+                return Err(self.err_msg(
+                    "E024",
+                    format!(
+                        "map callback '{}' returns {}, incompatible with field '{}' ({})",
+                        name,
+                        r_hir.name(),
+                        field_name,
+                        field_hir.name()
+                    ),
+                ));
+            }
+        }
+        let func_name = Some(resolved);
 
         let unwind_drops = self.live_owned.clone();
         let res_id = self.emit_let(
@@ -1660,60 +1672,77 @@ impl<'a> FnLowerer<'a> {
             .get(shape_name)
             .map(|ts| ts.iter().copied().map(field_type_to_soa_col).collect())
             .unwrap_or_else(|| vec![crate::compiler::hir::SOA_COL_INT; fields.len()]);
-        let pred_name = if let Expr::Identifier(name) = func_expr {
-            if !self.env.functions.contains_key(name) {
-                return Err(self.err("E010"));
+        let Expr::Identifier(name) = func_expr else {
+            return Err(self.err_msg("E012", "flt expects a named function identifier"));
+        };
+        let Some(&fn_arity) = self.env.functions.get(name) else {
+            return Err(self.err("E010"));
+        };
+        let resolved = self.env.resolve_func_name(name);
+        if self.env.templates.contains_key(&resolved) || self.env.templates.contains_key(name) {
+            return Err(self.err_msg(
+                "E024",
+                format!("flt predicate '{}' cannot be an expand template", name),
+            ));
+        }
+        if fn_arity != fields.len() {
+            return Err(self.err_msg(
+                "E024",
+                format!(
+                    "flt predicate '{}' must take {} parameters for shape '{}', got {}",
+                    name,
+                    fields.len(),
+                    shape_name,
+                    fn_arity
+                ),
+            ));
+        }
+        if let Some(ptys) = self.env.lookup_param_types(name, &resolved) {
+            if ptys.len() != fields.len() {
+                return Err(self.err_msg(
+                    "E024",
+                    format!(
+                        "flt predicate '{}' must take {} parameters for shape '{}', got {}",
+                        name,
+                        fields.len(),
+                        shape_name,
+                        ptys.len()
+                    ),
+                ));
             }
-            let resolved = self.env.resolve_func_name(name);
-            if let Some(ptys) = self.env.lookup_param_types(name, &resolved) {
-                if ptys.len() != fields.len() {
-                    return Err(self.err_msg(
-                        "E024",
-                        format!(
-                            "flt predicate '{}' must take {} parameters for shape '{}', got {}",
-                            name,
-                            fields.len(),
-                            shape_name,
-                            ptys.len()
-                        ),
-                    ));
-                }
-                if let Some(ftypes) = self.env.shape_types.get(shape_name) {
-                    for (idx, (pt, &ft)) in ptys.iter().zip(ftypes.iter()).enumerate() {
-                        let p_hir = HirType::from_param_type(pt);
-                        let c_hir = HirType::from_field_type(ft);
-                        let ok = p_hir.accepts(&c_hir)
-                            || (p_hir.is_f64() && matches!(c_hir, HirType::Int | HirType::Money | HirType::Bool))
-                            || (c_hir.is_f64() && matches!(p_hir, HirType::Int | HirType::Money | HirType::Bool));
-                        if !ok {
-                            return Err(self.err_msg(
-                                "E024",
-                                format!(
-                                    "flt predicate '{}' parameter {} ({}) is incompatible with field '{}' ({})",
-                                    name,
-                                    idx + 1,
-                                    p_hir.name(),
-                                    fields[idx],
-                                    c_hir.name()
-                                ),
-                            ));
-                        }
+            if let Some(ftypes) = self.env.shape_types.get(shape_name) {
+                for (idx, (pt, &ft)) in ptys.iter().zip(ftypes.iter()).enumerate() {
+                    let p_hir = HirType::from_param_type(pt);
+                    let c_hir = HirType::from_field_type(ft);
+                    let ok = p_hir.accepts(&c_hir)
+                        || (p_hir.is_f64() && matches!(c_hir, HirType::Int | HirType::Money | HirType::Bool))
+                        || (c_hir.is_f64() && matches!(p_hir, HirType::Int | HirType::Money | HirType::Bool));
+                    if !ok {
+                        return Err(self.err_msg(
+                            "E024",
+                            format!(
+                                "flt predicate '{}' parameter {} ({}) is incompatible with field '{}' ({})",
+                                name,
+                                idx + 1,
+                                p_hir.name(),
+                                fields[idx],
+                                c_hir.name()
+                            ),
+                        ));
                     }
                 }
             }
-            if let Some(ret_pt) = self.env.lookup_return_type(name, &resolved) {
-                let r_hir = HirType::from_param_type(ret_pt);
-                if !matches!(r_hir, HirType::Int | HirType::Bool | HirType::Money) {
-                    return Err(self.err_msg(
-                        "E024",
-                        format!("flt predicate '{}' must return bool/int, got {}", name, r_hir.name()),
-                    ));
-                }
+        }
+        if let Some(ret_pt) = self.env.lookup_return_type(name, &resolved) {
+            let r_hir = HirType::from_param_type(ret_pt);
+            if !matches!(r_hir, HirType::Int | HirType::Bool | HirType::Money) {
+                return Err(self.err_msg(
+                    "E024",
+                    format!("flt predicate '{}' must return bool/int, got {}", name, r_hir.name()),
+                ));
             }
-            Some(resolved)
-        } else {
-            None
-        };
+        }
+        let pred_name = Some(resolved);
 
         let unwind_drops = self.live_owned.clone();
         let res_id = self.emit_let(
@@ -2036,8 +2065,21 @@ impl<'a> FnLowerer<'a> {
                 .unwrap_or(self.current_line);
             if matches!(want, ParamType::Fn) {
                 if let HirType::FnRef(target) = &arg_val.ty {
+                    let final_name = self.env.resolve_func_name(target);
+                    if self.env.templates.contains_key(&final_name) || self.env.templates.contains_key(target) {
+                        return Err(CompileError::with_message(
+                            "E024",
+                            format!(
+                                "parameter {} of '{}' cannot be expand template '{}'",
+                                i + 1,
+                                name,
+                                target
+                            ),
+                            &self.env.filename,
+                            arg_line,
+                        ));
+                    }
                     if name == "serve_rt" || name == "set_guard_deny" {
-                        let final_name = self.env.resolve_func_name(target);
                         let bad_sig = match (
                             self.env.lookup_param_types(target, &final_name),
                             self.env.lookup_return_type(target, &final_name),

@@ -651,3 +651,32 @@ fn test_lexer_router_guards_highs_47_48_50_51() {
     let e50b = p50b.parse_module().unwrap_err();
     assert_eq!(e50b.code, "E026", "{}", e50b);
 }
+
+#[test]
+fn test_tn_disambiguation_and_map_flt_callbacks_49_52() {
+    // #49: spaced `tn` before sibling `+` / `-` must not steal the sibling expression
+    let exprs = parse_module(": main:int\n    . tn\n    + 1 2\n");
+    assert_eq!(exprs.len(), 1);
+    let exprs2 = parse_module(": main:int\n    + tn + 1 2\n");
+    assert_eq!(exprs2.len(), 1);
+    // Glued `tn+` / `tn-` still parses as TimeOp
+    assert!(matches!(parse_expr("tn+ tn 5"), Expr::TimeOp(Token::Add, _, _)));
+    assert!(matches!(parse_expr("tn- tn 5"), Expr::TimeOp(Token::Sub, _, _)));
+
+    // #52: map / flt must reject non-identifier callbacks (E012) and expand templates (E024)
+    let lower_err = |src: &str| {
+        let exprs = parse_module(src);
+        let context = Context::create();
+        let codegen = CodeGen::new(&context, "test.llm", llmlang::Config::default());
+        let opts = codegen.lower_options(false, Default::default(), Default::default());
+        llmlang::compiler::hir::lower::lower_module(&exprs, &opts)
+            .expect_err(&format!("expected error for:\n{}", src))
+    };
+
+    let e52a = lower_err("# Row x:int\n: main:Row r:Row\n    flt $ r 42\n");
+    assert_eq!(e52a.code, "E012", "{}", e52a);
+    let e52b = lower_err("# Row x:int\n: main:Row r:Row\n    map $ r \"x\" 42\n");
+    assert_eq!(e52b.code, "E012", "{}", e52b);
+    let e52c = lower_err("# Row x:int\n: tmpl:int a:int`\n    $ a\n: main:Row r:Row\n    map $ r \"x\" tmpl\n");
+    assert_eq!(e52c.code, "E024", "{}", e52c);
+}
