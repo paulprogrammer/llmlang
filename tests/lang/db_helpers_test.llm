@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang SQLite integration test using db connect/exec/insert/get, err code/msg, and SoA joins (jn) across purchase-order shapes (PoLine, Ordered, Received, Tally, Vendor, Bill, BillVendor, Pick) to verify batch insert, keyed lookup, SKU and renamed-key joins, runtime string key matching, mid-batch duplicate 409 reporting, and BEGIN/ROLLBACK atomicity.
 // db insert / db get / jn (SPEC-db-helpers.md) on SQLite: purchase-order
 // receiving. Lines are batch-inserted from a shape, fetched by one- and
 // two-field keys, and the dock's received quantities (a JSON payload) are

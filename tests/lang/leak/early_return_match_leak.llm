@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang leak test using json and bytes imports and a StoredFile shape that runs 100 iterations of a step function exercising early return (R) and a match expression over computed strings, verifying all owned locals drop cleanly.
 I json parse
 I json get_str
 I bytes from_str

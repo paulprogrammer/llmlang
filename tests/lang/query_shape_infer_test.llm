@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program importing db connect and query with DraftIn, PostedRow, and OneParam shapes (where DraftIn and PostedRow both have a note field at different column indices) that queries SQLite into PostedRow and asserts the length of the note string field.
 // Regression: G on a db query result must use the shape named in the query,
 // not the first shape that happens to share the field name. Here `note` is
 // column 2 of DraftIn but column 1 of PostedRow.

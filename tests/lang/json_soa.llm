@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program defining a User shape (id:int, score:int) that populates two rows, packs the SoA into JSON with jp, verifies the serialized output, unpacks it back with ju, and asserts the restored field values.
 # User id:int score:int
 
 : main:int

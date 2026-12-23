@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang test importing http get/post and json parse/get_str/get_obj that sends GET and POST requests to a local mock server on 127.0.0.1:8080/json/get and /json/post, parses the JSON responses, and verifies the echoed url and form data fields.
 // HTTP and JSON Integration Test against the llm-test local mock server
 // (httpbin.org-style JSON echo endpoints, no live-internet dependence)
 

@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program defining a User shape (id:int, age:int) with double and is_old functions that demonstrates SoA map over age, flt filtering users older than 35, fixed-point money multiplication and addition (💰*, 💰+, 💰str), and time operations (tn, tn+, tz, tg) printed to stdout.
 // functional_test.llm
 I io stdout
 # User id:int age:int

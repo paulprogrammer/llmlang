@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program with a Product shape (id:int, score:int, price:money) and helper functions double_price and is_high_score that maps prices to double, filters rows with score > 500, checks money string formatting, and verifies the HOME environment variable is non-empty.
 // Business Primitives
 
 # Product id:int score:int price:money

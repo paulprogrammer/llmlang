@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program that imports stdin and stdout, prompts the user for their name, reads a line from stdin, prints a greeting using string concatenation (sc), and returns 0.
 // greet.llm
 // Simple stdio interaction
 I io stdin

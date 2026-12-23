@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang test that sums the lengths (sl) of 200 temporary concatenated invoice strings in a recursive count_up helper, verifying the total length equals 2090 and all temporary strings are freed.
 // sl on a fresh string (a concatenation, a header read, a stringified
 // number) must free it: guards measure header values this way on every
 // request. Exits 0 with an empty heap.

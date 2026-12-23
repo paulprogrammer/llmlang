@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program defining an Asset shape (id:int, qty:int, price:money) with discount_price (10% off) and is_low_stock (qty < 10), then apply map and filter over a 3-item SoA inventory and verify the filtered count and formatted discounted prices.
 // Complex SoA Transformations
 
 # Asset id:int qty:int price:money

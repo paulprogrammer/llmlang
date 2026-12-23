@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang test importing the bytes module and io stdout with a check helper to verify binary buffers with embedded NULs across hex decoding, file read/write with size cap enforcement, base64url and base64 round-trips, slicing, concatenation, equality, and UTF-8 string conversion.
 // core-bytes from llmlang: binary-safe buffers through the `bytes` module.
 // Scenario: an accounts-payable service stores scanned receipts and passes
 // binary signatures around as base64url, the way JWS and GCS APIs do.

@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang example demonstrating expansion polymorphism by defining Point (x:int, y:int) and Player (id:int, x:int, health:int) shapes and a generic get_x function taking an expanded Point parameter that reads field x at index 0.
 // Expansion Polymorphism
 // Uses: Expansion (`), Structural Duck Typing
 

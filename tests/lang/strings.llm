@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program testing core string operators in main: concatenation (sc), regex match (sr), length (sl), find (sf), substring (ss), and split (sp) across empty fields, leading/trailing delimiters, URL paths, and multi-character literal delimiters.
 // String Operations
 
 : main:int

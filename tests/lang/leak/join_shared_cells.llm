@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang test that queries a SQLite Quote result set and joins it via jn with a moved JSON-unpacked Want table on sku into an Order shape, verifying row count, shared text cell length, and unit_cents after both inputs are freed.
 // jn output shares text cells with its inputs (SPEC-db-helpers.md 2.3).
 // Both inputs here own their text (a ju payload and a db result set) and
 // are moved into jn, so they are freed before the output is read. Run under

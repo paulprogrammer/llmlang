@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program importing wire_ref, stamp, and ref_len from lib_remit and running 200 recursive rounds passing borrowed, moved, and freshly concatenated string arguments to verify output equality and deterministic ownership.
 // Remittance references through an imported library whose parameters
 // declare explicit types (lib_remit). Checked for leaks by llm-test's
 // sanitizer stage; 200 rounds.

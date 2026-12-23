@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang library module exporting a Bill shape (number:str, vendor_id:int, cents:money) and typed functions bill_total (recursively summing cents over the first n bills via a helper sum_from), memo_len (string length), and fee_bp (basis-points fee calculation).
 // Library module: lib_ap. Exports a typed shape and functions with typed
 // parameters; their .llmi signature carries the parameter types, so an
 // importer checks its calls and passes ownership the way these expect.

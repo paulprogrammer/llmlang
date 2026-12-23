@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program defining a Vector3 SoA shape (x:int, y:int, z:int) and an init_vec function that allocates a Vector3 buffer of length n, sets index 0 to (10, 20, 30) using S, and returns the x field at index 0 using G.
 // SoA Data-Oriented Vector
 // Uses: Shape (#), Allocation (new), Set (set), Get (get)
 

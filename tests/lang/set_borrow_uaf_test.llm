@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program defining a Draft shape (title:str, body:str) that stores borrowed heap-allocated strings into the shape via S and verifies their lengths both through the original bindings and through G reads from the shape.
 // Regression: `. S $ p field 0 $ x` must not drop x. The value is read back
 // through the shape and through x after the store; under valgrind the old
 // code reported invalid reads of freed memory.

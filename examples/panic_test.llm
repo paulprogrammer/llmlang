@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program that imports stdout, prints "Testing panic...\n", and immediately triggers an unhandled panic using !.
 // panic_test.llm
 I io stdout
 

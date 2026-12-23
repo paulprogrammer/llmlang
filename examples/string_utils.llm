@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program demonstrating string utilities: define a check_email function using regex matching (sr) to validate emails to stdout or stderr, and a main function that splits a colon-delimited string with sp, searches with sf, measures length with sl, and tests valid and invalid email addresses.
 // string_utils.llm
 // Demonstrates the full string manipulation suite
 

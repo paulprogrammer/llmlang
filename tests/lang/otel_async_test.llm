@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program importing io stdout that annotates inner and outer functions with M "otel" metadata for auto-span instrumentation, calls outer from main, and prints the result to stdout.
 // OTEL async telemetry test
 // Tests:
 //   1. The M (Metadata) marker triggers auto-span instrumentation

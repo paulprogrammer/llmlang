@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program importing io stdout and exporting a Data shape (val:int) that allocates 20,000 elements, fills them recursively via fill_impl, maps add_one over the val column, verifies the first and last elements, and prints the boolean result.
 // SoA Map Integration Test
 
 I io stdout

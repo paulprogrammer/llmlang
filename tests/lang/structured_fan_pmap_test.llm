@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program defining an Item shape (id:int, score:f64, label:str) and column helpers inc_id, boost_score, tag_label, and fan_work to test structured fan (count=0, ordered reduction into SoA, panic trapping), pmap over int/f64/str columns, and runtime zero-limit par panic trapping.
 // Structured `fan` and `pmap` test: count=0/1/N, ordered reduction into SoA,
 // parallel column transforms (`int`, `f64`, `str`), and panic handling.
 

@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang leak and ASan regression test with a Note shape that traps out-of-bounds SoA sets, division by zero, and modulo by zero while holding live heap strings, then emits dynamic strings to /dev/null via oe with zero leaks.
 // Leak and ASan regression test:
 // 1. Trapping inside SoA S OOB and div-by-zero with live heap strings releases all allocations.
 // 2. Async emission (`oe`) with dynamic heap strings does not UAF, double-free, or leak.

@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program importing str regex_cache_config, regex_cache_clear, regex_cache_stats, and err code to verify LRU eviction over 64 entries, FIFO eviction with capacity 2, 400 error codes on invalid cache config, and the "off" bypass policy.
 I str regex_cache_config
 I str regex_cache_clear
 I str regex_cache_stats

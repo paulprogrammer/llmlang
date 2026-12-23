@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program importing io stdin that reads three lines ("alpha", "beta", "gamma") sequentially with ( @0 stdin, asserts each line with sr, and verifies that a fourth read returns 0 for EOF.
 // Regression test for llm_read on raw fds (maturity finding #2):
 // a per-call fdopen used to buffer past the first newline and leak the
 // FILE*, so every line after the first was silently lost.

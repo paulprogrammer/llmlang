@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program importing db connect, query, and exec with AccountTotals and OneParam shapes where AccountTotals is referenced only by name in a SQLite db query, and assert its extracted invoices and cents fields.
 // Regression: a shape named only by the string argument of db query must
 // survive dead-code pruning (was E007 "no shape has a field").
 I db connect

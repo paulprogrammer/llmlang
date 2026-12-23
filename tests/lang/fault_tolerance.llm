@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program with a failing function risky_failure and main checks that verify trap recovery (^), pass-through on non-failing expressions, and nested trap recovery.
 : risky_failure:int
     ! "Intentional failure"
 

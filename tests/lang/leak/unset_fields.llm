@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang test with a Vendor shape that populates only selected columns on rows 0 and 2 while leaving row 1 and other columns unset, then verifies unset cells read as 0 and serialize via jp as null or 0.00/0 without uninitialized reads.
 // Fields a program never sets read as 0 and serialize as null or 0, never
 // as leftover heap contents (valgrind, run by llm-test, reports any read
 // of uninitialized memory). A vendor import fills only the columns the

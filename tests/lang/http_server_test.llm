@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang native HTTP server on port 8081 using srv and io stdout that accepts two sequential requests, extracts and logs each request path, responds with text and JSON payloads, and closes the server handle.
 // HTTP Native Server Test
 I io stdout
 

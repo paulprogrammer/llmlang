@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang memory-safety test with Row and Box shapes that loops 200 rounds verifying borrowed string cells passed to typed :str helpers (take_str_len, greet, id_str, id_let, copy_via_shape) are duplicated cleanly without dangling or leaking, exiting 0 when all 200 rounds pass.
 // Non-owned (borrowed) values passed to user functions expecting owned
 // parameters or stored into shape cells get their own reference via llm_dup
 // instead of dangling on scope exit (run under valgrind and ASan/LSan by

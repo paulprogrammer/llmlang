@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang test importing crypto sign, verify, encrypt, and decrypt to test ECDSA signing and verification with valid and invalid messages using embedded PEM EC keys, plus AES-GCM encryption and decryption round-trip.
 // Crypto Integration Test
 I crypto sign
 I crypto verify

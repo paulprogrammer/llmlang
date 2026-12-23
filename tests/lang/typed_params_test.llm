@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program importing db connect, exec, insert, and query with Bill, Vendor, BillVendor, CountRow, and Ddl shapes to test typed function parameters across recursive summation, late-fee calculation, shape joins (jn), SQLite insert/query, large integer formatting, and unused string parameter cleanup.
 // Typed function parameters in an accounts-payable run. Shape parameters
 // read their rows, recurse, join (jn) and insert without the caller's help;
 // str, money and int parameters keep their meaning whatever the caller

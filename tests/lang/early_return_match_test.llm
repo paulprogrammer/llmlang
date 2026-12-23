@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang test importing bytes from_str and defining shapes StoredFile and Ledger plus functions take_owned, flat_validate (with otel metadata and early returns), status_text, role_level (matching bytes and strings), all_return, to_f64_early, and ledger_ref to verify early returns, match expressions, float coercion, and shape names starting with single-letter keywords.
 I bytes from_str
 
 // Shapes starting with previously reserved single letters N, G, S, M, X, L, I.

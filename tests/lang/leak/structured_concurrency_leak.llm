@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang memory-safety test with a Packet shape that exercises panic cleanup in par, fan tasks, fan reducers, and pmap, plus unconsumed typed channels and timed csend_to timeouts returning code 408, verifying all error messages and output values.
 // Memory-safety & leak test for structured concurrency and typed channels
 // (run under Valgrind by ./llm-test and under ASan/LSan/UBSan).
 I err code

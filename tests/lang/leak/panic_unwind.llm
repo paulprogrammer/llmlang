@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang panic-unwinding leak test with a Bill shape that runs 300 rounds trapping 11 distinct panic paths (nested frames, sc/sp operands, held and moved arguments, map/flt callbacks, nested traps, and returned instances) and asserts 3300 expected hits with an empty heap.
 // A panic releases what the frames it unwinds through own
 // (SPEC-panic-unwinding.md). Run under valgrind by llm-test, and under
 // LeakSanitizer in the sanitizer stage: an empty heap at exit.

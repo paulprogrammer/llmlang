@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang HTTP server on port 8085 routing GET /test-db to h_db (with exported shapes User, QueryParams, DummyParams) that creates and queries a SQLite users table, checks that an unlinked redis connection sets error code 501, verifies a sqlite service binding via connect_binding, and returns a summary string.
 // HTTP Database Connectors Integration Test
 I db connect 2
 I db connect_binding 2

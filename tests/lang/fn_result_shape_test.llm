@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang SQLite regression test defining shapes FilingIn, KeyRow, and OneParam with a lookup helper returning KeyRow so that reading pdf_key from the returned rows resolves column 0 of KeyRow rather than column 3 of FilingIn.
 // Regression: rows returned from a helper function keep their shape, so G
 // reads the right column even when another shape has the same field name at
 // a different position (pdf_key is column 0 of KeyRow, column 3 of FilingIn).

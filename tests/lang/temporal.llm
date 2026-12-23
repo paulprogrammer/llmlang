@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program importing err code that constructs a timestamp with ts, checks year/month/day extraction with tg, and verifies that out-of-range tg calls and 64-bit year overflow in ts return 0 and set error code 400.
 // Temporal Logic
 I err code
 

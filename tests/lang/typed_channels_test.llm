@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program importing err code and defining a Job shape (seq:int, payload:str) to test typed bounded channels (chan:int, chan:f64, chan:Job) covering non-blocking/timed send/recv (408), sl length, close and drain (410), producer/consumer backpressure under par, and sibling panic cancellation.
 // Typed bounded channels (`chan:<T>`): int, f64, str, Shape; backpressure,
 // non-blocking / timed operations (408), close + drain + 410, sl length, and
 // sibling-panic scope cancellation waking blocked channel operations (499).

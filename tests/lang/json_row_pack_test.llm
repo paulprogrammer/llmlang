@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang test using bytes, db, and json imports with shapes TagItem, TicketRow, EmptyRow, JsonWrap, ParamDummy, ParamAuthor, and DbItemRow to verify jpo single-row JSON packing, jpa array packing, verbatim and null :json fields, string escaping, out-of-bounds/empty edge cases, jp/ju round-tripping, and SQLite raw-string query results packed via jpa.
 // Exercise jpo (single row JSON object), jpa (all rows JSON array), and :json fields
 I bytes from_str
 I bytes eq

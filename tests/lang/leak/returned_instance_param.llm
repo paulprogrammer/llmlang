@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang test with a DayBook shape and fill_days, fill_typed, and month_total helpers that mutate and return a borrowed 31-day ledger parameter across 50 rounds, verifying the monthly total equals 496000 without double-freeing the instance.
 // A function that fills an instance it was given and hands it back (run
 // under valgrind by llm-test). The instance stays the caller's: the result
 // is the same instance, not a new reference. The callee used to take a

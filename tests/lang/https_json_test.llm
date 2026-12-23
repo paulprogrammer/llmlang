@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang test importing http post and json parse/stringify/get_int/get_str/get_obj/get_arr/arr_len/arr_get that posts a nested JSON form payload to http://127.0.0.1:8080/json/post, parses the echoed form data, and verifies nested integer, string, object, and array elements.
 // HTTP Client and nested JSON Parsing Test against the llm-test local
 // mock server (httpbin.org-style form echo; TLS client coverage lives
 // in https_test.llm / run_https_test.sh)

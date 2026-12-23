@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang test that configures the string regex cache with capacity 32 and LRU policy, runs 150 distinct regex matches via sr, verifies regex_cache_stats is non-empty, and clears the cache cleanly.
 I str regex_cache_config
 I str regex_cache_clear
 I str regex_cache_stats

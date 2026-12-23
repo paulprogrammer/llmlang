@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program using db and err imports with PayReq, PayRow, VendorFilter, and EmptyArgs shapes to unpack typed JSON payments with ju, insert them into in-memory SQLite with reordered and repeated named SQL parameters, query and pack rows back with jp, and verify 400 error messages on invalid JSON field types.
 // Payments intake: a typed JSON request is unpacked with ju, written with
 // named parameters (in a different order than the shape, one used twice),
 // read back into a typed row shape and packed with jp. Bad payloads fail

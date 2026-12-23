@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang test using the built-in http operator to send a GET request to http://127.0.0.1:8080/get and a POST request with body "Hello World" to http://127.0.0.1:8080/post, asserting both responses with regex matches.
 // HTTP Native Client Test
 
 : main:int

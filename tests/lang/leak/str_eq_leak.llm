@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang leak test using str.fold, str.eq_flat, and bytes.from_str that runs 200 iterations comparing accented strings with =, case-folded eq_flat, and moved byte buffers, verifying all comparisons succeed without leaking temporaries.
 I str eq_flat
 I str fold
 I bytes from_str

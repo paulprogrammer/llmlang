@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program importing io stdout that computes Fibonacci numbers in parallel using par with a M "max_fork_depth" 8 annotation, prints Fib 20, and exits 0 only if the result equals 6765.
 // Explicit Structured Parallelism Test
 I io stdout
 

@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program importing the json module (parse, stringify, get_int, get_str, get_obj, get_arr, arr_len, arr_get) that parses a nested JSON payload with code, status, and a data object containing user and a hobbies array, and asserts all extracted values and stringified array elements.
 // JSON Library Test
 
 I json parse

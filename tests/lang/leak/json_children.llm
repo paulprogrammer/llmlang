@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang JSON lifetime test with invoice_lines, vendor_name, and line_total helpers that return and traverse child array and object handles after the parsed root binding goes out of scope across 200 rounds, verifying the computed totals and vendor name length.
 // JSON child values (get_obj, get_arr, arr_get) under valgrind. A child is
 // a handle that keeps its tree alive: `invoice_lines` returns the lines
 // array after its own parsed root binding is gone, and the caller reads

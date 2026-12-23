@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang SQLite test using db connect/query/exec/null/is_null, err code, and bytes from_str/len with shapes PriceRow, PriceIn, BySku, BlobIn, BlobRow, and OneParam to verify typed cell queries, NULL handling, duplicate primary key 409 error code, REAL text formatting, large integer queries, and BLOB storage as bytes.
 // Database driver v2 on SQLite: typed cells, NULL, exact REAL text, BLOB as
 // Bytes, large integer parameters, and error codes through I err code.
 I db connect

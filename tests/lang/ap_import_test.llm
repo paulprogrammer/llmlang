@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang test that imports Bill, bill_total, memo_len, and fee_bp from lib_ap, populates a two-row Bill shape with large cent amounts, verifies borrowed string retention, fee calculation, and exact decimal money formatting in jp JSON output, returning distinct non-zero exit codes on failure.
 // Typed parameters across modules: lib_ap's signature carries its
 // parameter types. A borrowed memo stays usable after the call (the caller
 // gave the library its own reference), an imported shape instance is

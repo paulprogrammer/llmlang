@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program importing str eq, eq_ci, eq_flat, eq_opts, fold, and bytes from_str to test string and bytes equality with =, case-insensitive sharp-s matching, diacritic-sensitive and diacritic-folded comparisons, and str fold on "Crème Brûlée".
 I str eq
 I str eq_ci
 I str eq_flat

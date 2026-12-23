@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program that imports stdout and stderr, reads the "API_KEY" environment variable using env, and prints the key to stdout if its length is non-zero or writes an error message to stderr otherwise.
 // env_access.llm
 // Demonstrates native environment access via env
 

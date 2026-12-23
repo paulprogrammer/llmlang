@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang HTTPS server on port 8443 importing io stdout and http https_serve/accept/respond with embedded PEM EC certificate and private key that accepts two requests, logs their paths, and sends text and JSON responses.
 // HTTPS Server Test
 I io stdout
 I http https_serve

@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang ownership test using bytes FFI helpers (from_str, len, concat, slice) that tests borrowed byte parameters in size_of, temporary arguments in consume_size, moved carry buffers across 50 recursive fold steps, and a string label helper.
 // Ownership across user-defined function calls. Run under valgrind by
 // llm-test: the heap must be empty at exit.
 I bytes from_str

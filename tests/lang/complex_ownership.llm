@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program defining process_val (borrows an int), consume_val (consumes an int), and fail_func (traps), then verify borrow, move, and trap recovery with fallback value 999 in main.
 // Complex Ownership, Borrowing, and Trapping
 
 : process_val:int val:int

@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang regression test with a Row shape containing check_move and check_soa functions that bind borrowed strings via L from a local and an SoA cell, then move the source or overwrite the cell and assert the borrowed binding remains valid.
 // Regression test for issue #37: L-bound borrows (`L t $ s` and `L t G $ r ...`)
 // must retain their own reference so subsequent moves (`> s`) or SoA overwrites
 // (`S $ r ...`) cannot cause a use-after-free, and must drop cleanly with zero leaks.

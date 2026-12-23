@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang SoA refcounting test with a Row shape (name:str, qty:int) that runs 50 rounds of in-place string overwrites, map over int and str columns, flt with a predicate, and returning a borrowed shape parameter, verifying all 200 assertions pass.
 // Exercise refcounted SoA instances with str columns under Valgrind:
 //   - S overwriting heap and static strings in-place (old cell dropped immediately)
 //   - map over int column (untouched str cells duped cleanly into new instance)

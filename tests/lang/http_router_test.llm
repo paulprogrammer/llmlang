@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang HTTP router on port 8082 importing io stdout and defining handlers h_first (GET /first), h_second (POST /second), and h_fallback (404) that log each invocation to stdout and return text or JSON responses.
 // HTTP Native Router Test
 I io stdout
 

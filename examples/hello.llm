@@ -1,3 +1,4 @@
+// Prompt: Write a minimal llmlang program with a main:int function that computes 40 + 2 and returns 42 as the exit code.
 // hello.llm
 // A simple program that returns 42 to the OS
 : main:int

@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang test with Bill, Vendor, and BillVendor shapes running 200 rounds to verify typed str, money, int, and shape parameters across unused arguments, borrowed strings, large money values, recursive summation, and jn joins, asserting 1001 total hits.
 // Typed parameters release exactly what they own (run under valgrind by
 // llm-test: no invalid reads or frees, an empty heap at exit). Repeated
 // 200 times so a per-call leak shows:

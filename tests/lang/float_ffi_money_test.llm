@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang test importing json parse/get_float, num float/money/to_money/to_float, and err code with a Quote shape and helpers read_rate, half_rate, usd_from_eur, bump_fx, and choose_rate to verify IEEE f64 FFI returns, money/f64 conversions and half-away-from-zero rounding, NaN/Inf/overflow 400 errors, strict string parsing, f64 SoA mapping, and trap recovery.
 // Real f64 FFI (`json get_float`, `num float/money/to_money/to_float`),
 // declared and inferred return types, `handle` parameters, and explicit
 // money <-> f64 conversions. Exits 0 when every check passes.

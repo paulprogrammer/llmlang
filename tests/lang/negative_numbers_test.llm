@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program defining an Entry shape (ref:int, cents:money) with recursive find_amount and balance functions to test negative integer and float literals, -1 sentinel returns, negative ledger balances, and subtraction syntax, returning distinct exit codes per failed assertion.
 // Negative literals: -1 (no space) is a number, - a b is subtraction.
 // Ledger adjustments: credit memos are negative amounts, -1 is the "not
 // found" sentinel, and a balance can go below zero. Exit 0 on success; each

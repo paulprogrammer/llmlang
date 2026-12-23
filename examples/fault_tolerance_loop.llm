@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program with a risky function that panics on input 3 and a recursive loop function from 0 to 4 that wraps each risky call in a trap (^), substituting 0 on panic and printing each iteration's value to stdout.
 I io stdout
 
 : risky:int i:int

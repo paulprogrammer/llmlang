@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program defining a Pair shape (left:int, tag:str) and helpers make_pair, scale_f64, early_par, and panic_branch to test heterogeneous bounded par, sequential bound=1 nested par, early return cleanup inside join_body, and sibling panic propagation to a ^ trap.
 // Structured `par` test: heterogeneous branch types, worker bounds, nesting,
 // early return in join_body, and panic propagation via `^` trap.
 

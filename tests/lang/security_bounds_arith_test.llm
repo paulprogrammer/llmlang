@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program importing err code, err clear, and num money with Item and Amt shapes to verify trap behavior via ^ for SoA out-of-bounds/null access, negative allocation, integer div/rem by zero and INT64_MIN/-1, 128-bit money multiply/divide and overflow, strict ju money unpack errors, and async oe emission with heap strings.
 // Security regression test: SoA bounds/null traps, div-by-zero / INT64_MIN/-1 traps,
 // 128-bit money multiply & overflow traps, and strict ju money unpack errors.
 I err code

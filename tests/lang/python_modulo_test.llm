@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program implementing Python-style floor modulo (py_mod) and floor division (py_floordiv) on top of truncated % and /, and asserting their outputs across positive, negative, zero, and 64-bit signed integer boundary cases.
 // Python floor semantics (`%`, `//`) built on truncated `%` and `/`, as documented
 // in docs/user-guide.md. Expected values come from CPython.
 : py_mod:int a:int b:int

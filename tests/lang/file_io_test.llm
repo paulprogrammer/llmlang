@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang file I/O test importing file open and close with a recursive double_str helper that writes and reads back text using both fo and open/close handles, and verifies reading a 16384-byte line without truncation.
 // File I/O Integration Test
 I file open
 I file close

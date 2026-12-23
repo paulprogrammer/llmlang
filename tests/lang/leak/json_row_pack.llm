@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang test with ChildRow and ParentDto shapes that exercises jpo, jpa, :json cell overwrites, and unconsumed jpa temporaries across 40 rounds, verifying serialized length checks sum to 80 with clean refcount cleanup.
 // Exercise jpo, jpa, and :json field refcounting & cleanup under Valgrind/ASan
 I bytes from_str
 

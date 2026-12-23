@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang library module importing b64url and from_str from bytes and exporting typed remittance helpers wire_ref (base64url-encoding a string), stamp (prefixing "RMT-" while consuming the input), and ref_len (returning string length).
 // Library module: lib_remit. Typed helpers with strict parameter types:
 // the caller handles ownership deterministically from the .llmi signature.
 

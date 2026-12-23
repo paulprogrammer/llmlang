@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program defining a User shape (id:int, age:int), allocating and populating two users, serializing the SoA buffer to JSON with jp, deserializing it back with ju, and printing the serialized JSON and unpacked fields to stdout.
 // json_test.llm
 I io stdout
 # User id:int age:int

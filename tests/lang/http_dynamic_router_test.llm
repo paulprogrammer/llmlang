@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang HTTP server on port 8083 using rt and http decode with routes for /user/:id, POST /posts/:id/comments/:comment_id, /search, /groups/:groupid, /home, and a 404 fallback, including recursive query-string parsing helpers find_query_param and get_query.
 // HTTP Dynamic Router & Query Test
 
 I http decode 1

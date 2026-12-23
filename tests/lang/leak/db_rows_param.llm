@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang SQLite test using Pay, ByRef, and EmptyArgs shapes with record, lookup, and archive helpers that insert 200 JSON-unpacked vendor payments, query each back by reference, and archive them into pay_archive without leaking row parameters.
 // Untyped helpers that hand rows straight to db exec and query (run under
 // valgrind by llm-test). The body never reads a field, so the parameter
 // used to be released as a string: an invalid read on every call and the

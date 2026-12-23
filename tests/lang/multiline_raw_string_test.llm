@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program importing bytes and db functions to test raw multiline string literals ("""..."""), verifying leading-newline stripping, verbatim backslashes and quotes, trailing quotes, empty raw strings, and multiline SQL queries with named parameters against an in-memory SQLite database.
 // Exercise raw multiline string literals ("""...""")
 I bytes from_str
 I bytes eq

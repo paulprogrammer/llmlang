@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang SQLite test with VendorIn, VendorOut, and EmptyArgs shapes that inserts a row with a null note, passes the same queried name cell twice to a dropping label helper, and checks owned conditional branches with is_null without double-freeing result set cells.
 // Query result cells are owned by the result set and dropped with it. A
 // cell passed to a user function that drops its parameter gets a reference
 // of its own, so reading the same cell twice is safe. Run under valgrind

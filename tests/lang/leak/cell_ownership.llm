@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang test with a Remit shape (ref:str, memo:str, cents:money, note:str) and a remit_for helper that stores borrowed, computed, overwritten, and moved strings into cells across 200 rounds, verifying all 600 string checks pass with zero leaks.
 // An instance owns the strings S stores in it (run under valgrind by
 // llm-test: no invalid reads, an empty heap at exit). Remittance lines
 // built 200 times:

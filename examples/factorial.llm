@@ -1,3 +1,4 @@
+// Prompt: Implement a recursive factorial function fact in llmlang taking an int parameter, using De Bruijn indices (^0), borrowing ($), moving (>), and branching (?).
 // Factorial Recursive
 // Uses: Branching Recursion Move Borrow
 // Logic: fact n

@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang test with a Pay shape running 200 rounds that passes borrowed strings, moved strings, SoA cells, recursive shape arguments, and jp output to same, audited, and total helpers, asserting 401 total hits with every value freed once.
 // Values passed to user functions are freed exactly once (run under
 // valgrind by llm-test: no invalid reads or frees, an empty heap at exit).
 // Payment-reference checks, repeated 200 times so any per-call leak shows:

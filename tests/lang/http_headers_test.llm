@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang HTTP server on port 8084 routing GET /test-headers to h_headers (plus a 404 fallback) that reads the Authorization, x-custom-key, and X-Missing request headers via hdr and returns them concatenated in the response body.
 // HTTP Headers Integration Test
 
 : h_headers:int req:handle

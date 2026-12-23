@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program demonstrating automatic parallelism with a heavy_math function that sums its integer argument eleven times and a main function that adds @ heavy_math 100 and @ heavy_math 200, printing the result to stdout.
 // parallel_bench.llm
 // Demonstrates automatic parallelism pass
 // The compiler will lift heavy pure sub-trees into threads.

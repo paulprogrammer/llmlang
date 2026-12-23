@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program that tests exact decimal parsing and formatting of money literals (💰), including fractional, negative, minimal-scale, i64 boundary values, and money addition, using check_eq and check_str helpers that return distinct non-zero exit codes on failure.
 // Regression test for exact decimal parsing of money literals (💰).
 // Ensures values like 💰19.99, 💰0.57, and 💰1.13 never lose precision
 // through binary f64 conversion. Exits 0 on pass.

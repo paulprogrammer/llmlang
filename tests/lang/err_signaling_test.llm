@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang test importing file open, json parse, db connect, and err code/msg/clear to verify error codes and non-empty messages for missing files (404), clearing error state (0), invalid regex (400), malformed JSON (400), and unlinked database drivers (501).
 // Error Signaling Integration Test (file, regex, json, unlinked db)
 I file open
 I json parse

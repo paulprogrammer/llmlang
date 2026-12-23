@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program with a helper function suffix called exclusively inside an sc string concatenation chain in main, asserting with sr that the resulting string matches "^order #4417$".
 // Regression: a function called only inside an sc (string concat) chain
 // must survive dead-code pruning.
 : suffix:str n:int

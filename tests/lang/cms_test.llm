@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang integration test that imports cms unwrap, decrypts a hex-encoded CMS enveloped payload using an embedded PEM RSA private key, and verifies the decrypted string matches "CMS Payload decrypted successfully!".
 // CMS Unwrap Integration Test
 I cms unwrap
 

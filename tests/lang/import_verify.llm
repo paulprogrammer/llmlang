@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang client module that imports Point, add, triple, and greet from lib_math, constructs a Point(10, 20), and asserts the results of add, triple, and greet.
 // Client Module: import_verify
 // Imports and uses symbols from lib_math
 

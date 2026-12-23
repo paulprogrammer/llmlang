@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang program importing db connect and query with typed Bill, Approval, KeyRow, and OneParam shapes to test typed field stores from literals/operators/other fields, helper functions approve and lookup, and assertions over the resulting fields.
 // Typed shape fields in an accounts-payable flow: typed and untyped fields
 // side by side, typed values from literals, operators, other typed fields
 // and helper results, and a typed shape returned from a helper's db query.

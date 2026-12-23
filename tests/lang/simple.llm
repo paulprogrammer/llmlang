@@ -1,2 +1,3 @@
+// Prompt: Write the simplest valid llmlang program with a main:int function that sequences 0 and returns 0.
 : main:int
     . 0 0

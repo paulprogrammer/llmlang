@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang test importing http get and post that sends a GET request to http://127.0.0.1:8080/get and a POST request with "Hello World" to http://127.0.0.1:8080/post, verifying both responses via regex.
 // HTTP Client Test
 
 I http get

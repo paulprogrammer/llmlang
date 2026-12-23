@@ -1,3 +1,4 @@
+// Prompt: Write an llmlang library module exporting a Point shape (x:int, y:int) along with exported helper functions add, triple, and greet.
 // Library Module: lib_math
 // Defines shared shapes and functions
 
