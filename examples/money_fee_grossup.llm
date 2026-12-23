@@ -1,0 +1,148 @@
+// Prompt: Write an llmlang program defining a GrossUpResult shape (target_net:money, gross:money, fee:money, actual_net:money, adjusted:bool) that computes the minimal gross charge needed to net an exact target after a percentage + fixed fee (e.g. 2.9% + $0.30) under half_up or ceil processor fee rounding, catching and fixing $0.01 rounding shortfalls via monotonic adjustment and sweeping 100 consecutive amounts to verify minimal exactness, with main checking normal, shortfall, sweep, and err 400 cases.
+// money_fee_grossup.llm
+// Reverse-percentage fee gross-up with shortfall detection and minimal exactness
+
+I io stdout
+I err code
+I err fail
+I err clear
+
+# GrossUpResult target_net:money gross:money fee:money actual_net:money adjusted:bool
+
+// Prompt: Divide non-negative numer by positive denom using mode ("half_up" or "ceil"), returning -1 if denom <= 0 or mode is unknown.
+: round_div_pos:int numer:int denom:int mode:str
+    . ? lt $ denom 1 R -1 0
+    L q / $ numer $ denom
+    L r % $ numer $ denom
+    . ? = $ mode "half_up"
+        R ? lt * $ r 2 $ denom $ q + $ q 1
+        0
+    . ? = $ mode "ceil"
+        R ? gt $ r 0 + $ q 1 $ q
+        0
+    -1
+
+// Prompt: Compute the processor fee (percentage rate_bps rounded via mode plus fixed_fee) on gross, returning -1 with err 400 on invalid inputs.
+: calc_processor_fee:money gross:money rate_bps:int fixed_fee:money mode:str
+    . ? lt $ gross 0 R -1 0
+    L gross_c / $ gross 100
+    L pct_c @3 round_div_pos * $ gross_c $ rate_bps 10000 $ mode
+    . ? lt $ pct_c 0 R -1 0
+    💰+ * $ pct_c 100 $ fixed_fee
+
+// Prompt: Compute the merchant net proceeds after subtracting calc_processor_fee from gross.
+: net_after_fee:money gross:money rate_bps:int fixed_fee:money mode:str
+    💰- $ gross @4 calc_processor_fee $ gross $ rate_bps $ fixed_fee $ mode
+
+// Prompt: Compute the naive nearest-cent gross-up estimate (target_net + fixed_fee) / (1 - rate_bps / 10000) rounded half-away-from-zero.
+: naive_gross_up:money target_net:money rate_bps:int fixed_fee:money
+    L target_c / $ target_net 100
+    L fixed_c / $ fixed_fee 100
+    L numer * + $ target_c $ fixed_c 10000
+    L denom - 10000 $ rate_bps
+    * @3 round_div_pos $ numer $ denom "half_up" 100
+
+// Prompt: Recursively increment cand by 💰0.01 until net_after_fee(cand) >= target_net.
+: adjust_up_loop:money cand:money target_net:money rate_bps:int fixed_fee:money mode:str
+    L net_m @4 net_after_fee $ cand $ rate_bps $ fixed_fee $ mode
+    ? lt $ net_m $ target_net
+        @5 adjust_up_loop 💰+ $ cand 💰0.01 $ target_net $ rate_bps $ fixed_fee $ mode
+        $ cand
+
+// Prompt: Recursively decrement cand by 💰0.01 while cand > 💰0.00 and cand - 💰0.01 still nets >= target_net, ensuring minimal gross.
+: adjust_down_loop:money cand:money target_net:money rate_bps:int fixed_fee:money mode:str
+    . ? lt $ cand 💰0.01 R $ cand 0
+    L prev 💰- $ cand 💰0.01
+    L prev_net @4 net_after_fee $ prev $ rate_bps $ fixed_fee $ mode
+    . ? lt $ prev_net $ target_net R $ cand 0
+    @5 adjust_down_loop $ prev $ target_net $ rate_bps $ fixed_fee $ mode
+
+// Prompt: Solve for the minimal cent-quantized gross amount whose net_after_fee >= target_net under mode ("half_up" or "ceil"), returning a 1-row GrossUpResult or 0 with err 400 on invalid inputs.
+: solve_gross_up:GrossUpResult target_net:money rate_bps:int fixed_fee:money mode:str
+    . ? lt $ target_net 0
+        . @2 fail 400 "grossup: target_net must be >= 0"
+        R 0
+        0
+    . ? = % $ target_net 100 0 0
+        . @2 fail 400 "grossup: target_net must be whole cents"
+        R 0
+    . ? lt $ rate_bps 0
+        . @2 fail 400 "grossup: rate_bps must be >= 0"
+        R 0
+        0
+    . ? lt $ rate_bps 10000
+        0
+        . @2 fail 400 "grossup: rate_bps must be < 10000"
+        R 0
+    . ? lt $ fixed_fee 0
+        . @2 fail 400 "grossup: fixed_fee must be >= 0"
+        R 0
+        0
+    . ? = % $ fixed_fee 100 0 0
+        . @2 fail 400 "grossup: fixed_fee must be whole cents"
+        R 0
+    . ? = $ mode "half_up" 0
+        ? = $ mode "ceil" 0
+            . @2 fail 400 "grossup: unknown fee mode"
+            R 0
+    L est @3 naive_gross_up $ target_net $ rate_bps $ fixed_fee
+    L up_cand @5 adjust_up_loop $ est $ target_net $ rate_bps $ fixed_fee $ mode
+    L final_g @5 adjust_down_loop $ up_cand $ target_net $ rate_bps $ fixed_fee $ mode
+    L fee_m @4 calc_processor_fee $ final_g $ rate_bps $ fixed_fee $ mode
+    L actual_m 💰- $ final_g $ fee_m
+    L was_adj ? = $ final_g $ est 0 1
+    L out N GrossUpResult 1
+    . S $ out target_net 0 $ target_net
+    . S $ out gross 0 $ final_g
+    . S $ out fee 0 $ fee_m
+    . S $ out actual_net 0 $ actual_m
+    . S $ out adjusted 0 $ was_adj
+    . @0 clear
+    $ out
+
+// Prompt: Recursively verify minimal gross-up exactness for every cent target from start_c to end_c inclusive, returning 1 if all pass or panicking on violation.
+: verify_sweep_loop:int start_c:int end_c:int rate_bps:int fixed_fee:money mode:str
+    . ? gt $ start_c $ end_c R 1 0
+    L tgt * $ start_c 100
+    L res @4 solve_gross_up $ tgt $ rate_bps $ fixed_fee $ mode
+    . ? = $ res 0 ! "sweep solve_gross_up failed" 0
+    L g_val G $ res gross 0
+    L a_net G $ res actual_net 0
+    . ? lt $ a_net $ tgt ! "sweep actual_net < target_net" 0
+    . ? gt $ g_val 0
+        ? lt @4 net_after_fee 💰- $ g_val 💰0.01 $ rate_bps $ fixed_fee $ mode $ tgt 0 ! "sweep gross is not minimal"
+        0
+    @5 verify_sweep_loop + $ start_c 1 $ end_c $ rate_bps $ fixed_fee $ mode
+
+// Prompt: Verify standard gross-up, $0.01 shortfall correction under ceil rounding, 100-point sweeps under half_up and ceil, and err 400 checks, printing summaries to stdout and returning 0.
+: main:int
+    L r1 @4 solve_gross_up 💰100.00 290 💰0.30 "half_up"
+    . ? = $ r1 0 ! "100.00 half_up gross-up failed" 0
+    . ? = G $ r1 gross 0 💰103.30 0 ! "100.00 gross mismatch"
+    . ? = G $ r1 fee 0 💰3.30 0 ! "100.00 fee mismatch"
+    . ? = G $ r1 actual_net 0 💰100.00 0 ! "100.00 actual_net mismatch"
+
+    L naive_short @3 naive_gross_up 💰10.08 290 💰0.30
+    L naive_net @4 net_after_fee $ naive_short 290 💰0.30 "ceil"
+    . ? = $ naive_short 💰10.69 0 ! "naive gross mismatch"
+    . ? = $ naive_net 💰10.07 0 ! "naive ceil shortfall mismatch"
+
+    L r_fix @4 solve_gross_up 💰10.08 290 💰0.30 "ceil"
+    . ? = G $ r_fix gross 0 💰10.70 0 ! "adjusted ceil gross mismatch"
+    . ? = G $ r_fix fee 0 💰0.62 0 ! "adjusted ceil fee mismatch"
+    . ? = G $ r_fix actual_net 0 💰10.08 0 ! "adjusted ceil net mismatch"
+    . ? = G $ r_fix adjusted 0 1 0 ! "adjusted flag should be 1"
+
+    . @5 verify_sweep_loop 1000 1099 290 💰0.30 "half_up"
+    . @5 verify_sweep_loop 1000 1099 290 💰0.30 "ceil"
+
+    . ? = @4 solve_gross_up 💰10.00 10000 💰0.30 "half_up" 0 0 ! "rate 10000 should fail"
+    . ? = @0 code 400 0 ! "rate 10000 should set err 400"
+    . ? = @4 solve_gross_up 💰-1.00 290 💰0.30 "half_up" 0 0 ! "negative target should fail"
+    . ? = @0 code 400 0 ! "negative target should set err 400"
+    . ? = @4 solve_gross_up 💰10.00 290 💰0.30 "bogus" 0 0 ! "unknown mode should fail"
+    . ? = @0 code 400 0 ! "unknown mode should set err 400"
+
+    . ) @0 stdout sc "Target $100.00 (2.9%+$0.30 half_up) -> gross=" sc 💰str G $ r1 gross 0 sc ", net=" sc 💰str G $ r1 actual_net 0 "\n"
+    . ) @0 stdout sc "Target $10.08 (ceil trap): naive=$10.69 nets " sc 💰str $ naive_net sc "; fixed=" sc 💰str G $ r_fix gross 0 sc " nets " sc 💰str G $ r_fix actual_net 0 "\n"
+    0

@@ -1,0 +1,162 @@
+// Prompt: Write an llmlang program that formats native TAI64 timestamps into RFC 822 date-time strings in UTC (GMT) or a signed ±HHMM minute offset, rejecting out-of-range timestamps or offsets with error 400 and "", with main demonstrating current time formatting and round-trip assertions to stdout.
+// tai64_to_rfc822.llm
+// Format native TAI64 labels into RFC 822 date-time strings
+
+I io stdout
+I err code
+I err fail
+I err clear
+
+// Prompt: Compute Euclidean modulo a mod b for positive divisor b, returning a value in 0..b-1.
+: floor_mod:int a:int b:int
+    L rem % $ a $ b
+    ? lt $ rem 0 + $ rem $ b $ rem
+
+// Prompt: Compute floor division of a by positive divisor b, rounding toward negative infinity.
+: floor_div:int a:int b:int
+    L rem % $ a $ b
+    L quot / $ a $ b
+    ? lt $ rem 0 - $ quot 1 $ quot
+
+// Prompt: Format a non-negative integer n as a zero-padded 2-digit string when n < 10, or decimal string otherwise.
+: pad2:str n:int
+    ? lt $ n 10 sc "0" str $ n str $ n
+
+// Prompt: Format a non-negative integer n as a zero-padded 4-digit string for years 0..9999.
+: pad4:str n:int
+    . ? lt $ n 10 R sc "000" str $ n 0
+    . ? lt $ n 100 R sc "00" str $ n 0
+    . ? lt $ n 1000 R sc "0" str $ n 0
+    str $ n
+
+// Prompt: Return the Gregorian day of week (0=Sun..6=Sat) for year, month (1..12), and day using Sakamoto's algorithm.
+: weekday_index:int year:int month:int day:int
+    L adj_y ? lt $ month 3 - $ year 1 $ year
+    L m_off match $ month 12
+        1 0
+        2 3
+        3 2
+        4 5
+        5 0
+        6 3
+        7 5
+        8 1
+        9 4
+        10 6
+        11 2
+        12 4
+        0
+    L sum + $ adj_y - + @2 floor_div $ adj_y 4 @2 floor_div $ adj_y 400 @2 floor_div $ adj_y 100
+    @2 floor_mod + $ sum + $ m_off $ day 7
+
+// Prompt: Map a weekday index 0..6 to its 3-letter RFC 822 name ("Sun".."Sat"), returning "???" if out of range.
+: weekday_name:str widx:int
+    match $ widx 7
+        0 "Sun"
+        1 "Mon"
+        2 "Tue"
+        3 "Wed"
+        4 "Thu"
+        5 "Fri"
+        6 "Sat"
+        "???"
+
+// Prompt: Map a month number 1..12 to its 3-letter RFC 822 name ("Jan".."Dec"), returning "???" if out of range.
+: month_name:str month:int
+    match $ month 12
+        1 "Jan"
+        2 "Feb"
+        3 "Mar"
+        4 "Apr"
+        5 "May"
+        6 "Jun"
+        7 "Jul"
+        8 "Aug"
+        9 "Sep"
+        10 "Oct"
+        11 "Nov"
+        12 "Dec"
+        "???"
+
+// Prompt: Format a timezone offset in minutes (-1439..1439) as "±HHMM", setting err code 400 and returning "" when out of range.
+: format_tz_offset:str offset_min:int
+    . ? lt $ offset_min -1439
+        . @2 fail 400 "tai64_to_rfc822: timezone offset out of range"
+        R ""
+        0
+    . ? gt $ offset_min 1439
+        . @2 fail 400 "tai64_to_rfc822: timezone offset out of range"
+        R ""
+        0
+    L sign ? lt $ offset_min 0 "-" "+"
+    L mag ? lt $ offset_min 0 - 0 $ offset_min $ offset_min
+    L hh / $ mag 60
+    L mm % $ mag 60
+    . @0 clear
+    sc $ sign sc @1 pad2 $ hh @1 pad2 $ mm
+
+// Prompt: Format a shifted wall-clock TAI64 timestamp and explicit timezone label as an RFC 822 string, setting err 400 and returning "" if tg fails or year is outside 0..9999.
+: format_rfc822_parts:str wall_tai:int tz_label:str
+    . @0 clear
+    L yr tg $ wall_tai 0
+    . ? = @0 code 0 0 R ""
+    . ? lt $ yr 0
+        . @2 fail 400 "tai64_to_rfc822: year out of range (0..9999)"
+        R ""
+        0
+    . ? gt $ yr 9999
+        . @2 fail 400 "tai64_to_rfc822: year out of range (0..9999)"
+        R ""
+        0
+    L mon tg $ wall_tai 1
+    L day tg $ wall_tai 2
+    L hh tg $ wall_tai 3
+    L mn tg $ wall_tai 4
+    L sec tg $ wall_tai 5
+    L wd @1 weekday_name @3 weekday_index $ yr $ mon $ day
+    L date_part sc $ wd sc ", " sc @1 pad2 $ day sc " " sc @1 month_name $ mon sc " " @1 pad4 $ yr
+    L time_part sc @1 pad2 $ hh sc ":" sc @1 pad2 $ mn sc ":" @1 pad2 $ sec
+    . @0 clear
+    sc > date_part sc " " sc > time_part sc " " $ tz_label
+
+// Prompt: Format a native TAI64 timestamp tai as an RFC 822 UTC string ending in "GMT", setting err 400 and returning "" if tai is out of range.
+: tai64_to_rfc822_utc:str tai:int
+    @2 format_rfc822_parts $ tai "GMT"
+
+// Prompt: Format a native TAI64 timestamp tai in the given offset_min (-1439..1439) with a ±HHMM suffix, setting err 400 and returning "" on invalid offset or timestamp.
+: tai64_to_rfc822_offset:str tai:int offset_min:int
+    L tz_str @1 format_tz_offset $ offset_min
+    . ? = sl $ tz_str 0 R "" 0
+    L wall tn+ $ tai * $ offset_min 60
+    @2 format_rfc822_parts $ wall $ tz_str
+
+// Prompt: Verify TAI64 to RFC 822 formatting in UTC and signed offsets, print formatted strings including current time to stdout, and return 0 (panicking on mismatch).
+: main:int
+    L t_sample ts 2026 12 23 21 28 0
+    L utc_str @1 tai64_to_rfc822_utc $ t_sample
+    . ? = $ utc_str "Wed, 23 Dec 2026 21:28:00 GMT" 0 ! "UTC RFC822 format mismatch"
+    . ? = @0 code 0 0 ! "UTC RFC822 should clear err code"
+
+    L mst_str @2 tai64_to_rfc822_offset $ t_sample -420
+    . ? = $ mst_str "Wed, 23 Dec 2026 14:28:00 -0700" 0 ! "-0700 RFC822 format mismatch"
+
+    L epoch_str @1 tai64_to_rfc822_utc ts 1970 1 1 0 0 0
+    . ? = $ epoch_str "Thu, 01 Jan 1970 00:00:00 GMT" 0 ! "epoch RFC822 mismatch"
+
+    L leap_str @2 tai64_to_rfc822_offset ts 2024 2 29 18 29 59 330
+    . ? = $ leap_str "Thu, 29 Feb 2024 23:59:59 +0530" 0 ! "leap +0530 RFC822 mismatch"
+
+    L bad_tai @1 tai64_to_rfc822_utc 0
+    . ? = $ bad_tai "" 0 ! "tai=0 should return empty string"
+    . ? = @0 code 400 0 ! "tai=0 should set err 400"
+
+    L bad_off @2 tai64_to_rfc822_offset $ t_sample 1500
+    . ? = $ bad_off "" 0 ! "offset=1500 should return empty string"
+    . ? = @0 code 400 0 ! "offset=1500 should set err 400"
+
+    L now_str @1 tai64_to_rfc822_utc tn
+    . ? gt sl $ now_str 20 0 ! "current UTC RFC822 format failed"
+    . ? = @0 code 0 0 ! "current UTC RFC822 should clear err code"
+    . ) @0 stdout sc "Sample (-0700): " sc $ mst_str "\n"
+    . ) @0 stdout sc "Current (UTC):  " sc $ now_str "\n"
+    0

@@ -1,0 +1,124 @@
+// Prompt: Write an llmlang program defining a MicroSettlement shape (settled:money, carry_nano:int, accrued_nano:int) that accumulates sub-cent micro-billing usage charges in exact nanodollars (10^-9 dollars) across fractional unit prices and high-volume quantities (fuel $/gal and cloud $/GB-sec), comparing naive per-event cent rounding against nanodollar accumulation and exact carry-forward settlement, with main verifying fuel, compute, zero-out avoidance, carry conservation, and err 400 cases.
+// money_microbilling.llm
+// Sub-cent micro-billing in nanodollars with carry-forward settlement
+
+I io stdout
+I err code
+I err fail
+I err clear
+
+# MicroSettlement settled:money carry_nano:int accrued_nano:int
+
+// Prompt: Round a non-negative nanodollar integer (10^-9 dollars; 1 cent = 10000000 nanos) half-away-from-zero to cent-quantized money, returning 0 with err 400 if negative.
+: round_nano_to_cents:money total_nano:int
+    . ? lt $ total_nano 0 R @2 fail 400 "micro: total_nano must be >= 0" 0
+    L q_c / $ total_nano 10000000
+    L rem % $ total_nano 10000000
+    L final_c ? lt * $ rem 2 10000000 $ q_c + $ q_c 1
+    . @0 clear
+    * $ final_c 100
+
+// Prompt: Compute exact nanodollars for a fuel purchase given price in thousandths of a dollar (mills, e.g. 3459 = $3.459/gal) and quantity in thousandths of a unit (e.g. 12738 = 12.738 gal), returning -1 with err 400 if negative.
+: price_fuel_nanos:int rate_mills:int qty_milli:int
+    . ? lt $ rate_mills 0
+        . @2 fail 400 "micro: negative rate_mills"
+        R -1
+        0
+    . ? lt $ qty_milli 0
+        . @2 fail 400 "micro: negative qty_milli"
+        R -1
+        0
+    . @0 clear
+    * * $ rate_mills $ qty_milli 1000
+
+// Prompt: Compute exact nanodollars for an integer usage quantity qty at rate_nano nanodollars per unit, returning -1 with err 400 if negative.
+: event_cost_nano:int qty:int rate_nano:int
+    . ? lt $ qty 0
+        . @2 fail 400 "micro: negative qty"
+        R -1
+        0
+    . ? lt $ rate_nano 0
+        . @2 fail 400 "micro: negative rate_nano"
+        R -1
+        0
+    . @0 clear
+    * $ qty $ rate_nano
+
+// Prompt: Recursively simulate naive per-event cent rounding over count identical usage events (demonstrating sub-cent zero-out), returning summed money.
+: naive_round_events_loop:money count:int event_qty:int rate_nano:int acc:money
+    . ? lt $ count 1 R $ acc 0
+    L per_ev @1 round_nano_to_cents * $ event_qty $ rate_nano
+    @4 naive_round_events_loop - $ count 1 $ event_qty $ rate_nano 💰+ $ acc $ per_ev
+
+// Prompt: Settle accumulated micro-billing balance (prev_carry_nano + added_nano) into whole cents using settle_mode ("floor_carry" to retain fractional-cent remainder, or "round_final" to round half-up with zero carry), returning 0 with err 400 on invalid inputs.
+: settle_micro_ledger:MicroSettlement prev_carry_nano:int added_nano:int settle_mode:str
+    . ? lt $ prev_carry_nano 0
+        . @2 fail 400 "micro: prev_carry_nano must be >= 0"
+        R 0
+        0
+    . ? lt $ added_nano 0
+        . @2 fail 400 "micro: added_nano must be >= 0"
+        R 0
+        0
+    L tot_n + $ prev_carry_nano $ added_nano
+    . ? = $ settle_mode "floor_carry"
+        L whole_c / $ tot_n 10000000
+        L rem_n % $ tot_n 10000000
+        L out N MicroSettlement 1
+        . S $ out settled 0 * $ whole_c 100
+        . S $ out carry_nano 0 $ rem_n
+        . S $ out accrued_nano 0 $ tot_n
+        . @0 clear
+        R $ out
+        0
+    . ? = $ settle_mode "round_final"
+        L settled_m @1 round_nano_to_cents $ tot_n
+        L out N MicroSettlement 1
+        . S $ out settled 0 $ settled_m
+        . S $ out carry_nano 0 0
+        . S $ out accrued_nano 0 $ tot_n
+        . @0 clear
+        R $ out
+        0
+    . @2 fail 400 "micro: unknown settle_mode"
+    0
+
+// Prompt: Verify fractional fuel pricing, cloud GB-sec billing, naive zero-out avoidance, multi-cycle carry-forward conservation, and err 400 checks, printing summaries to stdout and returning 0.
+: main:int
+    L fuel_n @2 price_fuel_nanos 3459 12738
+    L fuel_m @1 round_nano_to_cents $ fuel_n
+    . ? = $ fuel_n 44060742000 0 ! "fuel nanos mismatch"
+    . ? = $ fuel_m 💰44.06 0 ! "fuel settled money mismatch"
+
+    L cloud_n @2 event_cost_nano 4320119 16670
+    L cloud_m @1 round_nano_to_cents $ cloud_n
+    . ? = $ cloud_n 72016383730 0 ! "cloud nanos mismatch"
+    . ? = $ cloud_m 💰72.02 0 ! "cloud settled money mismatch"
+
+    L naive_tot @4 naive_round_events_loop 1000 100 16670 0
+    . ? = $ naive_tot 💰0.00 0 ! "naive per-event rounding should zero out"
+
+    L batch_n * 1000 @2 event_cost_nano 100 16670
+    L cyc1 @3 settle_micro_ledger 0 $ batch_n "floor_carry"
+    . ? = $ cyc1 0 ! "cycle 1 settlement failed" 0
+    . ? = G $ cyc1 settled 0 💰1.66 0 ! "cycle 1 settled mismatch"
+    . ? = G $ cyc1 carry_nano 0 7000000 0 ! "cycle 1 carry_nano mismatch"
+
+    L cyc2 @3 settle_micro_ledger G $ cyc1 carry_nano 0 $ batch_n "floor_carry"
+    . ? = G $ cyc2 settled 0 💰1.67 0 ! "cycle 2 settled mismatch"
+    . ? = G $ cyc2 carry_nano 0 4000000 0 ! "cycle 2 carry_nano mismatch"
+
+    L total_settled_n * 💰+ G $ cyc1 settled 0 G $ cyc2 settled 0 100000
+    . ? = + $ total_settled_n G $ cyc2 carry_nano 0 * $ batch_n 2 0 ! "micro-ledger conservation failed"
+
+    L fin @3 settle_micro_ledger 0 $ batch_n "round_final"
+    . ? = G $ fin settled 0 💰1.67 0 ! "round_final mismatch"
+
+    . ? = @2 event_cost_nano -1 16670 -1 0 ! "negative qty should return -1"
+    . ? = @0 code 400 0 ! "negative qty should set err 400"
+    . ? = @3 settle_micro_ledger 0 $ batch_n "bogus" 0 0 ! "unknown mode should return 0"
+    . ? = @0 code 400 0 ! "unknown mode should set err 400"
+
+    . ) @0 stdout sc "Fuel 12.738 gal @ $3.459 -> " sc 💰str $ fuel_m sc "; Cloud 4,320,119 GB-s -> " sc 💰str $ cloud_m "\n"
+    . ) @0 stdout sc "1000 micro-events: naive=" sc 💰str $ naive_tot sc ", cycle1=" sc 💰str G $ cyc1 settled 0 sc ", cycle2=" sc 💰str G $ cyc2 settled 0 sc " (carry=" sc str G $ cyc2 carry_nano 0 "ns)\n"
+    0

@@ -1,0 +1,197 @@
+// Prompt: Write an llmlang program defining a CsvField shape (value:str) that parses an RFC 4180 CSV row (handling quoted commas, embedded newlines, doubled "" quotes, empty fields, and trailing LF/CRLF) into CsvField rows and formats them as a JSON string array, setting err code 400 and returning 0 on malformed CSV, with main verifying the exact "Doe, \"\"The Boss\"\" John" example and edge cases.
+// csv_rfc4180.llm
+// Parse RFC 4180 CSV rows into a typed SoA shape and format as a JSON string array
+
+I io stdout
+I err code
+I err fail
+I err clear
+I bytes from_str
+I bytes at
+I bytes len
+
+# CsvField value:str
+
+// Prompt: Strip a single trailing CRLF or LF line terminator from raw, returning "" if raw is null or empty.
+: strip_row_eol:str raw:str
+    . ? = $ raw 0 R "" 0
+    L slen sl $ raw
+    . ? = $ slen 0 R "" 0
+    L buf @1 from_str $ raw
+    L last @2 at $ buf - $ slen 1
+    . ? = $ last 10
+        ? gt $ slen 1
+            ? = @2 at $ buf - $ slen 2 13
+                R ss $ raw 0 - $ slen 2
+                R ss $ raw 0 - $ slen 1
+            R ""
+        0
+    $ raw
+
+// Prompt: Scan a quoted RFC 4180 CSV field in buf starting at pos after the opening quote, skipping "" escapes and returning the delimiter/EOF index after the closing quote, or -1 if unterminated or followed by non-comma characters.
+: scan_quoted_end:int buf:bytes blen:int pos:int
+    . ? = lt $ pos $ blen 0 R -1 0
+    L ch @2 at $ buf $ pos
+    ? = $ ch 34
+        L nxt + $ pos 1
+        . ? lt $ nxt $ blen
+            ? = @2 at $ buf $ nxt 34
+                R @3 scan_quoted_end $ buf $ blen + $ pos 2
+                0
+            0
+        . ? = $ nxt $ blen R $ nxt 0
+        . ? = @2 at $ buf $ nxt 44 R $ nxt 0
+        -1
+        @3 scan_quoted_end $ buf $ blen + $ pos 1
+
+// Prompt: Scan an unquoted CSV field in buf starting at pos until a comma or EOF, returning -1 if a quote byte is encountered.
+: scan_unquoted_end:int buf:bytes blen:int pos:int
+    . ? = lt $ pos $ blen 0 R $ pos 0
+    L ch @2 at $ buf $ pos
+    . ? = $ ch 44 R $ pos 0
+    . ? = $ ch 34 R -1 0
+    @3 scan_unquoted_end $ buf $ blen + $ pos 1
+
+// Prompt: Recursively count and validate RFC 4180 fields in buf from pos to blen, returning -1 on any syntax error.
+: count_fields_loop:int buf:bytes blen:int pos:int acc:int
+    . ? = $ pos $ blen R + $ acc 1 0
+    L ch @2 at $ buf $ pos
+    L end_pos ? = $ ch 34
+        @3 scan_quoted_end $ buf $ blen + $ pos 1
+        @3 scan_unquoted_end $ buf $ blen $ pos
+    . ? lt $ end_pos 0 R -1 0
+    . ? = $ end_pos $ blen R + $ acc 1 0
+    @4 count_fields_loop $ buf $ blen + $ end_pos 1 + $ acc 1
+
+// Prompt: Validate and count the fields in a stripped CSV row, returning 0 for an empty row or -1 for invalid syntax.
+: count_csv_fields:int row:str
+    L slen sl $ row
+    . ? = $ slen 0 R 0 0
+    L buf @1 from_str $ row
+    @4 count_fields_loop $ buf $ slen 0 0
+
+// Prompt: Extract and unescape a quoted CSV field in s starting at seg_start (just after the opening quote), collapsing "" pairs into " up to the closing quote.
+: unescape_quoted_loop:str s:str buf:bytes blen:int seg_start:int pos:int acc:str
+    . ? = lt $ pos $ blen 0 R $ acc 0
+    L ch @2 at $ buf $ pos
+    ? = $ ch 34
+        L chunk ss $ s $ seg_start - $ pos $ seg_start
+        L nxt + $ pos 1
+        ? lt $ nxt $ blen
+            ? = @2 at $ buf $ nxt 34
+                @6 unescape_quoted_loop $ s $ buf $ blen + $ pos 2 + $ pos 2 sc $ acc sc > chunk "\""
+                sc $ acc > chunk
+            sc $ acc > chunk
+        @6 unescape_quoted_loop $ s $ buf $ blen $ seg_start + $ pos 1 $ acc
+
+// Prompt: Populate CsvField rows in out by parsing each field of stripped CSV row s starting at pos and index idx, returning 0 on completion.
+: fill_fields_loop:int out:CsvField s:str buf:bytes blen:int pos:int idx:int
+    . ? = lt $ idx sl $ out 0 R 0 0
+    . ? = $ pos $ blen
+        . S $ out value $ idx ""
+        R 0
+        0
+    L ch @2 at $ buf $ pos
+    L end_pos ? = $ ch 34
+        @3 scan_quoted_end $ buf $ blen + $ pos 1
+        @3 scan_unquoted_end $ buf $ blen $ pos
+    L field_val ? = $ ch 34
+        @6 unescape_quoted_loop $ s $ buf $ blen + $ pos 1 + $ pos 1 ""
+        ss $ s $ pos - $ end_pos $ pos
+    . S $ out value $ idx > field_val
+    ? lt $ end_pos $ blen
+        @6 fill_fields_loop $ out $ s $ buf $ blen + $ end_pos 1 + $ idx 1
+        0
+
+// Prompt: Parse an RFC 4180 CSV row raw into a CsvField SoA instance (0 rows for empty input), setting err code 400 and returning 0 on null or malformed input.
+: parse_csv_row:CsvField raw:str
+    . ? = $ raw 0
+        . @2 fail 400 "csv: null input"
+        R 0
+        0
+    L cleaned @1 strip_row_eol $ raw
+    L cnt @1 count_csv_fields $ cleaned
+    . ? lt $ cnt 0
+        . @2 fail 400 "csv: malformed RFC 4180 row"
+        R 0
+        0
+    L out N CsvField $ cnt
+    . ? gt $ cnt 0
+        L buf @1 from_str $ cleaned
+        @6 fill_fields_loop $ out $ cleaned $ buf sl $ cleaned 0 0
+        0
+    . @0 clear
+    $ out
+
+// Prompt: Recursively JSON-escape special characters (", \, newline, CR, tab) in s from pos to blen into acc.
+: json_escape_loop:str s:str buf:bytes blen:int seg_start:int pos:int acc:str
+    . ? = lt $ pos $ blen 0 R sc $ acc ss $ s $ seg_start - $ pos $ seg_start 0
+    L ch @2 at $ buf $ pos
+    L esc match $ ch 5
+        34 "\\\""
+        92 "\\\\"
+        10 "\\n"
+        13 "\\r"
+        9 "\\t"
+        ""
+    ? gt sl $ esc 0
+        L chunk ss $ s $ seg_start - $ pos $ seg_start
+        @6 json_escape_loop $ s $ buf $ blen + $ pos 1 + $ pos 1 sc $ acc sc > chunk $ esc
+        @6 json_escape_loop $ s $ buf $ blen $ seg_start + $ pos 1 $ acc
+
+// Prompt: Wrap s in double quotes with JSON string escaping, returning "null" if s is null.
+: json_escape:str s:str
+    . ? = $ s 0 R "null" 0
+    L buf @1 from_str $ s
+    L inner @6 json_escape_loop $ s $ buf @1 len $ buf 0 0 ""
+    sc "\"" sc > inner "\""
+
+// Prompt: Recursively append JSON-escaped CsvField values from idx to total into acc and close the array with "]".
+: format_csv_json_loop:str fields:CsvField idx:int total:int acc:str
+    . ? = lt $ idx $ total 0 R sc $ acc "]" 0
+    L sep ? gt $ idx 0 ", " ""
+    L item @1 json_escape G $ fields value $ idx
+    @4 format_csv_json_loop $ fields + $ idx 1 $ total sc $ acc sc > sep > item
+
+// Prompt: Format a CsvField SoA instance as a spaced JSON string array, returning "[]" if null or empty.
+: format_csv_json:str fields:CsvField
+    . ? = $ fields 0 R "[]" 0
+    L total sl $ fields
+    . ? = $ total 0 R "[]" 0
+    @4 format_csv_json_loop $ fields 0 $ total "["
+
+// Prompt: Verify RFC 4180 CSV row parsing and JSON formatting on the embedded-newline/quoted example and edge cases, print the result to stdout, and return 0.
+: main:int
+    L input "101,\"Doe, \"\"The Boss\"\" John\",\"Line 1\nLine 2\",,42.50"
+    L row @1 parse_csv_row $ input
+    . ? = $ row 0 ! "valid CSV row failed to parse" 0
+    . ? = @0 code 0 0 ! "valid CSV parse should clear err code"
+    . ? = sl $ row 5 0 ! "expected 5 CSV fields"
+    . ? = G $ row value 0 "101" 0 ! "field 0 mismatch"
+    . ? = G $ row value 1 "Doe, \"The Boss\" John" 0 ! "field 1 mismatch"
+    . ? = G $ row value 2 "Line 1\nLine 2" 0 ! "field 2 mismatch"
+    . ? = G $ row value 3 "" 0 ! "field 3 mismatch"
+    . ? = G $ row value 4 "42.50" 0 ! "field 4 mismatch"
+    L formatted @1 format_csv_json $ row
+    L expected "[\"101\", \"Doe, \\\"The Boss\\\" John\", \"Line 1\\nLine 2\", \"\", \"42.50\"]"
+    . ? = $ formatted $ expected 0 ! sc "formatted CSV mismatch: " $ formatted
+
+    L empty_row @1 parse_csv_row ""
+    . ? = $ empty_row 0 ! "empty CSV row should return 0-row CsvField" 0
+    . ? = @1 format_csv_json > empty_row "[]" 0 ! "empty CSV JSON mismatch"
+
+    L edge_row @1 parse_csv_row "\"\"\"\",\"\",a,"
+    . ? = @1 format_csv_json > edge_row "[\"\\\"\", \"\", \"a\", \"\"]" 0 ! "trailing comma / quotes edge case failed"
+
+    L crlf_row @1 parse_csv_row "a,b\r\n"
+    . ? = @1 format_csv_json > crlf_row "[\"a\", \"b\"]" 0 ! "CRLF stripping failed"
+
+    . ? = @1 parse_csv_row "\"unclosed" 0 0 ! "unclosed quote should return 0"
+    . ? = @0 code 400 0 ! "unclosed quote should set err 400"
+    . ? = @1 parse_csv_row "\"a\"b,c" 0 0 ! "trailing text after quote should return 0"
+    . ? = @0 code 400 0 ! "trailing text after quote should set err 400"
+    . ? = @1 parse_csv_row "a\"b,c" 0 0 ! "quote in unquoted field should return 0"
+    . ? = @0 code 400 0 ! "quote in unquoted field should set err 400"
+
+    . ) @0 stdout sc "CSV JSON: " sc $ formatted "\n"
+    0

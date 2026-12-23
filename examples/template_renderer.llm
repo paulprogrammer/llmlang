@@ -1,0 +1,223 @@
+// Prompt: Write an llmlang program defining a VarEntry shape (key:str, val:str) that renders Mustache-style string templates supporting HTML-escaped {{key}} tags, raw {{{key}}} tags, piped filters (trim, upper, lower, quote), literal single braces, and empty-string fallback for missing keys, setting err 400 and returning 0 on unclosed tags, empty expressions, or unknown filters, with main verifying rendering, XSS escaping, and error handling.
+// template_renderer.llm
+// Mustache-style template parser and renderer with piped filters and HTML escaping
+
+I io stdout
+I err code
+I err fail
+I err clear
+I str fold
+I bytes from_str
+I bytes at
+I bytes len
+
+# VarEntry key:str val:str
+
+// Prompt: Return 1 if byte b is ASCII space, tab, carriage return, or newline, and 0 otherwise.
+: is_ws_byte:bool b:int
+    . ? = $ b 32 R 1 0
+    . ? = $ b 9 R 1 0
+    . ? = $ b 13 R 1 0
+    ? = $ b 10 1 0
+
+// Prompt: Recursively find the first non-whitespace byte index in buf starting at pos up to blen.
+: find_trim_start:int buf:bytes blen:int pos:int
+    . ? = lt $ pos $ blen 0 R $ blen 0
+    ? @1 is_ws_byte @2 at $ buf $ pos
+        @3 find_trim_start $ buf $ blen + $ pos 1
+        $ pos
+
+// Prompt: Recursively find the exclusive end index after the last non-whitespace byte in buf down to start_pos.
+: find_trim_end:int buf:bytes start_pos:int end_pos:int
+    . ? gt $ end_pos $ start_pos 0 R $ start_pos
+    ? @1 is_ws_byte @2 at $ buf - $ end_pos 1
+        @3 find_trim_end $ buf $ start_pos - $ end_pos 1
+        $ end_pos
+
+// Prompt: Trim leading and trailing ASCII whitespace from s, returning "" if s is null or all whitespace.
+: trim_ws:str s:str
+    . ? = $ s 0 R "" 0
+    L slen sl $ s
+    . ? = $ slen 0 R "" 0
+    L buf @1 from_str $ s
+    L start_i @3 find_trim_start $ buf $ slen 0
+    . ? = $ start_i $ slen R "" 0
+    L end_i @3 find_trim_end $ buf $ start_i $ slen
+    ss $ s $ start_i - $ end_i $ start_i
+
+// Prompt: Recursively convert ASCII lowercase letters 'a'..'z' in s/buf from pos to blen into uppercase in acc.
+: ascii_upper_loop:str s:str buf:bytes blen:int pos:int acc:str
+    . ? = lt $ pos $ blen 0 R $ acc 0
+    L ch @2 at $ buf $ pos
+    L piece ? lt $ ch 97 ss $ s $ pos 1
+        ? gt $ ch 122 ss $ s $ pos 1
+        match - $ ch 97 26
+            0 "A" 1 "B" 2 "C" 3 "D" 4 "E" 5 "F" 6 "G" 7 "H" 8 "I"
+            9 "J" 10 "K" 11 "L" 12 "M" 13 "N" 14 "O" 15 "P" 16 "Q" 17 "R"
+            18 "S" 19 "T" 20 "U" 21 "V" 22 "W" 23 "X" 24 "Y" 25 "Z"
+            ss $ s $ pos 1
+    @5 ascii_upper_loop $ s $ buf $ blen + $ pos 1 sc $ acc > piece
+
+// Prompt: Convert ASCII lowercase letters in s to uppercase, returning "" if s is null.
+: ascii_upper:str s:str
+    . ? = $ s 0 R "" 0
+    L buf @1 from_str $ s
+    @5 ascii_upper_loop $ s $ buf @1 len $ buf 0 ""
+
+// Prompt: Recursively HTML-escape &, <, >, ", and ' in s/buf from pos to blen using chunk slicing into acc.
+: html_escape_loop:str s:str buf:bytes blen:int seg_start:int pos:int acc:str
+    . ? = lt $ pos $ blen 0 R sc $ acc ss $ s $ seg_start - $ pos $ seg_start 0
+    L ch @2 at $ buf $ pos
+    L esc match $ ch 5
+        38 "&amp;"
+        60 "&lt;"
+        62 "&gt;"
+        34 "&quot;"
+        39 "&#39;"
+        ""
+    ? gt sl $ esc 0
+        L chunk ss $ s $ seg_start - $ pos $ seg_start
+        @6 html_escape_loop $ s $ buf $ blen + $ pos 1 + $ pos 1 sc $ acc sc > chunk $ esc
+        @6 html_escape_loop $ s $ buf $ blen $ seg_start + $ pos 1 $ acc
+
+// Prompt: Escape &, <, >, ", and ' characters in s as HTML entities, returning "" if s is null.
+: html_escape:str s:str
+    . ? = $ s 0 R "" 0
+    L buf @1 from_str $ s
+    @6 html_escape_loop $ s $ buf @1 len $ buf 0 0 ""
+
+// Prompt: Recursively escape backslash and double-quote characters in s/buf from pos to blen into acc.
+: quote_escape_loop:str s:str buf:bytes blen:int pos:int acc:str
+    . ? = lt $ pos $ blen 0 R $ acc 0
+    L ch @2 at $ buf $ pos
+    L piece ? = $ ch 92 "\\\\" ? = $ ch 34 "\\\"" ss $ s $ pos 1
+    @5 quote_escape_loop $ s $ buf $ blen + $ pos 1 sc $ acc > piece
+
+// Prompt: Wrap s in double quotes with backslash and quote escaping, returning "\"\"" if s is null.
+: quote_wrap:str s:str
+    . ? = $ s 0 R "\"\"" 0
+    L buf @1 from_str $ s
+    L inner @5 quote_escape_loop $ s $ buf @1 len $ buf 0 ""
+    sc "\"" sc > inner "\""
+
+// Prompt: Recursively search vars from idx to total for a VarEntry matching key_name, returning its value or "" if absent.
+: lookup_var_loop:str vars:VarEntry key_name:str idx:int total:int
+    . ? = lt $ idx $ total 0 R "" 0
+    ? = G $ vars key $ idx $ key_name
+        G $ vars val $ idx
+        @4 lookup_var_loop $ vars $ key_name + $ idx 1 $ total
+
+// Prompt: Look up key_name in VarEntry SoA instance vars, returning "" if vars is null or key_name is not found.
+: lookup_var:str vars:VarEntry key_name:str
+    . ? = $ vars 0 R "" 0
+    @4 lookup_var_loop $ vars $ key_name 0 sl $ vars
+
+// Prompt: Apply a single named filter (trim, upper, lower, or quote) to val, setting err 400 and returning 0 if the filter name is unknown.
+: apply_filter:str val:str fname:str
+    match $ fname 4
+        "trim" @1 trim_ws $ val
+        "upper" @1 ascii_upper $ val
+        "lower" @2 fold $ val 1
+        "quote" @1 quote_wrap $ val
+        . @2 fail 400 sc "template: unknown filter '" sc $ fname "'"
+        0
+
+// Prompt: Recursively count '|' delimiters in buf[pos..blen].
+: count_pipes_loop:int buf:bytes blen:int pos:int acc:int
+    . ? = lt $ pos $ blen 0 R $ acc 0
+    L hit ? = @2 at $ buf $ pos 124 1 0
+    @4 count_pipes_loop $ buf $ blen + $ pos 1 + $ acc > hit
+
+// Prompt: Recursively apply pipe-delimited filters in expr from idx to total to val, returning 0 with err 400 if any filter is empty or unknown.
+: apply_pipeline_loop:str expr:str idx:int total:int val:str
+    . ? = lt $ idx $ total 0 R $ val 0
+    L f_raw @1 trim_ws sp $ expr "|" $ idx
+    . ? = sl $ f_raw 0
+        . @2 fail 400 "template: empty filter in pipeline"
+        R 0
+        0
+    L next_val @2 apply_filter $ val $ f_raw
+    . ? = $ next_val 0 R 0 0
+    @4 apply_pipeline_loop $ expr + $ idx 1 $ total > next_val
+
+// Prompt: Evaluate a tag expression ("key" or "key | filter1 | filter2") against vars, returning 0 with err 400 on empty tag or invalid filter.
+: eval_tag_expr:str expr_raw:str vars:VarEntry
+    L expr @1 trim_ws $ expr_raw
+    . ? = sl $ expr 0
+        . @2 fail 400 "template: empty tag expression"
+        R 0
+        0
+    L buf @1 from_str $ expr
+    L pipes @4 count_pipes_loop $ buf sl $ expr 0 0
+    L var_key @1 trim_ws sp $ expr "|" 0
+    . ? = sl $ var_key 0
+        . @2 fail 400 "template: missing variable name in tag"
+        R 0
+        0
+    L base_val @2 lookup_var $ vars $ var_key
+    @4 apply_pipeline_loop $ expr 1 + $ pipes 1 > base_val
+
+// Prompt: Recursively render template tmpl from pos to tlen using vars into acc, handling {{{raw}}} and {{escaped}} tags and literal single braces, returning 0 with err 400 on syntax or filter errors.
+: render_template_loop:str tmpl:str tlen:int pos:int vars:VarEntry acc:str
+    . ? = lt $ pos $ tlen 0 R $ acc 0
+    L open_idx sf ss $ tmpl $ pos - $ tlen $ pos "{{"
+    . ? lt $ open_idx 0 R sc $ acc ss $ tmpl $ pos - $ tlen $ pos 0
+    L abs_open + $ pos $ open_idx
+    L prefix ss $ tmpl $ pos $ open_idx
+    L buf @1 from_str $ tmpl
+    L is_raw ? lt + $ abs_open 2 $ tlen
+        ? = @2 at $ buf + $ abs_open 2 123 1 0
+        0
+    L body_start + $ abs_open ? $ is_raw 3 2
+    L close_tok ? $ is_raw "}}}" "}}"
+    L close_rel sf ss $ tmpl $ body_start - $ tlen $ body_start $ close_tok
+    . ? lt $ close_rel 0
+        . @2 fail 400 "template: unclosed tag"
+        R 0
+        0
+    L inner ss $ tmpl $ body_start $ close_rel
+    L rendered @2 eval_tag_expr > inner $ vars
+    . ? = $ rendered 0 R 0 0
+    L emitted ? $ is_raw $ rendered @1 html_escape $ rendered
+    L next_pos + $ body_start + $ close_rel ? $ is_raw 3 2
+    @5 render_template_loop $ tmpl $ tlen $ next_pos $ vars sc $ acc sc > prefix > emitted
+
+// Prompt: Render a Mustache-style template tmpl against VarEntry SoA vars, setting err 400 and returning 0 on null template or invalid tag syntax/filters.
+: render_template:str tmpl:str vars:VarEntry
+    . ? = $ tmpl 0
+        . @2 fail 400 "template: null template"
+        R 0
+        0
+    . @0 clear
+    @5 render_template_loop $ tmpl sl $ tmpl 0 $ vars ""
+
+// Prompt: Verify template rendering with filters, HTML escaping, raw interpolation, missing keys, literal braces, and malformed-tag 400 errors, printing the rendered output to stdout and returning 0.
+: main:int
+    L vars N VarEntry 4
+    . S $ vars key 0 "name"
+    . S $ vars val 0 "  Ada Lovelace  "
+    . S $ vars key 1 "role"
+    . S $ vars val 1 "lead"
+    . S $ vars key 2 "bio"
+    . S $ vars val 2 "<script>alert(\"hi\")</script>"
+    . S $ vars key 3 "badge"
+    . S $ vars val 3 "<b>PRO</b>"
+
+    L tmpl "Hi {{ name | trim }} ({{ role | upper }}): {{ bio }} {{{ badge }}} tag={{{ name | trim | quote }}} json={ok} miss={{ missing }}"
+    L out @2 render_template $ tmpl $ vars
+    . ? = $ out 0 ! "valid template failed to render" 0
+    . ? = @0 code 0 0 ! "valid render should clear err code"
+    L exp "Hi Ada Lovelace (LEAD): &lt;script&gt;alert(&quot;hi&quot;)&lt;/script&gt; <b>PRO</b> tag=\"Ada Lovelace\" json={ok} miss="
+    . ? = $ out $ exp 0 ! sc "template output mismatch: " $ out
+
+    . ? = @2 render_template "Hello {{name" $ vars 0 0 ! "unclosed {{ should return 0"
+    . ? = @0 code 400 0 ! "unclosed {{ should set err 400"
+    . ? = @2 render_template "{{{badge}}" $ vars 0 0 ! "unclosed {{{ should return 0"
+    . ? = @0 code 400 0 ! "unclosed {{{ should set err 400"
+    . ? = @2 render_template "{{   }}" $ vars 0 0 ! "empty tag should return 0"
+    . ? = @0 code 400 0 ! "empty tag should set err 400"
+    . ? = @2 render_template "{{ name | bogus }}" $ vars 0 0 ! "unknown filter should return 0"
+    . ? = @0 code 400 0 ! "unknown filter should set err 400"
+
+    . ) @0 stdout sc "Rendered: " sc $ out "\n"
+    0

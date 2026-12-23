@@ -1,0 +1,118 @@
+// Prompt: Write an llmlang program defining a BasisPool shape (qty:int, total_cost:money, total_bought:money, realized_cogs:money) that implements weighted average cost basis tracking across interleaved buy lots and partial/full sales using pool-ratio COGS settlement (book remaining cost directly on final sale), guaranteeing realized_cogs + remaining_total_cost == total_bought at every step, with main verifying naive rounded-avg drift, liquidation conservation, multi-lot sequence, and err 400 cases.
+// money_cost_basis.llm
+// Weighted average cost basis with exact pool-ratio COGS conservation
+
+I io stdout
+I err code
+I err fail
+I err clear
+
+# BasisPool qty:int total_cost:money total_bought:money realized_cogs:money
+
+// Prompt: Round non-negative integer division numer / denom half-away-from-zero.
+: round_div_half_up_pos:int numer:int denom:int
+    L q / $ numer $ denom
+    L r % $ numer $ denom
+    ? lt * $ r 2 $ denom $ q + $ q 1
+
+// Prompt: Allocate and return a fresh zero-initialized 1-row BasisPool SoA instance.
+: new_basis_pool:BasisPool
+    L p N BasisPool 1
+    . S $ p qty 0 0
+    . S $ p total_cost 0 0
+    . S $ p total_bought 0 0
+    . S $ p realized_cogs 0 0
+    $ p
+
+// Prompt: Record a purchase lot of buy_qty > 0 units at non-negative cent-quantized unit_price into pool, returning 1 on success or 0 with err 400 on invalid input.
+: buy_lot:int pool:BasisPool buy_qty:int unit_price:money
+    . ? = $ pool 0 R @2 fail 400 "basis: null pool" 0
+    . ? lt $ buy_qty 1 R @2 fail 400 "basis: buy_qty must be > 0" 0
+    . ? lt $ unit_price 0 R @2 fail 400 "basis: unit_price must be >= 0" 0
+    . ? = % $ unit_price 100 0 0 R @2 fail 400 "basis: unit_price must be whole cents"
+    L lot_cost * $ unit_price $ buy_qty
+    . S $ pool qty 0 + G $ pool qty 0 $ buy_qty
+    . S $ pool total_cost 0 💰+ G $ pool total_cost 0 $ lot_cost
+    . S $ pool total_bought 0 💰+ G $ pool total_bought 0 $ lot_cost
+    . @0 clear
+    1
+
+// Prompt: Compute the 4-decimal money weighted average unit cost of pool, returning 0 if pool is null or empty.
+: avg_unit_cost_e4:money pool:BasisPool
+    . ? = $ pool 0 R 0 0
+    L q G $ pool qty 0
+    . ? lt $ q 1 R 0 0
+    @2 round_div_half_up_pos G $ pool total_cost 0 $ q
+
+// Prompt: Sell sell_qty units from pool using pool-ratio weighted average COGS (absorbing full remaining total_cost on liquidation so conservation always holds), returning COGS or 0 with err 400 on invalid quantity.
+: sell_weighted_avg:money pool:BasisPool sell_qty:int
+    . ? = $ pool 0 R @2 fail 400 "basis: null pool" 0
+    . ? lt $ sell_qty 1 R @2 fail 400 "basis: sell_qty must be > 0" 0
+    L rem_qty G $ pool qty 0
+    . ? gt $ sell_qty $ rem_qty R @2 fail 400 "basis: sell_qty exceeds pool qty" 0
+    L rem_cost G $ pool total_cost 0
+    L cogs ? = $ sell_qty $ rem_qty
+        $ rem_cost
+        L rem_c / $ rem_cost 100
+        * @2 round_div_half_up_pos * $ rem_c $ sell_qty $ rem_qty 100
+    . S $ pool qty 0 - $ rem_qty $ sell_qty
+    . S $ pool total_cost 0 💰- $ rem_cost $ cogs
+    . S $ pool realized_cogs 0 💰+ G $ pool realized_cogs 0 $ cogs
+    . @0 clear
+    $ cogs
+
+// Prompt: Return 1 if realized_cogs + total_cost == total_bought holds for pool, and 0 otherwise.
+: check_conservation:bool pool:BasisPool
+    . ? = $ pool 0 R 0 0
+    = 💰+ G $ pool realized_cogs 0 G $ pool total_cost 0 G $ pool total_bought 0
+
+// Prompt: Compute naive COGS by multiplying a pre-rounded cent unit cost by sell_qty (for comparison against pool-ratio COGS).
+: naive_sell_cogs:money avg_cents_rounded:money sell_qty:int
+    * $ avg_cents_rounded $ sell_qty
+
+// Prompt: Verify naive rounded-average drift vs exact pool-ratio COGS conservation across partial liquidations and interleaved multi-lot trades, plus err 400 checks.
+: main:int
+    L p1 @0 new_basis_pool
+    . @3 buy_lot $ p1 10 💰10.00
+    . @3 buy_lot $ p1 20 💰12.50
+    . ? = G $ p1 total_cost 0 💰350.00 0 ! "initial total_cost mismatch"
+
+    L naive_total 💰+ 💰+ @2 naive_sell_cogs 💰11.67 10 @2 naive_sell_cogs 💰11.67 10 @2 naive_sell_cogs 💰11.67 10
+    . ? = $ naive_total 💰350.10 0 ! "naive rounded avg total mismatch"
+
+    L s1 @2 sell_weighted_avg $ p1 10
+    . ? = @1 check_conservation $ p1 1 0 ! "conservation failed after s1"
+    L s2 @2 sell_weighted_avg $ p1 10
+    . ? = @1 check_conservation $ p1 1 0 ! "conservation failed after s2"
+    L s3 @2 sell_weighted_avg $ p1 10
+    . ? = @1 check_conservation $ p1 1 0 ! "conservation failed after s3"
+    . ? = $ s1 💰116.67 0 ! "s1 COGS mismatch"
+    . ? = $ s2 💰116.67 0 ! "s2 COGS mismatch"
+    . ? = $ s3 💰116.66 0 ! "s3 liquidation COGS mismatch"
+    . ? = G $ p1 realized_cogs 0 💰350.00 0 ! "realized_cogs sum mismatch"
+    . ? = G $ p1 total_cost 0 💰0.00 0 ! "remaining total_cost should be 0.00"
+
+    L p2 @0 new_basis_pool
+    . @3 buy_lot $ p2 10 💰10.00
+    . @3 buy_lot $ p2 20 💰12.50
+    . @2 sell_weighted_avg $ p2 7
+    . ? = @1 check_conservation $ p2 1 0 ! "p2 conservation failed after sell 7"
+    . @3 buy_lot $ p2 15 💰14.00
+    . ? = @1 check_conservation $ p2 1 0 ! "p2 conservation failed after buy 15"
+    . @2 sell_weighted_avg $ p2 18
+    . ? = @1 check_conservation $ p2 1 0 ! "p2 conservation failed after sell 18"
+    . @2 sell_weighted_avg $ p2 20
+    . ? = @1 check_conservation $ p2 1 0 ! "p2 conservation failed after final sell 20"
+    . ? = G $ p2 realized_cogs 0 💰560.00 0 ! "p2 total realized_cogs mismatch"
+    . ? = G $ p2 total_cost 0 💰0.00 0 ! "p2 final total_cost should be 0.00"
+
+    . ? = @2 sell_weighted_avg $ p2 1 0 0 ! "oversell should fail"
+    . ? = @0 code 400 0 ! "oversell should set err 400"
+    . ? = @3 buy_lot $ p2 0 💰10.00 0 0 ! "zero qty buy should fail"
+    . ? = @0 code 400 0 ! "zero qty buy should set err 400"
+    . ? = @3 buy_lot $ p2 5 💰-1.00 0 0 ! "negative price buy should fail"
+    . ? = @0 code 400 0 ! "negative price buy should set err 400"
+
+    . ) @0 stdout sc "Pool $350/30 sales: [" sc 💰str $ s1 sc ", " sc 💰str $ s2 sc ", " sc 💰str $ s3 sc "] (naive=" sc 💰str $ naive_total ")\n"
+    . ) @0 stdout sc "Multi-lot realized COGS=" sc 💰str G $ p2 realized_cogs 0 sc ", remaining=" sc 💰str G $ p2 total_cost 0 "\n"
+    0
