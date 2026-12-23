@@ -1,0 +1,104 @@
+// Prompt: Write an llmlang program implementing lossless ASCII Run-Length Encoding (rle_encode) and decoding (rle_decode) using decimal counts and backslash escapes for digits and backslashes, returning "" with err code 400 on malformed encodings and verifying normal, escaped, empty, and error cases in main.
+
+I io stdout
+I err code
+I err fail
+I err clear
+I bytes from_str
+I bytes at
+I bytes len
+
+// Prompt: Return 1 if byte b is an ASCII decimal digit ('0'..'9'), and 0 otherwise.
+: is_digit_byte:bool b:int
+    ? lt $ b 48 0 ? lt $ b 58 1 0
+
+// Prompt: Format the byte at raw[pos] for RLE output, escaping backslash (92) and digits ('0'..'9') with a leading backslash.
+: esc_rle_char:str raw:str pos:int b:int
+    L ch ss $ raw $ pos 1
+    . ? = $ b 92 R sc "\\" $ ch 0
+    ? @1 is_digit_byte $ b sc "\\" $ ch $ ch
+
+// Prompt: Recursively count consecutive occurrences of byte target starting at buf[pos..blen].
+: count_run:int buf:bytes blen:int pos:int target:int
+    . ? = lt $ pos $ blen 0 R 0 0
+    . ? = @2 at $ buf $ pos $ target 0 R 0
+    + 1 @4 count_run $ buf $ blen + $ pos 1 $ target
+
+// Prompt: Recursively encode maximal character runs from raw/buf starting at pos into acc.
+: rle_encode_loop:str raw:str buf:bytes blen:int pos:int acc:str
+    . ? = lt $ pos $ blen 0 R $ acc 0
+    L b @2 at $ buf $ pos
+    L run @4 count_run $ buf $ blen $ pos $ b
+    L esc @3 esc_rle_char $ raw $ pos $ b
+    @5 rle_encode_loop $ raw $ buf $ blen + $ pos $ run sc sc > acc str $ run > esc
+
+// Prompt: Run-length encode ASCII string raw using decimal run counts and backslash escaping, returning "" with err code 400 if raw is null.
+: rle_encode:str raw:str
+    . ? = $ raw 0 . @2 fail 400 "rle_encode: null input" R "" 0
+    . @0 clear
+    L buf @1 from_str $ raw
+    @5 rle_encode_loop $ raw $ buf @1 len $ buf 0 ""
+
+// Prompt: Recursively concatenate cnt copies of single-character string ch onto acc.
+: repeat_char:str ch:str cnt:int acc:str
+    . ? lt $ cnt 1 R $ acc 0
+    @3 repeat_char $ ch - $ cnt 1 sc > acc $ ch
+
+// Prompt: Recursively find the end index >= pos of consecutive ASCII digit bytes in buf[pos..blen].
+: scan_digits_end:int buf:bytes blen:int pos:int
+    . ? = lt $ pos $ blen 0 R $ pos 0
+    ? @1 is_digit_byte @2 at $ buf $ pos @3 scan_digits_end $ buf $ blen + $ pos 1 $ pos
+
+// Prompt: Recursively accumulate non-negative decimal integer from buf[pos..end_p] into acc.
+: parse_uint_slice:int buf:bytes pos:int end_p:int acc:int
+    . ? = lt $ pos $ end_p 0 R $ acc 0
+    @4 parse_uint_slice $ buf + $ pos 1 $ end_p + * $ acc 10 - @2 at $ buf $ pos 48
+
+// Prompt: Decode a single backslash-escaped byte at esc_pos in enc/buf, advancing via rle_decode_loop or failing with err code 400.
+: rle_decode_escaped:str enc:str buf:bytes blen:int esc_pos:int cnt:int acc:str
+    . ? = lt $ esc_pos $ blen 0 . @2 fail 400 "rle_decode: dangling backslash" R "" 0
+    L b @2 at $ buf $ esc_pos
+    L ok | = $ b 92 @1 is_digit_byte $ b
+    . ? $ ok 0 . @2 fail 400 "rle_decode: invalid escape sequence" R ""
+    @5 rle_decode_loop $ enc $ buf $ blen + $ esc_pos 1 @3 repeat_char ss $ enc $ esc_pos 1 $ cnt $ acc
+
+// Prompt: Recursively decode RLE tokens (<count><char-or-escape>) from enc/buf starting at pos into acc, returning "" on syntax errors.
+: rle_decode_loop:str enc:str buf:bytes blen:int pos:int acc:str
+    . ? = lt $ pos $ blen 0 R $ acc 0
+    L end_p @3 scan_digits_end $ buf $ blen $ pos
+    . ? = $ end_p $ pos . @2 fail 400 "rle_decode: expected run count" R "" 0
+    L cnt @4 parse_uint_slice $ buf $ pos $ end_p 0
+    . ? lt $ cnt 1 . @2 fail 400 "rle_decode: count must be >= 1" R "" 0
+    . ? = lt $ end_p $ blen 0 . @2 fail 400 "rle_decode: unexpected end after count" R "" 0
+    L b1 @2 at $ buf $ end_p
+    ? = $ b1 92
+        @6 rle_decode_escaped $ enc $ buf $ blen + $ end_p 1 $ cnt $ acc
+        @5 rle_decode_loop $ enc $ buf $ blen + $ end_p 1 @3 repeat_char ss $ enc $ end_p 1 $ cnt $ acc
+
+// Prompt: Decode an escaped RLE string back to the original ASCII string, setting err code 400 and returning "" on malformed encodings.
+: rle_decode:str enc:str
+    . ? = $ enc 0 . @2 fail 400 "rle_decode: null input" R "" 0
+    . @0 clear
+    L buf @1 from_str $ enc
+    @5 rle_decode_loop $ enc $ buf @1 len $ buf 0 ""
+
+// Prompt: Verify RLE encoding, backslash-escaped digits/backslashes, empty string, and malformed input err 400 handling, returning 0.
+: main:int
+    . ? = @1 rle_encode "" "" 0 ! "encode empty failed"
+    . ? = @1 rle_decode "" "" 0 ! "decode empty failed"
+    . ? = @1 rle_encode "aaabccccdd" "3a1b4c2d" 0 ! "encode aaabccccdd failed"
+    . ? = @1 rle_decode "3a1b4c2d" "aaabccccdd" 0 ! "decode 3a1b4c2d failed"
+    L esc_raw "11122\\\\3"
+    L esc_enc @1 rle_encode $ esc_raw
+    . ? = $ esc_enc "3\\12\\22\\\\1\\3" 0 ! sc "encode escaped mismatch: " $ esc_enc
+    . ? = @1 rle_decode $ esc_enc $ esc_raw 0 ! "roundtrip escaped failed"
+    . ? = @1 rle_decode "abc" "" 0 ! "missing count should fail"
+    . ? = @0 code 400 0 ! "missing count should set err 400"
+    . ? = @1 rle_decode "0a" "" 0 ! "zero count should fail"
+    . ? = @0 code 400 0 ! "zero count should set err 400"
+    . ? = @1 rle_decode "4\\" "" 0 ! "dangling backslash should fail"
+    . ? = @0 code 400 0 ! "dangling backslash should set err 400"
+    . ? = @1 rle_decode "4\\x" "" 0 ! "bad escape should fail"
+    . ? = @0 code 400 0 ! "bad escape should set err 400"
+    . ) @0 stdout sc "rle(11122\\\\3)=" sc > esc_enc "\n"
+    0

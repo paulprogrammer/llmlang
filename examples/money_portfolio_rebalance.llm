@@ -1,0 +1,94 @@
+// Prompt: Write an llmlang program implementing portfolio valuation, holding weights, and target-weight share rebalancing over a Holding shape using 💰* and 💰/, validating positive prices and weights summing to 💰1.0000 with err 400 and verifying deltas and near-zero net trade cash in main.
+
+I io stdout
+I err code
+I err fail
+I err clear
+
+# Holding sym:str shares:money price:money target_w:money trade_shares:money
+
+// Prompt: Recursively validate Holding rows idx..cnt-1 (shares >= 0, price > 0, target_w >= 0) and accumulate 💰* shares price, returning 💰-1.00 on invalid data.
+: validate_and_total_loop:money pf:Holding cnt:int idx:int acc:money
+    . ? = lt $ idx $ cnt 0 R $ acc 0
+    L sh G $ pf shares $ idx
+    L px G $ pf price $ idx
+    L tw G $ pf target_w $ idx
+    . ? | lt $ sh 💰0.00 | = gt $ px 💰0.00 0 lt $ tw 💰0.00 R 💰-1.00 0
+    @4 validate_and_total_loop $ pf $ cnt + $ idx 1 💰+ $ acc 💰* $ sh $ px
+
+// Prompt: Recursively sum target_w across Holding rows idx..cnt-1 into acc.
+: sum_targets_loop:money pf:Holding cnt:int idx:int acc:money
+    . ? = lt $ idx $ cnt 0 R $ acc 0
+    @4 sum_targets_loop $ pf $ cnt + $ idx 1 💰+ $ acc G $ pf target_w $ idx
+
+// Prompt: Compute a position's portfolio weight 💰/ (💰* shares price) total_val, returning 💰0.00 with err 400 on negative shares or non-positive price/total_val.
+: holding_weight:money shares:money price:money total_val:money
+    . ? lt $ shares 💰0.00 . @2 fail 400 "portfolio: negative shares" R 💰0.00 0
+    . ? & gt $ price 💰0.00 gt $ total_val 💰0.00 0 . @2 fail 400 "portfolio: price and total_val must be positive" R 💰0.00
+    . @0 clear
+    💰/ 💰* $ shares $ price $ total_val
+
+// Prompt: Recursively populate trade_shares[idx] as 💰- (💰/ (💰* total_val target_w) price) cur_shares for rows idx..cnt-1.
+: rebalance_loop:int pf:Holding cnt:int idx:int total_val:money
+    . ? = lt $ idx $ cnt 0 R 0 0
+    L target_val 💰* $ total_val G $ pf target_w $ idx
+    L target_sh 💰/ $ target_val G $ pf price $ idx
+    . S $ pf trade_shares $ idx 💰- $ target_sh G $ pf shares $ idx
+    @4 rebalance_loop $ pf $ cnt + $ idx 1 $ total_val
+
+// Prompt: Validate portfolio pf (non-empty, positive total value, target_w summing to 💰1.0000), compute rebalance trades, and return total value or 💰0.00 with err 400.
+: rebalance_portfolio:money pf:Holding
+    . ? = $ pf 0 . @2 fail 400 "portfolio: null holding list" R 💰0.00 0
+    L cnt sl $ pf
+    . ? lt $ cnt 1 . @2 fail 400 "portfolio: empty holding list" R 💰0.00 0
+    L total_val @4 validate_and_total_loop $ pf $ cnt 0 💰0.00
+    . ? gt $ total_val 💰0.00 0 . @2 fail 400 "portfolio: invalid row or zero value" R 💰0.00
+    L w_sum @4 sum_targets_loop $ pf $ cnt 0 💰0.00
+    . ? = $ w_sum 💰1.0000 0 . @2 fail 400 "portfolio: target weights must sum to 1.0000" R 💰0.00
+    . @0 clear
+    . @4 rebalance_loop $ pf $ cnt 0 $ total_val
+    R $ total_val
+
+// Prompt: Recursively compute net cash impact sum(💰* trade_shares price) across Holding rows idx..cnt-1.
+: net_trade_cash_loop:money pf:Holding cnt:int idx:int acc:money
+    . ? = lt $ idx $ cnt 0 R $ acc 0
+    L leg 💰* G $ pf trade_shares $ idx G $ pf price $ idx
+    @4 net_trade_cash_loop $ pf $ cnt + $ idx 1 💰+ $ acc $ leg
+
+// Prompt: Verify 3-asset portfolio valuation, initial weights, rebalance share deltas, near-zero net cash flow, and err 400 rejections, returning 0.
+: main:int
+    L pf N Holding 3
+    . S $ pf sym 0 "VTI"
+    . S $ pf shares 0 💰20.0000
+    . S $ pf price 0 💰250.00
+    . S $ pf target_w 0 💰0.6000
+    . S $ pf sym 1 "VXUS"
+    . S $ pf shares 1 💰50.0000
+    . S $ pf price 1 💰60.00
+    . S $ pf target_w 1 💰0.2500
+    . S $ pf sym 2 "BND"
+    . S $ pf shares 2 💰25.0000
+    . S $ pf price 2 💰80.00
+    . S $ pf target_w 2 💰0.1500
+
+    L tv @1 rebalance_portfolio $ pf
+    . ? = $ tv 💰10000.00 0 ! "total_val != 10000.00"
+    . ? = @3 holding_weight G $ pf shares 0 G $ pf price 0 $ tv 💰0.5000 0 ! "VTI weight != 0.50"
+    . ? = @3 holding_weight G $ pf shares 1 G $ pf price 1 $ tv 💰0.3000 0 ! "VXUS weight != 0.30"
+    . ? = @3 holding_weight G $ pf shares 2 G $ pf price 2 $ tv 💰0.2000 0 ! "BND weight != 0.20"
+    . ? = G $ pf trade_shares 0 💰4.0000 0 ! "VTI trade_shares != 4.0000"
+    . ? = G $ pf trade_shares 1 💰-8.3334 0 ! "VXUS trade_shares != -8.3334"
+    . ? = G $ pf trade_shares 2 💰-6.2500 0 ! "BND trade_shares != -6.2500"
+    L net_cash @4 net_trade_cash_loop $ pf 3 0 💰0.00
+    . ? = $ net_cash 💰-0.0040 0 ! "net_trade_cash != -0.0040"
+
+    . S $ pf target_w 2 💰0.0500
+    . ? = @1 rebalance_portfolio $ pf 💰0.00 0 ! "bad weights sum must fail"
+    . ? = @0 code 400 0 ! "bad weights sum must set err 400"
+    . S $ pf target_w 2 💰0.1500
+    . S $ pf price 1 💰0.00
+    . ? = @1 rebalance_portfolio $ pf 💰0.00 0 ! "zero price must fail"
+    . ? = @0 code 400 0 ! "zero price must set err 400"
+
+    . ) @0 stdout sc "total=" sc 💰str $ tv sc " VTI_delta=" sc 💰str G $ pf trade_shares 0 sc " net_cash=" sc 💰str $ net_cash "\n"
+    0

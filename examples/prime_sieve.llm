@@ -1,0 +1,106 @@
+// Prompt: Write an llmlang program implementing a Sieve of Eratosthenes over an SoA Sieve shape, prime counting, an independent trial-division primality cross-check, and prime factorization formatting, setting err code 400 on invalid inputs and verifying all cases in main.
+
+I io stdout
+I err code
+I err fail
+I err clear
+
+# Sieve prime:bool
+
+// Prompt: Recursively initialize Sieve rows idx..=lim with 0 and 1 marked non-prime (0) and >= 2 marked prime (1).
+: init_sieve_loop:int sv:Sieve lim:int idx:int
+    . ? gt $ idx $ lim R 0 0
+    . S $ sv prime $ idx ? lt $ idx 2 0 1
+    @3 init_sieve_loop $ sv $ lim + $ idx 1
+
+// Prompt: Recursively mark composite multiples mult, mult+p, ... <= lim as non-prime (0) in Sieve sv.
+: mark_multiples_loop:int sv:Sieve lim:int p:int mult:int
+    . ? gt $ mult $ lim R 0 0
+    . S $ sv prime $ mult 0
+    @4 mark_multiples_loop $ sv $ lim $ p + $ mult $ p
+
+// Prompt: Recursively advance candidate divisor p while p*p <= lim, clearing multiples of each prime p.
+: sieve_outer_loop:int sv:Sieve lim:int p:int
+    . ? gt * $ p $ p $ lim R 0 0
+    . ? G $ sv prime $ p @4 mark_multiples_loop $ sv $ lim $ p * $ p $ p 0
+    @3 sieve_outer_loop $ sv $ lim + $ p 1
+
+// Prompt: Construct and populate a Sieve of Eratosthenes up to limit lim, returning 0 with err code 400 if lim < 0.
+: build_sieve:Sieve lim:int
+    . ? lt $ lim 0 . @2 fail 400 "build_sieve: limit must be >= 0" R 0 0
+    . @0 clear
+    L sv N Sieve + $ lim 1
+    . @3 init_sieve_loop $ sv $ lim 0
+    . @3 sieve_outer_loop $ sv $ lim 2
+    R $ sv
+
+// Prompt: Recursively count prime entries in Sieve sv from idx..=lim into acc.
+: count_primes_loop:int sv:Sieve lim:int idx:int acc:int
+    . ? gt $ idx $ lim R $ acc 0
+    @4 count_primes_loop $ sv $ lim + $ idx 1 + $ acc ? G $ sv prime $ idx 1 0
+
+// Prompt: Recursively verify every entry 0..=lim in Sieve sv matches is_prime_trial(idx), and test odd divisors from d upward.
+: is_prime_trial_loop:bool n:int d:int
+    . ? gt * $ d $ d $ n R 1 0
+    . ? = % $ n $ d 0 R 0 0
+    @2 is_prime_trial_loop $ n + $ d 2
+
+// Prompt: Return 1 if n is prime via trial division and 0 otherwise (handling n < 2 and even numbers cleanly).
+: is_prime_trial:bool n:int
+    . ? lt $ n 2 R 0 0
+    . ? = $ n 2 R 1 0
+    . ? = % $ n 2 0 R 0 0
+    @2 is_prime_trial_loop $ n 3
+
+// Prompt: Recursively assert every entry idx..=lim in Sieve sv matches is_prime_trial(idx), panicking on mismatch.
+: verify_sieve_loop:int sv:Sieve lim:int idx:int
+    . ? gt $ idx $ lim R 0 0
+    . ? = G $ sv prime $ idx @1 is_prime_trial $ idx 0 ! sc "sieve mismatch at " str $ idx
+    @3 verify_sieve_loop $ sv $ lim + $ idx 1
+
+// Prompt: Recursively divide out factor d from rem and return the resulting exponent added to acc.
+: factor_exp:int rem:int d:int acc:int
+    ? = % $ rem $ d 0 @3 factor_exp / $ rem $ d $ d + $ acc 1 $ acc
+
+// Prompt: Recursively divide out all copies of factor d from rem and return the remaining quotient.
+: factor_div_all:int rem:int d:int
+    ? = % $ rem $ d 0 @2 factor_div_all / $ rem $ d $ d $ rem
+
+// Prompt: Recursively build canonical prime factorization string p1^e1 * p2^e2 for rem using trial divisor d into acc.
+: factorize_loop:str rem:int d:int acc:str
+    . ? = $ rem 1 R $ acc 0
+    . ? gt * $ d $ d $ rem
+        R ? = sl $ acc 0 str $ rem sc sc $ acc " * " str $ rem 0
+    L next_d ? = $ d 2 3 + $ d 2
+    . ? = % $ rem $ d 0 0 R @3 factorize_loop $ rem $ next_d $ acc
+    L e @3 factor_exp $ rem $ d 0
+    L next_rem @2 factor_div_all $ rem $ d
+    L term ? = $ e 1 str $ d sc str $ d sc "^" str $ e
+    L next_acc ? = sl $ acc 0 $ term sc sc $ acc " * " $ term
+    @3 factorize_loop $ next_rem $ next_d > next_acc
+
+// Prompt: Format the prime factorization of integer n >= 1 ("1" for 1), returning "" with err code 400 if n < 1.
+: factorize:str n:int
+    . ? lt $ n 1 . @2 fail 400 "factorize: n must be >= 1" R "" 0
+    . @0 clear
+    . ? = $ n 1 R "1" 0
+    @3 factorize_loop $ n 2 ""
+
+// Prompt: Verify prime sieve counts up to 200, trial-division agreement, factorizations, and invalid input err 400 handling, returning 0.
+: main:int
+    L sv200 @1 build_sieve 200
+    . ? = $ sv200 0 ! "build_sieve(200) failed" 0
+    . @3 verify_sieve_loop $ sv200 200 0
+    . ? = @4 count_primes_loop $ sv200 10 0 0 4 0 ! "pi(10) != 4"
+    . ? = @4 count_primes_loop $ sv200 100 0 0 25 0 ! "pi(100) != 25"
+    . ? = @4 count_primes_loop $ sv200 200 0 0 46 0 ! "pi(200) != 46"
+    . ? = @1 factorize 1 "1" 0 ! "factorize(1)"
+    . ? = @1 factorize 197 "197" 0 ! "factorize(197)"
+    . ? = @1 factorize 360 "2^3 * 3^2 * 5" 0 ! "factorize(360)"
+    . ? = @1 factorize 8400 "2^4 * 3 * 5^2 * 7" 0 ! "factorize(8400)"
+    . ? = @1 build_sieve -1 0 0 ! "negative sieve limit must return 0"
+    . ? = @0 code 400 0 ! "negative sieve limit must set err 400"
+    . ? = @1 factorize 0 "" 0 ! "factorize(0) must return empty"
+    . ? = @0 code 400 0 ! "factorize(0) must set err 400"
+    . ) @0 stdout sc "pi(200)=" sc str @4 count_primes_loop $ sv200 200 0 0 sc " 8400=" sc @1 factorize 8400 "\n"
+    0

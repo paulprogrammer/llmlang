@@ -1,0 +1,110 @@
+// Prompt: Write an llmlang program simulating Conway's Game of Life on a bounded w x h Grid shape parsed from '.'/'#' strings separated by '/', setting err code 400 on invalid dimensions, negative steps, or malformed seeds, with main verifying Block, Blinker, Glider, and error cases.
+
+I io stdout
+I err code
+I err fail
+I err clear
+I bytes from_str
+I bytes at
+I bytes len
+
+# Grid cell:int
+
+// Prompt: Return cell value (0 or 1) at (r, c) in w x h Grid g, returning 0 if outside bounds.
+: grid_get:int g:Grid w:int h:int r:int c:int
+    . ? | lt $ r 0 = lt $ r $ h 0 R 0 0
+    . ? | lt $ c 0 = lt $ c $ w 0 R 0 0
+    G $ g cell + * $ r $ w $ c
+
+// Prompt: Count the 8 orthogonal and diagonal live neighbors of (r, c) in w x h Grid g.
+: count_neighbors:int g:Grid w:int h:int r:int c:int
+    L n0 + @5 grid_get $ g $ w $ h - $ r 1 - $ c 1 @5 grid_get $ g $ w $ h - $ r 1 $ c
+    L n1 + @5 grid_get $ g $ w $ h - $ r 1 + $ c 1 @5 grid_get $ g $ w $ h $ r - $ c 1
+    L n2 + @5 grid_get $ g $ w $ h $ r + $ c 1 @5 grid_get $ g $ w $ h + $ r 1 - $ c 1
+    L n3 + @5 grid_get $ g $ w $ h + $ r 1 $ c @5 grid_get $ g $ w $ h + $ r 1 + $ c 1
+    + + > n0 > n1 + > n2 > n3
+
+// Prompt: Compute next-generation state (0 or 1) from current cell alive and live neighbor count nbrs.
+: next_cell:int alive:int nbrs:int
+    ? = $ alive 1 ? | = $ nbrs 2 = $ nbrs 3 1 0 ? = $ nbrs 3 1 0
+
+// Prompt: Recursively populate nxt grid cells idx..(w*h-1) by applying Conway rules to cur grid.
+: step_cells_loop:int cur:Grid nxt:Grid w:int h:int idx:int
+    . ? = lt $ idx * $ w $ h 0 R 0 0
+    L r / $ idx $ w
+    L c % $ idx $ w
+    L nxt_v @2 next_cell G $ cur cell $ idx @5 count_neighbors $ cur $ w $ h $ r $ c
+    . S $ nxt cell $ idx > nxt_v
+    @5 step_cells_loop $ cur $ nxt $ w $ h + $ idx 1
+
+// Prompt: Recursively advance Conway simulation grid g for rem generations and return the resulting Grid.
+: run_life_loop:Grid g:Grid w:int h:int rem:int
+    . ? = $ rem 0 R $ g 0
+    L nxt N Grid * $ w $ h
+    . @5 step_cells_loop $ g $ nxt $ w $ h 0
+    @4 run_life_loop > nxt $ w $ h - $ rem 1
+
+// Prompt: Recursively parse '.' (0) and '#' (1) cells from byte buffer sbuf into w*h Grid g, returning 1 if valid or 0 on bad chars.
+: parse_grid_loop:bool sbuf:bytes slen:int spos:int g:Grid gpos:int
+    . ? = lt $ spos $ slen 0 R 1 0
+    L b @2 at $ sbuf $ spos
+    . ? = $ b 47 R @5 parse_grid_loop $ sbuf $ slen + $ spos 1 $ g $ gpos 0
+    L val ? = $ b 35 1 ? = $ b 46 0 -1
+    . ? lt $ val 0 R 0 0
+    . S $ g cell $ gpos > val
+    @5 parse_grid_loop $ sbuf $ slen + $ spos 1 $ g + $ gpos 1
+
+// Prompt: Count '/' separator characters in byte buffer sbuf[pos..slen] into acc.
+: count_slashes:int sbuf:bytes slen:int pos:int acc:int
+    . ? = lt $ pos $ slen 0 R $ acc 0
+    L hit ? = @2 at $ sbuf $ pos 47 1 0
+    @4 count_slashes $ sbuf $ slen + $ pos 1 + $ acc > hit
+
+// Prompt: Parse seed string ('.' dead, '#' alive, optionally '/' row-separated), run steps generations of Conway's Life, and return Grid or 0 with err 400.
+: run_life:Grid seed:str w:int h:int steps:int
+    . ? | | lt $ w 1 lt $ h 1 lt $ steps 0 . @2 fail 400 "life: invalid dimensions or steps" R 0 0
+    . ? = $ seed 0 . @2 fail 400 "life: null seed" R 0 0
+    L sbuf @1 from_str $ seed
+    L slen @1 len $ sbuf
+    L slashes @4 count_slashes $ sbuf $ slen 0 0
+    . ? = - $ slen $ slashes * $ w $ h 0 . @2 fail 400 "life: seed cell count mismatch" R 0
+    L g N Grid * $ w $ h
+    . ? @5 parse_grid_loop $ sbuf $ slen 0 $ g 0 0 . @2 fail 400 "life: invalid character in seed" R 0
+    . @0 clear
+    @4 run_life_loop > g $ w $ h $ steps
+
+// Prompt: Recursively render w x h Grid g into a '/' row-separated ASCII string of '.' and '#' starting at cell idx into acc.
+: render_grid_loop:str g:Grid w:int h:int idx:int acc:str
+    L total * $ w $ h
+    . ? = lt $ idx $ total 0 R $ acc 0
+    L ch ? = G $ g cell $ idx 1 "#" "."
+    L sep ? & gt $ idx 0 = % $ idx $ w 0 "/" ""
+    @5 render_grid_loop $ g $ w $ h + $ idx 1 sc sc > acc > sep > ch
+
+// Prompt: Verify Block still life, Blinker period-2 oscillator, Glider 4-step translation, and invalid input err 400 handling, returning 0.
+: main:int
+    L blk "..../.##./.##./...."
+    L blk1 @4 run_life $ blk 4 4 3
+    . ? = @5 render_grid_loop $ blk1 4 4 0 "" $ blk 0 ! "block must remain invariant"
+
+    L bl_h "...../...../.###./...../....."
+    L bl_v "...../..#../..#../..#../....."
+    . ? = @5 render_grid_loop @4 run_life $ bl_h 5 5 1 5 5 0 "" $ bl_v 0 ! "blinker step 1 failed"
+    . ? = @5 render_grid_loop @4 run_life $ bl_h 5 5 2 5 5 0 "" $ bl_h 0 ! "blinker period 2 failed"
+
+    L gl0 ".#..../..#.../###.../....../....../......"
+    L gl4 "....../..#.../...#../.###../....../......"
+    L gl_out @5 render_grid_loop @4 run_life $ gl0 6 6 4 6 6 0 ""
+    . ? = $ gl_out $ gl4 0 ! sc "glider step 4 mismatch: " $ gl_out
+
+    . ? = @4 run_life $ blk 0 4 1 0 0 ! "zero width must fail"
+    . ? = @0 code 400 0 ! "zero width must set err 400"
+    . ? = @4 run_life $ blk 4 4 -1 0 0 ! "negative steps must fail"
+    . ? = @0 code 400 0 ! "negative steps must set err 400"
+    . ? = @4 run_life "...." 2 3 1 0 0 ! "size mismatch must fail"
+    . ? = @0 code 400 0 ! "size mismatch must set err 400"
+    . ? = @4 run_life ".X.." 2 2 1 0 0 ! "bad char must fail"
+    . ? = @0 code 400 0 ! "bad char must set err 400"
+
+    . ) @0 stdout sc "glider@4=" sc > gl_out "\n"
+    0

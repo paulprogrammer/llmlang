@@ -1,0 +1,97 @@
+// Prompt: Write an llmlang program implementing FizzBuzz and FizzBuzzBazz formatters, range generators, and category counters using a FbStats shape, rejecting non-positive or inverted ranges with err code 400 and verifying normal, variant, stats, and error cases in main.
+
+I io stdout
+I err code
+I err fail
+I err clear
+
+# FbStats fizz:int buzz:int fizzbuzz:int nums:int
+
+// Prompt: Format a positive integer n as "FizzBuzz", "Fizz", "Buzz", or its decimal string, setting err code 400 and returning "" if n <= 0.
+: fizzbuzz_label:str n:int
+    . ? gt $ n 0 0 . @2 fail 400 "fizzbuzz: n must be positive" R ""
+    . @0 clear
+    L m3 = % $ n 3 0
+    L m5 = % $ n 5 0
+    ? & $ m3 $ m5 "FizzBuzz" ? $ m3 "Fizz" ? $ m5 "Buzz" str $ n
+
+// Prompt: Format a positive integer n using 3->Fizz, 5->Buzz, 7->Bazz concatenation or decimal string, setting err code 400 and returning "" if n <= 0.
+: fizzbuzzbazz_label:str n:int
+    . ? gt $ n 0 0 . @2 fail 400 "fizzbuzzbazz: n must be positive" R ""
+    . @0 clear
+    L s1 ? = % $ n 3 0 "Fizz" ""
+    L s2 ? = % $ n 5 0 sc > s1 "Buzz" > s1
+    L s3 ? = % $ n 7 0 sc > s2 "Bazz" > s2
+    ? = sl $ s3 0 str $ n $ s3
+
+// Prompt: Recursively join FizzBuzz or FizzBuzzBazz labels from cur through end_n separated by ", " into acc.
+: fizzbuzz_range_loop:str cur:int end_n:int use_bazz:bool acc:str
+    . ? gt $ cur $ end_n R $ acc 0
+    L lbl ? $ use_bazz @1 fizzbuzzbazz_label $ cur @1 fizzbuzz_label $ cur
+    L next_acc ? = sl $ acc 0 $ lbl sc sc $ acc ", " $ lbl
+    @4 fizzbuzz_range_loop + $ cur 1 $ end_n $ use_bazz > next_acc
+
+// Prompt: Generate a comma-separated FizzBuzz (or FizzBuzzBazz when use_bazz is 1) sequence for start_n..=end_n, returning "" with err code 400 on invalid bounds.
+: fizzbuzz_range:str start_n:int end_n:int use_bazz:bool
+    . ? gt $ start_n 0 0 . @2 fail 400 "fizzbuzz_range: start must be positive" R ""
+    . ? lt $ end_n $ start_n . @2 fail 400 "fizzbuzz_range: end must be >= start" R "" 0
+    . @0 clear
+    @4 fizzbuzz_range_loop $ start_n $ end_n $ use_bazz ""
+
+// Prompt: Recursively accumulate Fizz, Buzz, FizzBuzz, and plain integer counts from cur through end_n into FbStats st.
+: count_stats_loop:FbStats cur:int end_n:int st:FbStats
+    . ? gt $ cur $ end_n R $ st 0
+    L m3 = % $ cur 3 0
+    L m5 = % $ cur 5 0
+    . ? & $ m3 $ m5
+        S $ st fizzbuzz 0 + G $ st fizzbuzz 0 1
+        ? $ m3
+            S $ st fizz 0 + G $ st fizz 0 1
+            ? $ m5
+                S $ st buzz 0 + G $ st buzz 0 1
+                S $ st nums 0 + G $ st nums 0 1
+    @3 count_stats_loop + $ cur 1 $ end_n > st
+
+// Prompt: Compute FbStats category counts over start_n..=end_n, setting err code 400 and returning 0 if bounds are non-positive or inverted.
+: fizzbuzz_stats:FbStats start_n:int end_n:int
+    . ? gt $ start_n 0 0 . @2 fail 400 "fizzbuzz_stats: start must be positive" R 0
+    . ? lt $ end_n $ start_n . @2 fail 400 "fizzbuzz_stats: end must be >= start" R 0 0
+    . @0 clear
+    L st N FbStats 1
+    . S $ st fizz 0 0
+    . S $ st buzz 0 0
+    . S $ st fizzbuzz 0 0
+    . S $ st nums 0 0
+    @3 count_stats_loop $ start_n $ end_n > st
+
+// Prompt: Assert that two strings got and exp are equal, panicking with tag details on mismatch and returning 0.
+: assert_str_eq:int tag:str got:str exp:str
+    . ? = $ got $ exp 0 ! sc $ tag sc ": expected " sc $ exp sc ", got " $ got
+    0
+
+// Prompt: Verify FizzBuzz, FizzBuzzBazz, range statistics, and invalid-bound err 400 cases, print results, and return 0.
+: main:int
+    L seq15 @3 fizzbuzz_range 1 15 0
+    L exp15 "1, 2, Fizz, 4, Buzz, Fizz, 7, 8, Fizz, Buzz, 11, Fizz, 13, 14, FizzBuzz"
+    . @3 assert_str_eq "fb15" $ seq15 > exp15
+    . @3 assert_str_eq "bazz21" @1 fizzbuzzbazz_label 21 "FizzBazz"
+    . @3 assert_str_eq "bazz35" @1 fizzbuzzbazz_label 35 "BuzzBazz"
+    . @3 assert_str_eq "bazz105" @1 fizzbuzzbazz_label 105 "FizzBuzzBazz"
+
+    L st @2 fizzbuzz_stats 1 30
+    . ? = $ st 0 ! "stats(1..30) failed" 0
+    . ? = G $ st fizz 0 8 0 ! "expected 8 fizz in 1..30"
+    . ? = G $ st buzz 0 4 0 ! "expected 4 buzz in 1..30"
+    . ? = G $ st fizzbuzz 0 2 0 ! "expected 2 fizzbuzz in 1..30"
+    . ? = G $ st nums 0 16 0 ! "expected 16 plain numbers in 1..30"
+
+    . ? = @1 fizzbuzz_label 0 "" 0 ! "n=0 should return empty"
+    . ? = @0 code 400 0 ! "n=0 should set err 400"
+    . ? = @3 fizzbuzz_range 10 5 0 "" 0 ! "inverted range should return empty"
+    . ? = @0 code 400 0 ! "inverted range should set err 400"
+    . ? = @2 fizzbuzz_stats 0 10 0 0 ! "stats start=0 should return 0"
+    . ? = @0 code 400 0 ! "stats start=0 should set err 400"
+
+    . ) @0 stdout sc "fb(1..15)=" sc > seq15 "\n"
+    . ) @0 stdout sc "stats(1..30) fizz=" sc str G $ st fizz 0 sc " buzz=" sc str G $ st buzz 0 sc " fb=" sc str G $ st fizzbuzz 0 "\n"
+    0

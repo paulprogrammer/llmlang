@@ -1,0 +1,91 @@
+// Prompt: Write an llmlang program implementing foreign-exchange unit rate calculations over a QuotePair (bid:money, ask:money) shape using 💰* and 💰/ for direct/inverse conversion, reciprocal rates, cross rates, mid rate, basis-point spread, and bid-ask round-trip slippage, setting err 400 on non-positive rates or inverted spreads and verifying all cases in main.
+
+I io stdout
+I err code
+I err fail
+I err clear
+
+# QuotePair bid:money ask:money
+
+// Prompt: Convert amt by direct exchange quote using 💰* amt rate, returning 💰0.00 with err 400 if amt < 0 or rate <= 0.
+: fx_direct:money amt:money rate:money
+    . ? lt $ amt 💰0.00 . @2 fail 400 "fx: negative amount" R 💰0.00 0
+    . ? gt $ rate 💰0.00 0 . @2 fail 400 "fx: rate must be positive" R 💰0.00
+    . @0 clear
+    💰* $ amt $ rate
+
+// Prompt: Convert amt by inverse exchange quote using 💰/ amt rate, returning 💰0.00 with err 400 if amt < 0 or rate <= 0.
+: fx_inverse:money amt:money rate:money
+    . ? lt $ amt 💰0.00 . @2 fail 400 "fx: negative amount" R 💰0.00 0
+    . ? gt $ rate 💰0.00 0 . @2 fail 400 "fx: rate must be positive" R 💰0.00
+    . @0 clear
+    💰/ $ amt $ rate
+
+// Prompt: Compute reciprocal FX quote 💰/ 💰1.00 rate, returning 💰0.00 with err 400 if rate <= 0.
+: fx_inverse_rate:money rate:money
+    . ? gt $ rate 💰0.00 0 . @2 fail 400 "fx: rate must be positive" R 💰0.00
+    . @0 clear
+    💰/ 💰1.00 $ rate
+
+// Prompt: Compute triangular cross rate 💰/ quote_num quote_den, returning 💰0.00 with err 400 if either rate is <= 0.
+: fx_cross_rate:money quote_num:money quote_den:money
+    . ? & gt $ quote_num 💰0.00 gt $ quote_den 💰0.00 0 . @2 fail 400 "fx: cross rates must be positive" R 💰0.00
+    . @0 clear
+    💰/ $ quote_num $ quote_den
+
+// Prompt: Compute mid-market rate 💰/ (💰+ bid ask) 💰2.00 of QuotePair q, returning 💰0.00 with err 400 on null quote, bid <= 0, or ask < bid.
+: fx_mid_rate:money q:QuotePair
+    . ? = $ q 0 . @2 fail 400 "fx: null quote" R 💰0.00 0
+    L b G $ q bid 0
+    L a G $ q ask 0
+    . ? gt $ b 💰0.00 0 . @2 fail 400 "fx: bid must be positive" R 💰0.00
+    . ? lt $ a $ b . @2 fail 400 "fx: inverted bid/ask quote" R 💰0.00 0
+    . @0 clear
+    💰/ 💰+ $ b $ a 💰2.00
+
+// Prompt: Compute bid-ask spread in basis points 💰/ (💰* (💰- ask bid) 💰10000.00) mid, preserving 4 decimals of bps precision and propagating err 400 on invalid quote.
+: fx_spread_bps:money q:QuotePair
+    L mid @1 fx_mid_rate $ q
+    . ? gt @0 code 0 R 💰0.00 0
+    L b G $ q bid 0
+    L a G $ q ask 0
+    💰/ 💰* 💰- $ a $ b 💰10000.00 $ mid
+
+// Prompt: Convert usd to foreign currency at ask (💰/) and back at bid (💰*), returning the spread slippage 💰- usd back or 💰0.00 with err 400 on invalid inputs.
+: round_trip_loss:money usd:money q:QuotePair
+    . ? lt $ usd 💰0.00 . @2 fail 400 "fx: negative amount" R 💰0.00 0
+    L mid @1 fx_mid_rate $ q
+    . ? gt @0 code 0 R 💰0.00 0
+    . ? = $ mid 💰0.00 0 0
+    L fgn 💰/ $ usd G $ q ask 0
+    L back 💰* $ fgn G $ q bid 0
+    💰- $ usd $ back
+
+// Prompt: Verify direct/inverse FX conversions, reciprocal and cross rates, mid-rate, bps spread, bid-ask slippage, and err 400 rejections, returning 0.
+: main:int
+    L eur @2 fx_direct 💰1000.00 💰0.9200
+    . ? = $ eur 💰920.00 0 ! "1000 USD -> EUR != 920.00"
+    . ? = @2 fx_inverse $ eur 💰0.9200 💰1000.00 0 ! "920 EUR -> USD != 1000.00"
+    . ? = @1 fx_inverse_rate 💰1.2500 💰0.8000 0 ! "1/1.25 != 0.80"
+    . ? = @2 fx_cross_rate 💰150.00 💰0.9200 💰163.0434 0 ! "150/0.92 != 163.0434"
+
+    L q N QuotePair 1
+    . S $ q bid 0 💰1.0800
+    . S $ q ask 0 💰1.0854
+    . ? = @1 fx_mid_rate $ q 💰1.0827 0 ! "mid_rate != 1.0827"
+    L bps @1 fx_spread_bps $ q
+    . ? = $ bps 💰49.8753 0 ! "spread_bps != 49.8753"
+    L loss @2 round_trip_loss 💰10000.00 $ q
+    . ? = $ loss 💰49.7514 0 ! "round_trip_loss != 49.7514"
+
+    . ? = @1 fx_inverse_rate 💰0.00 💰0.00 0 ! "zero rate must fail"
+    . ? = @0 code 400 0 ! "zero rate must set err 400"
+    . ? = @2 fx_direct 💰-5.00 💰1.00 💰0.00 0 ! "negative amount must fail"
+    . ? = @0 code 400 0 ! "negative amount must set err 400"
+    . S $ q bid 0 💰1.1000
+    . S $ q ask 0 💰1.0900
+    . ? = @1 fx_spread_bps $ q 💰0.00 0 ! "inverted spread must fail"
+    . ? = @0 code 400 0 ! "inverted spread must set err 400"
+
+    . ) @0 stdout sc "eur=" sc 💰str $ eur sc " bps=" sc 💰str $ bps sc " slippage=" sc 💰str $ loss "\n"
+    0
