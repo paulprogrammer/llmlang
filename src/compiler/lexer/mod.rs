@@ -87,6 +87,8 @@ pub struct Lexer {
     pub filename: String,
     pub token_start: usize,
     pub token_end: usize,
+    token_start_char: usize,
+    token_end_char: usize,
     pub token_line: usize,
 }
 
@@ -107,6 +109,8 @@ impl Lexer {
             filename: String::new(),
             token_start: 0,
             token_end: 0,
+            token_start_char: 0,
+            token_end_char: 0,
             token_line: 1,
         }
     }
@@ -115,12 +119,20 @@ impl Lexer {
         self.char_offsets[pos]
     }
 
+    pub fn token_text(&self) -> String {
+        self.input[self.token_start_char..self.token_end_char]
+            .iter()
+            .collect()
+    }
+
     pub fn next_token(&mut self) -> Result<Token, CompileError> {
         self.skip_whitespace_and_comments();
 
         self.token_line = self.line;
+        self.token_start_char = self.pos;
         self.token_start = self.byte_offset(self.pos);
         if self.pos >= self.input.len() {
+            self.token_end_char = self.pos;
             self.token_end = self.token_start;
             return Ok(Token::EOF);
         }
@@ -162,6 +174,7 @@ impl Lexer {
             'a'..='z' | 'A'..='Z' | '_' => self.lex_identifier(ch),
             _ => return Err(CompileError::with_message("E001", format!("unexpected character '{}' (0x{:x})", ch, ch as u32), &self.filename, self.line)),
         };
+        self.token_end_char = self.pos;
         self.token_end = self.byte_offset(self.pos);
         Ok(tok)
     }

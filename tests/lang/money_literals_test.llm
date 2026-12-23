@@ -1,0 +1,56 @@
+// Regression test for exact decimal parsing of money literals (💰).
+// Ensures values like 💰19.99, 💰0.57, and 💰1.13 never lose precision
+// through binary f64 conversion. Exits 0 on pass.
+
+: check_eq:int a:money b:money code:int
+    ? = $ a $ b
+        0
+        $ code
+
+: check_str:int m:money want:str code:int
+    ? = 💰str $ m $ want
+        0
+        $ code
+
+: main:int
+    L e1 @3 check_eq 💰19.99 199900 1
+    ? = $ e1 0
+        L e2 @3 check_str 💰19.99 "19.9900" 2
+        ? = $ e2 0
+            L e3 @3 check_eq 💰0.57 5700 3
+            ? = $ e3 0
+                L e4 @3 check_str 💰0.57 "0.5700" 4
+                ? = $ e4 0
+                    L e5 @3 check_eq 💰1.13 11300 5
+                    ? = $ e5 0
+                        L e6 @3 check_str 💰1.13 "1.1300" 6
+                        ? = $ e6 0
+                            L e7 @3 check_str 💰-19.99 "-19.9900" 7
+                            ? = $ e7 0
+                                L e8 @3 check_str 💰-0.57 "-0.5700" 8
+                                ? = $ e8 0
+                                    L e9 @3 check_str 💰-1.13 "-1.1300" 9
+                                    ? = $ e9 0
+                                        L e10 @3 check_eq 💰0.0001 1 10
+                                        ? = $ e10 0
+                                            L e11 @3 check_eq 💰-0.0001 -1 11
+                                            ? = $ e11 0
+                                                L e12 @3 check_str 💰922337203685477.5807 "922337203685477.5807" 12
+                                                ? = $ e12 0
+                                                    L e13 @3 check_str 💰-922337203685477.5808 "-922337203685477.5808" 13
+                                                    ? = $ e13 0
+                                                        L e14 @3 check_str 💰+ 💰19.99 💰0.57 "20.5600" 14
+                                                        $ e14
+                                                        $ e13
+                                                    $ e12
+                                                $ e11
+                                            $ e10
+                                        $ e9
+                                    $ e8
+                                $ e7
+                            $ e6
+                        $ e5
+                    $ e4
+                $ e3
+            $ e2
+        $ e1

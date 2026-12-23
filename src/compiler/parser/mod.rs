@@ -782,21 +782,72 @@ impl Parser {
             }
             Token::Integer(i) => {
                 let val = *i;
-                self.consume()?;
                 let scaled = val.checked_mul(10000).ok_or_else(|| {
-                    self.error_msg("E001", format!("money literal '%{}' overflows i64", val))
+                    self.error_msg("E001", format!("money literal '💰{}' overflows i64", val))
                 })?;
+                self.consume()?;
                 Ok(Expr::Integer(scaled))
             }
-            Token::Float(f) => {
-                let val = *f;
+            Token::Float(_) => {
+                let raw = self.lexer.token_text();
+                let scaled = Self::parse_money_decimal(&raw)
+                    .map_err(|msg| self.error_msg("E001", msg))?;
                 self.consume()?;
-                Ok(Expr::Integer((val * 10000.0) as i64))
+                Ok(Expr::Integer(scaled))
             }
             other => Err(self.error_msg(
                 "E002",
                 format!("expected '+', '-', '*', '/', 'str', or numeric literal after '💰', got {}", Self::describe_token(&other)),
             )),
+        }
+    }
+
+    fn parse_money_decimal(raw: &str) -> Result<i64, String> {
+        let (neg, rest) = match raw.strip_prefix('-') {
+            Some(r) => (true, r),
+            None => (false, raw),
+        };
+        let (whole_str, frac_str) = match rest.split_once('.') {
+            Some((w, f)) => (w, f),
+            None => (rest, ""),
+        };
+        if frac_str.len() > 4 {
+            return Err(format!(
+                "money literal '💰{}' has more than 4 decimal places",
+                raw
+            ));
+        }
+        let limit: u64 = if neg {
+            (i64::MAX as u64) + 1
+        } else {
+            i64::MAX as u64
+        };
+        let whole: u64 = whole_str
+            .parse::<u64>()
+            .map_err(|_| format!("money literal '💰{}' overflows i64", raw))?;
+        let mut frac: u64 = if frac_str.is_empty() {
+            0
+        } else {
+            frac_str
+                .parse::<u64>()
+                .map_err(|_| format!("invalid money literal '💰{}'", raw))?
+        };
+        for _ in frac_str.len()..4 {
+            frac *= 10;
+        }
+        let scaled = whole
+            .checked_mul(10_000)
+            .and_then(|s| s.checked_add(frac))
+            .filter(|&mag| mag <= limit)
+            .ok_or_else(|| format!("money literal '💰{}' overflows i64", raw))?;
+        if neg {
+            if scaled == (i64::MAX as u64) + 1 {
+                Ok(i64::MIN)
+            } else {
+                Ok(-(scaled as i64))
+            }
+        } else {
+            Ok(scaled as i64)
         }
     }
 

@@ -410,3 +410,54 @@ fn test_analysis_dfe_map_filter() {
     assert!(names.contains(&"keep_even".to_string()), "keep_even should be kept");
     assert!(names.contains(&"main".to_string()));
 }
+
+#[test]
+fn test_money_literal_exact_decimal_parsing() {
+    let cases: &[(&str, i64)] = &[
+        ("💰19.99", 199_900),
+        ("💰0.57", 5_700),
+        ("💰1.13", 11_300),
+        ("💰-19.99", -199_900),
+        ("💰-0.57", -5_700),
+        ("💰-1.13", -11_300),
+        ("💰 19.99", 199_900),
+        ("💰0.00", 0),
+        ("💰-0.00", 0),
+        ("💰1.", 10_000),
+        ("💰1.5", 15_000),
+        ("💰1.50", 15_000),
+        ("💰1.500", 15_000),
+        ("💰1.5000", 15_000),
+        ("💰0.0001", 1),
+        ("💰-0.0001", -1),
+        ("💰922337203685477.5807", i64::MAX),
+        ("💰-922337203685477.5808", i64::MIN),
+    ];
+    for (src, want) in cases {
+        assert_eq!(parse_expr(src), Expr::Integer(*want), "{}", src);
+    }
+
+    // Exhaustively verify every dollars-and-cents amount from 0.00 to 99.99.
+    for dollars in 0..100i64 {
+        for cents in 0..100i64 {
+            let src = format!("💰{}.{:02}", dollars, cents);
+            let want = dollars * 10_000 + cents * 100;
+            assert_eq!(parse_expr(&src), Expr::Integer(want), "{}", src);
+        }
+    }
+
+    // Reject >4 decimal places and i64 overflows with E001.
+    for bad in [
+        "💰1.23456",
+        "💰0.00001",
+        "💰-0.00005",
+        "💰922337203685477.5808",
+        "💰-922337203685477.5809",
+        "💰99999999999999999999.00",
+        "💰922337203685478",
+    ] {
+        let mut parser = new_parser(Lexer::new(bad), "test.llm".to_string());
+        let err = parser.parse_expr().unwrap_err();
+        assert_eq!(err.code, "E001", "{}: {}", bad, err);
+    }
+}

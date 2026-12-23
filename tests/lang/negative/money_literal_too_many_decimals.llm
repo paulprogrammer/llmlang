@@ -1,0 +1,5 @@
+// expect: E001
+// Money literals have 4 fixed decimal places; more than 4 must be rejected.
+: main:int
+    L p 💰1.23456
+    0

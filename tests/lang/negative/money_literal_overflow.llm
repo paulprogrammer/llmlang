@@ -1,0 +1,5 @@
+// expect: E001
+// Decimal money literal exceeding i64::MAX must be rejected.
+: main:int
+    L p 💰922337203685477.5808
+    0
