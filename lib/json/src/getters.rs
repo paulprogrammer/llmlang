@@ -1,7 +1,7 @@
 use llm_rt_sys as rt;
 use serde_json::Value;
 
-use crate::{json_child, money::value_to_money, with_json};
+use crate::{json_child, json_handle, money::value_to_money, with_json};
 
 fn with_obj_field<R>(
     op: &str,
@@ -366,6 +366,35 @@ pub extern "C" fn json_as_str(handle: i64) -> i64 {
             None => {
                 rt::set_error(400, "json as_str: invalid handle");
                 rt::empty_string()
+            }
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn json_keys(handle: i64) -> i64 {
+    rt::guard("json_keys", 0, || {
+        match with_json(handle, |_, node| {
+            let Some(obj) = node.as_object() else {
+                rt::set_error(400, "json keys: value is not an object");
+                return 0;
+            };
+            let arr = Value::Array(obj.keys().map(|k| Value::String(k.clone())).collect());
+            let boxed = Box::into_raw(Box::new(arr));
+            let h = json_handle(boxed, 0);
+            if h == 0 {
+                // SAFETY: `json_handle` failed so `boxed` is still uniquely owned here.
+                drop(unsafe { Box::from_raw(boxed) });
+                rt::set_error(500, "json keys: allocation failed");
+                return 0;
+            }
+            rt::clear_error();
+            h
+        }) {
+            Some(v) => v,
+            None => {
+                rt::set_error(400, "json keys: invalid handle");
+                0
             }
         }
     })

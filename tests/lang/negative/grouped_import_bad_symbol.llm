@@ -1,0 +1,4 @@
+I io stdin no_such_symbol stdout
+
+: main:int
+    0

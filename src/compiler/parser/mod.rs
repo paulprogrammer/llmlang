@@ -864,6 +864,7 @@ impl Parser {
 
     #[inline(never)]
     fn parse_import(&mut self) -> Result<Expr, CompileError> {
+        let import_line = self.cur_start_line;
         self.consume()?;
         let module = match self.consume()? {
             Token::Identifier(s) => s,
@@ -877,7 +878,17 @@ impl Parser {
             }
         };
         let symbol = self.consume_ident("after module name in 'I' import")?;
-        self.import_symbol(module, symbol)
+        let first = self.import_symbol(module.clone(), symbol)?;
+        while self.cur_start_line == import_line {
+            if matches!(self.current_token, Token::Identifier(_)) {
+                let next_sym = self.consume_ident("in grouped 'I' import")?;
+                let extra = self.import_symbol(module.clone(), next_sym)?;
+                self.generated_funcs.push(extra);
+            } else {
+                break;
+            }
+        }
+        Ok(first)
     }
 
     #[inline(never)]

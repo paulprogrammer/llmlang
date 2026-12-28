@@ -125,6 +125,7 @@ impl SignatureResolver for FsSignatureResolver {
 : as_str 1 -> str h:handle\n\
 : obj_len 1 -> int h:handle\n\
 : obj_key 2 -> str h:handle idx:int\n\
+: keys 1 -> handle h:handle\n\
 : arr_len 1 -> int h:handle\n\
 : arr_get 2 -> handle h:handle idx:int\n".to_string());
         }
@@ -151,6 +152,14 @@ impl SignatureResolver for FsSignatureResolver {
 : eq_flat 2 -> bool a:str b:str\n\
 : eq_opts 3 -> bool a:str b:str flags:int\n\
 : fold 2 -> str s:str flags:int\n\
+: cmp 2 -> int a:str b:str\n\
+: trim 1 -> str s:str\n\
+: trim_left 1 -> str s:str\n\
+: trim_right 1 -> str s:str\n\
+: repeat 2 -> str s:str n:int\n\
+: pad_left 2 -> str s:str width:int\n\
+: pad_right 2 -> str s:str width:int\n\
+: rfind 2 -> int hay:str needle:str\n\
 : regex_cache_config 2 -> int cap:int policy:str\n\
 : regex_cache_clear 0 -> int\n\
 : regex_cache_stats 0 -> str\n".to_string());
@@ -165,6 +174,7 @@ impl SignatureResolver for FsSignatureResolver {
 : slice 3 -> bytes b:bytes off:int len:int\n\
 : concat 2 -> bytes a:bytes b:bytes\n\
 : eq 2 -> bool a:bytes b:bytes\n\
+: cmp 2 -> int a:bytes b:bytes\n\
 : find 2 -> int hay:bytes needle:bytes\n\
 : rfind 2 -> int hay:bytes needle:bytes\n\
 : b64url 1 -> str b:bytes\n\

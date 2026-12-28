@@ -6,7 +6,9 @@
 use llm_rt_sys as rt;
 
 mod str_eq;
+mod str_ops;
 pub use str_eq::*;
+pub use str_ops::*;
 
 #[cfg(test)]
 extern crate llm_memory;
@@ -350,6 +352,30 @@ pub extern "C" fn llm_bytes_eq(a: c_long, b: c_long) -> c_long {
         return 0;
     }
     bytes_eq(a, b)
+}
+
+#[no_mangle]
+pub extern "C" fn bytes_cmp(a: c_long, b: c_long) -> c_long {
+    rt::guard("bytes_cmp", 0, || {
+        let res = with_bytes_only(a, |da| {
+            with_bytes_only(b, |db| match da.cmp(db) {
+                std::cmp::Ordering::Less => -1i64,
+                std::cmp::Ordering::Equal => 0i64,
+                std::cmp::Ordering::Greater => 1i64,
+            })
+        })
+        .flatten();
+        match res {
+            Some(v) => {
+                rt::clear_error();
+                v
+            }
+            None => {
+                rt::set_error(400, "bytes cmp: invalid bytes argument");
+                0
+            }
+        }
+    }) as c_long
 }
 
 #[no_mangle]

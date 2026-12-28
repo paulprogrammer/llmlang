@@ -470,8 +470,8 @@ static char* parse_long_opt_locked(LlmArgsParser* p, const char* tok) {
         raw[1] = '-';
         memcpy(raw + 2, name, name_len);
         raw[name_len + 2] = '\0';
-        set_str_field(&p->cur_opt, raw);
-        free(raw);
+        free(p->cur_opt);
+        p->cur_opt = raw;
     }
     LlmOptDef* def = find_opt_by_long(p, name, name_len);
     if (!def) {

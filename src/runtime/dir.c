@@ -25,9 +25,14 @@ typedef struct {
     pthread_mutex_t lock;
     DIR* dir;
     char* base_path;
+    size_t base_len;
     int has_entry;
     char* entry_name;
+    size_t entry_name_cap;
+    size_t entry_name_len;
     char* entry_path;
+    size_t entry_path_cap;
+    int path_built;
     int entry_kind;
     int stat_loaded; // 0 = unloaded, 1 = loaded, -1 = failed
     struct stat st;
@@ -68,19 +73,38 @@ static LlmDir* unwrap_dir(long handle, const char* op) {
     return (LlmDir*)handle;
 }
 
-static char* join_path(const char* base, const char* name) {
-    size_t blen = strlen(base);
-    size_t nlen = strlen(name);
-    int need_slash = (blen > 0 && base[blen - 1] != '/');
-    size_t total = blen + (size_t)need_slash + nlen + 1;
-    char* out = (char*)malloc(total);
-    if (!out) return NULL;
-    memcpy(out, base, blen);
-    size_t pos = blen;
-    if (need_slash) out[pos++] = '/';
-    memcpy(out + pos, name, nlen);
-    out[pos + nlen] = '\0';
-    return out;
+static int ensure_buf_cap(char** buf, size_t* cap, size_t needed) {
+    if (needed <= *cap) return 1;
+    size_t new_cap = *cap ? *cap * 2 : 128;
+    while (new_cap < needed) {
+        new_cap *= 2;
+    }
+    char* tmp = (char*)realloc(*buf, new_cap);
+    if (!tmp) return 0;
+    *buf = tmp;
+    *cap = new_cap;
+    return 1;
+}
+
+static int ensure_entry_path_locked(LlmDir* d) {
+    if (!d->has_entry || !d->entry_name) {
+        llm_set_error(400, "io entry: no active directory entry");
+        return 0;
+    }
+    if (d->path_built) return 1;
+    int need_slash = (d->base_len > 0 && d->base_path[d->base_len - 1] != '/');
+    size_t total = d->base_len + (size_t)need_slash + d->entry_name_len + 1;
+    if (!ensure_buf_cap(&d->entry_path, &d->entry_path_cap, total)) {
+        llm_set_error(500, "io entry_path: out of memory");
+        return 0;
+    }
+    memcpy(d->entry_path, d->base_path, d->base_len);
+    size_t pos = d->base_len;
+    if (need_slash) d->entry_path[pos++] = '/';
+    memcpy(d->entry_path + pos, d->entry_name, d->entry_name_len);
+    d->entry_path[pos + d->entry_name_len] = '\0';
+    d->path_built = 1;
+    return 1;
 }
 
 static int kind_from_mode(mode_t mode) {
@@ -91,8 +115,7 @@ static int kind_from_mode(mode_t mode) {
 }
 
 static int ensure_entry_stat_locked(LlmDir* d) {
-    if (!d->has_entry || !d->entry_path) {
-        llm_set_error(400, "io entry: no active directory entry");
+    if (!ensure_entry_path_locked(d)) {
         return 0;
     }
     if (d->stat_loaded == 1) return 1;
@@ -159,6 +182,7 @@ long io_dir_open(long path_ptr) {
         llm_set_error(500, "io dir_open: out of memory");
         return 0;
     }
+    d->base_len = strlen(d->base_path);
     d->dir = dir;
     llm_clear_error();
     return (long)d;
@@ -169,12 +193,9 @@ long io_dir_next(long dir_handle) {
     if (!d) return 0;
     pthread_mutex_lock(&d->lock);
     d->has_entry = 0;
+    d->path_built = 0;
     d->stat_loaded = 0;
     d->entry_kind = DIR_KIND_UNKNOWN;
-    free(d->entry_name);
-    d->entry_name = NULL;
-    free(d->entry_path);
-    d->entry_path = NULL;
 
     if (!d->dir) {
         pthread_mutex_unlock(&d->lock);
@@ -202,17 +223,14 @@ long io_dir_next(long dir_handle) {
         break;
     }
 
-    char* name = strdup(ent->d_name);
-    char* full = join_path(d->base_path, ent->d_name);
-    if (!name || !full) {
-        free(name);
-        free(full);
+    size_t nlen = strlen(ent->d_name);
+    if (!ensure_buf_cap(&d->entry_name, &d->entry_name_cap, nlen + 1)) {
         pthread_mutex_unlock(&d->lock);
         llm_set_error(500, "io dir_next: out of memory");
         return 0;
     }
-    d->entry_name = name;
-    d->entry_path = full;
+    memcpy(d->entry_name, ent->d_name, nlen + 1);
+    d->entry_name_len = nlen;
 #if defined(_DIRENT_HAVE_D_TYPE) || defined(__APPLE__) || defined(__linux__)
     switch (ent->d_type) {
         case DT_REG:
@@ -274,9 +292,8 @@ long io_entry_path(long dir_handle) {
     LlmDir* d = unwrap_dir(dir_handle, "entry_path");
     if (!d) return (long)llm_rt_strdup("");
     pthread_mutex_lock(&d->lock);
-    if (!d->has_entry || !d->entry_path) {
+    if (!ensure_entry_path_locked(d)) {
         pthread_mutex_unlock(&d->lock);
-        llm_set_error(400, "io entry_path: no active directory entry");
         return (long)llm_rt_strdup("");
     }
     char* res = llm_rt_strdup(d->entry_path);

@@ -284,7 +284,7 @@ I io dir_close
 ```
 
 ### JSON Inspection & Unpacking (`I json` & `ju`)
-`I json` supports object getters (`get`, `get_int`, `get_float`, `get_bool`, `get_money`, `get_str`, `get_obj`, `get_arr`, `has`), node-level extractors for primitive arrays and root scalars (`is_null`, `type_of`, `as_int`, `as_float`, `as_bool`, `as_money`, `as_str`), and deterministic object key iteration (`obj_len`, `obj_key`), setting `I err code` (`404` on missing key, `400` on type/handle/index error) and clearing it on success. `ju` unpacks columnar SoA (`jp`), single JSON objects (`jpo`), and arrays of row objects (`jpa`) directly into typed shapes.
+`I json` supports object getters (`get`, `get_int`, `get_float`, `get_bool`, `get_money`, `get_str`, `get_obj`, `get_arr`, `has`), node-level extractors for primitive arrays and root scalars (`is_null`, `type_of`, `as_int`, `as_float`, `as_bool`, `as_money`, `as_str`), and deterministic object key iteration (`obj_len`, `obj_key`, and $O(N)$ `keys` returning a JSON array handle), setting `I err code` (`404` on missing key, `400` on type/handle/index error) and clearing it on success. `ju` unpacks columnar SoA (`jp`), single JSON objects (`jpo`), and arrays of row objects (`jpa`) directly into typed shapes.
 
 ### Standard Libraries
 For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://github.com/paulprogrammer/llmlang-math) implementation. It serves as a reference for creating and importing portable modules.

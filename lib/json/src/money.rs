@@ -188,6 +188,9 @@ fn normalize_money_sci(s: &str) -> Option<String> {
 /// exact 4-decimal fixed-point `money` units.
 pub(crate) fn value_to_money(item: &Value) -> Option<i64> {
     if let Value::Number(n) = item {
+        if let Some(i) = n.as_i64() {
+            return i.checked_mul(10_000);
+        }
         let raw = n.to_string();
         if let Some(v) = money_parse(&raw) {
             return Some(v);

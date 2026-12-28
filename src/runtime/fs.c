@@ -199,7 +199,17 @@ long io_file_mtime(long path_ptr) {
 }
 
 long io_cwd(void) {
-    size_t cap = 1024;
+    char stack_buf[1024];
+    if (getcwd(stack_buf, sizeof(stack_buf)) != NULL) {
+        llm_clear_error();
+        return (long)llm_rt_strdup(stack_buf);
+    }
+    if (errno != ERANGE) {
+        int err = errno;
+        llm_set_error(llm_errno_to_http(err), "io cwd: %s", strerror(err));
+        return (long)llm_rt_strdup("");
+    }
+    size_t cap = 2048;
     while (cap <= 65536) {
         char* buf = (char*)malloc(cap);
         if (!buf) {

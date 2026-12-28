@@ -52,7 +52,7 @@ pub extern "C" fn llm_drop_json(s: c_long) {
     });
 }
 
-fn json_handle(node: *const Value, root: c_long) -> i64 {
+pub(crate) fn json_handle(node: *const Value, root: c_long) -> i64 {
     let p = rt::rt_alloc(size_of::<LlmJson>(), rt::RT_TYPE_JSON) as *mut LlmJson;
     if p.is_null() {
         return 0;
@@ -292,6 +292,21 @@ mod tests {
         assert_eq!(read_str(json_obj_key(meta, 0)), "a");
         assert_eq!(read_str(json_obj_key(meta, 1)), "b");
         assert_eq!(rt::error_code(), 0);
+
+        // O(N) keys array handle
+        let keys_arr = json_keys(meta);
+        assert_ne!(keys_arr, 0);
+        assert_eq!(rt::error_code(), 0);
+        assert_eq!(json_arr_len(keys_arr), 2);
+        let k0 = json_arr_get(keys_arr, 0);
+        let k1 = json_arr_get(keys_arr, 1);
+        assert_eq!(read_str(json_as_str(k0)), "a");
+        assert_eq!(read_str(json_as_str(k1)), "b");
+        rt::drop_value(k0);
+        rt::drop_value(k1);
+        rt::drop_value(keys_arr);
+        assert_eq!(json_keys(0), 0);
+        assert_eq!(rt::error_code(), 400);
 
         // Negative cases: missing key (404), wrong type (400), OOB (400), invalid handle (400)
         assert_eq!(json_get_bool(root, km), 0);
