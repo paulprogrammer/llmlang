@@ -282,6 +282,14 @@ impl Lexer {
                     self.token_line,
                 )
             })?;
+            if !f.is_finite() {
+                return Err(CompileError::with_message(
+                    "E001",
+                    format!("out-of-range float literal '{}'", num_str),
+                    &self.filename,
+                    self.token_line,
+                ));
+            }
             Ok(Token::Float(f))
         } else {
             let i = num_str.parse::<i64>().map_err(|_| {
@@ -494,6 +502,21 @@ impl Lexer {
         ))
     }
 
+}
+
+/// Returns true if `s` is a reserved exact-word keyword that cannot be used as
+/// a function, parameter, or shape field name (even when followed by `:type`).
+pub fn is_reserved_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "N" | "G" | "S" | "A" | "M" | "X" | "L" | "I" | "R"
+            | "match" | "map" | "flt" | "par" | "fan" | "pmap"
+            | "chan" | "csend" | "csend_to" | "crecv" | "crecv_to" | "cclose"
+            | "http" | "srv" | "rt" | "hdr" | "env" | "fo"
+            | "jp" | "jpo" | "jpa" | "ju" | "jn" | "oe"
+            | "sl" | "sc" | "ss" | "sf" | "sr" | "sp"
+            | "tn" | "tns" | "tz" | "tg" | "ts" | "str" | "gt" | "lt" | "xor"
+    )
 }
 
 #[cfg(test)]

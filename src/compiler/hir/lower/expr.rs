@@ -717,6 +717,19 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
+        if matches!(op, Token::BitAnd | Token::BitOr | Token::BitXor)
+            && (lhs.ty.is_f64() || rhs.ty.is_f64())
+        {
+            return Err(self.err_msg(
+                "E024",
+                format!(
+                    "bitwise operator requires integer operands, got {} and {}",
+                    lhs.ty.name(),
+                    rhs.ty.name()
+                ),
+            ));
+        }
+
         let res_ty = match op {
             Token::Eq | Token::Lt | Token::Gt => HirType::Bool,
             _ if lhs.ty.is_f64() || rhs.ty.is_f64() => HirType::F64,
@@ -821,6 +834,15 @@ impl<'a> FnLowerer<'a> {
 
     fn lower_if(&mut self, cond_expr: &Expr, then_expr: &Expr, else_expr: &Expr) -> Result<LoweredVal, CompileError> {
         let cond = self.lower_expr(cond_expr)?;
+        if cond.ty == HirType::Never {
+            return Ok(cond);
+        }
+        if cond.ty.is_f64() {
+            return Err(self.err_msg(
+                "E024",
+                "'?' condition cannot be f64 (use an explicit comparison like '= $ x 0.0' or 'gt $ x 0.0')",
+            ));
+        }
         self.consume_or_drop_temp(&cond);
 
         let saved_states: Vec<VariableState> = self.bindings.iter().map(|b| b.state).collect();
@@ -1910,7 +1932,8 @@ impl<'a> FnLowerer<'a> {
 
         // Inline template expansion (`expand` parameters)
         if let Some((params, body)) = self.env.templates.get(&resolved).cloned() {
-            return self.expand_template_call(&params, &body, lowered_args);
+            let ret_param_ty = self.env.lookup_return_type(name, &resolved).cloned();
+            return self.expand_template_call(name, &params, &body, ret_param_ty.as_ref(), lowered_args);
         }
 
         // Determine return type and ownership
@@ -2225,8 +2248,10 @@ impl<'a> FnLowerer<'a> {
 
     fn expand_template_call(
         &mut self,
+        fn_name: &str,
         params: &[crate::compiler::ast::Param],
         body: &Expr,
+        ret_param_ty: Option<&ParamType>,
         lowered_args: Vec<LoweredVal>,
     ) -> Result<LoweredVal, CompileError> {
         let saved_bindings_len = self.bindings.len();
@@ -2245,6 +2270,25 @@ impl<'a> FnLowerer<'a> {
             });
         }
         let mut res = self.lower_expr(body)?;
+        if let Some(want_ret) = ret_param_ty {
+            let want_hir = HirType::from_param_type(want_ret);
+            if res.ty != HirType::Never
+                && !(res.is_null_sentinel && want_hir.is_pointer_like())
+                && !want_hir.accepts(&res.ty)
+            {
+                self.bindings.truncate(saved_bindings_len);
+                self.expand_map = saved_expand;
+                return Err(self.err_msg(
+                    "E024",
+                    format!(
+                        "template '{}' declares return type {}, but expanded body produces {}",
+                        fn_name,
+                        want_ret.name(),
+                        res.ty.name()
+                    ),
+                ));
+            }
+        }
         let drained: Vec<Binding> = self.bindings.drain(saved_bindings_len..).collect();
         self.expand_map = saved_expand;
         for b in drained {

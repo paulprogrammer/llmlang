@@ -348,18 +348,18 @@ pub fn parse_signature_detailed(content: &str) -> Result<Signature, (String, Str
             funcs.push((parts[0].to_string(), arity));
             params.insert(parts[0].to_string(), param_types);
             returns.insert(parts[0].to_string(), rt);
-        } else if line.starts_with('#') {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() < 2 {
+        } else if let Some(rest) = line.strip_prefix('#') {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.is_empty() {
                 return Err((
                     "E022".to_string(),
                     format!("malformed shape interface entry '{}'", line),
                 ));
             }
-            let name = parts[1].to_string();
-            let mut fields = Vec::new();
+            let name = parts[0].to_string();
+            let mut fields: Vec<String> = Vec::new();
             let mut types = Vec::new();
-            for p in &parts[2..] {
+            for p in &parts[1..] {
                 let Some((f, t)) = p.split_once(':') else {
                     return Err((
                         "E022".to_string(),
@@ -372,6 +372,12 @@ pub fn parse_signature_detailed(content: &str) -> Result<Signature, (String, Str
                         format!("interface field '{}:{}' on '{}' has unknown type", f, t, name),
                     ));
                 };
+                if fields.iter().any(|existing| existing == f) {
+                    return Err((
+                        "E023".to_string(),
+                        format!("interface shape '{}' declares field '{}' twice", name, f),
+                    ));
+                }
                 fields.push(f.to_string());
                 types.push(ft);
             }

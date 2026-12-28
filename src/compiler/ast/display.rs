@@ -49,6 +49,27 @@ fn escape_string(s: &str) -> String {
     out
 }
 
+fn format_param_type(ty: &crate::compiler::ast::ParamType) -> std::borrow::Cow<'_, str> {
+    use crate::compiler::ast::ParamType;
+    match ty {
+        ParamType::Shape(s) => {
+            // Unmangle imported `mod_Shape` back to parseable `Shape`.
+            if s.starts_with(|c: char| c.is_ascii_lowercase()) {
+                if let Some((_, unmangled)) = s.split_once('_') {
+                    if unmangled.starts_with(|c: char| c.is_ascii_uppercase()) {
+                        return std::borrow::Cow::Borrowed(unmangled);
+                    }
+                }
+            }
+            std::borrow::Cow::Borrowed(s)
+        }
+        ParamType::Chan(inner) => {
+            std::borrow::Cow::Owned(format!("chan:{}", format_param_type(inner)))
+        }
+        other => other.name(),
+    }
+}
+
 impl<'a> fmt::Display for PrettyExpr<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let ind = self.indent();
@@ -76,9 +97,9 @@ impl<'a> fmt::Display for PrettyExpr<'a> {
             Expr::MutBorrow(expr) => write!(f, "~ {}", PrettyExpr::new(expr, self.depth)),
             Expr::Define(name, params, body, exported, ret_ty) => {
                 let exp = if *exported { "X " } else { "" };
-                write!(f, "{}: {}:{}", exp, name, ret_ty.name())?;
+                write!(f, "{}: {}:{}", exp, name, format_param_type(ret_ty))?;
                 for p in params {
-                    write!(f, " {}:{}", p.name, p.ty.name())?;
+                    write!(f, " {}:{}", p.name, format_param_type(&p.ty))?;
                     if p.expand {
                         write!(f, "`")?;
                     }
@@ -133,9 +154,9 @@ impl<'a> fmt::Display for PrettyExpr<'a> {
             Expr::PackRows(inst) => write!(f, "jpa {}", PrettyExpr::new(inst, self.depth)),
             Expr::Metadata(tag, val, t) => write!(f, "M {} {} {}", PrettyExpr::new(tag, self.depth), PrettyExpr::new(val, self.depth), PrettyExpr::new(t, self.depth)),
             Expr::OtelEmit(t, a1, a2, a3) => write!(f, "oe {} {} {} {}", PrettyExpr::new(t, self.depth), PrettyExpr::new(a1, self.depth), PrettyExpr::new(a2, self.depth), PrettyExpr::new(a3, self.depth)),
-            Expr::Unpack(expr, shape) => write!(f, "ju {} \"{}\"", PrettyExpr::new(expr, self.depth), shape),
-            Expr::Join(l, r, key, out) => write!(f, "jn {} {} \"{}\" \"{}\"", PrettyExpr::new(l, self.depth), PrettyExpr::new(r, self.depth), key, out),
-            Expr::Map(inst, field, func) => write!(f, "map {} \"{}\" {}", PrettyExpr::new(inst, self.depth), field, PrettyExpr::new(func, self.depth)),
+            Expr::Unpack(expr, shape) => write!(f, "ju {} \"{}\"", PrettyExpr::new(expr, self.depth), escape_string(shape)),
+            Expr::Join(l, r, key, out) => write!(f, "jn {} {} \"{}\" \"{}\"", PrettyExpr::new(l, self.depth), PrettyExpr::new(r, self.depth), escape_string(key), escape_string(out)),
+            Expr::Map(inst, field, func) => write!(f, "map {} \"{}\" {}", PrettyExpr::new(inst, self.depth), escape_string(field), PrettyExpr::new(func, self.depth)),
             Expr::Filter(inst, func) => write!(f, "flt {} {}", PrettyExpr::new(inst, self.depth), PrettyExpr::new(func, self.depth)),
             Expr::MoneyOp(tok, a, b) => write!(f, "💰{} {} {}", format_token(tok), PrettyExpr::new(a, self.depth), PrettyExpr::new(b, self.depth)),
             Expr::MoneyStr(expr) => write!(f, "💰str {}", PrettyExpr::new(expr, self.depth)),
@@ -196,10 +217,10 @@ impl<'a> fmt::Display for PrettyExpr<'a> {
                 "pmap {} {} \"{}\" {}",
                 PrettyExpr::new(limit, self.depth),
                 PrettyExpr::new(inst, self.depth),
-                field,
+                escape_string(field),
                 PrettyExpr::new(func, self.depth),
             ),
-            Expr::ChanNew(ty, cap) => write!(f, "chan {} {}", ty.name(), PrettyExpr::new(cap, self.depth)),
+            Expr::ChanNew(ty, cap) => write!(f, "chan {} {}", format_param_type(ty), PrettyExpr::new(cap, self.depth)),
             Expr::ChanSend(ch, val) => write!(f, "csend {} {}", PrettyExpr::new(ch, self.depth), PrettyExpr::new(val, self.depth)),
             Expr::ChanSendTimeout(ch, val, ms) => write!(
                 f,

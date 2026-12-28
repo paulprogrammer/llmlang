@@ -201,6 +201,17 @@ impl Parser {
 
         // If the symbol is a shape, return it as a Shape expr so codegen registers it
         if let Some((name, fields, types)) = sig.shapes.iter().find(|(name, _, _)| name == &symbol) {
+            if let Some((_, prev_mod)) = self.imported_shapes.iter().find(|(sym, _)| sym == name) {
+                if prev_mod != &module {
+                    return Err(self.error_msg(
+                        "E028",
+                        format!(
+                            "shape '{}' is imported from both '{}' and '{}'",
+                            name, prev_mod, module
+                        ),
+                    ));
+                }
+            }
             self.imported_shapes.push((name.clone(), module.clone()));
             let mangled_name = format!("{}_{}", module, name);
             Ok(Expr::Shape(mangled_name, fields.clone(), false, types.clone()))
@@ -527,18 +538,26 @@ impl Parser {
                     format!("function '{}' must declare a return type (e.g. ': {}:int ...')", s, s),
                 ));
             }
-            Token::TypedName(s, t) => match ParamType::parse(&t) {
-                Some(ty) => (s, self.resolve_param_type(ty)),
-                None => {
+            Token::TypedName(s, t) => {
+                if crate::compiler::lexer::is_reserved_keyword(&s) {
                     return Err(self.error_msg(
-                        "E022",
-                        format!(
-                            "return type '{}:{}': unknown or invalid type '{}' (expected {}, handle, chan:<T>, or a shape name)",
-                            s, t, t, FieldType::NAMES
-                        ),
+                        "E002",
+                        format!("expected function name after ':', got reserved keyword '{}'", s),
                     ));
                 }
-            },
+                match ParamType::parse(&t) {
+                    Some(ty) => (s, self.resolve_param_type(ty)),
+                    None => {
+                        return Err(self.error_msg(
+                            "E022",
+                            format!(
+                                "return type '{}:{}': unknown or invalid type '{}' (expected {}, handle, chan:<T>, or a shape name)",
+                                s, t, t, FieldType::NAMES
+                            ),
+                        ));
+                    }
+                }
+            }
             other => {
                 return Err(self.error_msg(
                     "E002",
@@ -562,21 +581,35 @@ impl Parser {
                         ),
                     ));
                 }
-                Token::TypedName(p, t) => match ParamType::parse(t) {
-                    // An imported shape is named module_Shape here (including inside chan:<Shape>).
-                    Some(ty) => (p.clone(), self.resolve_param_type(ty)),
-                    None => {
+                Token::TypedName(p, t) => {
+                    if crate::compiler::lexer::is_reserved_keyword(p) {
                         return Err(self.error_msg(
-                            "E022",
-                            format!(
-                                "parameter '{}:{}' of '{}': unknown or invalid type '{}' (expected {}, handle, chan:<T>, or a shape name)",
-                                p, t, name, t, FieldType::NAMES
-                            ),
+                            "E002",
+                            format!("parameter of '{}' cannot use reserved keyword '{}'", name, p),
                         ));
                     }
-                },
+                    match ParamType::parse(t) {
+                        // An imported shape is named module_Shape here (including inside chan:<Shape>).
+                        Some(ty) => (p.clone(), self.resolve_param_type(ty)),
+                        None => {
+                            return Err(self.error_msg(
+                                "E022",
+                                format!(
+                                    "parameter '{}:{}' of '{}': unknown or invalid type '{}' (expected {}, handle, chan:<T>, or a shape name)",
+                                    p, t, name, t, FieldType::NAMES
+                                ),
+                            ));
+                        }
+                    }
+                }
                 _ => break,
             };
+            if params.iter().any(|existing: &Param| existing.name == p_name) {
+                return Err(self.error_msg(
+                    "E023",
+                    format!("function '{}' declares parameter '{}' twice", name, p_name),
+                ));
+            }
             self.consume()?;
             let mut expand = false;
             if let Token::Bang = self.current_token {
@@ -608,6 +641,12 @@ impl Parser {
     fn parse_shape(&mut self) -> Result<Expr, CompileError> {
         self.consume()?;
         let name = self.consume_ident("after '#' for shape name")?;
+        if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+            return Err(self.error_msg(
+                "E022",
+                format!("shape name '{}' must start with an uppercase ASCII letter", name),
+            ));
+        }
         let mut fields: Vec<String> = Vec::new();
         let mut types = Vec::new();
         loop {
@@ -618,15 +657,23 @@ impl Parser {
                         format!("field '{}' of shape '{}' must declare a type (types: {})", f, name, FieldType::NAMES),
                     ));
                 }
-                Token::TypedName(f, t) => match FieldType::parse(t) {
-                    Some(ft) => (f.clone(), ft),
-                    None => {
+                Token::TypedName(f, t) => {
+                    if crate::compiler::lexer::is_reserved_keyword(f) {
                         return Err(self.error_msg(
-                            "E022",
-                            format!("field '{}' of shape '{}' has unknown type '{}' (types: {})", f, name, t, FieldType::NAMES),
+                            "E002",
+                            format!("field of shape '{}' cannot use reserved keyword '{}'", name, f),
                         ));
                     }
-                },
+                    match FieldType::parse(t) {
+                        Some(ft) => (f.clone(), ft),
+                        None => {
+                            return Err(self.error_msg(
+                                "E022",
+                                format!("field '{}' of shape '{}' has unknown type '{}' (types: {})", f, name, t, FieldType::NAMES),
+                            ));
+                        }
+                    }
+                }
                 _ => break,
             };
             if fields.contains(&field) {

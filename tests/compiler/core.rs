@@ -721,3 +721,85 @@ fn test_issue_81_common_mistake_wrong_forms_fail_to_compile() {
         assert_eq!(err.code, "E024", "{}", err);
     }
 }
+
+#[test]
+fn test_p1_issues_57_58_59_63() {
+    use llmlang::compiler::ast::{FieldType, Param, ParamType};
+    use llmlang::compiler::ast::display::PrettyExpr;
+    use llmlang::compiler::parser::signature::parse_signature_detailed;
+
+    // #59: .llmi `#Name field:type` without space + duplicate field rejection
+    let sig = parse_signature_detailed("#Item id:int label:str\n").expect("#Item without space");
+    assert_eq!(sig.shapes.len(), 1);
+    assert_eq!(sig.shapes[0].0, "Item");
+    assert_eq!(sig.shapes[0].1, vec!["id", "label"]);
+    assert_eq!(sig.shapes[0].2, vec![FieldType::Int, FieldType::Str]);
+    let dup_sig = match parse_signature_detailed("# Item id:int id:str\n") {
+        Err(e) => e,
+        Ok(_) => panic!("expected E023 for duplicate .llmi field"),
+    };
+    assert_eq!(dup_sig.0, "E023");
+
+    // #58: PrettyExpr unmangles mod_Shape, escapes strings in ju/jn/map/pmap, and parser rejects lowercase shapes
+    let def_mod_shape = Expr::Define(
+        "f".to_string(),
+        vec![Param {
+            name: "j".to_string(),
+            expand: false,
+            ty: ParamType::Shape("jobs_Job".to_string()),
+        }],
+        Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(0)))),
+        false,
+        ParamType::Shape("jobs_Job".to_string()),
+    );
+    let rendered = format!("{}", PrettyExpr::new(&def_mod_shape, 0));
+    assert!(rendered.contains(": f:Job j:Job"), "{}", rendered);
+    let map_escaped = Expr::Map(
+        Box::new(Expr::Integer(0)),
+        "a\"b\\c".to_string(),
+        Box::new(Expr::Identifier("f".to_string())),
+    );
+    let map_rendered = format!("{}", PrettyExpr::new(&map_escaped, 0));
+    assert!(map_rendered.contains("\"a\\\"b\\\\c\""), "{}", map_rendered);
+
+    let mut p_lower = new_parser(Lexer::new("# badShape id:int\n: main:int 0\n"), "t.llm".to_string());
+    assert_eq!(p_lower.parse_module().unwrap_err().code, "E022");
+
+    // #57: duplicate params, float overflow to inf, reserved keywords with :type
+    let mut p_dup = new_parser(Lexer::new(": f:int x:int x:str\n    0\n"), "t.llm".to_string());
+    assert_eq!(p_dup.parse_module().unwrap_err().code, "E023");
+
+    let huge_float = format!(": main:f64\n    {}.0\n", "9".repeat(315));
+    let mut p_inf = new_parser(Lexer::new(&huge_float), "t.llm".to_string());
+    assert_eq!(p_inf.parse_module().unwrap_err().code, "E001");
+
+    for kw_src in [
+        "# Box N:int\n: main:int 0\n",
+        ": R:int\n    0\n",
+        ": f:int G:int\n    0\n",
+    ] {
+        let mut p_kw = new_parser(Lexer::new(kw_src), "t.llm".to_string());
+        assert_eq!(p_kw.parse_module().unwrap_err().code, "E002", "for {}", kw_src);
+    }
+
+    // #63: f64 bitwise, f64 ? condition, Never propagation in ?, expand template return type check
+    let lower_res = |src: &str| {
+        let exprs = parse_module(src);
+        let context = Context::create();
+        let codegen = CodeGen::new(&context, "t.llm", llmlang::Config::default());
+        let opts = codegen.lower_options(false, Default::default(), Default::default());
+        llmlang::compiler::hir::lower::lower_module(&exprs, &opts)
+    };
+    assert_eq!(lower_res(": main:int\n    & 1.5 2.5\n").unwrap_err().code, "E024");
+    assert_eq!(lower_res(": main:int\n    ? 0.5 1 2\n").unwrap_err().code, "E024");
+    assert!(
+        lower_res(": main:int\n    ? ! \"boom\" 1 \"dead\"\n").is_ok(),
+        "diverging ? condition should propagate Never"
+    );
+    assert_eq!(
+        lower_res(": tmpl:int x:int`\n    \"not-an-int\"\n: main:int\n    @1 tmpl 1\n")
+            .unwrap_err()
+            .code,
+        "E024"
+    );
+}
