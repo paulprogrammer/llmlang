@@ -17,11 +17,15 @@ Instead of generic text embeddings, `llm-mcp` generates **Structural Fingerprint
 
 ## Resources Provided
 
-| URI | Description |
-| :--- | :--- |
-| `llm://spec` | Token-by-token grammar (`R`, `match`, `=` string/bytes equality, `I str`), operator specification, memory safety rules, runtime limits, and canonical patterns. |
-| `llm://fundamentals` | Alias for `llm://spec` (backward compatibility). |
-| `llm://agent-workflow` | MCP server capabilities, tools, and strategic workflows for codebase analysis. |
+| URI | MIME Type | Description |
+| :--- | :--- | :--- |
+| `llm://spec` | `text/plain` | Embedded plain-text core specification (`LLM_SPEC.txt`): grammar, ownership, shapes, types, JSON, everyday modules, common mistakes, and index of optional fragments. |
+| `llm://fundamentals` | `text/plain` | Alias for `llm://spec` (backward compatibility). |
+| `llm://spec/http` | `text/plain` | Optional plain-text spec fragment (`docs/spec/http.txt`) for HTTP/HTTPS servers, `rt` routers, guards, `ctx_*`, outbound `http`/`fetch`, and `crypto`/`cms`. |
+| `llm://spec/databases` | `text/plain` | Optional plain-text spec fragment (`docs/spec/databases.txt`) for SQL (`I db`), named `:param` queries, row helpers (`insert`, `get`), and joins (`jn`). |
+| `llm://spec/concurrency` | `text/plain` | Optional plain-text spec fragment (`docs/spec/concurrency.txt`) for `par`, `fan`, `pmap`, typed channels (`chan`/`csend`/`crecv`/`cclose`), and `max_fork_depth`. |
+| `llm://runtime-internals` | `text/markdown` | ABI headers, SoA memory layout, regex cache, `rt` lowering, SSRF env vars, unwinding, and `LLM_*` limits (`docs/runtime-internals.md`). |
+| `llm://agent-workflow` | `text/markdown` | MCP server capabilities, tools, and strategic workflows for codebase analysis. |
 
 ## Tools Provided
 

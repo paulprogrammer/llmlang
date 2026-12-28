@@ -680,3 +680,44 @@ fn test_tn_disambiguation_and_map_flt_callbacks_49_52() {
     let e52c = lower_err("# Row x:int\n: tmpl:int a:int`\n    $ a\n: main:Row r:Row\n    map $ r \"x\" tmpl\n");
     assert_eq!(e52c.code, "E024", "{}", e52c);
 }
+
+#[test]
+fn test_issue_81_common_mistake_wrong_forms_fail_to_compile() {
+    // 1. Extra trailing token after function body (missing `.`) -> E001
+    let mut p1 = new_parser(
+        Lexer::new(": h_404:int r:handle\n    0\n: main:int\n    rt \"8080\" 0 h_404\n    0\n"),
+        "test.llm".to_string(),
+    );
+    let e1 = p1.parse_module().unwrap_err();
+    assert_eq!(e1.code, "E001", "{}", e1);
+
+    // 2. Two sequential steps without `.` -> E001
+    let mut p2 = new_parser(
+        Lexer::new(": noop:int x:int\n    $ x\n: main:int\n    @1 noop 1\n    0\n"),
+        "test.llm".to_string(),
+    );
+    let e2 = p2.parse_module().unwrap_err();
+    assert_eq!(e2.code, "E001", "{}", e2);
+
+    // 3. `?` with only two operands (missing else branch) -> E001
+    let mut p3 = new_parser(
+        Lexer::new(": f:int x:int\n    ? = $ x 0 1\n"),
+        "test.llm".to_string(),
+    );
+    let e3 = p3.parse_module().unwrap_err();
+    assert_eq!(e3.code, "E001", "{}", e3);
+
+    // 4. `!=` / `! =` is not negation (`!` is panic expecting str) -> E024 in HIR
+    for bad_not_eq in [
+        ": f:int x:int y:int\n    != $ x $ y\n",
+        ": f:int x:int y:int\n    ! = $ x $ y\n",
+    ] {
+        let exprs = parse_module(bad_not_eq);
+        let context = Context::create();
+        let codegen = CodeGen::new(&context, "test.llm", llmlang::Config::default());
+        let opts = codegen.lower_options(false, Default::default(), Default::default());
+        let err = llmlang::compiler::hir::lower::lower_module(&exprs, &opts)
+            .expect_err("expected E024 for `!` applied to bool comparison");
+        assert_eq!(err.code, "E024", "{}", err);
+    }
+}
