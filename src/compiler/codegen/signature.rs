@@ -14,7 +14,21 @@ fn strip_type_prefix<'a>(ty: &'a ParamType, prefix: &str) -> Cow<'a, str> {
 
 impl<'ctx> CodeGen<'ctx> {
     pub fn emit_signature_file(&self) -> String {
+        self.emit_signature_file_with_docs(&std::collections::HashMap::new(), None)
+    }
+
+    pub fn emit_signature_file_with_docs(
+        &self,
+        docs: &std::collections::HashMap<String, String>,
+        file_doc: Option<&str>,
+    ) -> String {
         let mut sig = String::new();
+        if let Some(fd) = file_doc {
+            for line in fd.lines() {
+                sig.push_str(&format!("// {}\n", line));
+            }
+            sig.push('\n');
+        }
         let exports = self.exports.borrow();
         let shapes = self.shapes.borrow();
 
@@ -45,6 +59,11 @@ impl<'ctx> CodeGen<'ctx> {
                     .enumerate()
                     .map(|(i, f)| format!("{}:{}", f, types[i].name()))
                     .collect();
+                if let Some(doc) = docs.get(clean_name) {
+                    for line in doc.lines() {
+                        sig.push_str(&format!("// {}\n", line));
+                    }
+                }
                 sig.push_str(&format!("# {} {}\n", clean_name, cols.join(" ")));
             }
         }
@@ -66,6 +85,11 @@ impl<'ctx> CodeGen<'ctx> {
                 full_name
             };
             if exports.contains(&name.to_string()) {
+                if let Some(doc) = docs.get(name) {
+                    for line in doc.lines() {
+                        sig.push_str(&format!("// {}\n", line));
+                    }
+                }
                 let param_count = func.count_params();
                 sig.push_str(&format!(": {} {}", name, param_count));
                 if let Some(rt) = self.fn_return_types.borrow().get(name) {
@@ -96,6 +120,11 @@ impl<'ctx> CodeGen<'ctx> {
                 name
             };
             if exports.contains(&clean_name.to_string()) && seen_templates.insert(clean_name.to_string()) {
+                if let Some(doc) = docs.get(clean_name) {
+                    for line in doc.lines() {
+                        sig.push_str(&format!("// {}\n", line));
+                    }
+                }
                 sig.push_str(&format!(": {} {}", clean_name, params.len()));
                 if let Some(rt) = self.fn_return_types.borrow().get(clean_name) {
                     let rt_name = strip_type_prefix(rt, &prefix);

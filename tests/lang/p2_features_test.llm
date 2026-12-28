@@ -1,0 +1,95 @@
+/// End-to-end test for P2 features: ge/le/ne (#64), ?! guard (#71),
+/// [...] grouping (#82), x.f row-0 access (#69), bare calls (#68),
+/// bare-name borrows (#67), and /// doc comments (#66).
+
+I bytes from_str
+I err code clear
+
+# State count:int label:str
+# Num v:int
+
+/// Asserts cond is non-zero or panics with msg.
+: assert_true:int cond:int msg:str
+    ? cond 0 ! msg
+
+/// Exercises 2-operand ?! early-return guard without dummy else 0.
+: guard_positive:int n:int
+    . ?! le n 0 R -1
+    . ?! = n 10 R 100
+    + n 1
+
+/// Forward-declared target invoked without @N.
+: main:int
+    // #64: ge, le, ne on int boundaries
+    . assert_true ge 5 5 "int ge eq"
+    . assert_true ge 6 5 "int ge gt"
+    . assert_true = ge 4 5 0 "int ge lt"
+    . assert_true le 5 5 "int le eq"
+    . assert_true le 4 5 "int le lt"
+    . assert_true = le 6 5 0 "int le gt"
+    . assert_true ne 4 5 "int ne diff"
+    . assert_true = ne 5 5 0 "int ne eq"
+    . assert_true ge 9223372036854775807 -9223372036854775808 "i64 max ge min"
+    . assert_true le -9223372036854775808 9223372036854775807 "i64 min le max"
+
+    // #64: ge, le, ne on money
+    . assert_true ge 💰12.50 💰12.50 "money ge eq"
+    . assert_true le 💰12.49 💰12.50 "money le lt"
+    . assert_true ne 💰12.49 💰12.50 "money ne diff"
+    . assert_true = ne 💰12.50 💰12.50 0 "money ne eq"
+
+    // #64: ge, le, ne on f64 (including -0.0/0.0 and NaN)
+    L nan / 0.0 0.0
+    . assert_true ge -0.0 0.0 "-0.0 ge 0.0"
+    . assert_true le 0.0 -0.0 "0.0 le -0.0"
+    . assert_true = ne -0.0 0.0 0 "-0.0 ne 0.0 false"
+    . assert_true = ge nan 1.0 0 "NaN ge 1.0 false"
+    . assert_true = le nan 1.0 0 "NaN le 1.0 false"
+    . assert_true = ge nan nan 0 "NaN ge NaN false"
+    . assert_true = le nan nan 0 "NaN le NaN false"
+    . assert_true ne nan nan "NaN ne NaN true"
+
+    // #64: ne on str and bytes
+    . assert_true ne "alpha" "beta" "str ne diff"
+    . assert_true = ne "alpha" "alpha" 0 "str ne eq"
+    . assert_true ne from_str "ab" from_str "cd" "bytes ne diff"
+    . assert_true = ne from_str "ab" from_str "ab" 0 "bytes ne eq"
+
+    // #71: ?! early-return guards
+    . assert_true = guard_positive 0 -1 "guard <= 0"
+    . assert_true = guard_positive -3 -1 "guard neg"
+    . assert_true = guard_positive 10 100 "guard == 10"
+    . assert_true = guard_positive 4 5 "guard fallthrough"
+
+    // #82: optional [...] grouping
+    L grp [ ? ge 5 3 [ + 10 20 ] [ - 10 20 ] ]
+    . assert_true = grp 30 "grouped expr"
+
+    // #69: row-0 shape access x.f and S x.f v
+    L st N State 1
+    . S st.count forward_add 7 8
+    . S st.label "ready"
+    . assert_true = st.count 15 "st.count == 15"
+    . assert_true = st.label "ready" "st.label == ready"
+
+    // #68: zero-arg bare calls and callback refs staying refs
+    . clear
+    . assert_true = code 0 "zero-arg bare call code"
+    L nums N Num 2
+    . S nums v 0 -1
+    . S nums v 1 4
+    L doubled map nums "v" dbl
+    L pos flt doubled is_pos
+    . assert_true = sl pos 1 "flt kept 1 row"
+    . assert_true = pos.v 8 "map doubled row 1"
+    0
+
+/// Adds two integers (defined after main to verify forward bare-call scan).
+: forward_add:int a:int b:int
+    + a b
+
+: dbl:int x:int
+    * x 2
+
+: is_pos:int x:int
+    gt x 0

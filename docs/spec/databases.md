@@ -9,9 +9,9 @@ Load this part when using SQL databases (`I db`), named `:param` queries, row he
 * **Driver auto-linking:** passing literal `"sqlite"`, `"postgresql"`/`"postgres"`, or `"duckdb"` to `connect`/`connect_binding` links the corresponding driver automatically. Dynamic driver names require `I <driver> enabled` (or `I db load_driver` for 3rd-party drivers).
 
 ## 2. Row Helpers and In-Memory Joins (`jn`)
-* **Insert:** `@3 insert $ db "table" $ rows` (`I db insert`) inserts every row; columns are the shape's field names. Returns rows inserted, or `-1` with the error set (`"row N: ..."`). Not atomic: wrap in `pg begin`/`commit` (or `exec "BEGIN"`/`"COMMIT"`).
-* **Get:** `@4 get $ db "table" "Out" $ key` (`I db get`) selects `Out`'s fields where every field of the key's shape equals its value (ANDed). Same result as `db query`.
-* **Join (`jn`):** `jn $ left $ right "key" "Out"` (or `"lkey=rkey"`): in-memory inner equi-join, one `Out` row per matching pair; fields filled by name, left first. Text keys compare by content; `0`/NULL never matches. Left order, then right order.
+* **Insert:** `insert db "table" rows` (`I db insert`) inserts every row; columns are the shape's field names. Returns rows inserted, or `-1` with the error set (`"row N: ..."`). Not atomic: wrap in `pg begin`/`commit` (or `exec "BEGIN"`/`"COMMIT"`).
+* **Get:** `get db "table" "Out" key` (`I db get`) selects `Out`'s fields where every field of the key's shape equals its value (ANDed). Same result as `db query`.
+* **Join (`jn`):** `jn left right "key" "Out"` (or `"lkey=rkey"`): in-memory inner equi-join, one `Out` row per matching pair; fields filled by name, left first. Text keys compare by content; `0`/NULL never matches. Left order, then right order.
 * Inputs to `insert`, `get`, and `jn` must have a known shape (from `N`, `ju`, `db query`/`get`, `jn`, a function result, or a shape-typed parameter). Non-shape parameters fail with `E027`. Table names are literal identifiers.
 * **Escape hatch:** ordering, ranges, `OR`/`IN`, aggregates, outer joins, upserts, `RETURNING`: use `db query`/`db exec` with `:name` parameters.
 * **Errors:** `E027`, `E028` (see `docs/diagnostics.md`). Full design: `docs/design/SPEC-db-helpers.md`.

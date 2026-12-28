@@ -32,9 +32,9 @@ Instead of generic text embeddings, `llm-mcp` generates **Structural Fingerprint
 | Tool | Description |
 | :--- | :--- |
 | `analyze_codebase` | Indexes all `.llm` files in a path (auto-resolving ancestor `lib/` components; accepts optional `include_paths`). |
-| `search_symbols` | Returns matching functions or shapes with locations, signatures, and leading `//` doc summaries. |
-| `get_definition` | Returns the compact `.llm` source snippet, line range, signature, fingerprint, and `//` doc comment of a symbol. |
-| `get_diagnostics` | Runs parsing and full semantic verification (`E000–E030`) returning actionable `CODE (file:line): explanation` messages with auto-resolved `lib/` and optional `include_paths`. |
+| `search_symbols` | Returns matching functions or shapes with locations, signatures, and leading doc comments (prefers `///`, falling back to `//`). |
+| `get_definition` | Returns the compact `.llm` source snippet, line range, signature, fingerprint, and leading doc comment (prefers `///`, falling back to `//`) of a symbol. |
+| `get_diagnostics` | Runs parsing and full semantic verification (`E000–E033`) returning actionable `CODE (file:line): explanation` messages with auto-resolved `lib/` and optional `include_paths`. |
 | `find_callers` | Returns a list of functions that call a specific symbol. |
 | `structural_search` | Finds all functions in the project whose AST body shares the same comment-invariant structural fingerprint. |
 | `patch_symbol` | Span-splices a single function or shape using `new_source`, `new_body_llm`, or legacy `new_body_ast` (or appends with `create: true`), pre-validating before writing and preserving unrelated symbols and comments. |
@@ -97,7 +97,7 @@ Once you have the exact symbol name, fetch its compact `.llm` source snippet and
   "arguments": { "name": "calculate_tax" }
 }
 ```
-Leading `//` comment lines immediately above the symbol are attached as `Doc`, and line ranges, signature, calls, and fingerprint are included alongside `Source`.
+Leading `///` doc lines immediately above the symbol (stripping all three slashes, or falling back to plain `//` lines) are attached as `Doc`, and line ranges, signature, calls, and fingerprint are included alongside `Source`.
 
 ### 4. Execute a Semantic Patch
 Edit or create symbols directly in compact `.llm` syntax (`new_body_llm` or `new_source`; legacy `new_body_ast` is still supported):

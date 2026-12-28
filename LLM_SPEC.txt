@@ -1,4 +1,4 @@
-# llmlang: Core Language Specification (v2.0)
+# llmlang: Core Language Specification (v2.1)
 [TOKEN_OPTIMIZED: HIGH_DENSITY — Plain-text model copy: LLM_SPEC.txt]
 
 ## Optional Spec Parts (Load Only When Needed)
@@ -10,25 +10,28 @@
 ## 1. Syntax & Grammar
 * Form: Prefix-arity AST.
 * Tokens: Single-char ASCII and short keywords.
-* Comments: `//` (Line comment only; no `/* */`).
+* Comments: `//` (Line comment only; no `/* */`). Use `///` for doc comments directly above top-level definitions (carried into .llmi by `--emit-sig`, returned by llm-mcp, and extracted/stripped via `llmlang docs` / `llmlang strip-docs`); document return-value meaning, error codes, edge cases, and units in one line rather than restating parameter names/types. File-level `///` comments are separated from the first declaration by a blank line.
 * Operators:
   * `+`, `-`, `*`, `/` : Binary Math.
-  * `%` : Modulo. `% a b` (`% 10 3` is 1, `% + $ a $ b 3` is `(a + b) % 3`). Truncates like `/`, so the sign follows a (`% -7 3` is -1). Operands are int or money; f64 is E024. Traps on zero divisor and `INT64_MIN % -1`. `%` is never money; money is `💰`. Python `%`/`//` floor instead of truncating; when signs may differ, translate `a % b` as `L m % $ a $ b ? = $ m 0 0 ? lt xor $ m $ b 0 + $ m $ b $ m`, and `a // b` as `L m % $ a $ b L q / $ a $ b ? = $ m 0 $ q ? lt xor $ m $ b 0 - $ q 1 $ q`. Always write the space: `%5`, `%+`, `%-`, `%*`, `%/`, `%str` are E033.
-  * `@` / `@N` : Apply (Function call). `@0 fn`, `@ fn a` or `@1 fn a` (`@` defaults to arity 1), `@N fn a1 ... aN`. Call imported symbols by bare symbol name (`I bytes len` -> `@1 len ...`, never `@1 bytes len`).
+  * `%` : Modulo. `% a b` (`% 10 3` is 1, `% + a b 3` is `(a + b) % 3`). Truncates like `/`, so the sign follows a (`% -7 3` is -1). Operands are int or money; f64 is E024. Traps on zero divisor and `INT64_MIN % -1`. `%` is never money; money is `💰`. Python `%`/`//` floor instead of truncating; when signs may differ, translate `a % b` as `L m % a b ? = m 0 0 ? lt xor m b 0 + m b m`, and `a // b` as `L m % a b L q / a b ? = m 0 q ? lt xor m b 0 - q 1 q`. Always write the space: `%5`, `%+`, `%-`, `%*`, `%/`, `%str` are E033.
+  * `@` / `@N` : Apply (Function call; optional for known functions in scope). `@0 fn`, `@ fn a` or `@1 fn a` (`@` defaults to arity 1), `@N fn a1 ... aN`, or bare `fn a1 ... aN` (works for forward references and 0-arg functions like stdin, code, new). Explicit `@N` with a wrong count still fails with E024. Locals/params shadow functions. Bare names in callback positions (map, flt, pmap, rt, ParamType::Fn args) stay callback references. Call imported symbols by bare symbol name (`I bytes len` -> `len b` or `@1 len b`, never `@1 bytes len`).
   * `>` : Move (Consume). `> x` or `> ^idx`
-  * `$` : Borrow (Read). `$ x` or `$ ^idx`
+  * `$` : Borrow (Read). Preferred form inside expressions is the bare name (x), which borrows automatically; keep `$` where a function body starts with a variable (`: id:int x:int $ x`; bare body start is E022) or for De Bruijn borrows (`$ ^idx`).
   * `~` : MutBorrow (currently lowers as borrow). `~ x` or `~ ^idx`
-  * `=`, `<`, gt, lt : Binary Comparison returning bool (1/0; `<` or lt for less-than, gt for greater-than). `=` performs value equality on int/money/f64/bool, str/json (UTF-8 byte equality), and bytes, while `= $ ref 0` checks null (str/bytes vs non-zero int is E024). For case/diacritic-insensitive string equality, use `I str eq_ci`/eq_flat/eq_opts. No `!=`/`<=`/`>=` (invert via `= ... 0`); no true/false literals (use 1/0; `?` branches on non-zero).
+  * `=`, ne, `<`, lt, gt, ge, le : Binary Comparison returning bool (1/0). `=` and ne perform value equality/inequality on int/money/f64/bool, str/json (UTF-8 byte equality), and bytes, while `= ref 0` / `ne ref 0` check null (str/bytes vs non-zero int is E024). ge/le/gt/lt/`<` accept int, money, and f64 (ordered IEEE 754 oge/ole, so NaN returns 0; ne is une, inverse of oeq). For case/diacritic-insensitive string equality, use `I str eq_ci`/eq_flat/eq_opts. No true/false literals (use 1/0; `?` branches on non-zero).
   * `&`, `|`, xor : Bitwise operations.
   * `:` : Define. `: name:ret_type args body`. Every function definition must declare its return type and every parameter type: `: late_fee:money b:Bill days:int memo:str` (§3e).
   * `#` : Shape (SoA). `# Name f1:type1 f2:type2 ...`; every shape field must declare its type (`# Bill vendor:str cents:money`, §3a).
   * `?` : Branch. `? cond t f` (branches on non-zero). When a branch diverges via R, outer moves in the diverging branch do not trigger E009.
+  * `?!` : Guard (no dummy else 0). `?! cond body` desugars to `? cond body 0` (ideal for early-return guards inside `.` chains: `. ?! = n 0 R -1 + n 1`).
+  * [ ... ] : Optional grouping. [ expr ] must contain exactly one complete expression (no codegen effect). Useful for long nested expressions so a miscounted operand reports E001 at the `[` or `]` boundary instead of shifting later code.
   * R : Return. `R expr` early-returns from the current function, dropping remaining live owned bindings in LIFO order. Disallowed inside `^` trap bodies/fallbacks or concurrent task/reducer bodies (E029).
   * match : Multi-way value match. `match scrutinee N [pat body]... default`, where N is a non-negative integer literal, evaluating scrutinee once (supports int/money/bool/f64/str/json/bytes/handle/`<Shape>`, plus 0 null sentinel for pointer-like scrutinees; patterns cannot move variables (E009), pattern/arm types are checked (E024), and arm ownership moves are reconciled (E009, excluding diverging arms ending in R)).
   * `` ` `` : Expand (Template). `` ` name ``
   * N : New (SoA). `N Shape count` (allocates count zero-initialized rows; count may be 0).
   * G : Get (SoA). `G inst field idx`
   * S : Set (SoA). `S inst field idx val`
+  * x.f / `S x.f val` : Row-0 shape access (no spaces around `.`). x.f lowers to `G $ x f 0`; `S x.f val` lowers to `S $ x f 0 val`. Passes the same checks (E007, E024, E032).
   * A : Append (SoA). `A inst` -> int (appends one zero-initialized row, growing column storage geometrically in place, and returns the new row index; `sl inst` tracks rows in use separately from capacity. Borrowed G cells remain valid across A; appending through a second reference updates the shared shape in place; disallowed on captured shapes in par/fan with E032).
   * X : Export. `X ...`
   * L : Let (Local). `L name val body` (infers type from val; MUST NOT carry `:type`, `L x:int 5` is E022).
@@ -67,9 +70,9 @@
   * -1 : Negative literal (no space after `-`; also -2.5). `- 5 3` (with a space) is subtraction.
 * Critical Lexical & Grammar Rules:
   * Reserved exact-word uppercase keywords: N, G, S, A, M, X, L, I, R cannot be standalone identifiers (E002); multi-character identifiers starting with them (InvoiceRow, Node, Amount) are valid.
-  * Reserved lowercase keywords: `match par fan pmap chan csend csend_to crecv crecv_to cclose map flt http srv rt hdr env fo jp jpo jpa ju jn oe sl sc ss sf sr sp tn tns tz tg ts str gt lt xor` cannot be identifiers.
-  * Function body start: A function body CANNOT begin with a bare variable identifier (`: id:int x:int x` is E022). Always prefix with `$` or `>`, or use `^0`.
-  * Bare names in expressions: Inside an expression, a bare local/param borrows (same as `$`); a bare function name evaluates to a fn callback reference.
+  * Reserved lowercase keywords: `match par fan pmap chan csend csend_to crecv crecv_to cclose map flt http srv rt hdr env fo jp jpo jpa ju jn oe sl sc ss sf sr sp tn tns tz tg ts str gt lt ge le ne xor` cannot be identifiers.
+  * Function body start: A function body CANNOT begin with a bare variable or bare function call (`: id:int x:int x` and `: main:int dbl 3` are both E022). Always prefix with `$`, `>`, `@N`, or [...], or use `^0`.
+  * Bare names in expressions: Inside an expression, bare names are the preferred borrow form for locals/params (same as `$`). A bare name of a known function calls it (unless in a callback position, where it evaluates to a fn callback reference).
   * Top-level declarations: Only `:`, `#`, I, X, and M are allowed at module top level; stray expressions or extra trailing tokens fail with E001.
 
 ## 2. Memory & Ownership (Affine Typing)
@@ -83,7 +86,7 @@
 
 ### 3a. Typed Shape Fields & Zero-Initialization
 * Syntax: `# Name field:type ...` (mandatory on every field, no spaces). Types: int, money (fixed-point, 4 decimals), f64, bool, str, bytes, json (raw JSON text spliced verbatim in jp/jpo/jpa, or null when 0/unset/invalid JSON).
-* Zero-Initialization (`N Shape count` / `A inst`): Every newly allocated or appended row is zero-initialized: int/money/bool start at 0, f64 starts at 0.0, and str/bytes/json start as null (0). Null (0) is distinct from "": `= G $ r s 0 ""` is false on a fresh row (`= G $ r s 0 0` is true), so text fields that must be empty need `S $ r s idx ""`.
+* Zero-Initialization (`N Shape count` / `A inst`): Every newly allocated or appended row is zero-initialized: int/money/bool start at 0, f64 starts at 0.0, and str/bytes/json start as null (0). Null (0) is distinct from "": `= G r s 0 ""` is false on a fresh row (`= G r s 0 0` is true), so text fields that must be empty need `S r s idx ""`.
 * Checked (E024): Incompatible S stores; arithmetic on str/bytes/json; sc/ss/sp/sf/sr on numbers; str/`💰str` on text/json; `)`/`(`/ `!` on incompatible operands.
 * Compatible kinds: int with money and bool. str with json. f64 only with f64; bytes and handle are distinct (literal 0 is accepted as null sentinel for pointer parameters and refcounted str/bytes/json fields).
 * Errors: Missing/unknown type or annotation outside shape E022; duplicate field E023.
@@ -99,7 +102,7 @@
 * Interfaces (.llmi): `# Row id:int label:str` and `: late_fee 2 -> money b:Bill i:int`.
 
 ### 3f. Everyday Built-in Modules (`I mod sym`)
-Import symbols (`I mod sym1 [sym2 ...]`) and call by bare symbol name (`@N sym ...`). For http/crypto/cms see docs/spec/http.md; for db see docs/spec/databases.md; for optional lib/<name>/ components see docs/components.md.
+Import symbols (`I mod sym1 [sym2 ...]`) and call by bare symbol name (`sym ...` or `@N sym ...`). For http/crypto/cms see docs/spec/http.md; for db see docs/spec/databases.md; for optional lib/<name>/ components see docs/components.md.
 
 | Module | Signatures (`: sym arity -> ret params...`) |
 | io | stdin 0 -> handle, stdout 0 -> handle, stderr 0 -> handle, dir_open 1 -> handle path:str, dir_next 1 -> bool dir:handle, dir_close 1 -> int dir:handle, entry_name 1 -> str dir:handle, entry_path 1 -> str dir:handle, entry_type 1 -> str dir:handle ("file", "dir", "symlink", "other"), entry_is_dir 1 -> bool dir:handle, entry_is_file 1 -> bool dir:handle, entry_is_symlink 1 -> bool dir:handle, entry_size 1 -> int dir:handle, entry_mtime 1 -> int dir:handle (TAI64), mkdir 1 -> bool path:str, mkdir_all 1 -> bool path:str, rmdir 1 -> bool path:str, remove 1 -> bool path:str, rename 2 -> bool old_path:str new_path:str, exists 1 -> bool path:str, is_dir 1 -> bool path:str, is_file 1 -> bool path:str, is_symlink 1 -> bool path:str, file_size 1 -> int path:str, file_mtime 1 -> int path:str (TAI64), cwd 0 -> str, chdir 1 -> bool path:str |
@@ -114,18 +117,20 @@ Import symbols (`I mod sym1 [sym2 ...]`) and call by bare symbol name (`@N sym .
 
 ## 4. Examples (Dense)
 * Add: `+ 10 20`
-* Let: `L x 10 + $ x 5`
-* If: `? = $ x 10 "yes" "no"`
-* Factorial: `: fact:int n:int ? $ n * $ n @ fact - > n 1 > n`
-* Growable Shape: `L rows N Row 0 L i A $ rows . S $ rows id $ i 42 sl $ rows`
-* JSON Roundtrip: `: trip:User L u N User 1 . S $ u id 0 1 L j jp $ u ju > j "User"`
-* Value Equality & Folding: `= $ s "ok"`, `= $ s 0`, `I str eq_ci` -> `@2 eq_ci "Straße" "STRASSE"`
-* Early Return: `: check:int n:int . ? = $ n 0 R -1 0 + $ n 1`
+* Let: `L x 10 + x 5`
+* If: `? = x 10 "yes" "no"`
+* Factorial: `: fact:int n:int ? $ n * n fact - > n 1 > n`
+* Growable Shape: `L rows N Row 0 L i A rows . S rows id i 42 sl rows`
+* Row-0 Record: `L s N State 1 . S s.count + s.count 1 s.count`
+* JSON Roundtrip: `: trip:User L u N User 1 . S u.id 1 L j jp u ju > j "User"`
+* Value Equality & Folding: `= s "ok"`, `ne s "err"`, `= s 0`, `I str eq_ci` -> `eq_ci "Straße" "STRASSE"`
+* Early Return Guard: `: check:int n:int . ?! = n 0 R -1 + n 1`
+* Grouped Expr: [ ? ge x 0 [ + x 1 ] [ - x 1 ] ]
 * Multi-way Match: `: code_msg:str code:int match $ code 2 200 "ok" 404 "missing" "err"`
 * Sequence:
   ```llm
   I io stdout
-  : seq:int . ) @0 stdout "Part 1\n" ) @0 stdout "Part 2\n"
+  : seq:int . ) stdout "Part 1\n" ) stdout "Part 2\n"
   ```
 
 ## 5. Error Handling
@@ -139,38 +144,38 @@ Import symbols (`I mod sym1 [sym2 ...]`) and call by bare symbol name (`@N sym .
 Recursive Loop:
 ```llm
 : loop:int i:int count:int
-    ? < $ i $ count
+    ? < i count
         . ... // Work
-          @2 loop + $ i 1 $ count
+          loop + i 1 count
         0
 ```
 
 Financial Calculation:
 ```llm
 : calc_interest:money bal:money rate:money
-    💰* $ bal $ rate
+    💰* bal rate
 ```
 
 Auto-Instrumented Function:
 ```llm
 M "otel" "process_order" : process_order:int req:int
-    + $ req 1
+    + req 1
 ```
 
 ## 7. Common Mistakes (Wrong vs Right)
 * Steps without `.`: A function body is one expression. Leaving a second expression or trailing 0 without `.` ends the function early and fails with E001 (L already takes its body as its 3rd operand, so do not put `.` between L and its body).
   * Wrong: `: main:int` followed by `rt "8080" 0 h_404` and 0 (extra token 0 -> E001).
   * Right: `: main:int` followed by `. rt "8080" 0 h_404 0` (or just `rt "8080" 0 h_404`).
-* Operand counts (`?` and negation): `?` always takes 3 operands (`? cond then else`), never 2. There is no `!=` operator, and `!` is panic (expects str, not logical NOT); negate `= $ x $ y` with `= = $ x $ y 0`.
-  * Wrong: `? = $ x 0 1` (missing else -> E001), `!= $ x $ y` or `! = $ x $ y` (`!` is panic -> E024).
-  * Right: `? = $ x 0 1 0` and `= = $ x $ y 0`.
+* Operand counts (`?` vs `?!` and ne): `?` always takes 3 operands (`? cond then else`), never 2; use `?! cond body` for a 2-operand guard without dummy 0. There is no `!=` operator, and `!` is panic (expects str, not logical NOT); use `ne x y`.
+  * Wrong: `? = x 0 1` (missing else -> E001), `!= x y` or `! = x y` (`!` is panic -> E024).
+  * Right: `?! = x 0 R 1` (or `? = x 0 1 0`) and `ne x y`.
 * Command-line options (`I args`): parser accepts short-option specs only (e.g. "vo:"); long options require add_opt. opt returns the option name WITH its leading dashes ("-v", "--out").
-  * Wrong: `@1 parser "--verbose"` or `= @1 opt $ p "verbose"`.
-  * Right: `L p @1 parser "v" . @4 add_opt $ p "v" "verbose" 0 ... = @1 opt $ p "--verbose"`.
-* Last error (`I err`): code and msg describe only the most recent runtime call; any later successful runtime call (including `@0 program`, `@0 stdout`) clears them. Read `@0 code` and `@0 msg` immediately before calling anything else.
-  * Wrong: `L d @1 dir_open $ path L prog @0 program ? @0 code ...` (program cleared the error).
-  * Right: `L d @1 dir_open $ path L ec @0 code L em @0 msg ? $ ec ...`.
-* Missing directories (`I io dir_open`): dir_open on a missing directory does not panic; it returns 0 and sets last error to 404. Without checking `= $ d 0` or `@0 code`, dir_next returns 0 immediately and the directory looks empty.
-  * Wrong: `L d @1 dir_open $ path @1 walk $ d` (silently treats missing dir as empty).
-  * Right: `L d @1 dir_open $ path ? = $ d 0 ! sc "open failed: " @0 msg @1 walk $ d`.
+  * Wrong: `parser "--verbose"` or `= opt p "verbose"`.
+  * Right: `L p parser "v" . add_opt p "v" "verbose" 0 ... = opt p "--verbose"`.
+* Last error (`I err`): code and msg describe only the most recent runtime call; any later successful runtime call (including program, stdout) clears them. Read code and msg immediately before calling anything else.
+  * Wrong: `L d dir_open path L prog program ? code ...` (program cleared the error).
+  * Right: `L d dir_open path L ec code L em msg ? ec ...`.
+* Missing directories (`I io dir_open`): dir_open on a missing directory does not panic; it returns 0 and sets last error to 404. Without checking `= d 0` or code, dir_next returns 0 immediately and the directory looks empty.
+  * Wrong: `L d dir_open path walk d` (silently treats missing dir as empty).
+  * Right: `L d dir_open path . ?! = d 0 ! sc "open failed: " msg walk d`.
 

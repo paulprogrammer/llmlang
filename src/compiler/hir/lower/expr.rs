@@ -665,7 +665,10 @@ impl<'a> FnLowerer<'a> {
             | Token::BitXor
             | Token::Eq
             | Token::Lt
-            | Token::Gt => {}
+            | Token::Gt
+            | Token::Ge
+            | Token::Le
+            | Token::Ne => {}
             _ => return Err(self.err("E008")),
         }
 
@@ -684,6 +687,8 @@ impl<'a> FnLowerer<'a> {
                 | Token::BitXor
                 | Token::Lt
                 | Token::Gt
+                | Token::Ge
+                | Token::Le
         ) {
             self.expect_not(&lhs, &TEXTUAL, "arithmetic/comparison", left)?;
             self.expect_not(&rhs, &TEXTUAL, "arithmetic/comparison", right)?;
@@ -693,23 +698,43 @@ impl<'a> FnLowerer<'a> {
             self.expect_not(&rhs, &[FieldType::F64], "modulo (money is 💰)", right)?;
         }
 
-        if matches!(op, Token::Eq) && !(lhs.is_null_sentinel || rhs.is_null_sentinel) {
+        if matches!(op, Token::Eq | Token::Ne) && !(lhs.is_null_sentinel || rhs.is_null_sentinel) {
             let lhs_str = matches!(lhs.ty, HirType::Str | HirType::Json);
             let rhs_str = matches!(rhs.ty, HirType::Str | HirType::Json);
             let is_str_eq = (lhs_str && (rhs_str || rhs.ty == HirType::DynRef))
                 || (lhs.ty == HirType::DynRef && rhs_str);
             let is_bytes_eq = lhs.ty == HirType::Bytes && rhs.ty == HirType::Bytes;
-            if is_str_eq {
-                return self.emit_runtime_scalar(RuntimeOp::StrEq, vec![lhs, rhs], HirType::Bool);
-            }
-            if is_bytes_eq {
-                return self.emit_runtime_scalar(RuntimeOp::BytesEq, vec![lhs, rhs], HirType::Bool);
+            if is_str_eq || is_bytes_eq {
+                let rt_op = if is_str_eq { RuntimeOp::StrEq } else { RuntimeOp::BytesEq };
+                let eq_res = self.emit_runtime_scalar(rt_op, vec![lhs, rhs], HirType::Bool)?;
+                if *op == Token::Ne {
+                    let zero_id = self.emit_let(HirType::Int, HirRvalue::IntConst(0));
+                    let ne_id = self.emit_let(
+                        HirType::Bool,
+                        HirRvalue::IntBinOp {
+                            op: Token::Eq,
+                            lhs: eq_res.id,
+                            rhs: zero_id,
+                            unwind_drops: Vec::new(),
+                        },
+                    );
+                    return Ok(LoweredVal {
+                        id: ne_id,
+                        ty: HirType::Bool,
+                        own: Ownership::Scalar,
+                        is_null_sentinel: false,
+                        is_shared_borrow: false,
+                    });
+                }
+                return Ok(eq_res);
             }
             if lhs_str || rhs_str || lhs.ty == HirType::Bytes || rhs.ty == HirType::Bytes {
+                let op_name = if *op == Token::Ne { "ne" } else { "=" };
                 return Err(self.err_msg(
                     "E024",
                     format!(
-                        "'=' cannot compare {} and {} (use 0 for null check)",
+                        "'{}' cannot compare {} and {} (use 0 for null check)",
+                        op_name,
                         lhs.ty.name(),
                         rhs.ty.name()
                     ),
@@ -731,7 +756,7 @@ impl<'a> FnLowerer<'a> {
         }
 
         let res_ty = match op {
-            Token::Eq | Token::Lt | Token::Gt => HirType::Bool,
+            Token::Eq | Token::Lt | Token::Gt | Token::Ge | Token::Le | Token::Ne => HirType::Bool,
             _ if lhs.ty.is_f64() || rhs.ty.is_f64() => HirType::F64,
             _ if matches!(lhs.ty, HirType::Money) || matches!(rhs.ty, HirType::Money) => {
                 HirType::Money

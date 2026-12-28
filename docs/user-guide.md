@@ -34,15 +34,17 @@ echo $?
 
 ### Subcommands & CLI Options
 
-In addition to compiling `.llm` files directly (`llmlang <INPUT> [OPTIONS]`), the compiler exposes two subcommands:
+In addition to compiling `.llm` files directly (`llmlang <INPUT> [OPTIONS]`), the compiler exposes four subcommands:
 - `llmlang test <PATH> [--test-data-dir <DIR>] [--format <text|json>] [-I <PATH>]` — runs colocated `M "test"` unit test functions (see §7).
 - `llmlang components <FILE>... [-I <PATH>]...` — resolves imported and manifest-implied components (`component.toml` `implies_drivers`, `implies_prefixes`, `implies_imports`) into link order for `llm-clang`.
+- `llmlang docs <INPUT> [-I <PATH>]` — extracts `///` doc comments (file-level and per-symbol) as JSON.
+- `llmlang strip-docs <INPUT>` — prints a `.llm` source file with `///` doc comment lines removed (preserving code and plain `//` comments).
 
 | Flag | Description | Default |
 | :--- | :--- | :--- |
 | `-o <path>` | Set output binary/object path. | `a.out` |
 | `-S, --emit-ir` | Emit LLVM IR instead of an object/binary. | `false` |
-| `--emit-sig` | Emit a `.llmi` interface file alongside compilation. | `false` |
+| `--emit-sig` | Emit a `.llmi` interface file alongside compilation (includes `///` doc comments when present). | `false` |
 | `-I <path>` | Add a directory to the module and component search path (repeatable). | none |
 | `-c, --config <file>` | Load a JSON config file. | `None` |
 | `--threads <n>` | Number of worker threads in the compute pool (`LLM_THREADS` env overrides at runtime). | `8` |
@@ -286,6 +288,18 @@ I io dir_close
 ### JSON Inspection & Unpacking (`I json` & `ju`)
 `I json` supports object getters (`get`, `get_int`, `get_float`, `get_bool`, `get_money`, `get_str`, `get_obj`, `get_arr`, `has`), node-level extractors for primitive arrays and root scalars (`is_null`, `type_of`, `as_int`, `as_float`, `as_bool`, `as_money`, `as_str`), and deterministic object key iteration (`obj_len`, `obj_key`, and $O(N)$ `keys` returning a JSON array handle), setting `I err code` (`404` on missing key, `400` on type/handle/index error) and clearing it on success. `ju` unpacks columnar SoA (`jp`), single JSON objects (`jpo`), and arrays of row objects (`jpa`) directly into typed shapes.
 
+### Keyed Maps (`I dict`)
+`I dict` provides an O(1) insertion-ordered hash map from `str` to typed values (`int`, `money`, `f64`, `str`, `bytes`), backed by auto-dropped, thread-safe handles (`new`, `len`, `has`, `remove`, `clear`, `key_at`, `set_{int,money,float,str,bytes}`, `get_{int,money,float,str,bytes}`, and `get_{int,money,float,str}_or`).
+
+### Growable Shapes (`A`) & Row-0 Record Access (`x.f`)
+Start with `N Shape 0` and append zero-initialized rows with `A inst` (returns the new row index and grows column storage geometrically in place; `sl inst` reports rows in use separately from allocated capacity). Borrowed `G` cells remain valid across `A`. For single-row record shapes, `x.f` reads row 0 (`G $ x f 0`) and `S x.f val` writes row 0 (`S $ x f 0 val`).
+
+### String & Bytes Helpers (`I str` / `I bytes`)
+In addition to equality and Unicode folding, `I str` provides `cmp` (3-way unsigned byte order: `-1`/`0`/`1`), `trim`, `trim_left`, `trim_right`, `repeat`, `pad_left`/`pad_right` (Unicode scalar width), and `rfind`. `I bytes` adds `cmp` alongside `at` (inlined as a bounds-checked load on typed `bytes`), `find`, `rfind`, `slice`, `concat`, base64/base64url, hex, and file I/O.
+
+### Doc Comments (`///`)
+Contiguous `///` lines directly above a top-level definition document that symbol (file-level `///` comments are separated from the first declaration by a blank line). `///` comments are carried into `.llmi` files by `--emit-sig`, preferred over plain `//` notes by `llm-mcp`, extracted as JSON by `llmlang docs <file>`, and removed by `llmlang strip-docs <file>`.
+
 ### Standard Libraries
 For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://github.com/paulprogrammer/llmlang-math) implementation. It serves as a reference for creating and importing portable modules.
 
@@ -295,20 +309,23 @@ For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://
 | :--- | :--- | :--- |
 | **Define** | `: name:ret p1:type ... body` | Define a function with mandatory return and parameter types (`int`, `money`, `f64`, `bool`, `str`, `bytes`, `json`, `handle`, `<Shape>`). |
 | **Export** | `X ...` | Mark a definition for external consumption. |
-| **Apply** | `@<n> func args` | Call a function with `<n>` arguments (`@` defaults to 1); call imports by bare name. |
-| **Branch** | `? cond t f` | Conditional branch (`t` if `cond` is non-zero, else `f`). |
+| **Apply** | `func args` / `@<n> func args` | Call a function (`@<n>` is optional for known functions in scope, including forward refs and 0-arg calls; explicit `@<n>` still checks arity with `E024`; call imports by bare name). |
+| **Branch** | `? cond t f` | Conditional branch (`t` if `cond` is non-zero, else `f`; `cond` cannot be `f64`). |
+| **Guard** | `?! cond body` | 2-operand guard without dummy else `0` (desugars to `? cond body 0`). |
+| **Group** | `[ expr ]` | Optional single-expression grouping (no codegen effect; reports operand miscounts as `E001` at `[` or `]`). |
 | **Return** | `R expr` | Early return from the current function (drops live owned bindings cleanly; disallowed in `^`/parallel with `E029`). |
 | **Match** | `match s N [p b]... d` | Multi-way value match (`N` arms + default `d`; supports `int`/`money`/`bool`/`f64`/`str`/`json`/`bytes`/`handle`/`<Shape>`). |
 | **Move** | `> x` / `> ^idx` | Consume a variable (Affine Ownership). |
-| **Borrow** | `$ x` / `$ ^idx` | Read a variable without consuming. |
+| **Borrow** | `x` / `$ x` / `$ ^idx` | Read a variable without consuming (bare names are preferred inside expressions; keep `$` at function body start and for De Bruijn borrows). |
 | **De Bruijn** | `^0`, `^1` | Reference variables by scope depth. |
 | **Shape** | `# Name f1:type1 f2:type2 ...` | Define a Struct of Arrays memory layout; every field must be typed. |
-| **New** | `N Name count` | Allocate a new refcounted SoA instance (`RT_TYPE_SOA`). |
-| **Get** | `G instance f idx`| Load value from SoA column. |
-| **Set** | `S instance f idx v`| Store value to SoA column (drops any replaced `str`/`bytes` cell). |
+| **New** | `N Name count` | Allocate a new zero-initialized refcounted SoA instance (`RT_TYPE_SOA`; `count` may be `0`). |
+| **Get** | `G instance f idx` / `x.f` | Load value from SoA column (`x.f` reads row 0 of `x`). |
+| **Set** | `S instance f idx v` / `S x.f v` | Store value to SoA column (drops any replaced `str`/`bytes`/`json` cell; `S x.f v` writes row 0). |
+| **Append** | `A instance` | Append one zero-initialized row (growing storage geometrically in place) and return its index. |
 | **Let** | `L name val body` | Create a local binding (type inferred from `val`; do not write `:type`). |
-| **Import** | `I mod symbol` | Import external symbol (resolved via built-in modules or `<mod>.llmi`). |
-| **Compare** | `=`, `lt`, `gt` | Compare values (`1`/`0`). `<` aliases `lt`. `=` checks value equality on numbers, `str`/`json`, and `bytes`, and `= $ ref 0` checks null (see §4 *String & Bytes Equality* and `I str`). |
+| **Import** | `I mod sym1 [sym2 ...]` | Import one or more symbols from `mod` on one line (resolved via built-in modules or `<mod>.llmi`). |
+| **Compare** | `=`, `ne`, `<`, `lt`, `gt`, `ge`, `le` | Compare values (`1`/`0`). `=`/`ne` check value equality/inequality on numbers, `str`/`json`, and `bytes`, and null checks against `0`. `ge`/`le`/`gt`/`lt`/`<` use ordered IEEE 754 `f64` semantics (`NaN` -> `0`; `ne` is `une`). |
 | **Modulo** | `% a b` | Truncated remainder on `int`/`money` (`% 10 3` is `1`, `% -7 3` is `-1`). Traps on zero; rejects `f64`. |
 | **Bitwise** | `&`, `\|`, `xor` | Bitwise AND, OR, XOR. |
 | **String** | `"text"` / `"""..."""` | Escaped single-line string (`\n`, `\t`, `\r`, `\\`, `\"`) or raw multiline string (no backslash escaping; strips one leading newline). |
@@ -345,9 +362,9 @@ For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://
 | **Sequence** | `. e1 e2` | Evaluate e1 then e2, returning e2. |
 
 **Important Syntax Rules:**
-* **Reserved exact-word uppercase keywords:** `N`, `G`, `S`, `M`, `X`, `L`, `I`, `R` are standalone keywords (`E002` if used alone as a name); multi-character identifiers beginning with them (`InvoiceRow`, `StoredFile`, `Ledger`) are valid.
-* **Reserved lowercase keywords:** `match par fan pmap chan csend csend_to crecv crecv_to cclose map flt http srv rt hdr env fo jp jpo jpa ju jn oe sl sc ss sf sr sp tn tns tz tg ts str gt lt xor` cannot be used as identifiers.
-* **Function bodies cannot start with a bare variable:** write `: id:int x:int $ x` or `> x`, never `: id:int x:int x` (the latter fails with `E022`).
+* **Reserved exact-word uppercase keywords:** `N`, `G`, `S`, `A`, `M`, `X`, `L`, `I`, `R` are standalone keywords (`E002` if used alone as a name, including with `:type`); multi-character identifiers beginning with them (`InvoiceRow`, `StoredFile`, `Ledger`, `Amount`) are valid.
+* **Reserved lowercase keywords:** `match par fan pmap chan csend csend_to crecv crecv_to cclose map flt http srv rt hdr env fo jp jpo jpa ju jn oe sl sc ss sf sr sp tn tns tz tg ts str gt lt ge le ne xor` cannot be used as identifiers.
+* **Function bodies cannot start with a bare variable or bare function call:** write `: id:int x:int $ x`, `> x`, `@N fn ...`, or `[ fn ... ]`, never `: id:int x:int x` or `: main:int dbl 3` (the latter fails with `E022`).
 * **Module top-level declarations:** only `:`, `#`, `I`, `X`, and `M` are allowed at module top level; stray expressions or extra trailing tokens after a function body fail at compile time with `E001`.
 * **Negative numbers:** write `-1` / `-2.5` with no space; `- 5 3` (with a space) is subtraction. Booleans are `1` and `0` (`true`/`false` are not keywords).
 * **Money vs. modulo:** `💰` is money and `%` is always modulo. Put a space after `%`: the pre-2.0 money spellings (`%5`, `%+ a b`, `%str m`) fail with **E033**, which names the `💰` replacement.
@@ -446,7 +463,7 @@ found") and `1` on any failure. The same engine backs the `run_symbol_tests`
 MCP tool, which maps failures to AST fingerprints for diagnostic loops (see
 [mcp-guide.md](./mcp-guide.md)).
 
-The harness's own validation suite lives at `tests/harness/run_harness_tests.sh`. Compiled test harness binaries are cached by content/toolchain/`.llmi` SHA-256 fingerprint under `LLM_TEST_CACHE_DIR` (defaults to `$TMPDIR/llmlang-test-cache-<user>`; set `LLM_TEST_CACHE_DIR=off` or `0` to disable caching). Sustained keep-alive HTTP + SQLite + panic-unwind soak and RSS/FD verification lives at `tests/soak/run_soak.sh` (profiles `--profile quick|medium|overnight`, `--dry-run`, CSV/JSON telemetry; see [design/release-and-soak.md](./design/release-and-soak.md)), and panic-unwind lock/ABI checks run in `tests/runtime/check_unwind_locks.sh`.
+The harness's own validation suite lives at `tests/harness/run_harness_tests.sh`. Compiled test harness binaries are cached by content/toolchain/`.llmi` SHA-256 fingerprint under `LLM_TEST_CACHE_DIR` (defaults to `$TMPDIR/llmlang-test-cache-<user>`; set `LLM_TEST_CACHE_DIR=off` or `0` to disable caching). Old entries are evicted by mtime when exceeding `LLM_TEST_CACHE_MAX_BYTES` (default `256 MiB`) or `LLM_TEST_CACHE_MAX_ENTRIES` (default `64`), and abandoned `.staging-*` directories older than 1 hour are reaped automatically. Sustained keep-alive HTTP + SQLite + panic-unwind soak and RSS/FD verification lives at `tests/soak/run_soak.sh` (profiles `--profile quick|medium|overnight`, `--dry-run`, CSV/JSON telemetry; see [design/release-and-soak.md](./design/release-and-soak.md)), and panic-unwind lock/ABI checks run in `tests/runtime/check_unwind_locks.sh`.
 
 ## 8. Understanding Diagnostics
 

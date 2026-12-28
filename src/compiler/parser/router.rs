@@ -56,7 +56,7 @@ impl Parser {
         for _ in 0..num_routes {
             let method = self.parse_expr()?;
             let path = self.parse_expr()?;
-            let handler = self.parse_expr()?;
+            let handler = *self.parse_fn_ref_box()?;
             if !matches!(handler, Expr::Identifier(_)) {
                 return Err(self.error_msg(
                     "E012",
@@ -66,7 +66,7 @@ impl Parser {
             routes.push((method, path, handler));
         }
 
-        let fallback = self.parse_expr()?;
+        let fallback = *self.parse_fn_ref_box()?;
         if !matches!(fallback, Expr::Identifier(_)) {
             return Err(self.error_msg(
                 "E012",

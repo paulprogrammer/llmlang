@@ -25,6 +25,9 @@ pub enum Token {
     Eq,        // =
     Lt,        // lt
     Gt,        // gt
+    Ge,        // ge
+    Le,        // le
+    Ne,        // ne
     Dot,       // .
     BitAnd,    // &
     BitOr,     // |
@@ -59,6 +62,9 @@ pub enum Token {
     Rem,       // % (truncated remainder)
     Panic,     // !
     Trap,      // ^
+    Guard,     // ?!
+    LBracket,  // [
+    RBracket,  // ]
     TimeNow,   // tn
     TimeNano,  // tns
     TimeZone,  // tz
@@ -72,7 +78,8 @@ pub enum Token {
     Router,     // rt
     HttpHeader, // hdr
     Identifier(String),
-    TypedName(String, String), // field:type, no spaces (shape declarations only)
+    TypedName(String, String), // field:type, no spaces (shape/fn declarations)
+    FieldAccess(String, String), // var.field, no spaces (row-0 shape access)
     Integer(i64),
     Float(f64),
     EOF,
@@ -80,6 +87,7 @@ pub enum Token {
 
 use crate::compiler::error::CompileError;
 
+#[derive(Clone)]
 pub struct Lexer {
     input: Vec<char>,
     char_offsets: Vec<usize>,
@@ -159,7 +167,13 @@ impl Lexer {
             '|' => Token::BitOr,
             ':' => Token::Define,
             '#' => Token::Shape,
+            '?' if self.pos < self.input.len() && self.input[self.pos] == '!' => {
+                self.pos += 1;
+                Token::Guard
+            }
             '?' => Token::Question,
+            '[' => Token::LBracket,
+            ']' => Token::RBracket,
             '!' => Token::Panic,
             '`' => Token::Bang,
             '(' => Token::Read,
@@ -333,6 +347,22 @@ impl Lexer {
             }
             return Token::TypedName(id_str, ty);
         }
+        // `row.field`: row-0 shape field access, written without spaces around `.`.
+        if !is_reserved_keyword(&id_str)
+            && self.pos + 1 < self.input.len()
+            && self.input[self.pos] == '.'
+            && (self.input[self.pos + 1].is_ascii_alphabetic() || self.input[self.pos + 1] == '_')
+        {
+            self.pos += 1;
+            let mut field = String::new();
+            while self.pos < self.input.len()
+                && (self.input[self.pos].is_alphanumeric() || self.input[self.pos] == '_')
+            {
+                field.push(self.input[self.pos]);
+                self.pos += 1;
+            }
+            return Token::FieldAccess(id_str, field);
+        }
         match id_str.as_str() {
             "N" => Token::New,
             "G" => Token::Get,
@@ -381,6 +411,9 @@ impl Lexer {
             "str" => Token::Str,
             "gt" => Token::Gt,
             "lt" => Token::Lt,
+            "ge" => Token::Ge,
+            "le" => Token::Le,
+            "ne" => Token::Ne,
             "xor" => Token::BitXor,
             _ => Token::Identifier(id_str),
         }
@@ -515,7 +548,7 @@ pub fn is_reserved_keyword(s: &str) -> bool {
             | "http" | "srv" | "rt" | "hdr" | "env" | "fo"
             | "jp" | "jpo" | "jpa" | "ju" | "jn" | "oe"
             | "sl" | "sc" | "ss" | "sf" | "sr" | "sp"
-            | "tn" | "tns" | "tz" | "tg" | "ts" | "str" | "gt" | "lt" | "xor"
+            | "tn" | "tns" | "tz" | "tg" | "ts" | "str" | "gt" | "lt" | "ge" | "le" | "ne" | "xor"
     )
 }
 

@@ -244,6 +244,27 @@ impl<'ctx> CodeGen<'ctx> {
                             .unwrap();
                         Ok(Some(self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into()))
                     }
+                    Token::Ge => {
+                        let cmp = self
+                            .builder
+                            .build_int_compare(inkwell::IntPredicate::SGE, l, r, "ge")
+                            .unwrap();
+                        Ok(Some(self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into()))
+                    }
+                    Token::Le => {
+                        let cmp = self
+                            .builder
+                            .build_int_compare(inkwell::IntPredicate::SLE, l, r, "le")
+                            .unwrap();
+                        Ok(Some(self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into()))
+                    }
+                    Token::Ne => {
+                        let cmp = self
+                            .builder
+                            .build_int_compare(inkwell::IntPredicate::NE, l, r, "ne")
+                            .unwrap();
+                        Ok(Some(self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into()))
+                    }
                     Token::BitAnd => Ok(Some(self.builder.build_and(l, r, "and").unwrap().into())),
                     Token::BitOr => Ok(Some(self.builder.build_or(l, r, "or").unwrap().into())),
                     Token::BitXor => Ok(Some(self.builder.build_xor(l, r, "xor").unwrap().into())),
@@ -276,6 +297,27 @@ impl<'ctx> CodeGen<'ctx> {
                         let cmp = self
                             .builder
                             .build_float_compare(inkwell::FloatPredicate::OGT, l, r, "fgt")
+                            .unwrap();
+                        Ok(Some(self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into()))
+                    }
+                    Token::Ge => {
+                        let cmp = self
+                            .builder
+                            .build_float_compare(inkwell::FloatPredicate::OGE, l, r, "fge")
+                            .unwrap();
+                        Ok(Some(self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into()))
+                    }
+                    Token::Le => {
+                        let cmp = self
+                            .builder
+                            .build_float_compare(inkwell::FloatPredicate::OLE, l, r, "fle")
+                            .unwrap();
+                        Ok(Some(self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into()))
+                    }
+                    Token::Ne => {
+                        let cmp = self
+                            .builder
+                            .build_float_compare(inkwell::FloatPredicate::UNE, l, r, "fne")
                             .unwrap();
                         Ok(Some(self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into()))
                     }

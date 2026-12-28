@@ -15,16 +15,16 @@ Load this part when building HTTP/HTTPS servers, routers (rt), route guards (`M 
 
 ## 2. Route Guards and Request Context
 * Guard: `M "guard" "name" : h:int req:handle ...` runs `name req` before h; `M "guard" "name:arg"` runs `name req "arg"`. Stack several (`M "guard" "a" M "guard" "b" : h ...`); they run in order and the first denial wins. A guarded function is guarded for every caller, not only the router.
-* Guard function: borrows req, never replies, returns nonzero to allow and 0 to deny. To deny with a status, set the error first: `@2 fail 403 "requires approver"` (`I err fail`, returns 0) or let a component set it (`jose verify_iap` -> 401). No error -> `403 forbidden`. Each guard starts with a clear error.
-* Denial response: default guard_deny replies with RFC 9457 `application/problem+json` (type, title, status, detail, instance) using a generic status-derived "detail" while logging internal error text to stderr. Override per handler with `M "deny" "fn"` (fn takes req and replies), or process-wide with `@1 set_guard_deny fn` (`I http set_guard_deny`; 0 resets).
-* Context: `@3 set_ctx_{int,str,bytes,handle} $ req "key" value` (`I http set_ctx_*`, returns 1) and `@2 ctx_{int,str,bytes,handle} $ req "key"` (`I http ctx_*`, returns owned value or 0 when unset). Read-only connection details are available under the reserved conn. prefix ("conn.peer_ip", "conn.peer_port", "conn.local_port", "conn.protocol", "conn.scheme", "conn.tls"); `set_ctx_*` rejects "conn." keys.
-* Read `ctx_*` before replying: `L who @2 ctx_str $ req "email"` then `@4 reply > req ...` (or `@4 reply_bytes > req ...` for bytes response bodies).
+* Guard function: borrows req, never replies, returns nonzero to allow and 0 to deny. To deny with a status, set the error first: `fail 403 "requires approver"` (`I err fail`, returns 0) or let a component set it (`jose verify_iap` -> 401). No error -> `403 forbidden`. Each guard starts with a clear error.
+* Denial response: default guard_deny replies with RFC 9457 `application/problem+json` (type, title, status, detail, instance) using a generic status-derived "detail" while logging internal error text to stderr. Override per handler with `M "deny" "fn"` (fn takes req and replies), or process-wide with `set_guard_deny fn` (`I http set_guard_deny`; 0 resets).
+* Context: `set_ctx_{int,str,bytes,handle} req "key" value` (`I http set_ctx_*`, returns 1) and `ctx_{int,str,bytes,handle} req "key"` (`I http ctx_*`, returns owned value or 0 when unset). Read-only connection details are available under the reserved conn. prefix ("conn.peer_ip", "conn.peer_port", "conn.local_port", "conn.protocol", "conn.scheme", "conn.tls"); `set_ctx_*` rejects "conn." keys.
+* Read `ctx_*` before replying: `L who ctx_str req "email"` then `reply > req ...` (or `reply_bytes > req ...` for bytes response bodies).
 * Errors: E026 (see docs/diagnostics.md). Full design: docs/design/SPEC-guards.md.
 
 ## 3. Outbound `I http fetch`
-* `@4 fetch method url headers body` returns "<status>\n<body>" (or "" on transport error), accepting up to 32 `\n`-separated "Name: value" request headers.
+* `fetch method url headers body` returns "<status>\n<body>" (or "" on transport error), accepting up to 32 `\n`-separated "Name: value" request headers.
 * Private/loopback/metadata IPs are blocked by default (403; override via env vars in docs/runtime-internals.md).
-* Parse status with `sp $ res "\n" 0`; for multi-line bodies, slice past the first newline: `L nl sf $ res "\n" ss $ res + $ nl 1 - sl $ res + $ nl 1`.
+* Parse status with `sp res "\n" 0`; for multi-line bodies, slice past the first newline: `L nl sf res "\n" ss res + nl 1 - sl res + nl 1`.
 
 ## 4. Built-in Modules (http, crypto, cms)
 | Module | Signatures (`: sym arity -> ret params...`) |
@@ -37,12 +37,11 @@ Load this part when building HTTP/HTTPS servers, routers (rt), route guards (`M 
 I http reply
 
 : route_status:int req:handle kind:str
-    . ? = $ kind 0
-        R @4 reply > req 400 "Content-Type: text/plain" "missing kind"
-        0
-    L msg match $ kind 2
+    . ?! = kind 0
+        R reply > req 400 "Content-Type: text/plain" "missing kind"
+    L msg match kind 2
         "paid" "200 paid"
         "pending" "202 pending"
         "404 unknown"
-    @4 reply > req 200 "Content-Type: text/plain" > msg
+    reply > req 200 "Content-Type: text/plain" > msg
 ```

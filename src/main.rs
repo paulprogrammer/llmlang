@@ -14,6 +14,8 @@ The Turing-complete, polymorphic language optimized for LLM token usage and exec
 USAGE:
     llmlang <INPUT> [OPTIONS]
     llmlang test <PATH> [--test-data-dir <DIR>] [--format <text|json>] [-I <PATH>]
+    llmlang docs <INPUT> [-I <PATH>]
+    llmlang strip-docs <INPUT>
 
 ARGS:
     <INPUT>             Path to the .llm source file
@@ -23,6 +25,8 @@ SUBCOMMANDS:
                         <PATH> is a .llm file or a directory scanned recursively.
                         --test-data-dir sets the sandbox TEST_DATA_DIR (default ./tests/data).
                         --format selects text (default) or json output.
+    docs                Extract /// doc comments for a .llm file as JSON.
+    strip-docs          Print a .llm file with /// doc comment lines removed.
 
 OPTIONS:
     -o <OUTPUT>         Path to the output file (object file by default)
@@ -258,6 +262,61 @@ fn main() {
     if args[1] == "components" {
         run_components_command(&args[2..]);
     }
+    if args[1] == "docs" {
+        let mut path: Option<String> = None;
+        let mut import_paths = Vec::new();
+        let mut i = 2;
+        while i < args.len() {
+            if args[i] == "-I" {
+                i += 1;
+                if i < args.len() {
+                    import_paths.push(args[i].clone());
+                }
+            } else if !args[i].starts_with('-') {
+                path = Some(args[i].clone());
+            }
+            i += 1;
+        }
+        let Some(input_path) = path else {
+            eprintln!("Usage: llmlang docs <INPUT> [-I <PATH>]");
+            process::exit(1);
+        };
+        let src = fs::read_to_string(&input_path).unwrap_or_else(|e| {
+            eprintln!("E999: Could not read {}: {}", input_path, e);
+            process::exit(1);
+        });
+        let mut parser = match Parser::new(Lexer::new(&src), input_path.clone()) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("{}", e);
+                process::exit(1);
+            }
+        };
+        parser.import_paths = import_paths;
+        if let Err(e) = parser.parse_module() {
+            eprintln!("{}", e);
+            process::exit(1);
+        }
+        let val = llmlang::compiler::docs::extract_module_docs_json(
+            &input_path,
+            &src,
+            &parser.top_level_spans,
+        );
+        println!("{}", serde_json::to_string_pretty(&val).unwrap());
+        process::exit(0);
+    }
+    if args[1] == "strip-docs" {
+        let Some(input_path) = args.get(2) else {
+            eprintln!("Usage: llmlang strip-docs <INPUT>");
+            process::exit(1);
+        };
+        let src = fs::read_to_string(input_path).unwrap_or_else(|e| {
+            eprintln!("E999: Could not read {}: {}", input_path, e);
+            process::exit(1);
+        });
+        print!("{}", llmlang::compiler::docs::strip_doc_comments(&src));
+        process::exit(0);
+    }
 
     let mut input_path = None;
     let mut output_path = None;
@@ -451,7 +510,24 @@ fn main() {
     }
 
     if emit_sig || (output_path.is_some() && codegen.has_exports.get()) {
-        let sig = codegen.emit_signature_file();
+        let mut docs_map = std::collections::HashMap::new();
+        let mut prev_end = 0usize;
+        for sp in &parser.top_level_spans {
+            if sp.kind == "function" || sp.kind == "shape" {
+                if let Some(ref name) = sp.name {
+                    if let Some(doc) =
+                        llmlang::compiler::docs::extract_triple_slash_doc(&input, sp.start_byte, prev_end)
+                    {
+                        docs_map.insert(name.clone(), doc);
+                    }
+                }
+            }
+            if sp.end_byte > prev_end {
+                prev_end = sp.end_byte;
+            }
+        }
+        let file_doc = llmlang::compiler::docs::extract_file_doc(&input);
+        let sig = codegen.emit_signature_file_with_docs(&docs_map, file_doc.as_deref());
         let sig_path = match output_path {
             Some(p) => {
                 if p.ends_with(".o") {

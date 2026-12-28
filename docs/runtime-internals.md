@@ -11,6 +11,7 @@ Every heap-allocated runtime object carries a 12-byte `LlmRtHeader` (`magic = 0x
   - Preceded by `LlmSoaPrefix` (32 bytes): `ptr_mask: u64`, `capacity: u64`, `field_count: u32`, followed by `LlmRtHeader` (12 bytes) immediately before payload.
   - Payload slot `0` = row count in use (`sl`); payload slots `1..=n` = 64-byte-aligned column pointers (`i64`/`f64` elements); followed by `n` trailing column-type tag bytes (`SOA_COL_INT`, `SOA_COL_F64`, `SOA_COL_STR`, `SOA_COL_BYTES`) driving deterministic schema-based drops, `jp`/`jpo`/`jpa`, `jn`, and `db` parameter binding.
   - `A <inst>` (`llm_soa_append`) increments slot `0` in O(1) when `count < capacity`, and otherwise doubles `capacity` (`(cap * 2).max(4)`) atomically across all columns before swapping pointers and freeing old buffers.
+- **Codegen fast paths:** Private, non-exported, non-address-taken functions whose refcounted parameters are never moved (`>`) receive those parameters as `Ownership::Borrowed`, eliding `llm_dup`/`llm_drop`. `I bytes at` on statically typed `bytes` operands lowers directly to inline bounds-checked byte load IR without an FFI call.
 
 ## 2. Regex Cache (`sr`)
 
@@ -63,3 +64,6 @@ At parse time, `rt port N [method path handler]... fallback` expands to:
 | `LLM_OTEL_STACK_DEPTH` | `256` frames | Active OTel spans |
 | Coroutine `STACK_CACHE_CAP` | `32` per carrier | HTTP coroutine stack cache |
 | `LLM_SHUTDOWN_TIMEOUT_MS` | `5000` ms | Shutdown drain timeout |
+| `LLM_TEST_CACHE_DIR` | `$TMPDIR/llmlang-test-cache-<user>` | `llmlang test` binary cache (`off`/`0` disables) |
+| `LLM_TEST_CACHE_MAX_BYTES` | `256 MiB` | Max `llmlang test` cache size before mtime eviction |
+| `LLM_TEST_CACHE_MAX_ENTRIES` | `64` | Max `llmlang test` cache entries before mtime eviction |
