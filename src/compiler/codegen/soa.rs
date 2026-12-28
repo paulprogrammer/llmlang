@@ -194,7 +194,9 @@ impl<'ctx> CodeGen<'ctx> {
                     }
                     _ => val,
                 };
-                if matches!(col_types.get(i).copied(), Some(SOA_COL_STR | SOA_COL_BYTES)) {
+                if !self.is_ffi_symbol(resolved)
+                    && matches!(col_types.get(i).copied(), Some(SOA_COL_STR | SOA_COL_BYTES))
+                {
                     let dup_fn = self.get_or_add_external_fn(
                         "llm_dup",
                         i64_ty.fn_type(&[i64_ty.into()], false),

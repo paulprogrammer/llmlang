@@ -43,7 +43,11 @@ long file_close(long handle) {
         llm_set_error(400, "file close: null handle");
         return 0;
     }
-    LlmRtHeader* header = (LlmRtHeader*)(handle - sizeof(LlmRtHeader));
+    LlmRtHeader* header = llm_rt_header(handle);
+    if (!header) {
+        llm_set_error(400, "file close: invalid handle");
+        return 0;
+    }
     if (header->magic == LLM_RT_MAGIC && header->type == RT_TYPE_FILE) {
         if (atomic_load(&header->ref_cnt) == LLM_RT_IMMORTAL) {
             llm_clear_error();

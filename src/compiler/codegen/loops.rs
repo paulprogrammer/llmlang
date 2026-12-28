@@ -105,7 +105,7 @@ impl<'ctx> CodeGen<'ctx> {
                 }
                 _ => old_val,
             };
-            let arg_val = if mapped_is_ptr {
+            let arg_val = if mapped_is_ptr && !self.is_ffi_symbol(resolved) {
                 let c = self
                     .builder
                     .build_call(dup_fn, &[coerced_arg.into()], "map_dup")
@@ -427,6 +427,28 @@ impl<'ctx> CodeGen<'ctx> {
         self.builder.build_unconditional_branch(copy_loop_bb).unwrap();
 
         self.builder.position_at_end(copy_after_bb);
+        let final_dst_idx = self.as_int(
+            self.builder
+                .build_load(i64_ty, next_dst_idx_ptr, "final_d")
+                .unwrap(),
+        )?;
+        let dst_underflow = self
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::NE,
+                final_dst_idx,
+                final_matching_count,
+                "flt_dst_underflow",
+            )
+            .unwrap();
+        let extra = [new_inst_ptr_int.into()];
+        self.emit_panic_if(
+            dst_underflow,
+            "SoA filter predicate returned inconsistent results across passes",
+            unwind_drops,
+            locals,
+            &extra,
+        );
         let flt_exit_bb = self.builder.get_insert_block().unwrap();
         self.builder.build_unconditional_branch(flt_done_bb).unwrap();
 

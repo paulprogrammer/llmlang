@@ -214,9 +214,11 @@ impl<'ctx> CodeGen<'ctx> {
         }
 
         let prev_ret_target = *self.fn_return_target.borrow();
+        let prev_in_otel = self.in_otel_span.replace(func.otel_span.is_some());
         *self.fn_return_target.borrow_mut() = early_exit;
         let body_res = self.emit_hir_block(&func.body, &mut locals);
         *self.fn_return_target.borrow_mut() = prev_ret_target;
+        self.in_otel_span.set(prev_in_otel);
         let ret_val_opt = body_res?;
 
         let direct_ret_val = if let Some((ret_slot, _, fn_exit)) = early_exit {
