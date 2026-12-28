@@ -1405,7 +1405,7 @@ impl Parser {
                     end_line,
                     body_span: None,
                 },
-                _ => TopLevelSpan {
+                Expr::Import(..) => TopLevelSpan {
                     kind: "other",
                     name: None,
                     exported: false,
@@ -1415,6 +1415,17 @@ impl Parser {
                     end_line,
                     body_span: None,
                 },
+                _ => {
+                    return Err(CompileError::with_message(
+                        "E001",
+                        format!(
+                            "unexpected top-level expression at line {} (only definitions ':', shapes '#', imports 'I', exports 'X', and metadata 'M' are allowed at top level; check for extra trailing tokens after a function body)",
+                            start_line
+                        ),
+                        &self.filename,
+                        start_line,
+                    ));
+                }
             };
             self.top_level_spans.push(span);
             if !self.generated_funcs.is_empty() {
@@ -1431,6 +1442,19 @@ impl Parser {
                     let _ = self.import_symbol(m.clone(), s.clone())?;
                 }
             }
+        }
+        Ok(expressions)
+    }
+
+    #[cfg(test)]
+    pub fn parse_expr_sequence(&mut self) -> Result<Vec<Expr>, CompileError> {
+        let mut expressions = Vec::new();
+        while self.current_token != Token::EOF {
+            let expr = self.parse_expr()?;
+            if !self.generated_funcs.is_empty() {
+                expressions.extend(self.generated_funcs.drain(..));
+            }
+            expressions.push(expr);
         }
         Ok(expressions)
     }

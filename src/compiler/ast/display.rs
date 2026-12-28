@@ -224,7 +224,7 @@ mod tests {
     fn parse(src: &str, filename: &str) -> Vec<Expr> {
         let mut parser = Parser::new(Lexer::new(src), filename.to_string()).expect("lexer init");
         parser
-            .parse_module()
+            .parse_expr_sequence()
             .unwrap_or_else(|e| panic!("parse failed: {:?}\nsource:\n{}", e, src))
     }
 

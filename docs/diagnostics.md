@@ -4,7 +4,7 @@ This document maps the token-efficient diagnostic codes emitted by the compiler 
 
 ## Errors (E)
 - **E000**: Unexpected EOF during parsing, or unterminated raw multiline string literal (`"""..."""`).
-- **E001**: Unexpected token encountered. Also reported for a function definition (`:`) inside another function's body: an operator or call in the previous function took more operands than were written, so its body ran on into the next definition (often `- 1` written for `-1`).
+- **E001**: Unexpected token encountered, or stray top-level expression / extra trailing tokens after a function body (only `:`, `#`, `I`, `X`, and `M` are allowed at top level). Also reported for a function definition (`:`) inside another function's body: an operator or call in the previous function took more operands than were written, so its body ran on into the next definition (often `- 1` written for `-1`).
 - **E002**: Expected identifier after definition marker (`:` or `#`), binding/branch name, or channel type. Commonly triggered when a standalone identifier uses a reserved exact-word uppercase keyword (`N`, `G`, `S`, `M`, `X`, `L`, `I`, `R`) or a reserved lowercase keyword (`match`, `par`, `fan`, `pmap`, `chan`, `csend`, `csend_to`, `crecv`, `crecv_to`, `cclose`, `map`, `flt`, `jpo`, `jpa`, `str`, `rt`, etc.). Multi-character identifiers starting with uppercase keywords (such as `InvoiceRow`, `Node`, `StoredFile`, `Ledger`) are valid.
 - **E003**: De Bruijn index out of bounds.
 - **E004**: Variable already moved; cannot access.

@@ -165,25 +165,18 @@ pub(crate) fn unpack_cell(
 pub extern "C" fn llm_unpack(json: *const c_char, fields_csv: *const c_char) -> c_long {
     rt::guard("llm_unpack", 0, || {
         let Some(csv) = rt::arg_cstr_string(fields_csv as i64) else {
+            rt::set_error(400, "ju: invalid field schema");
             return 0;
         };
         let Some(root) = rt::with_arg_cstr_str(json as i64, |s| serde_json::from_str::<Value>(s).ok())
             .flatten()
         else {
-            if !json.is_null() {
-                rt::set_error(400, "ju: not valid JSON");
-            }
+            rt::set_error(400, "ju: not valid JSON");
             return 0;
         };
         let fields = parse_fields(&csv);
-
-        let count = fields
-            .first()
-            .and_then(|&(name, _)| root.get(name))
-            .and_then(|v| v.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0);
-        if count == 0 {
+        if fields.is_empty() {
+            rt::set_error(400, "ju: shape has no fields");
             return 0;
         }
 
@@ -196,37 +189,141 @@ pub extern "C" fn llm_unpack(json: *const c_char, fields_csv: *const c_char) -> 
                 _ => rt::SOA_COL_INT,
             })
             .collect();
-        let Some(mut soa) = rt::SoaBuilder::new(&col_types, count) else {
-            return 0;
-        };
-        let mut err_msg: Option<String> = None;
 
-        'outer: for (i, &(name, ty)) in fields.iter().enumerate() {
-            let Some(arr) = root.get(name).and_then(|v| v.as_array()) else {
-                continue;
-            };
-            for j in 0..count {
-                match unpack_cell(ty, name, arr.get(j)) {
-                    Ok((val, _owned)) => {
-                        soa.set(i, j, val);
-                    }
-                    Err(msg) => {
-                        err_msg = Some(msg);
-                        break 'outer;
+        match &root {
+            // Row-oriented JSON array of objects: `[{"Path":"a"},{"Path":"b"}]` (jpa format)
+            Value::Array(rows) => {
+                if rows.is_empty() {
+                    rt::set_error(400, "ju: empty JSON array");
+                    return 0;
+                }
+                let Some(mut soa) = rt::SoaBuilder::new(&col_types, rows.len()) else {
+                    rt::set_error(500, "ju: allocation failed");
+                    return 0;
+                };
+                for (j, row_val) in rows.iter().enumerate() {
+                    let Some(obj) = row_val.as_object() else {
+                        rt::set_error(
+                            400,
+                            &format!("ju: row {} must be an object, got {}", j, json_kind_name(row_val)),
+                        );
+                        return 0;
+                    };
+                    for (i, &(name, ty)) in fields.iter().enumerate() {
+                        match unpack_cell(ty, name, obj.get(name)) {
+                            Ok((val, _owned)) => soa.set(i, j, val),
+                            Err(msg) => {
+                                rt::set_error(400, &msg);
+                                return 0;
+                            }
+                        }
                     }
                 }
+                let instance = soa.finish();
+                rt::clear_error();
+                instance as i64
+            }
+            // JSON object: either columnar SoA (`{"Path":["a","b"]}`, jp format)
+            // or a single row object (`{"Path":"a"}`, jpo / standard JSON object).
+            Value::Object(map) => {
+                let mut any_present = false;
+                let mut any_non_json_present = false;
+                let mut all_non_json_arrays = true;
+                for &(name, ty) in &fields {
+                    if let Some(v) = map.get(name) {
+                        any_present = true;
+                        if ty != FieldType::Json {
+                            any_non_json_present = true;
+                            if !v.is_array() {
+                                all_non_json_arrays = false;
+                            }
+                        }
+                    }
+                }
+                if !any_present {
+                    rt::set_error(400, "ju: JSON object has none of the expected shape fields");
+                    return 0;
+                }
+
+                let is_columnar = if any_non_json_present {
+                    all_non_json_arrays
+                } else {
+                    fields
+                        .iter()
+                        .find_map(|&(name, _)| map.get(name))
+                        .is_some_and(|v| v.is_array())
+                };
+
+                if is_columnar {
+                    let count = fields
+                        .iter()
+                        .find_map(|&(name, _)| map.get(name).and_then(|v| v.as_array()))
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    if count == 0 {
+                        rt::set_error(400, "ju: empty column array");
+                        return 0;
+                    }
+                    let Some(mut soa) = rt::SoaBuilder::new(&col_types, count) else {
+                        rt::set_error(500, "ju: allocation failed");
+                        return 0;
+                    };
+                    for (i, &(name, ty)) in fields.iter().enumerate() {
+                        let Some(val) = map.get(name) else {
+                            continue;
+                        };
+                        let Some(arr) = val.as_array() else {
+                            rt::set_error(
+                                400,
+                                &format!(
+                                    "ju: columnar field '{}' must be an array, got {}",
+                                    name,
+                                    json_kind_name(val)
+                                ),
+                            );
+                            return 0;
+                        };
+                        for j in 0..count {
+                            match unpack_cell(ty, name, arr.get(j)) {
+                                Ok((cell, _owned)) => soa.set(i, j, cell),
+                                Err(msg) => {
+                                    rt::set_error(400, &msg);
+                                    return 0;
+                                }
+                            }
+                        }
+                    }
+                    let instance = soa.finish();
+                    rt::clear_error();
+                    instance as i64
+                } else {
+                    // Single row object (`{"Path":"a"}`)
+                    let Some(mut soa) = rt::SoaBuilder::new(&col_types, 1) else {
+                        rt::set_error(500, "ju: allocation failed");
+                        return 0;
+                    };
+                    for (i, &(name, ty)) in fields.iter().enumerate() {
+                        match unpack_cell(ty, name, map.get(name)) {
+                            Ok((cell, _owned)) => soa.set(i, 0, cell),
+                            Err(msg) => {
+                                rt::set_error(400, &msg);
+                                return 0;
+                            }
+                        }
+                    }
+                    let instance = soa.finish();
+                    rt::clear_error();
+                    instance as i64
+                }
+            }
+            other => {
+                rt::set_error(
+                    400,
+                    &format!("ju: expected JSON object or array, got {}", json_kind_name(other)),
+                );
+                0
             }
         }
-
-        if let Some(msg) = err_msg {
-            // `soa` drops here and frees all populated cells, columns, and prefix.
-            rt::set_error(400, &msg);
-            return 0;
-        }
-
-        let instance = soa.finish();
-        rt::clear_error();
-        instance as i64
     }) as c_long
 }
 
@@ -260,5 +357,57 @@ mod tests {
         assert!(unpack_cell(FieldType::Int, "n", Some(&u64_2_63)).is_err());
         let f64_2_63: Value = serde_json::from_str("9223372036854775808.0").unwrap();
         assert!(unpack_cell(FieldType::Int, "n", Some(&f64_2_63)).is_err());
+    }
+
+    #[test]
+    fn unpack_supports_single_object_row_array_and_sets_errors() {
+        let schema = rt::new_string("Path:str,Size:int");
+        let read_cell_str = |inst: i64, col: usize, row: usize| -> String {
+            unsafe {
+                let p = inst as *const i64;
+                let col_ptr = *p.add(1 + col) as *const i64;
+                let cell = *col_ptr.add(row);
+                rt::with_arg_cstr_str(cell, |s| s.to_string()).unwrap_or_default()
+            }
+        };
+        let read_cell_int = |inst: i64, col: usize, row: usize| -> i64 {
+            unsafe {
+                let p = inst as *const i64;
+                let col_ptr = *p.add(1 + col) as *const i64;
+                *col_ptr.add(row)
+            }
+        };
+        let row_count = |inst: i64| -> i64 { unsafe { *(inst as *const i64) } };
+
+        let single_j = rt::new_string(r#"{"Path":"a"}"#);
+        let inst = llm_unpack(single_j as *const c_char, schema as *const c_char) as i64;
+        assert_ne!(inst, 0);
+        assert_eq!(rt::error_code(), 0);
+        assert_eq!(row_count(inst), 1);
+        assert_eq!(read_cell_str(inst, 0, 0), "a");
+        assert_eq!(read_cell_int(inst, 1, 0), 0);
+        rt::drop_value(inst);
+        rt::drop_value(single_j);
+
+        let arr_j = rt::new_string(r#"[{"Path":"a","Size":10},{"Path":"b","Size":20}]"#);
+        let inst2 = llm_unpack(arr_j as *const c_char, schema as *const c_char) as i64;
+        assert_ne!(inst2, 0);
+        assert_eq!(rt::error_code(), 0);
+        assert_eq!(row_count(inst2), 2);
+        assert_eq!(read_cell_str(inst2, 0, 1), "b");
+        assert_eq!(read_cell_int(inst2, 1, 1), 20);
+        rt::drop_value(inst2);
+        rt::drop_value(arr_j);
+
+        for bad in ["{}", "[]", r#"{"Other":"x"}"#, "42", r#"{"Path":123}"#, r#"[{"Path":"a"},99]"#] {
+            let s = rt::new_string(bad);
+            rt::clear_error();
+            let r = llm_unpack(s as *const c_char, schema as *const c_char);
+            assert_eq!(r, 0, "expected 0 for {}", bad);
+            assert_eq!(rt::error_code(), 400, "expected error 400 for {}", bad);
+            rt::drop_value(s);
+        }
+
+        rt::drop_value(schema);
     }
 }

@@ -163,7 +163,14 @@ pub fn lower_module(exprs: &[Expr], opts: &LowerOptions) -> Result<HirModule, Co
                     lower_single_function(name, params, body, *exported, ret_ty, otel_span, &env)?;
                 functions.push(hir_fn);
             }
-            _ => {}
+            _ => {
+                return Err(CompileError::with_message(
+                    "E001",
+                    "unexpected top-level expression (only definitions ':', shapes '#', imports 'I', exports 'X', and metadata 'M' are allowed at top level)",
+                    &opts.filename,
+                    1,
+                ));
+            }
         }
     }
 

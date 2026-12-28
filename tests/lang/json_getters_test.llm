@@ -19,6 +19,8 @@ I json arr_len
 I json arr_get
 I err code
 
+# JuEntry Path:str Size:int
+
 // Prompt: Sum all integer elements of a JSON array using arr_get and as_int.
 : sum_json_ints:int arr:handle i:int n:int acc:int
     ? < $ i $ n
@@ -149,6 +151,45 @@ I err code
         0
         ! "obj_len on array should set 400"
     L bad_arr @1 arr_len $ rates
-    ? = @0 code 400
+    . ? = @0 code 400
         0
         ! "arr_len on object should set 400"
+
+    // ju on ordinary single JSON object, row array, and error reporting on empty/invalid
+    L one ju "{\"Path\":\"a\"}" "JuEntry"
+    . ? = sl $ one 1
+        0
+        ! "ju single object should yield 1 row"
+    . ? = G $ one Path 0 "a"
+        0
+        ! "ju single object Path mismatch"
+    . ? = @0 code 0
+        0
+        ! "ju single object should clear error"
+
+    L many ju "[{\"Path\":\"a\",\"Size\":10},{\"Path\":\"b\",\"Size\":20}]" "JuEntry"
+    . ? = sl $ many 2
+        0
+        ! "ju row array should yield 2 rows"
+    . ? = G $ many Path 1 "b"
+        0
+        ! "ju row array Path[1] mismatch"
+    . ? = G $ many Size 1 20
+        0
+        ! "ju row array Size[1] mismatch"
+
+    L empty_obj ju "{}" "JuEntry"
+    . ? = $ empty_obj 0
+        0
+        ! "ju {} should return 0"
+    . ? = @0 code 400
+        0
+        ! "ju {} should set error 400"
+
+    L empty_arr ju "[]" "JuEntry"
+    . ? = $ empty_arr 0
+        0
+        ! "ju [] should return 0"
+    ? = @0 code 400
+        0
+        ! "ju [] should set error 400"

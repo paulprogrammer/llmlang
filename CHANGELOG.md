@@ -2,6 +2,12 @@
 
 All notable changes to llmlang. Versions follow [SemVer](https://semver.org/) (see `docs/design/release-and-soak.md`); entries are grouped by kind, newest release first. Commit hashes point at the change itself.
 
+## [2.0.6] - 2026-12-28
+
+### Fixed
+- **Reject stray trailing tokens at module top level (`E001`).** `parse_module` and `lower_module` now reject non-declaration top-level expressions (such as trailing tokens after a function body like `+ $ n 1 7 8 $ n`) with `E001` at the exact source line instead of silently dropping them.
+- **`ju` unpacks ordinary JSON objects and row arrays, and reports errors.** `llm_unpack` now accepts single JSON objects (`{"Path":"a"}`, `jpo` format) and arrays of row objects (`[{"Path":"a"}]`, `jpa` format) in addition to columnar SoA (`jp`), and sets `I err code = 400` on empty/unmatched/invalid inputs instead of silently returning `0`.
+
 ## [2.0.5] - 2026-12-28
 
 ### Added
