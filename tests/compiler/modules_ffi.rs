@@ -465,3 +465,64 @@ X : helper:int
         ir
     );
 }
+
+#[test]
+fn test_readonly_param_elision_and_inline_bytes_at() {
+    let context = Context::create();
+    let input = r#"
+I bytes from_str at len
+
+: sum_bytes:int b:bytes i:int n:int acc:int
+    ? < $ i $ n
+        @4 sum_bytes $ b + $ i 1 $ n + $ acc @2 at $ b $ i
+        $ acc
+
+: main:int
+    L b @1 from_str "abc"
+    @4 sum_bytes $ b 0 @1 len $ b 0
+"#;
+    let mut parser = new_parser(Lexer::new(input), "ro_scan.llm".to_string());
+    let exprs = parser.parse_module().unwrap();
+    let codegen = CodeGen::new(&context, "ro_scan.llm", llmlang::Config::default());
+    codegen.register_component_imports(&parser.ffi_modules);
+    codegen.register_imported_params(&parser.imported_params);
+    codegen.register_imported_returns(&parser.imported_returns);
+    let imp_params: std::collections::HashMap<_, _> = parser
+        .imported_params
+        .iter()
+        .map(|(s, (_, t))| (s.clone(), t.clone()))
+        .collect();
+    let imp_returns: std::collections::HashMap<_, _> = parser
+        .imported_returns
+        .iter()
+        .map(|(s, (_, t))| (s.clone(), t.clone()))
+        .collect();
+    let hir = llmlang::compiler::hir::lower::lower_module(
+        &exprs,
+        &codegen.lower_options(false, imp_params, imp_returns),
+    )
+    .unwrap();
+    codegen.emit_hir_module(&hir).unwrap();
+    let ir = codegen.module.print_to_string().to_string();
+
+    // Extract the IR body of sum_bytes
+    let start = ir.find("sum_bytes(").expect("sum_bytes missing from IR");
+    let end = ir[start..].find("\n}\n").expect("sum_bytes closing brace missing");
+    let fn_ir = &ir[start..start + end];
+
+    assert!(
+        !fn_ir.contains("@llm_dup"),
+        "read-only recursive loop must not call llm_dup:\n{}",
+        fn_ir
+    );
+    assert!(
+        !fn_ir.contains("@llm_drop"),
+        "read-only recursive loop must not call llm_drop:\n{}",
+        fn_ir
+    );
+    assert!(
+        !fn_ir.contains("@bytes_at"),
+        "bytes at on statically typed bytes should be inlined:\n{}",
+        fn_ir
+    );
+}

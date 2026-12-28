@@ -1905,10 +1905,17 @@ impl<'a> FnLowerer<'a> {
         let mut arg_ids = Vec::with_capacity(lowered_args.len());
         let mut drop_after: Vec<LoweredVal> = Vec::new();
 
+        let callee_readonly = self
+            .env
+            .fn_readonly_params
+            .get(name)
+            .or_else(|| self.env.fn_readonly_params.get(&resolved));
+
         for (i, val) in lowered_args.into_iter().enumerate() {
             let want = param_decls.as_ref().and_then(|v| v.get(i));
+            let is_readonly = callee_readonly.and_then(|v| v.get(i)).copied().unwrap_or(false);
             if let Some(want_ty) = want {
-                if want_ty.callee_drops() {
+                if want_ty.callee_drops() && !is_readonly {
                     let owned = self.coerce_to_owned(val);
                     if owned.own == Ownership::Owned {
                         self.remove_live_owned(owned.id);

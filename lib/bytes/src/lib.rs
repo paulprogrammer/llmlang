@@ -5,8 +5,10 @@
 
 use llm_rt_sys as rt;
 
+mod dict;
 mod str_eq;
 mod str_ops;
+pub use dict::*;
 pub use str_eq::*;
 pub use str_ops::*;
 

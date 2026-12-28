@@ -560,6 +560,82 @@ impl<'ctx> CodeGen<'ctx> {
                 is_ffi,
                 unwind_drops,
             } => {
+                // Inline `I bytes at` (#77): LlmBytes layout is `[len: i64][data: u8[]]`.
+                // Statically typed `bytes` operand becomes a bounds check + single byte load.
+                if *is_ffi && callee == "bytes_at" && args.len() == 2 {
+                    let b_val = self.as_int(self.local_val(locals, args[0])?)?;
+                    let idx_val = self.as_int(self.local_val(locals, args[1])?)?;
+                    let zero = i64_ty.const_int(0, false);
+                    let neg_one = i64_ty.const_int((-1i64) as u64, true);
+                    let parent_func = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                    let check_bb = self.context.append_basic_block(parent_func, "bytes_at_check");
+                    let load_bb = self.context.append_basic_block(parent_func, "bytes_at_load");
+                    let oob_bb = self.context.append_basic_block(parent_func, "bytes_at_oob");
+                    let done_bb = self.context.append_basic_block(parent_func, "bytes_at_done");
+
+                    let non_null = self
+                        .builder
+                        .build_int_compare(inkwell::IntPredicate::NE, b_val, zero, "b_nn")
+                        .unwrap();
+                    let non_neg = self
+                        .builder
+                        .build_int_compare(inkwell::IntPredicate::SGE, idx_val, zero, "idx_ge0")
+                        .unwrap();
+                    let pre_ok = self.builder.build_and(non_null, non_neg, "pre_ok").unwrap();
+                    self.builder
+                        .build_conditional_branch(pre_ok, check_bb, oob_bb)
+                        .unwrap();
+
+                    self.builder.position_at_end(check_bb);
+                    let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+                    let b_ptr = self
+                        .builder
+                        .build_int_to_ptr(b_val, ptr_ty, "b_ptr")
+                        .unwrap();
+                    let len_val = self
+                        .builder
+                        .build_load(i64_ty, b_ptr, "b_len")
+                        .unwrap()
+                        .into_int_value();
+                    let in_bounds = self
+                        .builder
+                        .build_int_compare(inkwell::IntPredicate::ULT, idx_val, len_val, "in_b")
+                        .unwrap();
+                    self.builder
+                        .build_conditional_branch(in_bounds, load_bb, oob_bb)
+                        .unwrap();
+
+                    self.builder.position_at_end(load_bb);
+                    let data_off = self
+                        .builder
+                        .build_int_add(idx_val, i64_ty.const_int(8, false), "data_off")
+                        .unwrap();
+                    let byte_ptr = self.build_gep_elem(
+                        self.context.i8_type().into(),
+                        b_ptr,
+                        data_off,
+                        "byte_ptr",
+                    );
+                    let byte_u8 = self
+                        .builder
+                        .build_load(self.context.i8_type(), byte_ptr, "byte_u8")
+                        .unwrap()
+                        .into_int_value();
+                    let byte_i64 = self
+                        .builder
+                        .build_int_z_extend(byte_u8, i64_ty, "byte_i64")
+                        .unwrap();
+                    self.builder.build_unconditional_branch(done_bb).unwrap();
+
+                    self.builder.position_at_end(oob_bb);
+                    self.builder.build_unconditional_branch(done_bb).unwrap();
+
+                    self.builder.position_at_end(done_bb);
+                    let phi = self.builder.build_phi(i64_ty, "bytes_at_res").unwrap();
+                    phi.add_incoming(&[(&byte_i64, load_bb), (&neg_one, oob_bb)]);
+                    return Ok(Some(phi.as_basic_value()));
+                }
+
                 let function = if let Some(f) = self.module.get_function(callee) {
                     f
                 } else {

@@ -119,7 +119,7 @@ I http set_ctx_str
 : guard_set:int req:handle
     @3 set_ctx_str $ req "user_id" sc "u-" "alice"
 
-: helper:int uid:str
+X : helper:int uid:str
     sl $ uid
 
 M "guard" "guard_set"

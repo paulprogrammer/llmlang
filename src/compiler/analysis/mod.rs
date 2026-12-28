@@ -1,5 +1,6 @@
 pub mod concurrency;
 pub mod db_helpers;
+pub mod readonly;
 pub mod sql_params;
 pub mod verify;
 

@@ -164,6 +164,29 @@ impl SignatureResolver for FsSignatureResolver {
 : regex_cache_clear 0 -> int\n\
 : regex_cache_stats 0 -> str\n".to_string());
         }
+        if module == "dict" {
+            return Ok("@ffi\n\
+: new 0 -> handle\n\
+: len 1 -> int d:handle\n\
+: has 2 -> bool d:handle key:str\n\
+: remove 2 -> bool d:handle key:str\n\
+: clear 1 -> int d:handle\n\
+: key_at 2 -> str d:handle idx:int\n\
+: set_int 3 -> int d:handle key:str val:int\n\
+: get_int 2 -> int d:handle key:str\n\
+: get_int_or 3 -> int d:handle key:str fb:int\n\
+: set_money 3 -> int d:handle key:str val:money\n\
+: get_money 2 -> money d:handle key:str\n\
+: get_money_or 3 -> money d:handle key:str fb:money\n\
+: set_float 3 -> int d:handle key:str val:f64\n\
+: get_float 2 -> f64 d:handle key:str\n\
+: get_float_or 3 -> f64 d:handle key:str fb:f64\n\
+: set_str 3 -> int d:handle key:str val:str\n\
+: get_str 2 -> str d:handle key:str\n\
+: get_str_or 3 -> str d:handle key:str fb:str\n\
+: set_bytes 3 -> int d:handle key:str val:bytes\n\
+: get_bytes 2 -> bytes d:handle key:str\n".to_string());
+        }
         if module == "bytes" {
             // core-bytes. Return types determine ownership deterministically via returns_ptr().
             return Ok("@ffi\n\
@@ -401,7 +424,7 @@ mod tests {
     #[test]
     fn resolves_builtin_modules_and_missing_module_e017() {
         let r = FsSignatureResolver;
-        for m in ["io", "args", "http", "db", "json", "file", "crypto", "cms", "num", "err", "str", "bytes"] {
+        for m in ["io", "args", "http", "db", "json", "file", "crypto", "cms", "num", "err", "str", "dict", "bytes"] {
             let src = r.resolve(m, &[], "test.llm").unwrap();
             let sig = parse_signature(&src).unwrap();
             assert!(sig.ffi);

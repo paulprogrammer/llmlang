@@ -437,6 +437,7 @@ impl<'ctx> CodeGen<'ctx> {
             fn_final_names,
             fn_max_fork_depth: self.fn_max_fork_depth.borrow().clone(),
             fn_mutates_shape_param: self.fn_mutates_shape_param.borrow().clone(),
+            fn_readonly_params: HashMap::new(),
             imports,
             ffi_modules: self.ffi_modules.borrow().clone(),
             db_helpers,

@@ -1,0 +1,82 @@
+// Prompt: Write an llmlang test verifying Batch B efficiency issues: read-only borrow elision + inline bytes at (#77) including panic-unwind cleanup, and O(1) insertion-ordered I dict (#74) with int, money, f64, str, bytes, removal, par capture, and error codes.
+I bytes from_str at
+I dict new len has remove clear key_at set_int get_int get_int_or set_money get_money set_float get_float set_str get_str get_str_or set_bytes get_bytes
+I err code
+
+// Prompt: Recursively sum all byte values in b using inlined bytes at and read-only borrow elision.
+: sum_bytes:int b:bytes i:int n:int acc:int
+    ? < $ i $ n
+        @4 sum_bytes $ b + $ i 1 $ n + $ acc @2 at $ b $ i
+        $ acc
+
+// Prompt: Private read-only helper that panics after reading a borrowed string parameter.
+: panic_reader:int s:str
+    ? gt sl $ s 0
+        ! "reader boom"
+        0
+
+// Prompt: Populate N integer entries into dict d to verify O(1) insertion and lookup.
+: fill_dict:int d:handle i:int n:int
+    ? < $ i $ n
+        . @3 set_int $ d sc "k-" str $ i * $ i 10
+        @3 fill_dict $ d + $ i 1 $ n
+        0
+
+// Prompt: Verify read-only borrow elision, inline bytes at, panic cleanup, and I dict operations.
+: main:int
+    // 1. #77: Inline bytes at (valid + OOB + negative) and read-only recursive loop
+    L b @1 from_str "ABC"
+    . ? = @4 sum_bytes $ b 0 3 0 198 0 ! "sum_bytes ABC != 198"
+    . ? = @2 at $ b -1 -1 0 ! "bytes at -1 must be -1"
+    . ? = @2 at $ b 3 -1 0 ! "bytes at len must be -1"
+    . ? = @2 at 0 0 -1 0 ! "bytes at null must be -1"
+
+    // Owned temporary passed to read-only param must still be freed on panic unwind
+    L caught ^ @1 panic_reader sc "temp-" "heap" 99
+    . ? = $ caught 99 0 ! "trap did not catch panic_reader"
+
+    // 2. #74: I dict CRUD, insertion order, overwrite drop, removal compaction, par capture
+    L d @0 new
+    . ? = @1 len $ d 0 0 ! "new dict len != 0"
+    . @3 set_int $ d "cash" 100
+    . @3 set_money $ d "rent" 💰250.50
+    . @3 set_float $ d "rate" 1.25
+    . @3 set_str $ d "memo" sc "old-" "val"
+    . @3 set_str $ d "memo" sc "new-" "val"
+    . @3 set_bytes $ d "bin" $ b
+
+    . ? = @1 len $ d 5 0 ! "dict len != 5"
+    . ? @2 has $ d "rent" 0 ! "dict has rent failed"
+    . ? = @2 get_int $ d "cash" 100 0 ! "dict get_int failed"
+    . ? = @2 get_money $ d "rent" 💰250.50 0 ! "dict get_money failed"
+    . ? = @2 get_float $ d "rate" 1.25 0 ! "dict get_float failed"
+    . ? = @2 get_str $ d "memo" "new-val" 0 ! "dict get_str overwrite failed"
+    . ? = @2 get_bytes $ d "bin" $ b 0 ! "dict get_bytes failed"
+
+    // Insertion order preserved across overwrite and removal
+    . ? = @2 key_at $ d 0 "cash" 0 ! "key_at 0"
+    . ? = @2 key_at $ d 1 "rent" 0 ! "key_at 1"
+    . ? = @2 key_at $ d 3 "memo" 0 ! "key_at 3"
+    . ? @2 remove $ d "rent" 0 ! "remove rent failed"
+    . ? = @1 len $ d 4 0 ! "len after remove != 4"
+    . ? = @2 key_at $ d 1 "rate" 0 ! "key_at 1 after remove"
+
+    // Concurrent reads inside par
+    L par_sum par 2 2
+        a @2 get_int $ d "cash"
+        b @3 get_int_or $ d "missing" 7
+        + > a > b
+    . ? = $ par_sum 107 0 ! "par dict read failed"
+
+    // Error codes (404 missing, 400 type mismatch)
+    L miss @2 get_int $ d "missing"
+    . ? = @0 code 404 0 ! "missing key should set 404"
+    L wrong @2 get_int $ d "memo"
+    . ? = @0 code 400 0 ! "type mismatch should set 400"
+    . ? = @3 get_str_or $ d "missing" "fb" "fb" 0 ! "get_str_or fallback failed"
+
+    // Scale check: 500 keys O(1)
+    . @1 clear $ d
+    . @3 fill_dict $ d 0 500
+    . ? = @1 len $ d 500 0 ! "len 500 failed"
+    ? = @2 get_int $ d "k-499" 4990 0 ! "k-499 lookup failed"
