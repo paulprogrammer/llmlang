@@ -47,6 +47,7 @@ typedef enum {
 // Fixed-point scale of the money type (4 decimals); must match MONEY_SCALE
 // in src/compiler/codegen/mod.rs.
 #define LLM_MONEY_SCALE 10000L
+#define LLM_TAI_OFFSET 4611686018427387914LL
 
 // Managed runtime object headers (LlmRtHeader): every heap object has a
 // 16-byte prefix containing {magic, type, ref_cnt}. Built-in handles
@@ -307,6 +308,49 @@ long str_regex_cache_stats(void);
 long io_stdin(void);
 long io_stdout(void);
 long io_stderr(void);
+long io_dir_open(long path_ptr);
+long io_dir_next(long dir_handle);
+long io_dir_close(long dir_handle);
+long io_entry_name(long dir_handle);
+long io_entry_path(long dir_handle);
+long io_entry_type(long dir_handle);
+long io_entry_is_dir(long dir_handle);
+long io_entry_is_file(long dir_handle);
+long io_entry_is_symlink(long dir_handle);
+long io_entry_size(long dir_handle);
+long io_entry_mtime(long dir_handle);
+long io_mkdir(long path_ptr);
+long io_mkdir_all(long path_ptr);
+long io_rmdir(long path_ptr);
+long io_remove(long path_ptr);
+long io_rename(long old_ptr, long new_ptr);
+long io_exists(long path_ptr);
+long io_is_dir(long path_ptr);
+long io_is_file(long path_ptr);
+long io_is_symlink(long path_ptr);
+long io_file_size(long path_ptr);
+long io_file_mtime(long path_ptr);
+long io_cwd(void);
+long io_chdir(long path_ptr);
+
+void llm_args_init(int argc, char** argv);
+long args_count(void);
+long args_get(long idx);
+long args_program(void);
+long args_parser(long spec_ptr);
+long args_parser_from(long spec_ptr, long args_nl_ptr);
+long args_add_arg(long handle, long arg_ptr);
+long args_add_opt(long handle, long short_ptr, long long_ptr, long has_arg);
+long args_next(long handle);
+long args_value(long handle);
+long args_opt(long handle);
+long args_parse(long handle);
+long args_has(long handle, long name_ptr);
+long args_opt_count(long handle, long name_ptr);
+long args_get_opt(long handle, long name_ptr);
+long args_get_opt_or(long handle, long name_ptr, long fallback_ptr);
+long args_pos_count(long handle);
+long args_pos(long handle, long idx);
 // Shape (SoA) instances carry LlmSoaPrefix (including LlmRtHeader with
 // RT_TYPE_SOA) and trailing column-type tags, so llm_dup / llm_drop manage
 // their lifetimes and release refcounted string/bytes cells automatically.

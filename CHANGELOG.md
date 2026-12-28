@@ -2,6 +2,12 @@
 
 All notable changes to llmlang. Versions follow [SemVer](https://semver.org/) (see `docs/design/release-and-soak.md`); entries are grouped by kind, newest release first. Commit hashes point at the change itself.
 
+## [2.0.4] - 2026-12-27
+
+### Added
+- **Native command-line arguments (`I args`).** Captured OS `argc`/`argv` in zero-parameter `main` via `llm_args_init` and added a native, refcounted, zero-global-state `args` module supporting direct `argv` access (`count`, `get`, `program`), iterative `getopt`/`getopt_long` parsing (`parser`, `parser_from`, `add_arg`, `add_opt`, `next`, `value`, `opt`), and declarative one-shot parsing (`parse`, `has`, `opt_count`, `get_opt`, `get_opt_or`, `pos_count`, `pos`).
+- **Directory listings and filesystem entry management (`I io`).** Expanded `io` with streaming directory cursors (`dir_open`, `dir_next`, `dir_close`, `entry_name`, `entry_path`, `entry_type`, `entry_is_dir`, `entry_is_file`, `entry_is_symlink`, `entry_size`, `entry_mtime`) and path/entry routines (`mkdir`, `mkdir_all`, `rmdir`, `remove`, `rename`, `exists`, `is_dir`, `is_file`, `is_symlink`, `file_size`, `file_mtime`, `cwd`, `chdir`), with TAI64 timestamps and HTTP-style `I err` status mapping.
+
 ## [2.0.3] - 2026-12-23
 
 ### Fixed

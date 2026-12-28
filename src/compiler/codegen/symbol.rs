@@ -177,6 +177,22 @@ impl<'ctx> CodeGen<'ctx> {
             locals[p.id.0 as usize] = Some(llvm_fn.get_nth_param(i as u32).unwrap());
         }
 
+        if func.is_main && func.params.is_empty() {
+            let i32_ty: inkwell::types::BasicMetadataTypeEnum<'ctx> =
+                self.context.i32_type().into();
+            let ptr_ty: inkwell::types::BasicMetadataTypeEnum<'ctx> =
+                self.context.ptr_type(inkwell::AddressSpace::default()).into();
+            let args_init_fn = self.get_or_add_external_fn(
+                "llm_args_init",
+                self.context.void_type().fn_type(&[i32_ty, ptr_ty], false),
+            );
+            let argc = llvm_fn.get_nth_param(0).unwrap();
+            let argv = llvm_fn.get_nth_param(1).unwrap();
+            self.builder
+                .build_call(args_init_fn, &[argc.into(), argv.into()], "args_init")
+                .unwrap();
+        }
+
         let mut start_time = None;
         if func.otel_span.is_some() {
             let get_time_fn = self.get_or_add_external_fn(

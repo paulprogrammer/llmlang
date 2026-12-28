@@ -180,6 +180,12 @@ impl<'ctx> CodeGen<'ctx> {
         return_type: &ParamType,
         is_main: bool,
     ) -> inkwell::types::FunctionType<'ctx> {
+        if is_main && param_types.is_empty() {
+            let i32_ty: BasicMetadataTypeEnum<'ctx> = self.context.i32_type().into();
+            let ptr_ty: BasicMetadataTypeEnum<'ctx> =
+                self.context.ptr_type(inkwell::AddressSpace::default()).into();
+            return self.context.i64_type().fn_type(&[i32_ty, ptr_ty], false);
+        }
         let i64_ty: BasicMetadataTypeEnum<'ctx> = self.context.i64_type().into();
         let f64_ty: BasicMetadataTypeEnum<'ctx> = self.context.f64_type().into();
         let args: Vec<BasicMetadataTypeEnum<'ctx>> = param_types

@@ -404,6 +404,19 @@ run_stdin_test() {
     rm -f "$bin_name"
 }
 
+run_args_cli_test() {
+    local ARGS_TEST="tests/lang/args_test.llm"
+    [ -f "$ARGS_TEST" ] || return 0
+    local bin_name="$WORK_DIR/args_cli_test_bin"
+    if timed compile "$ARGS_TEST" "$T_COMPILE" ./llm-clang "$ARGS_TEST" "${OTHER_ARGS[@]}" -o "$bin_name" >/dev/null 2>&1 \
+        && timed run "$ARGS_TEST" "$T_RUN" "$bin_name" -vv --port=8080 -- --lit pos1 >/dev/null 2>&1; then
+        echo "[PASS] $(basename "$ARGS_TEST") (live CLI argv)"
+    else
+        echo "[FAIL] $(basename "$ARGS_TEST") (live CLI argv)"
+    fi
+    rm -f "$bin_name"
+}
+
 run_native_c_tests() {
     local RT_RACE_TEST="tests/runtime/refcount_race_test.c"
     if [ -f "$RT_RACE_TEST" ]; then
@@ -458,6 +471,7 @@ for s in tests/run_http_server_test.sh tests/run_http_router_test.sh tests/run_h
     idx=$((idx + 1))
 done
 llm_pool_spawn consume_result "$WORK_DIR/stdin.out" run_stdin_test
+llm_pool_spawn consume_result "$WORK_DIR/args_cli.out" run_args_cli_test
 llm_pool_drain consume_result
 
 llm_stage "integration"

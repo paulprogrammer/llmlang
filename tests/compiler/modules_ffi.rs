@@ -406,3 +406,62 @@ fn test_cli_help_and_emit_sig_llmi() {
     let out_sig_text = std::fs::read_to_string(&out_llmi).unwrap();
     assert!(out_sig_text.contains(": inc 1 -> int x:int"), "unexpected sig:\n{}", out_sig_text);
 }
+
+#[test]
+fn test_main_emits_argc_argv_and_args_init() {
+    let context = Context::create();
+    let input = r#"
+I args count
+
+X : helper:int
+    @0 count
+
+: main:int
+    @0 helper
+"#;
+    let mut parser = new_parser(Lexer::new(input), "cli_main.llm".to_string());
+    let exprs = parser.parse_module().unwrap();
+    let codegen = CodeGen::new(&context, "cli_main.llm", llmlang::Config::default());
+    codegen.register_component_imports(&parser.ffi_modules);
+    codegen.register_imported_params(&parser.imported_params);
+    codegen.register_imported_returns(&parser.imported_returns);
+    let imp_params: std::collections::HashMap<_, _> = parser
+        .imported_params
+        .iter()
+        .map(|(s, (_, t))| (s.clone(), t.clone()))
+        .collect();
+    let imp_returns: std::collections::HashMap<_, _> = parser
+        .imported_returns
+        .iter()
+        .map(|(s, (_, t))| (s.clone(), t.clone()))
+        .collect();
+    let hir = llmlang::compiler::hir::lower::lower_module(
+        &exprs,
+        &codegen.lower_options(false, imp_params, imp_returns),
+    )
+    .unwrap();
+    codegen.emit_hir_module(&hir).unwrap();
+    let ir = codegen.module.print_to_string().to_string();
+
+    assert!(
+        ir.contains("define i64 @main(i32 %0, ptr %1)"),
+        "expected main(i32, ptr) signature in IR:\n{}",
+        ir
+    );
+    assert!(
+        ir.contains("call void @llm_args_init(i32 %0, ptr %1)"),
+        "expected llm_args_init call in main:\n{}",
+        ir
+    );
+    assert!(
+        ir.contains("define i64 @cli_main_helper()"),
+        "non-main 0-arg helper should not take (i32, ptr):\n{}",
+        ir
+    );
+    assert_eq!(
+        ir.matches("call void @llm_args_init").count(),
+        1,
+        "only main should call llm_args_init:\n{}",
+        ir
+    );
+}

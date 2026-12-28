@@ -11,7 +11,54 @@ pub struct FsSignatureResolver;
 impl SignatureResolver for FsSignatureResolver {
     fn resolve(&self, module: &str, import_paths: &[String], filename: &str) -> Result<String, String> {
         if module == "io" {
-            return Ok("@ffi\n: stdin 0 -> handle\n: stdout 0 -> handle\n: stderr 0 -> handle\n".to_string());
+            return Ok("@ffi\n\
+: stdin 0 -> handle\n\
+: stdout 0 -> handle\n\
+: stderr 0 -> handle\n\
+: dir_open 1 -> handle path:str\n\
+: dir_next 1 -> bool dir:handle\n\
+: dir_close 1 -> int dir:handle\n\
+: entry_name 1 -> str dir:handle\n\
+: entry_path 1 -> str dir:handle\n\
+: entry_type 1 -> str dir:handle\n\
+: entry_is_dir 1 -> bool dir:handle\n\
+: entry_is_file 1 -> bool dir:handle\n\
+: entry_is_symlink 1 -> bool dir:handle\n\
+: entry_size 1 -> int dir:handle\n\
+: entry_mtime 1 -> int dir:handle\n\
+: mkdir 1 -> bool path:str\n\
+: mkdir_all 1 -> bool path:str\n\
+: rmdir 1 -> bool path:str\n\
+: remove 1 -> bool path:str\n\
+: rename 2 -> bool old_path:str new_path:str\n\
+: exists 1 -> bool path:str\n\
+: is_dir 1 -> bool path:str\n\
+: is_file 1 -> bool path:str\n\
+: is_symlink 1 -> bool path:str\n\
+: file_size 1 -> int path:str\n\
+: file_mtime 1 -> int path:str\n\
+: cwd 0 -> str\n\
+: chdir 1 -> bool path:str\n".to_string());
+        }
+        if module == "args" {
+            return Ok("@ffi\n\
+: count 0 -> int\n\
+: get 1 -> str idx:int\n\
+: program 0 -> str\n\
+: parser 1 -> handle spec:str\n\
+: parser_from 2 -> handle spec:str args_nl:str\n\
+: add_arg 2 -> int p:handle arg:str\n\
+: add_opt 4 -> int p:handle short_opt:str long_opt:str has_arg:int\n\
+: next 1 -> str p:handle\n\
+: value 1 -> str p:handle\n\
+: opt 1 -> str p:handle\n\
+: parse 1 -> bool p:handle\n\
+: has 2 -> bool p:handle name:str\n\
+: opt_count 2 -> int p:handle name:str\n\
+: get_opt 2 -> str p:handle name:str\n\
+: get_opt_or 3 -> str p:handle name:str fallback:str\n\
+: pos_count 1 -> int p:handle\n\
+: pos 2 -> str p:handle idx:int\n".to_string());
         }
         if module == "http" {
             return Ok("@ffi\n\
@@ -331,7 +378,7 @@ mod tests {
     #[test]
     fn resolves_builtin_modules_and_missing_module_e017() {
         let r = FsSignatureResolver;
-        for m in ["io", "http", "db", "json", "file", "crypto", "cms", "num", "err", "bytes"] {
+        for m in ["io", "args", "http", "db", "json", "file", "crypto", "cms", "num", "err", "str", "bytes"] {
             let src = r.resolve(m, &[], "test.llm").unwrap();
             let sig = parse_signature(&src).unwrap();
             assert!(sig.ffi);
