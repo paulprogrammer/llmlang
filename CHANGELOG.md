@@ -2,6 +2,11 @@
 
 All notable changes to llmlang. Versions follow [SemVer](https://semver.org/) (see `docs/design/release-and-soak.md`); entries are grouped by kind, newest release first. Commit hashes point at the change itself.
 
+## [2.0.5] - 2026-12-28
+
+### Added
+- **Complete `I json` getters, scalar extractors, and object key iteration.** Added object getters/predicates (`get`, `get_bool`, `get_money`, `has`, `is_null`), node-level extractors for primitive arrays and root scalars (`type_of`, `as_int`, `as_float`, `as_bool`, `as_money`, `as_str`), and deterministic object key iteration (`obj_len`, `obj_key`), with consistent `I err` signaling (`404` missing key, `400` type/handle/index error, cleared on success).
+
 ## [2.0.4] - 2026-12-27
 
 ### Added

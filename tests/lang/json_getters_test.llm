@@ -1,0 +1,154 @@
+// Prompt: Write an llmlang test verifying all three groups of JSON getters: object getters (get_bool, get_money, get, has, is_null), node-level extractors (type_of, as_int, as_float, as_bool, as_money, as_str) on primitive arrays and top-level scalars, object key enumeration (obj_len, obj_key), and negative runtime error codes via I err code.
+I json parse
+I json get
+I json get_bool
+I json get_money
+I json get_arr
+I json get_obj
+I json has
+I json is_null
+I json type_of
+I json as_int
+I json as_float
+I json as_bool
+I json as_money
+I json as_str
+I json obj_len
+I json obj_key
+I json arr_len
+I json arr_get
+I err code
+
+// Prompt: Sum all integer elements of a JSON array using arr_get and as_int.
+: sum_json_ints:int arr:handle i:int n:int acc:int
+    ? < $ i $ n
+        L elem @2 arr_get $ arr $ i
+        L v @1 as_int > elem
+        @4 sum_json_ints $ arr + $ i 1 $ n + $ acc $ v
+        $ acc
+
+// Prompt: Verify positive and negative runtime behaviors across all JSON getter groups.
+: main:int
+    L payload """{"active":true,"disabled":false,"price":19.99,"fee":"0.50","bad_money":"1.23456","nothing":null,"nums":[10,20,30],"tags":["alpha","beta"],"flags":[true,false],"rates":{"EUR":0.92,"USD":1.0}}"""
+    L root @1 parse $ payload
+    . ? = $ root 0
+        ! "parse failed"
+        0
+
+    // Group 1: object getters, presence, null
+    . ? @2 get_bool $ root "active"
+        0
+        ! "expected active == true"
+    . ? = @0 code 0
+        0
+        ! "expected clear error after get_bool true"
+    . ? = @2 get_bool $ root "disabled" 0
+        0
+        ! "expected disabled == false"
+    . ? = @0 code 0
+        0
+        ! "expected clear error after get_bool false"
+    . ? = @2 get_money $ root "price" 💰19.99
+        0
+        ! "expected price == 19.99"
+    . ? = @2 get_money $ root "fee" 💰0.50
+        0
+        ! "expected fee == 0.50"
+    . ? @2 has $ root "nothing"
+        0
+        ! "expected has(nothing) == 1"
+    . ? = @2 has $ root "nope" 0
+        0
+        ! "expected has(nope) == 0"
+
+    L nnode @2 get $ root "nothing"
+    . ? @1 is_null $ nnode
+        0
+        ! "expected nothing to be null"
+    . ? = @1 type_of $ nnode "null"
+        0
+        ! "expected type_of(nothing) == null"
+
+    // Group 2: primitive arrays & top-level scalar extractors
+    L nums @2 get_arr $ root "nums"
+    . ? = @1 type_of $ nums "array"
+        0
+        ! "expected array type_of"
+    . ? = @4 sum_json_ints $ nums 0 @1 arr_len $ nums 0 60
+        0
+        ! "expected sum of nums == 60"
+
+    L tags @2 get_arr $ root "tags"
+    L t0 @2 arr_get $ tags 0
+    L t1 @2 arr_get $ tags 1
+    . ? = @1 as_str $ t0 "alpha"
+        0
+        ! "expected tags[0] == alpha"
+    . ? = @1 as_str $ t1 "beta"
+        0
+        ! "expected tags[1] == beta"
+
+    L flags @2 get_arr $ root "flags"
+    L f0 @2 arr_get $ flags 0
+    L f1 @2 arr_get $ flags 1
+    . ? @1 as_bool $ f0
+        0
+        ! "expected flags[0] == true"
+    . ? = @1 as_bool $ f1 0
+        0
+        ! "expected flags[1] == false"
+
+    L scalar_money @1 parse "\"12.3456\""
+    . ? = @1 as_money $ scalar_money 💰12.3456
+        0
+        ! "expected top-level money string 12.3456"
+
+    L scalar_f @1 parse "3.5"
+    . ? = @1 as_float $ scalar_f 3.5
+        0
+        ! "expected top-level float 3.5"
+
+    // Group 3: object key enumeration (sorted: "EUR", "USD")
+    L rates @2 get_obj $ root "rates"
+    . ? = @1 type_of $ rates "object"
+        0
+        ! "expected object type_of"
+    . ? = @1 obj_len $ rates 2
+        0
+        ! "expected 2 rate keys"
+    . ? = @2 obj_key $ rates 0 "EUR"
+        0
+        ! "expected first key EUR"
+    . ? = @2 obj_key $ rates 1 "USD"
+        0
+        ! "expected second key USD"
+
+    // Negative runtime error cases
+    L miss_b @2 get_bool $ root "missing_key"
+    . ? = @0 code 404
+        0
+        ! "missing key in get_bool should set 404"
+    L bad_b @2 get_bool $ root "price"
+    . ? = @0 code 400
+        0
+        ! "non-bool in get_bool should set 400"
+    L bad_m @2 get_money $ root "bad_money"
+    . ? = @0 code 400
+        0
+        ! "5-decimal money should set 400"
+    L bad_as @1 as_int $ t0
+    . ? = @0 code 400
+        0
+        ! "as_int on string should set 400"
+    L bad_k @2 obj_key $ rates 5
+    . ? = @0 code 400
+        0
+        ! "oob obj_key should set 400"
+    L bad_obj @1 obj_len $ nums
+    . ? = @0 code 400
+        0
+        ! "obj_len on array should set 400"
+    L bad_arr @1 arr_len $ rates
+    ? = @0 code 400
+        0
+        ! "arr_len on object should set 400"

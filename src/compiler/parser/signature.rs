@@ -107,11 +107,24 @@ impl SignatureResolver for FsSignatureResolver {
             return Ok("@ffi\n\
 : parse 1 -> handle s:str\n\
 : stringify 1 -> str h:handle\n\
+: get 2 -> handle h:handle key:str\n\
 : get_int 2 -> int h:handle key:str\n\
 : get_float 2 -> f64 h:handle key:str\n\
+: get_bool 2 -> bool h:handle key:str\n\
+: get_money 2 -> money h:handle key:str\n\
 : get_str 2 -> str h:handle key:str\n\
 : get_obj 2 -> handle h:handle key:str\n\
 : get_arr 2 -> handle h:handle key:str\n\
+: has 2 -> bool h:handle key:str\n\
+: is_null 1 -> bool h:handle\n\
+: type_of 1 -> str h:handle\n\
+: as_int 1 -> int h:handle\n\
+: as_float 1 -> f64 h:handle\n\
+: as_bool 1 -> bool h:handle\n\
+: as_money 1 -> money h:handle\n\
+: as_str 1 -> str h:handle\n\
+: obj_len 1 -> int h:handle\n\
+: obj_key 2 -> str h:handle idx:int\n\
 : arr_len 1 -> int h:handle\n\
 : arr_get 2 -> handle h:handle idx:int\n".to_string());
         }

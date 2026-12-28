@@ -64,6 +64,26 @@ fn normalize_money_sci(s: &str) -> Option<String> {
     Some(out)
 }
 
+pub(crate) fn value_to_money(item: &Value) -> Option<i64> {
+    if let Value::Number(n) = item {
+        let raw = n.to_string();
+        if let Some(v) = money_parse(&raw) {
+            return Some(v);
+        }
+        if let Some(norm) = normalize_money_sci(&raw) {
+            if let Some(v) = money_parse(&norm) {
+                return Some(v);
+            }
+        }
+    }
+    if let Value::String(s) = item {
+        if let Some(v) = money_parse(s) {
+            return Some(v);
+        }
+    }
+    None
+}
+
 pub(crate) fn unpack_cell(
     t: FieldType,
     field: &str,
@@ -93,21 +113,8 @@ pub(crate) fn unpack_cell(
             }
         }
         FieldType::Money => {
-            if let Value::Number(n) = item {
-                let raw = n.to_string();
-                if let Some(v) = money_parse(&raw) {
-                    return Ok((v as c_long, false));
-                }
-                if let Some(norm) = normalize_money_sci(&raw) {
-                    if let Some(v) = money_parse(&norm) {
-                        return Ok((v as c_long, false));
-                    }
-                }
-            }
-            if let Value::String(s) = item {
-                if let Some(v) = money_parse(s) {
-                    return Ok((v as c_long, false));
-                }
+            if let Some(v) = value_to_money(item) {
+                return Ok((v as c_long, false));
             }
         }
         FieldType::F64 => {

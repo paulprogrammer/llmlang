@@ -1,0 +1,5 @@
+I json as_str
+
+: main:int
+    L s @1 as_str 42
+    sl $ s
