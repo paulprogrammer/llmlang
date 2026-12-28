@@ -294,6 +294,7 @@ extern __thread LlmError llm_last_error;
 void llm_set_error(int code, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
 void llm_set_error_str(int code, const char* msg);
 void llm_clear_error(void);
+int llm_errno_to_http(int err);
 int llm_error_code(void);
 const char* llm_error_msg(void); // "" when none
 void llm_drop(long s);

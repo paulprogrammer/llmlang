@@ -403,6 +403,120 @@ static char* canonical_name(const LlmOptDef* def) {
     return llm_rt_strdup(def->long_name ? def->long_name : "");
 }
 
+static char* parse_short_opt_locked(LlmArgsParser* p, const char* tok) {
+    char c = tok[p->short_pos];
+    char raw[3] = {'-', c, '\0'};
+    set_str_field(&p->cur_opt, raw);
+    LlmOptDef* def = find_opt_by_short(p, c);
+    if (!def) {
+        p->short_pos++;
+        if (tok[p->short_pos] == '\0') {
+            p->short_pos = 0;
+            p->idx++;
+        }
+        llm_set_error(400, "unknown option: -%c", c);
+        return llm_rt_strdup("?");
+    }
+    if (def->has_arg == 0) {
+        p->short_pos++;
+        if (tok[p->short_pos] == '\0') {
+            p->short_pos = 0;
+            p->idx++;
+        }
+        record_match(def, NULL, 0);
+        llm_clear_error();
+        return canonical_name(def);
+    }
+    const char* rem = tok + p->short_pos + 1;
+    p->short_pos = 0;
+    p->idx++;
+    if (def->has_arg == 2) {
+        // Optional arg: attached remainder only, never consumes next argv.
+        if (*rem != '\0') {
+            set_str_field(&p->cur_val, rem);
+            record_match(def, rem, 1);
+        } else {
+            record_match(def, NULL, 0);
+        }
+        llm_clear_error();
+        return canonical_name(def);
+    }
+    // Required arg (has_arg == 1)
+    if (*rem != '\0') {
+        set_str_field(&p->cur_val, rem);
+        record_match(def, rem, 1);
+        llm_clear_error();
+        return canonical_name(def);
+    }
+    if (p->idx < p->argc) {
+        const char* val = p->argv[p->idx++];
+        set_str_field(&p->cur_val, val);
+        record_match(def, val, 1);
+        llm_clear_error();
+        return canonical_name(def);
+    }
+    llm_set_error(400, "option '-%c' requires an argument", c);
+    return llm_rt_strdup(":");
+}
+
+static char* parse_long_opt_locked(LlmArgsParser* p, const char* tok) {
+    p->idx++;
+    const char* name = tok + 2;
+    const char* eq = strchr(name, '=');
+    size_t name_len = eq ? (size_t)(eq - name) : strlen(name);
+    char* raw = (char*)malloc(name_len + 3);
+    if (raw) {
+        raw[0] = '-';
+        raw[1] = '-';
+        memcpy(raw + 2, name, name_len);
+        raw[name_len + 2] = '\0';
+        set_str_field(&p->cur_opt, raw);
+        free(raw);
+    }
+    LlmOptDef* def = find_opt_by_long(p, name, name_len);
+    if (!def) {
+        llm_set_error(400, "unknown option: --%.*s", (int)name_len, name);
+        return llm_rt_strdup("?");
+    }
+    if (def->has_arg == 0) {
+        if (eq) {
+            llm_set_error(400, "option '--%.*s' does not take an argument", (int)name_len, name);
+            return llm_rt_strdup("?");
+        }
+        record_match(def, NULL, 0);
+        llm_clear_error();
+        return canonical_name(def);
+    }
+    if (def->has_arg == 2) {
+        if (eq) {
+            const char* val = eq + 1;
+            set_str_field(&p->cur_val, val);
+            record_match(def, val, 1);
+        } else {
+            record_match(def, NULL, 0);
+        }
+        llm_clear_error();
+        return canonical_name(def);
+    }
+    // Required arg (has_arg == 1)
+    if (eq) {
+        const char* val = eq + 1;
+        set_str_field(&p->cur_val, val);
+        record_match(def, val, 1);
+        llm_clear_error();
+        return canonical_name(def);
+    }
+    if (p->idx < p->argc) {
+        const char* val = p->argv[p->idx++];
+        set_str_field(&p->cur_val, val);
+        record_match(def, val, 1);
+        llm_clear_error();
+        return canonical_name(def);
+    }
+    llm_set_error(400, "option '--%.*s' requires an argument", (int)name_len, name);
+    return llm_rt_strdup(":");
+}
+
 // Advances one option under p->lock. Returns owned rt string ("" on done,
 // "?" on unknown/unexpected, ":" on missing arg, or canonical opt name).
 static char* parser_next_locked(LlmArgsParser* p) {
@@ -412,72 +526,15 @@ static char* parser_next_locked(LlmArgsParser* p) {
     while (p->idx < p->argc) {
         const char* tok = p->argv[p->idx];
 
-        // Continuing inside a bundled short-option token (e.g. "-vf").
         if (p->short_pos > 0) {
-            char c = tok[p->short_pos];
-            if (c == '\0') {
+            if (tok[p->short_pos] == '\0') {
                 p->short_pos = 0;
                 p->idx++;
                 continue;
             }
-            char raw[3] = {'-', c, '\0'};
-            set_str_field(&p->cur_opt, raw);
-            LlmOptDef* def = find_opt_by_short(p, c);
-            if (!def) {
-                p->short_pos++;
-                if (tok[p->short_pos] == '\0') {
-                    p->short_pos = 0;
-                    p->idx++;
-                }
-                llm_set_error(400, "unknown option: -%c", c);
-                return llm_rt_strdup("?");
-            }
-            if (def->has_arg == 0) {
-                p->short_pos++;
-                if (tok[p->short_pos] == '\0') {
-                    p->short_pos = 0;
-                    p->idx++;
-                }
-                record_match(def, NULL, 0);
-                llm_clear_error();
-                return canonical_name(def);
-            }
-            if (def->has_arg == 2) {
-                // Optional arg: attached remainder only, never consumes next argv.
-                const char* rem = tok + p->short_pos + 1;
-                p->short_pos = 0;
-                p->idx++;
-                if (*rem != '\0') {
-                    set_str_field(&p->cur_val, rem);
-                    record_match(def, rem, 1);
-                } else {
-                    record_match(def, NULL, 0);
-                }
-                llm_clear_error();
-                return canonical_name(def);
-            }
-            // Required arg (has_arg == 1)
-            const char* rem = tok + p->short_pos + 1;
-            p->short_pos = 0;
-            p->idx++;
-            if (*rem != '\0') {
-                set_str_field(&p->cur_val, rem);
-                record_match(def, rem, 1);
-                llm_clear_error();
-                return canonical_name(def);
-            }
-            if (p->idx < p->argc) {
-                const char* val = p->argv[p->idx++];
-                set_str_field(&p->cur_val, val);
-                record_match(def, val, 1);
-                llm_clear_error();
-                return canonical_name(def);
-            }
-            llm_set_error(400, "option '-%c' requires an argument", c);
-            return llm_rt_strdup(":");
+            return parse_short_opt_locked(p, tok);
         }
 
-        // After "--", everything is positional.
         if (p->end_of_opts) {
             if (!parser_push_pos(p, tok)) {
                 llm_set_error(500, "args next: out of memory");
@@ -487,70 +544,14 @@ static char* parser_next_locked(LlmArgsParser* p) {
             continue;
         }
 
-        // End-of-options marker "--"
         if (strcmp(tok, "--") == 0) {
             p->end_of_opts = 1;
             p->idx++;
             continue;
         }
 
-        // Long option "--name" or "--name=value"
         if (tok[0] == '-' && tok[1] == '-' && tok[2] != '\0') {
-            p->idx++;
-            const char* name = tok + 2;
-            const char* eq = strchr(name, '=');
-            size_t name_len = eq ? (size_t)(eq - name) : strlen(name);
-            char* raw = (char*)malloc(name_len + 3);
-            if (raw) {
-                raw[0] = '-';
-                raw[1] = '-';
-                memcpy(raw + 2, name, name_len);
-                raw[name_len + 2] = '\0';
-                set_str_field(&p->cur_opt, raw);
-                free(raw);
-            }
-            LlmOptDef* def = find_opt_by_long(p, name, name_len);
-            if (!def) {
-                llm_set_error(400, "unknown option: --%.*s", (int)name_len, name);
-                return llm_rt_strdup("?");
-            }
-            if (def->has_arg == 0) {
-                if (eq) {
-                    llm_set_error(400, "option '--%.*s' does not take an argument", (int)name_len, name);
-                    return llm_rt_strdup("?");
-                }
-                record_match(def, NULL, 0);
-                llm_clear_error();
-                return canonical_name(def);
-            }
-            if (def->has_arg == 2) {
-                if (eq) {
-                    const char* val = eq + 1;
-                    set_str_field(&p->cur_val, val);
-                    record_match(def, val, 1);
-                } else {
-                    record_match(def, NULL, 0);
-                }
-                llm_clear_error();
-                return canonical_name(def);
-            }
-            // Required arg (has_arg == 1)
-            if (eq) {
-                const char* val = eq + 1;
-                set_str_field(&p->cur_val, val);
-                record_match(def, val, 1);
-                llm_clear_error();
-                return canonical_name(def);
-            }
-            if (p->idx < p->argc) {
-                const char* val = p->argv[p->idx++];
-                set_str_field(&p->cur_val, val);
-                record_match(def, val, 1);
-                llm_clear_error();
-                return canonical_name(def);
-            }
-            llm_set_error(400, "option '--%.*s' requires an argument", (int)name_len, name);
-            return llm_rt_strdup(":");
+            return parse_long_opt_locked(p, tok);
         }
 
         // Short option(s) "-x..." (note: single "-" is positional)
@@ -559,7 +560,6 @@ static char* parser_next_locked(LlmArgsParser* p) {
             continue;
         }
 
-        // Positional argument
         if (!parser_push_pos(p, tok)) {
             llm_set_error(500, "args next: out of memory");
             return llm_rt_strdup("?");

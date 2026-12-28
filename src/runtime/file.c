@@ -12,8 +12,7 @@ long llm_file_open(long path, long mode) {
     FILE* fp = fopen(path_str, mode_str);
     if (!fp) {
         int err = errno;
-        int code = (err == ENOENT) ? 404 : ((err == EACCES || err == EPERM) ? 403 : 500);
-        llm_set_error(code, "file open '%s': %s", path_str, strerror(err));
+        llm_set_error(llm_errno_to_http(err), "file open '%s': %s", path_str, strerror(err));
         return 0;
     }
 

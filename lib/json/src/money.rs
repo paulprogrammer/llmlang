@@ -1,3 +1,5 @@
+use serde_json::Value;
+
 // ------------------------------------------------------------ field schema
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -133,6 +135,75 @@ pub(crate) fn money_parse(s: &str) -> Option<i64> {
     } else {
         Some(mag as i64)
     }
+}
+
+fn normalize_money_sci(s: &str) -> Option<String> {
+    let (mant, exp_str) = s.split_once(['e', 'E'])?;
+    let exp: i32 = exp_str.parse().ok()?;
+    if !(-30..=30).contains(&exp) {
+        return None;
+    }
+    let (neg, unsigned) = match mant.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, mant.strip_prefix('+').unwrap_or(mant)),
+    };
+    let (int_part, frac_part) = match unsigned.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (unsigned, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+    digits.push_str(int_part);
+    digits.push_str(frac_part);
+    let dec_pos = int_part.len() as i32 + exp;
+    let mut out = if neg { String::from("-") } else { String::new() };
+    if dec_pos <= 0 {
+        out.push_str("0.");
+        for _ in 0..(-dec_pos) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+    } else if (dec_pos as usize) >= digits.len() {
+        out.push_str(&digits);
+        for _ in 0..(dec_pos as usize - digits.len()) {
+            out.push('0');
+        }
+    } else {
+        let split = dec_pos as usize;
+        out.push_str(&digits[..split]);
+        out.push('.');
+        out.push_str(&digits[split..]);
+    }
+    Some(out)
+}
+
+/// Parses a JSON number (including scientific notation) or decimal string into
+/// exact 4-decimal fixed-point `money` units.
+pub(crate) fn value_to_money(item: &Value) -> Option<i64> {
+    if let Value::Number(n) = item {
+        let raw = n.to_string();
+        if let Some(v) = money_parse(&raw) {
+            return Some(v);
+        }
+        if let Some(norm) = normalize_money_sci(&raw) {
+            if let Some(v) = money_parse(&norm) {
+                return Some(v);
+            }
+        }
+    }
+    if let Value::String(s) = item {
+        if let Some(v) = money_parse(s) {
+            return Some(v);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
