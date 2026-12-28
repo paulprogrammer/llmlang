@@ -18,5 +18,5 @@
 
 // Prompt: Start the HTTP router on port 8084 serving GET /test-headers with a 404 fallback and return 0 when it stops.
 : main:int
-    rt "8084" 1 "GET" "/test-headers" h_headers h_fallback
+    . rt "8084" 1 "GET" "/test-headers" h_headers h_fallback
     0

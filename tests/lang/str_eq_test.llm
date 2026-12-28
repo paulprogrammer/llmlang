@@ -49,7 +49,6 @@ I bytes from_str
     . ? @2 eq_flat "CAFÉ" "cafe"
         0
         ! "str eq_flat accent case failed"
-        0
     L folded @2 fold "Crème Brûlée" 3
     ? = > folded "creme brulee"
         0

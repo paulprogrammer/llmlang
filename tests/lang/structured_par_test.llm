@@ -46,7 +46,7 @@
                     -102
                 -103
             -104
-    ? = $ r1 30 0 R 1
+    . ? = $ r1 30 0 R 1
 
     // 2. Bound = 1 sequential mode + nested par
     L r2 par 1 2
@@ -56,11 +56,11 @@
             + > x1 > x2
         y + 1 2
         + > x > y
-    ? = $ r2 40 0 R 2
+    . ? = $ r2 40 0 R 2
 
     // 3. Early return inside join_body drops all unconsumed owned par bindings
-    ? = @ early_par 1 49 0 R 3
-    ? = @ early_par 0 49 0 R 4
+    . ? = @ early_par 1 49 0 R 3
+    . ? = @ early_par 0 49 0 R 4
 
     // 4. Panic in one sibling cancels/drains cleanly and reaches `^` trap
     L trapped ^
@@ -71,5 +71,5 @@
             + sl > s1 + > s2 > s3
         L msg env "LLM_PANIC_MSG"
         ? = $ msg "par sibling boom" 999 -999
-    ? = $ trapped 999 0 R 5
+    . ? = $ trapped 999 0 R 5
     0

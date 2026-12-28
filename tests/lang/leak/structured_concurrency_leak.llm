@@ -44,19 +44,19 @@ I err code
             f @ make_str_task 3
             + sl > a + sl > b + sl > c + sl > d + sl > e sl > f
         ? = env "LLM_PANIC_MSG" "panic at 4" 1 0
-    ? = $ p1 1 0 R 1
+    . ? = $ p1 1 0 R 1
 
     // 2. Fan task panic frees already-completed owned strings AND init string
     L p2 ^
-        fan 3 8 i @ make_str_task $ i acc s sc "init-" "s" sc > acc > s
+        sl fan 3 8 i @ make_str_task $ i acc s sc "init-" "s" sc > acc > s
         ? = env "LLM_PANIC_MSG" "panic at 4" 1 0
-    ? = $ p2 1 0 R 2
+    . ? = $ p2 1 0 R 2
 
     // 3. Fan reducer panic frees in-flight acc/val AND remaining unreduced owned strings
     L p3 ^
-        fan 3 6 i @ ok_str_task $ i acc s sc "base-" "0" @3 reduce_panic_at_3 $ i > acc > s
+        sl fan 3 6 i @ ok_str_task $ i acc s sc "base-" "0" @3 reduce_panic_at_3 $ i > acc > s
         ? = env "LLM_PANIC_MSG" "reducer boom" 1 0
-    ? = $ p3 1 0 R 3
+    . ? = $ p3 1 0 R 3
 
     // 4. Channel drop frees unconsumed owned strings & Packets; timed csend frees payload on 408
     L qs chan str 2
@@ -80,11 +80,11 @@ I err code
     . S $ row body 2 "hit"
     . S $ row body 3 sc "d" "4"
     L p4 ^
-        pmap 2 $ row "body" map_str_panic
+        sl pmap 2 $ row "body" map_str_panic
         ? = env "LLM_PANIC_MSG" "pmap boom" 1 0
-    ? = $ p4 1 0 R 6
+    . ? = $ p4 1 0 R 6
 
     // Normal pmap frees input & output cleanly
     L m pmap 2 > row "body" upper_wrap
-    ? = G $ m body 0 "<a1>" 0 R 7
+    . ? = G $ m body 0 "<a1>" 0 R 7
     0

@@ -26,15 +26,15 @@
 : main:int
     // 1. fan count=0 returns init unchanged without launching tasks
     L z fan 4 0 i + $ i 1 acc v 42 + $ acc $ v
-    ? = $ z 42 0 R 1
+    . ? = $ z 42 0 R 1
 
     // 2. fan count=1 and count=100 ordered reduction into SoA shape
     L tbl fan 4 100 i * $ i $ i acc v N Item 100
         . S $ acc id $ i $ v
         > acc
-    ? = sl $ tbl 100 0 R 2
-    ? = G $ tbl id 0 0 0 R 3
-    ? = G $ tbl id 99 9801 0 R 4
+    . ? = sl $ tbl 100 0 R 2
+    . ? = G $ tbl id 0 0 0 R 3
+    . ? = G $ tbl id 99 9801 0 R 4
 
     // Setup f64 and str columns
     L tbl2 N Item 3
@@ -52,16 +52,16 @@
     L m1 pmap 2 $ tbl2 "id" inc_id
     L m2 pmap 2 > m1 "score" boost_score
     L m3 pmap 2 > m2 "label" tag_label
-    ? = G $ m3 id 2 13 0 R 5
-    ? = G $ m3 score 1 5.0 0 R 6
-    ? = G $ m3 label 0 "[a1]" 0 R 7
-    ? = G $ m3 label 2 "[c3]" 0 R 8
+    . ? = G $ m3 id 2 13 0 R 5
+    . ? = G $ m3 score 1 5.0 0 R 6
+    . ? = G $ m3 label 0 "[a1]" 0 R 7
+    . ? = G $ m3 label 2 "[c3]" 0 R 8
 
     // 4. fan task panic cleans up completed string tasks and reaches trap
     L t1 ^
-        fan 3 10 i @ fan_work $ i acc s "" sc $ acc $ s
+        sl fan 3 10 i @ fan_work $ i acc s "" sc $ acc $ s
         ? = env "LLM_PANIC_MSG" "fan task 5 boom" 1 0
-    ? = $ t1 1 0 R 9
+    . ? = $ t1 1 0 R 9
 
     // 5. Runtime dynamic limit = 0 panics cleanly and reaches trap
     L bad_lim - 1 1
@@ -71,5 +71,5 @@
             b 2
             + > a > b
         1
-    ? = $ t2 1 0 R 10
+    . ? = $ t2 1 0 R 10
     0

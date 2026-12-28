@@ -19,5 +19,5 @@ I io stdout
 
 // Prompt: Start the HTTP router on port 8082 serving GET /first, POST /second, and a 404 fallback, returning 0 when it stops.
 : main:int
-    rt "8082" 2 "GET" "/first" h_first "POST" "/second" h_second h_fallback
+    . rt "8082" 2 "GET" "/first" h_first "POST" "/second" h_second h_fallback
     0

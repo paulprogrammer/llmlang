@@ -2,6 +2,11 @@
 
 All notable changes to llmlang. Versions follow [SemVer](https://semver.org/) (see `docs/design/release-and-soak.md`); entries are grouped by kind, newest release first. Commit hashes point at the change itself.
 
+## [2.0.7] - 2026-12-28
+
+### Fixed
+- **Self-hosted test suite cleanup uncovered by `E001`.** Fixed 11 existing test files (`float_ffi_money_test`, `typed_params_test`, `str_eq_test`, `structured_fan_pmap_test`, `structured_par_test`, `typed_channels_test`, `leak/structured_concurrency_leak`, and the 4 `http_*_test` suites) that contained missing `.` sequence operators, dangling extra literals, or pre-2.0 import arities previously masked by silent top-level expression dropping.
+
 ## [2.0.6] - 2026-12-28
 
 ### Fixed
