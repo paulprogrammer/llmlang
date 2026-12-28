@@ -159,7 +159,7 @@ Passing an `f64` to a `money` parameter, storing an `f64` in a `money` field, or
 | `num to_float` | `money -> f64` | Converts `money` to `f64` (`(double)m / 10000.0`). |
 
 **Best practices for financial code:**
-1. **Prefer exact decimal ingestion when available.** Use `💰12.50` literals, `I num money` for decimal strings, or typed `ju` (`# Line amount:money`) for JSON payloads so amounts never pass through binary floating-point.
+1. **Prefer exact decimal ingestion when available.** Use `💰12.50` literals, `I num money` for decimal strings, `I json get_money` / `as_money` for JSON values, or typed `ju` (`# Line amount:money`) for JSON payloads so amounts never pass through binary floating-point.
 2. **Use `I json get_float` + `I num to_money` when integrating with float APIs** (FX feeds, telemetry, scientific/ML scores, or untyped JSON numbers):
    ```llm
    I io stdout
@@ -242,6 +242,50 @@ The regex operator (`sr`) is automatically backed by a transparent **per-OS-thre
 1. **`REG_NOSUB` in `src/runtime/strings.c` (`llm_reg`):** Because `sr` calls `regexec(..., 0, NULL, 0)` and only returns a boolean match, `llm_reg` compiles patterns with `REG_EXTENDED | REG_NOSUB`. Skipping submatch capture tracking makes both `regcomp` and `regexec` faster and shrinks every cached `regex_t`.
 2. **Use `=` instead of `sr` for exact matches (in `rt` and user code):** In `src/compiler/parser/router.rs`, HTTP methods (`"GET"`, `"POST"`, etc.) and static paths without `:param` lower directly to `=` (`llm_str_eq`) rather than `sr`, eliminating router regex traffic and keeping per-thread cache slots free for dynamic `:param` routes and user `sr` calls. **Guidance for llmlang authors:** always use `=` when comparing strings for exact equality (`= $ method "POST"`) and reserve `sr` for true regular-expression matching.
 
+### Command-Line Arguments (`I args`)
+Zero-parameter `main` functions automatically capture OS `argc`/`argv` at startup. Import from `I args` for either direct `argv` access (`count`, `get idx`, `program`) or re-entrant, handle-based `getopt`/`getopt_long` parsing (`parser spec`, `parser_from spec args_nl`, `add_arg`, `add_opt`, `next`, `value`, `opt`, `parse`, `has`, `opt_count`, `get_opt`, `get_opt_or`, `pos_count`, `pos`):
+```llm
+I args parser
+I args add_opt
+I args parse
+I args has
+I args get_opt_or
+I args pos_count
+I args pos
+
+: main:int
+    L p @1 parser "v"
+    . @4 add_opt $ p "p" "port" 1
+    . ? @1 parse $ p 0 1
+    L port @3 get_opt_or $ p "port" "8080"
+    L verbose @2 has $ p "v"
+    ? gt sl $ port 0 $ verbose 0
+```
+
+### Directory Listings & Filesystem IO (`I io`)
+`I io` provides streaming, auto-closing directory cursors (`dir_open`, `dir_next` skipping `.`/`..`, `dir_close`, `entry_name`, `entry_path`, `entry_type`, `entry_is_dir`, `entry_is_file`, `entry_is_symlink`, `entry_size`, `entry_mtime` as TAI64) alongside path management (`mkdir`, `mkdir_all`, `rmdir`, `remove`, `rename`, `exists`, `is_dir`, `is_file`, `is_symlink`, `file_size`, `file_mtime`, `cwd`, `chdir`). Failures map `errno` to HTTP-style `I err code` values (`404`, `403`, `409`, `400`, `500`):
+```llm
+I io dir_open
+I io dir_next
+I io entry_is_file
+I io dir_close
+
+: count_files:int dh:handle acc:int
+    ? @1 dir_next $ dh
+        @2 count_files $ dh + $ acc @1 entry_is_file $ dh
+        $ acc
+
+: main:int
+    L dh @1 dir_open "."
+    . ? = $ dh 0 R 1 0
+    L n @2 count_files $ dh 0
+    . @1 dir_close $ dh
+    ? gt $ n -1 0 1
+```
+
+### JSON Inspection & Unpacking (`I json` & `ju`)
+`I json` supports object getters (`get`, `get_int`, `get_float`, `get_bool`, `get_money`, `get_str`, `get_obj`, `get_arr`, `has`), node-level extractors for primitive arrays and root scalars (`is_null`, `type_of`, `as_int`, `as_float`, `as_bool`, `as_money`, `as_str`), and deterministic object key iteration (`obj_len`, `obj_key`), setting `I err code` (`404` on missing key, `400` on type/handle/index error) and clearing it on success. `ju` unpacks columnar SoA (`jp`), single JSON objects (`jpo`), and arrays of row objects (`jpa`) directly into typed shapes.
+
 ### Standard Libraries
 For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://github.com/paulprogrammer/llmlang-math) implementation. It serves as a reference for creating and importing portable modules.
 
@@ -254,7 +298,7 @@ For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://
 | **Apply** | `@<n> func args` | Call a function with `<n>` arguments (`@` defaults to 1); call imports by bare name. |
 | **Branch** | `? cond t f` | Conditional branch (`t` if `cond` is non-zero, else `f`). |
 | **Return** | `R expr` | Early return from the current function (drops live owned bindings cleanly; disallowed in `^`/parallel with `E029`). |
-| **Match** | `match s N [p b]... d` | Multi-way value match (`N` arms + default `d`; supports `int`/`money`/`bool`/`str`/`json`/`bytes`). |
+| **Match** | `match s N [p b]... d` | Multi-way value match (`N` arms + default `d`; supports `int`/`money`/`bool`/`f64`/`str`/`json`/`bytes`/`handle`/`<Shape>`). |
 | **Move** | `> x` / `> ^idx` | Consume a variable (Affine Ownership). |
 | **Borrow** | `$ x` / `$ ^idx` | Read a variable without consuming. |
 | **De Bruijn** | `^0`, `^1` | Reference variables by scope depth. |
@@ -268,7 +312,7 @@ For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://
 | **Modulo** | `% a b` | Truncated remainder on `int`/`money` (`% 10 3` is `1`, `% -7 3` is `-1`). Traps on zero; rejects `f64`. |
 | **Bitwise** | `&`, `\|`, `xor` | Bitwise AND, OR, XOR. |
 | **String** | `"text"` / `"""..."""` | Escaped single-line string (`\n`, `\t`, `\r`, `\\`, `\"`) or raw multiline string (no backslash escaping; strips one leading newline). |
-| **Len** | `sl str\|inst` | Byte length of `str`, or row count of `<Shape>` (use `I bytes len` for `bytes`). |
+| **Len** | `sl str\|inst\|ch` | Byte length of `str`, row count of `<Shape>`, or buffered item count of `chan:<T>` (use `I bytes len` for `bytes`). |
 | **Concat** | `sc s1 s2` | Concatenate two strings. |
 | **Sub** | `ss s start len` | Extract substring. |
 | **Loc** | `sf s pat` | Find index of pattern in string. |
@@ -277,7 +321,7 @@ For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://
 | **System** | `( h`, `) h s` | Read/Write using a `handle` (`I io stdin`/`stdout`/`stderr`, `fo`, HTTP handles; raw fds fail with E024; `(` uses dynamic `getline` with no 4 KiB cap). |
 | **Stringify**| `str int\|f64` | Convert integer or `f64` to string. |
 | **Split** | `sp s d idx` | Field `idx` of `s` split on literal delimiter `d`; empty fields are preserved (`sp "a,,b" "," 1 == ""`). |
-| **JSON** | `jp inst`, `jpo inst idx`, `jpa inst`, `ju json "Shape"` | Columnar SoA JSON (`jp`), row object (`jpo`), row array (`jpa`), and validating JSON unpack (`ju`). |
+| **JSON** | `jp inst`, `jpo inst idx`, `jpa inst`, `ju json "Shape"` | Columnar SoA JSON (`jp`), row object (`jpo`), row array (`jpa`), and validating JSON unpack (`ju`, accepting columnar, single-object, or row-array JSON). |
 | **Par** | `par lim N [n e]... join` | Bounded heterogeneous fan-out/fan-in (`1..=64` branches, `lim` `1..=1024`). |
 | **Fan** | `fan lim cnt i t a v init red` | Bounded dynamic `0..cnt` fan-out with ordered sequential reduction (`red`). |
 | **ParMap**| `pmap lim inst "f" fn` | Bounded parallel SoA column map over `"f"` with 1-arg function `fn`. |
@@ -304,6 +348,7 @@ For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://
 * **Reserved exact-word uppercase keywords:** `N`, `G`, `S`, `M`, `X`, `L`, `I`, `R` are standalone keywords (`E002` if used alone as a name); multi-character identifiers beginning with them (`InvoiceRow`, `StoredFile`, `Ledger`) are valid.
 * **Reserved lowercase keywords:** `match par fan pmap chan csend csend_to crecv crecv_to cclose map flt http srv rt hdr env fo jp jpo jpa ju jn oe sl sc ss sf sr sp tn tns tz tg ts str gt lt xor` cannot be used as identifiers.
 * **Function bodies cannot start with a bare variable:** write `: id:int x:int $ x` or `> x`, never `: id:int x:int x` (the latter fails with `E022`).
+* **Module top-level declarations:** only `:`, `#`, `I`, `X`, and `M` are allowed at module top level; stray expressions or extra trailing tokens after a function body fail at compile time with `E001`.
 * **Negative numbers:** write `-1` / `-2.5` with no space; `- 5 3` (with a space) is subtraction. Booleans are `1` and `0` (`true`/`false` are not keywords).
 * **Money vs. modulo:** `💰` is money and `%` is always modulo. Put a space after `%`: the pre-2.0 money spellings (`%5`, `%+ a b`, `%str m`) fail with **E033**, which names the `💰` replacement.
 * **Porting Python `%` and `//`:** Python rounds division toward negative infinity, while `/` and `%` truncate toward zero. The results differ only when the operands have opposite signs and the division is inexact: Python's `-7 % 3` is `2` and `-7 // 3` is `-3`, while `% -7 3` is `-1` and `/ -7 3` is `-2`. If both operands are known to be non-negative, use `%` and `/` directly. Otherwise use these helpers, which do not overflow:
@@ -405,7 +450,7 @@ The harness's own validation suite lives at `tests/harness/run_harness_tests.sh`
 
 ## 8. Understanding Diagnostics
 
-Compiler and MCP `get_diagnostics` diagnostics emit structured messages of the form `CODE (file:line): <actionable explanation>` (for example `E024` type mismatches or `E002` reserved keyword hints). Refer to [diagnostics.md](./diagnostics.md) for the complete `E000`–`E033` mapping, [STABILITY.md](../STABILITY.md) for 1.0 SemVer compatibility guarantees, and [driver-sdk.md](./driver-sdk.md) for building 3rd-party `LlmDriverV1` database drivers.
+Compiler and MCP `get_diagnostics` diagnostics emit structured messages of the form `CODE (file:line): <actionable explanation>` (for example `E024` type mismatches or `E002` reserved keyword hints). Refer to [diagnostics.md](./diagnostics.md) for the complete `E000`–`E033` mapping, [STABILITY.md](../STABILITY.md) for `2.x` SemVer compatibility guarantees, and [driver-sdk.md](./driver-sdk.md) for building 3rd-party `LlmDriverV1` database drivers.
 
 ## 9. OpenTelemetry Auto-Instrumentation
 
@@ -457,6 +502,6 @@ oe 2 > payload "" ""
 The standard library `lib/otel.llm` provides the `OtelLog` shape and `emit_span` wrapper for structured manual telemetry.
 
 ## 10. Runtime Shutdown & Error Reporting
-* **Last Error (`I err`):** Core runtime calls (`fo`/`I file open`, `(`, `)`, `sr`, `I json parse`, `I num`, `I db`, `I crypto`, `I cms`) set a per-task error (`I err code` / `I err msg`, cleared via `I err clear` or on subsequent success).
+* **Last Error (`I err`):** Core runtime calls (`fo`/`I file open`, `(`, `)`, `I io` dir/fs, `I args`, `sr`, `I json` parse/getters/extractors/`ju`, `I num`, `I db`, `I crypto`, `I cms`) set a per-task error (`I err code` / `I err msg`, cleared via `I err clear` or on subsequent success).
 * **Bounded Shutdown (`LLM_SHUTDOWN_TIMEOUT_MS`):** At process exit, `llm_runtime_shutdown` drains structured-concurrency compute (`LLM_THREADS` worker pool, `LLM_MAX_FORK_DEPTH` default `8`) and blocking pool workers up to `LLM_SHUTDOWN_TIMEOUT_MS` (default `5000` ms), flushes OTel spans, and cancels/terminates service carrier threads cleanly.
 * **Runtime Limits:** `LLM_HTTP_MAX_BODY` (10 MiB), `LLM_HTTP_MAX_HEADER` (64 KiB), `MAX_HEADERS` (100/request), `LLM_HTTP_MAX_CONNECTIONS` (1024), outbound `DEFAULT_MAX_RESPONSE` (64 MiB), `http fetch` max request headers (32), outbound idle pool (`32` total / `8` per host / `60s`), `LLM_OTEL_STACK_DEPTH` (256), coroutine `STACK_CACHE_CAP` (32/carrier).
