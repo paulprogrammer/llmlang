@@ -195,6 +195,40 @@ fn concurrent_task_forbids_captured_shape_mutation_move_and_early_return() {
 ";
     assert_eq!(compile_hir_src(helper_mut).unwrap_err().code, "E032");
 
+    // E032 direct A append on captured shape in par
+    let direct_append = "\
+# Row v:int
+: main:int
+    L r N Row 2
+    par 2 2
+        a A $ r
+        b 1
+        + > a > b
+";
+    assert_eq!(compile_hir_src(direct_append).unwrap_err().code, "E032");
+
+    // E032 transitive A append via helper function in par
+    let helper_append = "\
+# Row v:int
+: append_helper:int r:Row
+    A $ r
+: main:int
+    L r N Row 2
+    par 2 2
+        a @1 append_helper $ r
+        b G $ r v 0
+        + > a > b
+";
+    assert_eq!(compile_hir_src(helper_append).unwrap_err().code, "E032");
+
+    // E024 A on non-shape operand
+    let bad_append = "\
+: main:int
+    L x 42
+    A $ x
+";
+    assert_eq!(compile_hir_src(bad_append).unwrap_err().code, "E024");
+
     // Positive: read-only G on captured shape and local N inside task are allowed
     let ok_local = "\
 # Row v:int

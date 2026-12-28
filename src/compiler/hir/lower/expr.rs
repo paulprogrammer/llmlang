@@ -221,6 +221,7 @@ impl<'a> FnLowerer<'a> {
             Expr::Set(inst_expr, field_name, index_expr, val_expr) => {
                 self.lower_soa_set(inst_expr, field_name, index_expr, val_expr)
             }
+            Expr::Append(inst_expr) => self.lower_soa_append(inst_expr),
             Expr::Pack(e) => self.lower_json_pack(e),
             Expr::PackRow(e, idx_expr) => self.lower_json_pack_row(e, idx_expr),
             Expr::PackRows(e) => self.lower_json_pack_rows(e),
@@ -1386,6 +1387,41 @@ impl<'a> FnLowerer<'a> {
         }
         self.consume_or_drop_temp(&inst);
         Ok(res)
+    }
+
+    fn lower_soa_append(&mut self, inst_expr: &Expr) -> Result<LoweredVal, CompileError> {
+        let inst = self.lower_expr(inst_expr)?;
+        let HirType::Shape(ref shape_name) = inst.ty else {
+            return Err(self.err_msg(
+                "E024",
+                format!("A requires a shape instance, got {}", inst.ty.name()),
+            ));
+        };
+        if self.in_concurrent_task && inst.is_shared_borrow {
+            return Err(self.err_msg(
+                "E032",
+                format!(
+                    "cannot append to captured shape '{}' via 'A' inside concurrent task; return values to fan-in or send via chan",
+                    shape_name
+                ),
+            ));
+        }
+        let unwind_drops = self.live_owned.clone();
+        let id = self.emit_let(
+            HirType::Int,
+            HirRvalue::SoaAppend {
+                inst: inst.id,
+                unwind_drops,
+            },
+        );
+        self.consume_or_drop_temp(&inst);
+        Ok(LoweredVal {
+            id,
+            ty: HirType::Int,
+            own: Ownership::Scalar,
+            is_null_sentinel: false,
+            is_shared_borrow: false,
+        })
     }
 
     fn lower_json_pack(&mut self, e: &Expr) -> Result<LoweredVal, CompileError> {

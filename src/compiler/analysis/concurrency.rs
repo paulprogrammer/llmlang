@@ -76,6 +76,7 @@ fn collect_call_edges(expr: &Expr, in_fork: bool, out: &mut Vec<Edge>) {
         | Expr::Panic(e)
         | Expr::Return(e)
         | Expr::New(_, e)
+        | Expr::Append(e)
         | Expr::ChanNew(_, e)
         | Expr::ChanRecv(e)
         | Expr::ChanClose(e) => collect_call_edges(e, in_fork, out),
@@ -343,6 +344,15 @@ pub fn compute_mutated_shape_params(exprs: &[Expr]) -> HashMap<String, Vec<bool>
                 changed |= walk_mutations(inst, env, cur_muts, fn_flags);
                 changed |= walk_mutations(idx, env, cur_muts, fn_flags);
                 changed |= walk_mutations(val, env, cur_muts, fn_flags);
+            }
+            Expr::Append(inst) => {
+                for p_idx in expr_param_origins(inst, env) {
+                    if !fn_flags[p_idx] {
+                        fn_flags[p_idx] = true;
+                        changed = true;
+                    }
+                }
+                changed |= walk_mutations(inst, env, cur_muts, fn_flags);
             }
             Expr::Apply(f, args) => {
                 changed |= walk_mutations(f, env, cur_muts, fn_flags);

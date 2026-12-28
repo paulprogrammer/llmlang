@@ -16,6 +16,7 @@ pub enum Token {
     New,       // N
     Get,       // G
     Set,       // S
+    Append,    // A
     Export,    // X
     Let,       // L
     Import,    // I
@@ -328,6 +329,7 @@ impl Lexer {
             "N" => Token::New,
             "G" => Token::Get,
             "S" => Token::Set,
+            "A" => Token::Append,
             "M" => Token::Metadata,
             "X" => Token::Export,
             "L" => Token::Let,

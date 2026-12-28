@@ -85,9 +85,8 @@ enum {
 };
 typedef struct {
     unsigned long long ptr_mask;
+    unsigned long long capacity;
     unsigned int field_count;
-    unsigned int flags;
-    unsigned int _pad;
     LlmRtHeader header;
 } LlmSoaPrefix;
 _Static_assert(sizeof(LlmSoaPrefix) == LLM_SOA_PREFIX, "LlmSoaPrefix must be 32 bytes");
@@ -356,6 +355,7 @@ long args_pos(long handle, long idx);
 // RT_TYPE_SOA) and trailing column-type tags, so llm_dup / llm_drop manage
 // their lifetimes and release refcounted string/bytes cells automatically.
 long* llm_soa_alloc(long count, long field_count, const unsigned char* col_types);
+long llm_soa_append(long* inst);
 
 extern __thread long current_trace_id;
 extern __thread long current_span_id;

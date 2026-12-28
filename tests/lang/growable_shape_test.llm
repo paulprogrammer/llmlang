@@ -1,0 +1,103 @@
+// Prompt: End-to-end test for growable shapes (#76): A <inst> appends a zeroed
+// row geometrically, sl returns rows in use (separate from capacity), borrowed G
+// cells survive growth, second references see appended rows, and jpa/map/flt work.
+
+I bytes from_str to_str
+
+# Item id:int name:str price:money weight:f64 raw:bytes
+
+: assert_true:int cond:int msg:str
+    ? $ cond 0 ! $ msg
+
+: assert_eq:int got:int want:int msg:str
+    ? = $ got $ want 0 ! sc $ msg sc " got=" sc str $ got sc " want=" str $ want
+
+: assert_str_eq:int got:str want:str msg:str
+    ? = $ got $ want 0 ! sc $ msg sc " got=" sc $ got sc " want=" $ want
+
+// Stream-like ingestion: split a comma-delimited string and append each token
+// directly into an initially empty shape with zero manual copy loop.
+: ingest_csv:int items:Item csv:str idx:int
+    L tok sp $ csv "," $ idx
+    ? = sl $ tok 0
+        0
+        L row A $ items
+        . S $ items id $ row + $ row 100
+        . S $ items name $ row $ tok
+        . S $ items price $ row 💰* 💰1.25 + $ row 1
+        . S $ items weight $ row + $ row 0.5
+        . S $ items raw $ row @1 from_str sc "raw:" $ tok
+        @3 ingest_csv $ items $ csv + $ idx 1
+
+// Append N rows via a helper holding a second reference to the same shape.
+: append_batch:int items:Item i:int n:int
+    ? < $ i $ n
+        L row A $ items
+        // Verify newly appended row is zero-initialized before setting
+        . @3 assert_eq G $ items id $ row 0 "new row id zero"
+        . @3 assert_eq G $ items price $ row 0 "new row price zero"
+        . @2 assert_true = G $ items weight $ row 0.0 "new row weight zero"
+        . @2 assert_true = G $ items name $ row 0 "new row name null"
+        . @2 assert_true = G $ items raw $ row 0 "new row raw null"
+        . S $ items id $ row $ row
+        . S $ items name $ row sc "item-" str $ row
+        . S $ items price $ row 💰* 💰2.00 $ row
+        . S $ items weight $ row + $ row 0.25
+        . S $ items raw $ row @1 from_str sc "b-" str $ row
+        @3 append_batch $ items + $ i 1 $ n
+        0
+
+: verify_batch:int items:Item i:int n:int
+    ? < $ i $ n
+        . @3 assert_eq G $ items id $ i $ i "batch id"
+        . @3 assert_str_eq G $ items name $ i sc "item-" str $ i "batch name"
+        . @3 assert_eq G $ items price $ i 💰* 💰2.00 $ i "batch price"
+        . @2 assert_true = G $ items weight $ i + $ i 0.25 "batch weight"
+        . @3 assert_str_eq @1 to_str G $ items raw $ i sc "b-" str $ i "batch raw"
+        @3 verify_batch $ items + $ i 1 $ n
+        0
+
+: main:int
+    // 1. Start empty (N Item 0), ingest CSV stream without a copy loop
+    L s1 N Item 0
+    . @3 assert_eq sl $ s1 0 "empty len"
+    . @3 ingest_csv $ s1 "alpha,beta,gamma,delta,epsilon" 0
+    . @3 assert_eq sl $ s1 5 "csv len"
+    . @3 assert_eq G $ s1 id 0 100 "csv id 0"
+    . @3 assert_str_eq G $ s1 name 0 "alpha" "csv name 0"
+    . @3 assert_str_eq G $ s1 name 4 "epsilon" "csv name 4"
+    . @3 assert_str_eq @1 to_str G $ s1 raw 2 "raw:gamma" "csv raw 2"
+
+    // 2. Borrowed G cell stays valid across geometric column reallocations
+    L borrowed_name G $ s1 name 0
+    L borrowed_raw G $ s1 raw 2
+    // Also hold a second reference (alias) to s1 and grow through it
+    L alias $ s1
+    . @3 append_batch $ alias 0 60
+    . @3 assert_eq sl $ s1 65 "s1 sees growth through alias"
+    . @3 assert_eq sl $ alias 65 "alias sees same len"
+    . @3 assert_str_eq $ borrowed_name "alpha" "borrowed str cell valid after growth"
+    . @3 assert_str_eq @1 to_str $ borrowed_raw "raw:gamma" "borrowed bytes cell valid after growth"
+    . @3 assert_str_eq G $ s1 name 64 "item-64" "last appended row visible via s1"
+
+    // 3. Fresh shape grown from 0 to 100 rows and verified cell-by-cell
+    L s2 N Item 0
+    . @3 append_batch $ s2 0 100
+    . @3 assert_eq sl $ s2 100 "s2 len 100"
+    . @3 verify_batch $ s2 0 100
+
+    // 4. jpa serializes only rows in use (sl), not excess capacity
+    L s3 N Item 0
+    L r0 A $ s3
+    . S $ s3 id $ r0 7
+    . S $ s3 name $ r0 "only"
+    . S $ s3 price $ r0 💰3.50
+    . S $ s3 weight $ r0 1.5
+    . S $ s3 raw $ r0 @1 from_str "ok"
+    . @3 assert_eq sl $ s3 1 "s3 len 1"
+    L js jpa $ s3
+    . @2 assert_true gt sl $ js 0 "jpa non-empty"
+    // Ensure only 1 object in JSON array (no second row from unused capacity)
+    . @2 assert_true gt sf $ js "\"only\"" -1 "jpa contains row 0"
+    . @3 assert_eq sf $ js "},{" -1 "jpa has single row"
+    0

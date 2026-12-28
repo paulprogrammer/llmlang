@@ -394,6 +394,10 @@ pub enum HirRvalue {
         val: LocalId,
         unwind_drops: Vec<LocalId>,
     },
+    SoaAppend {
+        inst: LocalId,
+        unwind_drops: Vec<LocalId>,
+    },
     SoaMap {
         inst: LocalId,
         col_types: Vec<u8>,

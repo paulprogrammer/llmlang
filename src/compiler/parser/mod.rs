@@ -286,6 +286,7 @@ impl Parser {
             Token::New => "reserved keyword 'N'".to_string(),
             Token::Get => "reserved keyword 'G'".to_string(),
             Token::Set => "reserved keyword 'S'".to_string(),
+            Token::Append => "reserved keyword 'A'".to_string(),
             Token::Metadata => "reserved keyword 'M'".to_string(),
             Token::Export => "reserved keyword 'X'".to_string(),
             Token::Let => "reserved keyword 'L'".to_string(),
@@ -312,7 +313,7 @@ impl Parser {
             other => Err(self.error_msg(
                 "E002",
                 format!(
-                    "expected identifier {}, got {} (reserved keywords: N, G, S, M, X, L, I, R, match, par, fan, pmap, chan, csend, csend_to, crecv, crecv_to, cclose)",
+                    "expected identifier {}, got {} (reserved keywords: N, G, S, A, M, X, L, I, R, match, par, fan, pmap, chan, csend, csend_to, crecv, crecv_to, cclose)",
                     context,
                     Self::describe_token(&other)
                 ),
@@ -415,6 +416,7 @@ impl Parser {
             Token::New
             | Token::Get
             | Token::Set
+            | Token::Append
             | Token::Join
             | Token::Pack(_)
             | Token::PackRow
@@ -967,6 +969,11 @@ impl Parser {
                 let idx = self.parse_box()?;
                 let val = self.parse_box()?;
                 Ok(Expr::Set(inst, field, idx, val))
+            }
+            Token::Append => {
+                self.consume()?;
+                let inst = self.parse_box()?;
+                Ok(Expr::Append(inst))
             }
             Token::Join => {
                 self.consume()?;

@@ -20,9 +20,10 @@
   * `R` : Return. `R expr` early-returns from the current function, dropping any remaining live owned bindings in LIFO order and closing active OTEL spans. Disallowed inside `^` trap bodies/fallbacks or concurrent task/reducer bodies (`E029`; allowed in `par` join bodies).
   * `match` : Multi-way value match. `match scrutinee N [pat body]... default`, where `N` is a non-negative integer literal, evaluating `scrutinee` once (supports `int`/`money`/`bool`/`f64`/`str`/`json`/`bytes`/`handle`/`<Shape>`, plus `0` null sentinel for pointer-like scrutinees; patterns cannot move/consume variables (`E009`), pattern/arm types are checked (`E024`), and arm ownership moves are reconciled (`E009`, excluding diverging arms ending in `R`)).
   * `` ` `` : Expand (Template). `` ` name ``
-  * `N` : New (SoA). `N Shape count`
+  * `N` : New (SoA). `N Shape count` (allocates `count` zero-initialized rows; `count` may be `0`)
   * `G` : Get (SoA). `G inst field idx`
   * `S` : Set (SoA). `S inst field idx val`
+  * `A` : Append (SoA). `A inst` -> `int` (appends one zero-initialized row, growing column storage geometrically in place, and returns the new row index; `sl inst` tracks rows in use separately from allocated capacity. Borrowed `G` cells remain valid across `A`; appending through a second reference updates the shared shape in place; disallowed on captured shapes inside `par`/`fan` with `E032`.)
   * `X` : Export. `X ...`
   * `L` : Let (Local). `L name val body` (infers its type from `val`; MUST NOT carry `:type` — `L x:int 5` is E022).
   * `I` : Import. `I mod sym1 [sym2 ...]` (One or more space-separated symbols from `mod` on the same line; resolves arity/shape/types via built-in modules §3f or `<mod>.llmi`).
@@ -185,7 +186,7 @@ Import symbols by module and name (`I mod sym`), then call them by bare symbol n
 1.  **Consume-Once:** A variable is either **Moved** (`>`) once or **Dropped** (Auto-Drop).
 2.  **Borrowing:** Use `$` for multiple reads.
 3.  **Invalid Access:** Accessing a moved variable triggers `E004/E005`.
-4.  **Capture & Concurrency Safety:** You cannot move (`>`) a variable inside a concurrent scope task, reducer, or trap (`^`) if it was captured from a parent scope (`E016`). Inside `par` branches and `fan` tasks, captured outer Shape instances are strictly read-only — mutating one with `S` directly, via an alias, or via a mutating helper fails at compile time with `E032`. Unbounded recursive call cycles across `par`/`fan`/`pmap` fail with `E031` unless bounded with `M "max_fork_depth" N`.
+4.  **Capture & Concurrency Safety:** You cannot move (`>`) a variable inside a concurrent scope task, reducer, or trap (`^`) if it was captured from a parent scope (`E016`). Inside `par` branches and `fan` tasks, captured outer Shape instances are strictly read-only — mutating one with `S` or `A` directly, via an alias, or via a mutating helper fails at compile time with `E032`. Unbounded recursive call cycles across `par`/`fan`/`pmap` fail with `E031` unless bounded with `M "max_fork_depth" N`.
 
 ## 6. Performance Strategy (SoA)
 Always prefer columnar access. Instead of an array of objects, use a single instance of a large Shape:

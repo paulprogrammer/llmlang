@@ -96,6 +96,7 @@ impl<'a> fmt::Display for PrettyExpr<'a> {
             Expr::New(shape, count) => write!(f, "N {} {}", shape, PrettyExpr::new(count, self.depth)),
             Expr::Get(inst, field, idx) => write!(f, "G {} {} {}", PrettyExpr::new(inst, self.depth), field, PrettyExpr::new(idx, self.depth)),
             Expr::Set(inst, field, idx, val) => write!(f, "S {} {} {} {}", PrettyExpr::new(inst, self.depth), field, PrettyExpr::new(idx, self.depth), PrettyExpr::new(val, self.depth)),
+            Expr::Append(inst) => write!(f, "A {}", PrettyExpr::new(inst, self.depth)),
             Expr::If(cond, t_branch, f_branch) => {
                 write!(f, "? {}\n    {}{}\n    {}{}", 
                     PrettyExpr::new(cond, self.depth),

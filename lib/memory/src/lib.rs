@@ -13,8 +13,8 @@ mod soa;
 
 pub use registry::{llm_rt_register_type, llm_rt_set_builtin_drop, llm_rt_type_name, rt_register_type_bytes};
 pub use soa::{
-    llm_soa_alloc, soa_alloc, LlmSoaPrefix, LLM_SOA_PREFIX, SOA_COL_BYTES, SOA_COL_F64,
-    SOA_COL_INT, SOA_COL_STR,
+    llm_soa_alloc, llm_soa_append, soa_alloc, LlmSoaPrefix, LLM_SOA_PREFIX, SOA_COL_BYTES,
+    SOA_COL_F64, SOA_COL_INT, SOA_COL_STR,
 };
 
 use registry::{lookup_drop_fn, RT_TYPE_FIRST_DYNAMIC, RT_TYPE_MAX};
@@ -499,5 +499,76 @@ mod tests {
         assert_eq!(rt_probe_and_dup(s.bytes.as_ptr() as c_long), None);
         assert!(llm_soa_alloc(-1, 1, std::ptr::null()).is_null());
         assert!(llm_soa_alloc(1, -1, std::ptr::null()).is_null());
+        assert_eq!(llm_soa_append(std::ptr::null_mut()), -1);
+    }
+
+    #[test]
+    fn soa_append_grows_geometrically_and_preserves_cells() {
+        let col_types = [SOA_COL_INT, SOA_COL_STR, SOA_COL_F64];
+        let inst = soa_alloc(0, &col_types);
+        assert!(!inst.is_null());
+        let prefix = unsafe { &*((inst as usize - LLM_SOA_PREFIX) as *const LlmSoaPrefix) };
+        assert_eq!(unsafe { *inst }, 0);
+        assert_eq!(prefix.capacity, 1);
+
+        // Hold a second reference while appending across multiple geometric doublings.
+        dup(inst as c_long);
+
+        let mut kept_strs: Vec<c_long> = Vec::new();
+        for i in 0..20usize {
+            let idx = llm_soa_append(inst);
+            assert_eq!(idx, i as c_long);
+            assert_eq!(unsafe { *inst }, (i + 1) as c_long);
+            unsafe {
+                let col0 = *inst.add(1) as *mut c_long;
+                let col1 = *inst.add(2) as *mut c_long;
+                let col2 = *inst.add(3) as *mut f64;
+                // Newly appended row must be zeroed.
+                assert_eq!(*col0.add(i), 0);
+                assert_eq!(*col1.add(i), 0);
+                assert_eq!(*col2.add(i), 0.0);
+
+                *col0.add(i) = (i as c_long) * 10 + 7;
+                let s = alloc_string_bytes(format!("row-{}", i).as_bytes()) as c_long;
+                dup(s); // extra ref so we can verify ref_cnt == 2 before drop
+                *col1.add(i) = s;
+                kept_strs.push(s);
+                *col2.add(i) = (i as f64) * 1.5;
+            }
+        }
+        assert!(prefix.capacity >= 20);
+        assert_eq!(prefix.capacity, 32);
+
+        // Verify all earlier rows survived every column reallocation intact.
+        for i in 0..20usize {
+            unsafe {
+                let col0 = *inst.add(1) as *const c_long;
+                let col1 = *inst.add(2) as *const c_long;
+                let col2 = *inst.add(3) as *const f64;
+                assert_eq!(*col0.add(i), (i as c_long) * 10 + 7);
+                assert_eq!(*col1.add(i), kept_strs[i]);
+                assert_eq!(*col2.add(i), (i as f64) * 1.5);
+            }
+        }
+
+        // First drop leaves ref_cnt == 1, so all cell strings still have ref_cnt == 2.
+        drop_val(inst as c_long);
+        for &s in &kept_strs {
+            let hdr = llm_rt_header(s);
+            assert!(!hdr.is_null());
+            unsafe {
+                assert_eq!((*hdr).ref_cnt.load(Ordering::Relaxed), 2);
+            }
+        }
+        // Final drop releases all 20 rows' strings once.
+        drop_val(inst as c_long);
+        for &s in &kept_strs {
+            let hdr = llm_rt_header(s);
+            assert!(!hdr.is_null());
+            unsafe {
+                assert_eq!((*hdr).ref_cnt.load(Ordering::Relaxed), 1);
+            }
+            drop_val(s);
+        }
     }
 }

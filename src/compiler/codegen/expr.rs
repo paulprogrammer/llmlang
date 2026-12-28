@@ -528,6 +528,50 @@ impl<'ctx> CodeGen<'ctx> {
                 }
                 Ok(Some(v))
             }
+            HirRvalue::SoaAppend { inst, unwind_drops } => {
+                let ptr_int = self.as_int(self.local_val(locals, *inst)?)?;
+                let is_null = self
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::EQ,
+                        ptr_int,
+                        i64_ty.const_int(0, false),
+                        "a_null",
+                    )
+                    .unwrap();
+                self.emit_panic_if(is_null, "SoA null shape dereference", unwind_drops, locals, &[]);
+                let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+                let struct_ptr = self
+                    .builder
+                    .build_int_to_ptr(ptr_int, ptr_ty, "struct_ptr")
+                    .unwrap();
+                let append_fn = self.get_or_add_external_fn(
+                    "llm_soa_append",
+                    i64_ty.fn_type(&[ptr_ty.into()], false),
+                );
+                let call = self
+                    .builder
+                    .build_call(append_fn, &[struct_ptr.into()], "append_idx")
+                    .unwrap();
+                let res = self.as_int(self.get_call_res(call)?)?;
+                let failed = self
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::SLT,
+                        res,
+                        i64_ty.const_int(0, false),
+                        "a_fail",
+                    )
+                    .unwrap();
+                self.emit_panic_if(
+                    failed,
+                    "SoA append failed (invalid shape or out of memory)",
+                    unwind_drops,
+                    locals,
+                    &[],
+                );
+                Ok(Some(res.into()))
+            }
             HirRvalue::SoaMap {
                 inst,
                 col_types,
