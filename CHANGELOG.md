@@ -2,6 +2,13 @@
 
 All notable changes to llmlang. Versions follow [SemVer](https://semver.org/) (see `docs/design/release-and-soak.md`); entries are grouped by kind, newest release first. Commit hashes point at the change itself.
 
+## [2.1.1] - 2026-12-29
+
+### Added
+- **CSPRNG (`I crypto random_bytes`) (#87).** Added `crypto_random_bytes(n)` backed by OpenSSL 3 `RAND_bytes` with `1..=65536` byte bounds (`400` out of range), zeroizing the temporary buffer on success and failure.
+- **SHA-256 & HMAC-SHA256 (`I crypto sha256`, `hmac_sha256`) (#88).** Added binary-safe 32-byte digest primitives returning `bytes` (composing directly with `I bytes hex` and `I bytes b64url`), rejecting empty HMAC keys (`400`) and zeroizing temporary key/MAC buffers.
+- **Constant-time equality (`I crypto ct_eq`, `ct_eq_bytes`) (#89).** Added constant-time comparison over `str` and `bytes` backed by OpenSSL `CRYPTO_memcmp`, failing closed (`0` with `400`) on null/invalid arguments.
+
 ## [2.1.0] - 2026-12-28
 
 ### Added
