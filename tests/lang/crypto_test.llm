@@ -1,12 +1,13 @@
-// Prompt: Write an llmlang test importing crypto sign, verify, encrypt, and decrypt to test ECDSA signing and verification with valid and invalid messages using embedded PEM EC keys, plus AES-GCM encryption and decryption round-trip.
+// Prompt: Write an llmlang test importing crypto sign, verify, encrypt, decrypt, random_bytes, sha256, hmac_sha256, ct_eq, and ct_eq_bytes to test ECDSA, AES-GCM, CSPRNG, SHA-256, HMAC-SHA256, and constant-time equality.
 // Crypto Integration Test
-I crypto sign
-I crypto verify
-I crypto encrypt
-I crypto decrypt
+I crypto sign verify encrypt decrypt random_bytes sha256 hmac_sha256 ct_eq ct_eq_bytes
+I bytes from_str len hex b64url from_hex eq
+I err code clear
 
-// Prompt: Return 0 after verifying ECDSA signing, valid/invalid signature checks, and AES-GCM encryption round-trip; trap if any cryptographic assertion fails.
-: main:int
+: check:int cond:int msg:str
+    ? $ cond 0 ! $ msg
+
+: test_ecdsa_and_aes:int
     L priv "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIN5MjHDK8Cf0wGogL8Q+i7t/9LlGUcOdHNef0BvTgxIcoAoGCCqGSM49\nAwEHoUQDQgAEwEj0uzk9p43fKTE5c+sJYdHYC6RKfppNSsEwACcGz9E9rwbsrZEb\nkqmGPtjLclRPIDhzT5Qkky2XycEAHniCnw==\n-----END EC PRIVATE KEY-----\n"
     L key "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEwEj0uzk9p43fKTE5c+sJYdHYC6RK\nfppNSsEwACcGz9E9rwbsrZEbkqmGPtjLclRPIDhzT5Qkky2XycEAHniCnw==\n-----END PUBLIC KEY-----\n"
 
@@ -24,5 +25,126 @@ I crypto decrypt
     L enc @2 encrypt $ aes_key "secret data"
     L dec @2 decrypt $ aes_key $ enc
     . ? sr $ dec "^secret data$" 0 ! "AES-GCM Decryption failed"
-
     0
+
+: test_random_bytes:int
+    L r1 @1 random_bytes 32
+    L ec1 @0 code
+    L r2 @1 random_bytes 32
+    L r_one @1 random_bytes 1
+    L zeros @1 from_hex "0000000000000000000000000000000000000000000000000000000000000000"
+    . @2 check = $ ec1 0 "random_bytes(32) error state"
+    . @2 check = @1 len $ r1 32 "random_bytes(32) len 1"
+    . @2 check = @1 len $ r2 32 "random_bytes(32) len 2"
+    . @2 check = @1 len $ r_one 1 "random_bytes(1) len"
+    . @2 check = @2 eq $ r1 $ zeros 0 "random_bytes(32) non-zero"
+    . @2 check = @2 eq $ r1 $ r2 0 "random_bytes(32) non-repeating"
+
+    L rb_zero @1 random_bytes 0
+    L ec_zero @0 code
+    . @2 check = $ rb_zero 0 "random_bytes(0) returns null"
+    . @2 check = $ ec_zero 400 "random_bytes(0) error 400"
+
+    L rb_neg @1 random_bytes -1
+    L ec_neg @0 code
+    . @2 check = $ rb_neg 0 "random_bytes(-1) returns null"
+    . @2 check = $ ec_neg 400 "random_bytes(-1) error 400"
+
+    L rb_big @1 random_bytes 65537
+    L ec_big @0 code
+    . @2 check = $ rb_big 0 "random_bytes(65537) returns null"
+    . @2 check = $ ec_big 400 "random_bytes(65537) error 400"
+    . @0 clear
+    0
+
+: test_sha256_and_hmac:int
+    L b_empty @1 from_str ""
+    L d_empty @1 sha256 $ b_empty
+    L ec_empty @0 code
+    . @2 check = $ ec_empty 0 "sha256 empty error state"
+    . @2 check = @1 len $ d_empty 32 "sha256 empty len"
+    . @2 check = @1 hex $ d_empty "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" "sha256 empty hex"
+
+    L b_abc @1 from_str "abc"
+    L d_abc @1 sha256 $ b_abc
+    . @2 check = @1 hex $ d_abc "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" "sha256 abc hex"
+
+    // RFC 7636 PKCE S256 composition
+    L pkce_v @1 from_str "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    L pkce_d @1 sha256 $ pkce_v
+    . @2 check = @1 b64url $ pkce_d "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM" "PKCE S256 b64url"
+
+    // Null data fails with 400
+    L d_null @1 sha256 0
+    L ec_null @0 code
+    . @2 check = $ d_null 0 "sha256(0) returns null"
+    . @2 check = $ ec_null 400 "sha256(0) error 400"
+
+    // RFC 4231 Test Case 1 & 2
+    L k1 @1 from_hex "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"
+    L m1 @1 from_str "Hi There"
+    L mac1 @2 hmac_sha256 $ k1 $ m1
+    L ec_mac1 @0 code
+    . @2 check = $ ec_mac1 0 "hmac_sha256 tc1 error state"
+    . @2 check = @1 hex $ mac1 "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7" "hmac_sha256 tc1 hex"
+
+    L k2 @1 from_str "Jefe"
+    L m2 @1 from_str "what do ya want for nothing?"
+    L mac2 @2 hmac_sha256 $ k2 $ m2
+    . @2 check = @1 hex $ mac2 "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843" "hmac_sha256 tc2 hex"
+
+    // Empty HMAC key rejected with 400
+    L mac_ek @2 hmac_sha256 $ b_empty $ m2
+    L ec_ek @0 code
+    . @2 check = $ mac_ek 0 "hmac_sha256 empty key returns null"
+    . @2 check = $ ec_ek 400 "hmac_sha256 empty key error 400"
+    . @0 clear
+    0
+
+: test_ct_eq:int
+    . @2 check @2 ct_eq "tok_abcdef" "tok_abcdef" "ct_eq equal"
+    . @2 check = @2 ct_eq "tok_abcdef" "Xok_abcdef" 0 "ct_eq first byte diff"
+    . @2 check = @2 ct_eq "tok_abcdef" "tok_Xbcdef" 0 "ct_eq mid byte diff"
+    . @2 check = @2 ct_eq "tok_abcdef" "tok_abcdeX" 0 "ct_eq last byte diff"
+    . @2 check = @2 ct_eq "tok_abcdef" "tok_abc" 0 "ct_eq diff len"
+    . @2 check = @0 code 0 "ct_eq diff len clean error"
+    . @2 check @2 ct_eq "" "" "ct_eq empty equal"
+    . @2 check = @2 ct_eq "" "a" 0 "ct_eq empty vs non-empty"
+
+    L ct_null1 @2 ct_eq 0 "abc"
+    L ec_ct1 @0 code
+    . @2 check = $ ct_null1 0 "ct_eq(0, str) false"
+    . @2 check = $ ec_ct1 400 "ct_eq(0, str) error 400"
+
+    L ct_null2 @2 ct_eq 0 0
+    L ec_ct2 @0 code
+    . @2 check = $ ct_null2 0 "ct_eq(0, 0) false"
+    . @2 check = $ ec_ct2 400 "ct_eq(0, 0) error 400"
+
+    L d1 @1 sha256 @1 from_str "abc"
+    L d2 @1 sha256 @1 from_str "abc"
+    L d3 @1 sha256 @1 from_str "abd"
+    . @2 check @2 ct_eq_bytes $ d1 $ d2 "ct_eq_bytes sha256 equal"
+    . @2 check = @2 ct_eq_bytes $ d1 $ d3 0 "ct_eq_bytes sha256 diff"
+
+    L bn1 @1 from_hex "00010002"
+    L bn2 @1 from_hex "00010002"
+    L bn3 @1 from_hex "00010003"
+    L bn_short @1 from_hex "0001"
+    . @2 check @2 ct_eq_bytes $ bn1 $ bn2 "ct_eq_bytes NUL equal"
+    . @2 check = @2 ct_eq_bytes $ bn1 $ bn3 0 "ct_eq_bytes NUL diff"
+    . @2 check = @2 ct_eq_bytes $ bn1 $ bn_short 0 "ct_eq_bytes diff len"
+
+    L ctb_null @2 ct_eq_bytes 0 $ bn1
+    L ec_ctb @0 code
+    . @2 check = $ ctb_null 0 "ct_eq_bytes(0, bytes) false"
+    . @2 check = $ ec_ctb 400 "ct_eq_bytes(0, bytes) error 400"
+    . @0 clear
+    0
+
+// Prompt: Return 0 after verifying ECDSA signing, valid/invalid signature checks, AES-GCM round-trip, CSPRNG, SHA-256, HMAC-SHA256, and constant-time equality; trap if any cryptographic assertion fails.
+: main:int
+    . @0 test_ecdsa_and_aes
+    . @0 test_random_bytes
+    . @0 test_sha256_and_hmac
+    @0 test_ct_eq

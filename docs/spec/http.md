@@ -30,8 +30,13 @@ Load this part when building HTTP/HTTPS servers, routers (`rt`), route guards (`
 | Module | Signatures (`: sym arity -> ret params...`) |
 | :--- | :--- |
 | `http` | `get 1 -> str url:str`, `post 2 -> str url:str body:str`, `serve 1 -> handle port:str`, `https_serve 4 -> handle port:str cert:str key:str legacy:int`, `accept 1 -> handle srv:handle`, `respond 2 -> int req:handle data:str`, `decode 1 -> str s:str`, `get_header 2 -> str req:handle name:str`, `serve_rt 2 -> int srv:handle dispatch:fn`, `set_limit 3 -> int srv:handle name:str value:int`, `reply 4 -> int req:handle status:int headers:str body:str`, `reply_bytes 4 -> int req:handle status:int headers:str body:bytes`, `body 1 -> bytes req:handle`, `read_body 2 -> bytes req:handle max:int`, `body_error 1 -> int req:handle`, `fetch 4 -> str method:str url:str headers:str body:str`, `ctx_int 2 -> int req:handle key:str`, `ctx_str 2 -> str req:handle key:str`, `ctx_bytes 2 -> bytes req:handle key:str`, `ctx_handle 2 -> handle req:handle key:str`, `set_ctx_int 3 -> int req:handle key:str value:int`, `set_ctx_str 3 -> int req:handle key:str value:str`, `set_ctx_bytes 3 -> int req:handle key:str value:bytes`, `set_ctx_handle 3 -> int req:handle key:str value:handle`, `guard_reset 0 -> int`, `guard_deny 1 -> int req:handle`, `set_guard_deny 1 -> int fn_ptr:fn` |
-| `crypto` | `sign 2 -> str key:str data:str`, `verify 3 -> int key:str sig:str data:str`, `encrypt 2 -> str key:str data:str`, `decrypt 2 -> str key:str data:str` |
+| `crypto` | `sign 2 -> str key:str data:str`, `verify 3 -> int key:str sig:str data:str`, `encrypt 2 -> str key:str data:str`, `decrypt 2 -> str key:str data:str`, `random_bytes 1 -> bytes n:int`, `sha256 1 -> bytes data:bytes`, `hmac_sha256 2 -> bytes key:bytes data:bytes`, `ct_eq 2 -> bool a:str b:str`, `ct_eq_bytes 2 -> bool a:bytes b:bytes` |
 | `cms` | `unwrap 2 -> str data:str key:str` |
+
+* `I crypto` notes:
+  * `random_bytes`: generates `1..=65536` CSPRNG bytes via OpenSSL `RAND_bytes`; out-of-range lengths return `0` with error `400`.
+  * `sha256` / `hmac_sha256`: return raw 32-byte `bytes` digests (compose with `I bytes hex` / `I bytes b64url`); `hmac_sha256` rejects empty keys with `0` and error `400`.
+  * `ct_eq` / `ct_eq_bytes`: constant-time comparison (`CRYPTO_memcmp`) when lengths match; mismatched lengths return `0` immediately, and null/invalid arguments return `0` with error `400`.
 
 ## 5. Canonical Handler Pattern (Early Return + `match`)
 ```llm

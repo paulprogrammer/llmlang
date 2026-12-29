@@ -133,7 +133,16 @@ impl SignatureResolver for FsSignatureResolver {
             return Ok("@ffi\n: open 2 -> handle path:str mode:str\n: close 1 -> int h:handle\n".to_string());
         }
         if module == "crypto" {
-            return Ok("@ffi\n: sign 2 -> str key:str data:str\n: verify 3 -> int key:str sig:str data:str\n: encrypt 2 -> str key:str data:str\n: decrypt 2 -> str key:str data:str\n".to_string());
+            return Ok("@ffi\n\
+: sign 2 -> str key:str data:str\n\
+: verify 3 -> int key:str sig:str data:str\n\
+: encrypt 2 -> str key:str data:str\n\
+: decrypt 2 -> str key:str data:str\n\
+: random_bytes 1 -> bytes n:int\n\
+: sha256 1 -> bytes data:bytes\n\
+: hmac_sha256 2 -> bytes key:bytes data:bytes\n\
+: ct_eq 2 -> bool a:str b:str\n\
+: ct_eq_bytes 2 -> bool a:bytes b:bytes\n".to_string());
         }
         if module == "cms" {
             return Ok("@ffi\n: unwrap 2 -> str data:str key:str\n".to_string());
@@ -452,6 +461,11 @@ mod tests {
         let crypto_src = r.resolve("crypto", &[], "test.llm").unwrap();
         assert!(crypto_src.contains(": sign 2 -> str key:str data:str"), "{}", crypto_src);
         assert!(crypto_src.contains(": verify 3 -> int key:str sig:str data:str"), "{}", crypto_src);
+        assert!(crypto_src.contains(": random_bytes 1 -> bytes n:int"), "{}", crypto_src);
+        assert!(crypto_src.contains(": sha256 1 -> bytes data:bytes"), "{}", crypto_src);
+        assert!(crypto_src.contains(": hmac_sha256 2 -> bytes key:bytes data:bytes"), "{}", crypto_src);
+        assert!(crypto_src.contains(": ct_eq 2 -> bool a:str b:str"), "{}", crypto_src);
+        assert!(crypto_src.contains(": ct_eq_bytes 2 -> bool a:bytes b:bytes"), "{}", crypto_src);
         let crypto_sig = parse_signature(&crypto_src).unwrap();
         assert_eq!(
             crypto_sig.params["verify"],
@@ -460,6 +474,55 @@ mod tests {
                 ParamType::Kind(FieldType::Str),
                 ParamType::Kind(FieldType::Str),
             ]
+        );
+        assert_eq!(
+            crypto_sig.params["random_bytes"],
+            vec![ParamType::Kind(FieldType::Int)]
+        );
+        assert_eq!(
+            crypto_sig.returns["random_bytes"],
+            ParamType::Kind(FieldType::Bytes)
+        );
+        assert_eq!(
+            crypto_sig.params["sha256"],
+            vec![ParamType::Kind(FieldType::Bytes)]
+        );
+        assert_eq!(
+            crypto_sig.returns["sha256"],
+            ParamType::Kind(FieldType::Bytes)
+        );
+        assert_eq!(
+            crypto_sig.params["hmac_sha256"],
+            vec![
+                ParamType::Kind(FieldType::Bytes),
+                ParamType::Kind(FieldType::Bytes),
+            ]
+        );
+        assert_eq!(
+            crypto_sig.returns["hmac_sha256"],
+            ParamType::Kind(FieldType::Bytes)
+        );
+        assert_eq!(
+            crypto_sig.params["ct_eq"],
+            vec![
+                ParamType::Kind(FieldType::Str),
+                ParamType::Kind(FieldType::Str),
+            ]
+        );
+        assert_eq!(
+            crypto_sig.returns["ct_eq"],
+            ParamType::Kind(FieldType::Bool)
+        );
+        assert_eq!(
+            crypto_sig.params["ct_eq_bytes"],
+            vec![
+                ParamType::Kind(FieldType::Bytes),
+                ParamType::Kind(FieldType::Bytes),
+            ]
+        );
+        assert_eq!(
+            crypto_sig.returns["ct_eq_bytes"],
+            ParamType::Kind(FieldType::Bool)
         );
 
         let src = "X # Entry id:int amount:money ratio:f64 active:bool payload:bytes raw:json title:str\n\

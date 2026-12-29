@@ -40,7 +40,17 @@ fn builtin_and_core_component_llmi_signatures_are_stable() {
         ("db", &[": connect 2 -> handle", ": query 4 -> any_shape", ": exec 3 -> int", ": insert 3 -> int", ": get 4 -> any_shape", ": load_driver 1 -> int"]),
         ("json", &[": parse 1 -> handle", ": stringify 1 -> str", ": get_float 2 -> f64"]),
         ("bytes", &[": from_str 1 -> bytes", ": to_str 1 -> str", ": eq 2 -> bool"]),
-        ("crypto", &[": sign 2 -> str", ": verify 3 -> int", ": encrypt 2 -> str", ": decrypt 2 -> str"]),
+        ("crypto", &[
+            ": sign 2 -> str",
+            ": verify 3 -> int",
+            ": encrypt 2 -> str",
+            ": decrypt 2 -> str",
+            ": random_bytes 1 -> bytes",
+            ": sha256 1 -> bytes",
+            ": hmac_sha256 2 -> bytes",
+            ": ct_eq 2 -> bool",
+            ": ct_eq_bytes 2 -> bool",
+        ]),
         ("cms", &[": unwrap 2 -> str"]),
         ("str", &[": eq 2 -> bool", ": eq_ci 2 -> bool", ": eq_flat 2 -> bool", ": eq_opts 3 -> bool", ": fold 2 -> str", ": regex_cache_config 2 -> int", ": regex_cache_clear 0 -> int", ": regex_cache_stats 0 -> str"]),
     ];

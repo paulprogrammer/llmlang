@@ -1,4 +1,4 @@
-# I crypto sign / verify / encrypt / decrypt and I cms unwrap (OpenSSL 3).
+# I crypto sign / verify / encrypt / decrypt / random_bytes / sha256 / hmac_sha256 / ct_eq / ct_eq_bytes and I cms unwrap (OpenSSL 3).
 # Linked when a program imports crypto or cms.
 name = "crypto"
 rust = true

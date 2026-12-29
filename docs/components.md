@@ -116,7 +116,7 @@ I http fetch           // method url headers body -> "<status>\n<body>" ("" on t
 
 ### 2b. `tls` and `crypto`: Server TLS & EVP Cryptography (Rust, OpenSSL 3)
 
-Both `lib/tls` (`I http https_serve`) and `lib/crypto` (`I crypto {sign, verify, encrypt, decrypt}`, `I cms unwrap`) are Rust crates built directly on system OpenSSL 3 EVP inside `lib/llm-components` (replacing legacy `mbedtls`): TLS 1.2/1.3 server handshakes yield on `WantRead`/`WantWrite` over the task reactor, and all symmetric/asymmetric/CMS primitives obey OpenSSL 3 FIPS provider rules.
+Both `lib/tls` (`I http https_serve`) and `lib/crypto` (`I crypto {sign, verify, encrypt, decrypt, random_bytes, sha256, hmac_sha256, ct_eq, ct_eq_bytes}`, `I cms unwrap`) are Rust crates built directly on system OpenSSL 3 EVP inside `lib/llm-components` (replacing legacy `mbedtls`): TLS 1.2/1.3 server handshakes yield on `WantRead`/`WantWrite` over the task reactor, and all symmetric/asymmetric/CMS primitives obey OpenSSL 3 FIPS provider rules.
 
 ## 3. `jose`: Token Verification and Signing (Rust)
 
