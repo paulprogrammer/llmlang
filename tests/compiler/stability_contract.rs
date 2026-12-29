@@ -149,6 +149,15 @@ X : handler:int req:handle\n\
 
     for doc in [
         "STABILITY.md",
+        "LLM_SPEC.md",
+        "LLM_SPEC.txt",
+        "docs/spec/http.md",
+        "docs/spec/http.txt",
+        "docs/spec/databases.md",
+        "docs/spec/databases.txt",
+        "docs/spec/concurrency.md",
+        "docs/spec/concurrency.txt",
+        "docs/runtime-internals.md",
         "docs/driver-sdk.md",
         "docs/design/release-and-soak.md",
         "docs/databases.md",
@@ -158,4 +167,16 @@ X : handler:int req:handle\n\
         let meta = fs::metadata(doc).unwrap_or_else(|e| panic!("missing {}: {}", doc, e));
         assert!(meta.len() > 200, "doc {} unexpectedly empty", doc);
     }
+}
+
+#[test]
+fn plain_text_specs_are_up_to_date() {
+    let status = std::process::Command::new("python3")
+        .args(["scripts/gen-plain-spec.py", "--check"])
+        .status()
+        .expect("failed to invoke python3 scripts/gen-plain-spec.py --check");
+    assert!(
+        status.success(),
+        "plain-text spec copies are out of date; run `python3 scripts/gen-plain-spec.py`"
+    );
 }

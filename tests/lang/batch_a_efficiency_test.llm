@@ -1,0 +1,38 @@
+// Prompt: Write an llmlang test verifying Batch A efficiency issues: grouped imports (#70), N zero-initialization across all field types (#72), str/bytes 3-way cmp (#73), and str trim/trim_left/trim_right/repeat/pad_left/pad_right/rfind (#75).
+I str cmp trim trim_left trim_right repeat pad_left pad_right rfind
+I err code
+
+# ZeroCheck i:int m:money f:f64 b:bool s:str raw:bytes j:json
+
+// Prompt: Verify grouped imports, zero-initialized shape fields, string/bytes comparison, and string text helpers.
+: main:int
+    // 1. #72: N Shape count zero-initializes all 7 field types (and null != "")
+    L z N ZeroCheck 2
+    . ? = G $ z i 0 0 0 ! "int not zeroed"
+    . ? = G $ z m 0 💰0.00 0 ! "money not zeroed"
+    . ? = G $ z f 0 0.0 0 ! "f64 not zeroed"
+    . ? = G $ z b 0 0 0 ! "bool not zeroed"
+    . ? = G $ z s 0 0 0 ! "str not null"
+    . ? = G $ z s 0 "" ! "null str must not equal empty string" 0
+    . ? = G $ z raw 0 0 0 ! "bytes not null"
+    . ? = G $ z j 0 0 0 ! "json not null"
+
+    // 2. #73: str cmp (empty, prefix, ordering, unsigned high bytes > 127)
+    . ? = @2 cmp "" "" 0 0 ! "str cmp empty equal"
+    . ? = @2 cmp "" "a" -1 0 ! "str cmp empty < a"
+    . ? = @2 cmp "ab" "abc" -1 0 ! "str cmp prefix"
+    . ? = @2 cmp "abc" "ab" 1 0 ! "str cmp longer"
+    . ? = @2 cmp "z" "é" -1 0 ! "str cmp unsigned high byte"
+
+    // 3. #75: str trim, trim_left, trim_right, repeat, pad_left, pad_right, rfind
+    . ? = @1 trim " \t hi \n " "hi" 0 ! "trim failed"
+    . ? = @1 trim_left " \t hi " "hi " 0 ! "trim_left failed"
+    . ? = @1 trim_right " hi \n " " hi" 0 ! "trim_right failed"
+    . ? = @2 repeat "ab" 3 "ababab" 0 ! "repeat 3 failed"
+    . ? = @2 repeat "ab" 0 "" 0 ! "repeat 0 failed"
+    . ? = @2 pad_left "café" 6 "  café" 0 ! "pad_left char width failed"
+    . ? = @2 pad_right "café" 6 "café  " 0 ! "pad_right char width failed"
+    . ? = @2 pad_left "hello" 3 "hello" 0 ! "pad_left no-truncate failed"
+    . ? = @2 rfind "a/b/c/b" "b" 6 0 ! "rfind failed"
+    . ? = @2 rfind "a/b/c" "z" -1 0 ! "rfind missing failed"
+    ? = @0 code 0 0 ! "expected clean error state"

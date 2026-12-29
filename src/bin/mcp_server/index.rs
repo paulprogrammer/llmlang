@@ -64,57 +64,10 @@ pub fn paths_match(a: &str, b: &str) -> bool {
     }
 }
 
-/// Extracts contiguous `//` doc comments immediately above a top-level
-/// definition at `start_byte`, never crossing before `min_byte` or past blank lines.
+/// Extracts leading doc comments immediately above a top-level definition at
+/// `start_byte` (preferring `///` over plain `//`).
 pub fn extract_leading_doc(source: &str, start_byte: usize, min_byte: usize) -> Option<String> {
-    if start_byte <= min_byte || start_byte > source.len() {
-        return None;
-    }
-    let slice = &source[min_byte..start_byte];
-    // If min_byte sits at the end of a previous definition's last line, any
-    // text before its newline is a trailing comment on that line, not ours.
-    let region = if min_byte > 0 {
-        match slice.find('\n') {
-            Some(nl) => &slice[nl + 1..],
-            None => return None,
-        }
-    } else {
-        slice
-    };
-
-    let (before_def_line, indent_on_def_line) = match region.rfind('\n') {
-        Some(nl) => (&region[..nl], &region[nl + 1..]),
-        None => return None,
-    };
-    if !indent_on_def_line.trim().is_empty() {
-        return None;
-    }
-
-    let mut doc_lines = Vec::new();
-    for raw_line in before_def_line.split('\n').rev() {
-        let trimmed = raw_line.trim_end_matches('\r').trim_start();
-        if let Some(after_slashes) = trimmed.strip_prefix("//") {
-            let text = after_slashes
-                .strip_prefix(' ')
-                .unwrap_or(after_slashes)
-                .trim_end();
-            doc_lines.push(text.to_string());
-        } else {
-            break;
-        }
-    }
-
-    if doc_lines.is_empty() {
-        None
-    } else {
-        doc_lines.reverse();
-        let joined = doc_lines.join("\n").trim().to_string();
-        if joined.is_empty() {
-            None
-        } else {
-            Some(joined)
-        }
-    }
+    llmlang::compiler::docs::extract_leading_doc(source, start_byte, min_byte)
 }
 
 pub fn format_fn_signature(
@@ -440,5 +393,20 @@ mod tests {
         assert!(i4.functions.get("handler__guarded").is_none());
         assert_eq!(i4.functions["handler"][0].doc.as_deref(), Some("Guarded endpoint"));
         assert_eq!(i4.functions["handler"][0].calls, vec!["work".to_string()]);
+
+        // /// doc comments strip all three slashes and take precedence over plain // notes.
+        let src5 = "\
+// Maintenance note
+/// Returns the doubled value.
+/// Panics if negative.
+: twice:int x:int
+    * $ x 2
+";
+        let mut i5 = CodebaseIndex::new();
+        index_source(&mut i5, "d.llm", src5);
+        assert_eq!(
+            i5.functions["twice"][0].doc.as_deref(),
+            Some("Returns the doubled value.\nPanics if negative.")
+        );
     }
 }

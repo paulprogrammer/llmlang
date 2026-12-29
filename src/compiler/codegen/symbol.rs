@@ -177,6 +177,22 @@ impl<'ctx> CodeGen<'ctx> {
             locals[p.id.0 as usize] = Some(llvm_fn.get_nth_param(i as u32).unwrap());
         }
 
+        if func.is_main && func.params.is_empty() {
+            let i32_ty: inkwell::types::BasicMetadataTypeEnum<'ctx> =
+                self.context.i32_type().into();
+            let ptr_ty: inkwell::types::BasicMetadataTypeEnum<'ctx> =
+                self.context.ptr_type(inkwell::AddressSpace::default()).into();
+            let args_init_fn = self.get_or_add_external_fn(
+                "llm_args_init",
+                self.context.void_type().fn_type(&[i32_ty, ptr_ty], false),
+            );
+            let argc = llvm_fn.get_nth_param(0).unwrap();
+            let argv = llvm_fn.get_nth_param(1).unwrap();
+            self.builder
+                .build_call(args_init_fn, &[argc.into(), argv.into()], "args_init")
+                .unwrap();
+        }
+
         let mut start_time = None;
         if func.otel_span.is_some() {
             let get_time_fn = self.get_or_add_external_fn(
@@ -198,9 +214,11 @@ impl<'ctx> CodeGen<'ctx> {
         }
 
         let prev_ret_target = *self.fn_return_target.borrow();
+        let prev_in_otel = self.in_otel_span.replace(func.otel_span.is_some());
         *self.fn_return_target.borrow_mut() = early_exit;
         let body_res = self.emit_hir_block(&func.body, &mut locals);
         *self.fn_return_target.borrow_mut() = prev_ret_target;
+        self.in_otel_span.set(prev_in_otel);
         let ret_val_opt = body_res?;
 
         let direct_ret_val = if let Some((ret_slot, _, fn_exit)) = early_exit {
@@ -421,6 +439,7 @@ impl<'ctx> CodeGen<'ctx> {
             fn_final_names,
             fn_max_fork_depth: self.fn_max_fork_depth.borrow().clone(),
             fn_mutates_shape_param: self.fn_mutates_shape_param.borrow().clone(),
+            fn_readonly_params: HashMap::new(),
             imports,
             ffi_modules: self.ffi_modules.borrow().clone(),
             db_helpers,

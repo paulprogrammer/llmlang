@@ -221,6 +221,7 @@ impl<'a> FnLowerer<'a> {
             Expr::Set(inst_expr, field_name, index_expr, val_expr) => {
                 self.lower_soa_set(inst_expr, field_name, index_expr, val_expr)
             }
+            Expr::Append(inst_expr) => self.lower_soa_append(inst_expr),
             Expr::Pack(e) => self.lower_json_pack(e),
             Expr::PackRow(e, idx_expr) => self.lower_json_pack_row(e, idx_expr),
             Expr::PackRows(e) => self.lower_json_pack_rows(e),
@@ -664,7 +665,10 @@ impl<'a> FnLowerer<'a> {
             | Token::BitXor
             | Token::Eq
             | Token::Lt
-            | Token::Gt => {}
+            | Token::Gt
+            | Token::Ge
+            | Token::Le
+            | Token::Ne => {}
             _ => return Err(self.err("E008")),
         }
 
@@ -683,6 +687,8 @@ impl<'a> FnLowerer<'a> {
                 | Token::BitXor
                 | Token::Lt
                 | Token::Gt
+                | Token::Ge
+                | Token::Le
         ) {
             self.expect_not(&lhs, &TEXTUAL, "arithmetic/comparison", left)?;
             self.expect_not(&rhs, &TEXTUAL, "arithmetic/comparison", right)?;
@@ -692,23 +698,43 @@ impl<'a> FnLowerer<'a> {
             self.expect_not(&rhs, &[FieldType::F64], "modulo (money is 💰)", right)?;
         }
 
-        if matches!(op, Token::Eq) && !(lhs.is_null_sentinel || rhs.is_null_sentinel) {
+        if matches!(op, Token::Eq | Token::Ne) && !(lhs.is_null_sentinel || rhs.is_null_sentinel) {
             let lhs_str = matches!(lhs.ty, HirType::Str | HirType::Json);
             let rhs_str = matches!(rhs.ty, HirType::Str | HirType::Json);
             let is_str_eq = (lhs_str && (rhs_str || rhs.ty == HirType::DynRef))
                 || (lhs.ty == HirType::DynRef && rhs_str);
             let is_bytes_eq = lhs.ty == HirType::Bytes && rhs.ty == HirType::Bytes;
-            if is_str_eq {
-                return self.emit_runtime_scalar(RuntimeOp::StrEq, vec![lhs, rhs], HirType::Bool);
-            }
-            if is_bytes_eq {
-                return self.emit_runtime_scalar(RuntimeOp::BytesEq, vec![lhs, rhs], HirType::Bool);
+            if is_str_eq || is_bytes_eq {
+                let rt_op = if is_str_eq { RuntimeOp::StrEq } else { RuntimeOp::BytesEq };
+                let eq_res = self.emit_runtime_scalar(rt_op, vec![lhs, rhs], HirType::Bool)?;
+                if *op == Token::Ne {
+                    let zero_id = self.emit_let(HirType::Int, HirRvalue::IntConst(0));
+                    let ne_id = self.emit_let(
+                        HirType::Bool,
+                        HirRvalue::IntBinOp {
+                            op: Token::Eq,
+                            lhs: eq_res.id,
+                            rhs: zero_id,
+                            unwind_drops: Vec::new(),
+                        },
+                    );
+                    return Ok(LoweredVal {
+                        id: ne_id,
+                        ty: HirType::Bool,
+                        own: Ownership::Scalar,
+                        is_null_sentinel: false,
+                        is_shared_borrow: false,
+                    });
+                }
+                return Ok(eq_res);
             }
             if lhs_str || rhs_str || lhs.ty == HirType::Bytes || rhs.ty == HirType::Bytes {
+                let op_name = if *op == Token::Ne { "ne" } else { "=" };
                 return Err(self.err_msg(
                     "E024",
                     format!(
-                        "'=' cannot compare {} and {} (use 0 for null check)",
+                        "'{}' cannot compare {} and {} (use 0 for null check)",
+                        op_name,
                         lhs.ty.name(),
                         rhs.ty.name()
                     ),
@@ -716,8 +742,21 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
+        if matches!(op, Token::BitAnd | Token::BitOr | Token::BitXor)
+            && (lhs.ty.is_f64() || rhs.ty.is_f64())
+        {
+            return Err(self.err_msg(
+                "E024",
+                format!(
+                    "bitwise operator requires integer operands, got {} and {}",
+                    lhs.ty.name(),
+                    rhs.ty.name()
+                ),
+            ));
+        }
+
         let res_ty = match op {
-            Token::Eq | Token::Lt | Token::Gt => HirType::Bool,
+            Token::Eq | Token::Lt | Token::Gt | Token::Ge | Token::Le | Token::Ne => HirType::Bool,
             _ if lhs.ty.is_f64() || rhs.ty.is_f64() => HirType::F64,
             _ if matches!(lhs.ty, HirType::Money) || matches!(rhs.ty, HirType::Money) => {
                 HirType::Money
@@ -820,6 +859,15 @@ impl<'a> FnLowerer<'a> {
 
     fn lower_if(&mut self, cond_expr: &Expr, then_expr: &Expr, else_expr: &Expr) -> Result<LoweredVal, CompileError> {
         let cond = self.lower_expr(cond_expr)?;
+        if cond.ty == HirType::Never {
+            return Ok(cond);
+        }
+        if cond.ty.is_f64() {
+            return Err(self.err_msg(
+                "E024",
+                "'?' condition cannot be f64 (use an explicit comparison like '= $ x 0.0' or 'gt $ x 0.0')",
+            ));
+        }
         self.consume_or_drop_temp(&cond);
 
         let saved_states: Vec<VariableState> = self.bindings.iter().map(|b| b.state).collect();
@@ -1388,6 +1436,41 @@ impl<'a> FnLowerer<'a> {
         Ok(res)
     }
 
+    fn lower_soa_append(&mut self, inst_expr: &Expr) -> Result<LoweredVal, CompileError> {
+        let inst = self.lower_expr(inst_expr)?;
+        let HirType::Shape(ref shape_name) = inst.ty else {
+            return Err(self.err_msg(
+                "E024",
+                format!("A requires a shape instance, got {}", inst.ty.name()),
+            ));
+        };
+        if self.in_concurrent_task && inst.is_shared_borrow {
+            return Err(self.err_msg(
+                "E032",
+                format!(
+                    "cannot append to captured shape '{}' via 'A' inside concurrent task; return values to fan-in or send via chan",
+                    shape_name
+                ),
+            ));
+        }
+        let unwind_drops = self.live_owned.clone();
+        let id = self.emit_let(
+            HirType::Int,
+            HirRvalue::SoaAppend {
+                inst: inst.id,
+                unwind_drops,
+            },
+        );
+        self.consume_or_drop_temp(&inst);
+        Ok(LoweredVal {
+            id,
+            ty: HirType::Int,
+            own: Ownership::Scalar,
+            is_null_sentinel: false,
+            is_shared_borrow: false,
+        })
+    }
+
     fn lower_json_pack(&mut self, e: &Expr) -> Result<LoweredVal, CompileError> {
         let inst = self.lower_expr(e)?;
         let csv = self.shape_fields_csv(&inst, "jp")?;
@@ -1874,7 +1957,8 @@ impl<'a> FnLowerer<'a> {
 
         // Inline template expansion (`expand` parameters)
         if let Some((params, body)) = self.env.templates.get(&resolved).cloned() {
-            return self.expand_template_call(&params, &body, lowered_args);
+            let ret_param_ty = self.env.lookup_return_type(name, &resolved).cloned();
+            return self.expand_template_call(name, &params, &body, ret_param_ty.as_ref(), lowered_args);
         }
 
         // Determine return type and ownership
@@ -1905,10 +1989,17 @@ impl<'a> FnLowerer<'a> {
         let mut arg_ids = Vec::with_capacity(lowered_args.len());
         let mut drop_after: Vec<LoweredVal> = Vec::new();
 
+        let callee_readonly = self
+            .env
+            .fn_readonly_params
+            .get(name)
+            .or_else(|| self.env.fn_readonly_params.get(&resolved));
+
         for (i, val) in lowered_args.into_iter().enumerate() {
             let want = param_decls.as_ref().and_then(|v| v.get(i));
+            let is_readonly = callee_readonly.and_then(|v| v.get(i)).copied().unwrap_or(false);
             if let Some(want_ty) = want {
-                if want_ty.callee_drops() {
+                if want_ty.callee_drops() && !is_readonly {
                     let owned = self.coerce_to_owned(val);
                     if owned.own == Ownership::Owned {
                         self.remove_live_owned(owned.id);
@@ -2182,8 +2273,10 @@ impl<'a> FnLowerer<'a> {
 
     fn expand_template_call(
         &mut self,
+        fn_name: &str,
         params: &[crate::compiler::ast::Param],
         body: &Expr,
+        ret_param_ty: Option<&ParamType>,
         lowered_args: Vec<LoweredVal>,
     ) -> Result<LoweredVal, CompileError> {
         let saved_bindings_len = self.bindings.len();
@@ -2202,6 +2295,25 @@ impl<'a> FnLowerer<'a> {
             });
         }
         let mut res = self.lower_expr(body)?;
+        if let Some(want_ret) = ret_param_ty {
+            let want_hir = HirType::from_param_type(want_ret);
+            if res.ty != HirType::Never
+                && !(res.is_null_sentinel && want_hir.is_pointer_like())
+                && !want_hir.accepts(&res.ty)
+            {
+                self.bindings.truncate(saved_bindings_len);
+                self.expand_map = saved_expand;
+                return Err(self.err_msg(
+                    "E024",
+                    format!(
+                        "template '{}' declares return type {}, but expanded body produces {}",
+                        fn_name,
+                        want_ret.name(),
+                        res.ty.name()
+                    ),
+                ));
+            }
+        }
         let drained: Vec<Binding> = self.bindings.drain(saved_bindings_len..).collect();
         self.expand_map = saved_expand;
         for b in drained {

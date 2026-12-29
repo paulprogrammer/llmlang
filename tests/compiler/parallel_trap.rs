@@ -195,6 +195,40 @@ fn concurrent_task_forbids_captured_shape_mutation_move_and_early_return() {
 ";
     assert_eq!(compile_hir_src(helper_mut).unwrap_err().code, "E032");
 
+    // E032 direct A append on captured shape in par
+    let direct_append = "\
+# Row v:int
+: main:int
+    L r N Row 2
+    par 2 2
+        a A $ r
+        b 1
+        + > a > b
+";
+    assert_eq!(compile_hir_src(direct_append).unwrap_err().code, "E032");
+
+    // E032 transitive A append via helper function in par
+    let helper_append = "\
+# Row v:int
+: append_helper:int r:Row
+    A $ r
+: main:int
+    L r N Row 2
+    par 2 2
+        a @1 append_helper $ r
+        b G $ r v 0
+        + > a > b
+";
+    assert_eq!(compile_hir_src(helper_append).unwrap_err().code, "E032");
+
+    // E024 A on non-shape operand
+    let bad_append = "\
+: main:int
+    L x 42
+    A $ x
+";
+    assert_eq!(compile_hir_src(bad_append).unwrap_err().code, "E024");
+
     // Positive: read-only G on captured shape and local N inside task are allowed
     let ok_local = "\
 # Row v:int
@@ -413,4 +447,52 @@ fn test_concurrency_e031_e032_bypasses_56() {
     @1 loop 3
 "#;
     assert_eq!(compile_hir_src(bypass_tmpl).unwrap_err().code, "E031");
+}
+
+#[test]
+fn test_issue_60_otel_unwind_exit_ffi_map_no_dup_and_flt_underflow_check() {
+    // 1. OTel span function that calls a panicking callee must invoke and call llm_otel_exit_span in cleanup
+    let otel_src = "\
+: boom:int x:int
+    ? = $ x 0 ! \"boom\" 1
+M \"otel\" \"traced_work\" : traced:int x:int
+    @1 boom $ x
+: main:int
+    ^ @1 traced 0 42
+";
+    let ir_otel = compile_hir_src(otel_src).expect("otel unwind IR");
+    let enter_pos = ir_otel.find("llm_otel_enter_span").expect("enter span");
+    let fn_start = ir_otel[..enter_pos].rfind("define ").expect("fn start");
+    let fn_end = ir_otel[enter_pos..].find("\n}").map(|i| enter_pos + i + 2).unwrap_or(ir_otel.len());
+    let traced_ir = &ir_otel[fn_start..fn_end];
+    assert!(
+        traced_ir.contains("unwind_cleanup") && traced_ir.contains("call void @llm_otel_exit_span()"),
+        "expected llm_otel_exit_span in unwind cleanup landing pad:\n{}",
+        traced_ir
+    );
+
+    // 2. map with @ffi str trim must NOT emit map_dup, and flt must emit flt_dst_underflow check
+    let soa_src = "\
+I str trim
+# Row s:str
+: keep:int s:str
+    gt sl $ s 0
+: main:int
+    L r N Row 1
+    . S $ r s 0 \" hi \"
+    L m map $ r \"s\" trim
+    L f flt $ m keep
+    sl $ f
+";
+    let ir_soa = compile_hir_src(soa_src).expect("soa map/flt IR");
+    assert!(
+        !ir_soa.contains("%map_dup = call i64 @llm_dup"),
+        "expected no llm_dup before @ffi map callback:\n{}",
+        ir_soa
+    );
+    assert!(
+        ir_soa.contains("flt_dst_underflow"),
+        "expected flt_dst_underflow consistency check:\n{}",
+        ir_soa
+    );
 }

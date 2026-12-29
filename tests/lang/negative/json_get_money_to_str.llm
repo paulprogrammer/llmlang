@@ -1,0 +1,8 @@
+I json parse
+I json get_money
+
+: main:int
+    L doc @1 parse "{\"amt\":12.50}"
+    L m @2 get_money $ doc "amt"
+    L s sc $ m " USD"
+    sl $ s

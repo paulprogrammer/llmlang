@@ -17,20 +17,24 @@ Instead of generic text embeddings, `llm-mcp` generates **Structural Fingerprint
 
 ## Resources Provided
 
-| URI | Description |
-| :--- | :--- |
-| `llm://spec` | Token-by-token grammar (`R`, `match`, `=` string/bytes equality, `I str`), operator specification, memory safety rules, runtime limits, and canonical patterns. |
-| `llm://fundamentals` | Alias for `llm://spec` (backward compatibility). |
-| `llm://agent-workflow` | MCP server capabilities, tools, and strategic workflows for codebase analysis. |
+| URI | MIME Type | Description |
+| :--- | :--- | :--- |
+| `llm://spec` | `text/plain` | Embedded plain-text core specification (`LLM_SPEC.txt`): grammar, ownership, shapes, types, JSON, everyday modules, common mistakes, and index of optional fragments. |
+| `llm://fundamentals` | `text/plain` | Alias for `llm://spec` (backward compatibility). |
+| `llm://spec/http` | `text/plain` | Optional plain-text spec fragment (`docs/spec/http.txt`) for HTTP/HTTPS servers, `rt` routers, guards, `ctx_*`, outbound `http`/`fetch`, and `crypto`/`cms`. |
+| `llm://spec/databases` | `text/plain` | Optional plain-text spec fragment (`docs/spec/databases.txt`) for SQL (`I db`), named `:param` queries, row helpers (`insert`, `get`), and joins (`jn`). |
+| `llm://spec/concurrency` | `text/plain` | Optional plain-text spec fragment (`docs/spec/concurrency.txt`) for `par`, `fan`, `pmap`, typed channels (`chan`/`csend`/`crecv`/`cclose`), and `max_fork_depth`. |
+| `llm://runtime-internals` | `text/markdown` | ABI headers, SoA memory layout, regex cache, `rt` lowering, SSRF env vars, unwinding, and `LLM_*` limits (`docs/runtime-internals.md`). |
+| `llm://agent-workflow` | `text/markdown` | MCP server capabilities, tools, and strategic workflows for codebase analysis. |
 
 ## Tools Provided
 
 | Tool | Description |
 | :--- | :--- |
 | `analyze_codebase` | Indexes all `.llm` files in a path (auto-resolving ancestor `lib/` components; accepts optional `include_paths`). |
-| `search_symbols` | Returns matching functions or shapes with locations, signatures, and leading `//` doc summaries. |
-| `get_definition` | Returns the compact `.llm` source snippet, line range, signature, fingerprint, and `//` doc comment of a symbol. |
-| `get_diagnostics` | Runs parsing and full semantic verification (`E000–E030`) returning actionable `CODE (file:line): explanation` messages with auto-resolved `lib/` and optional `include_paths`. |
+| `search_symbols` | Returns matching functions or shapes with locations, signatures, and leading doc comments (prefers `///`, falling back to `//`). |
+| `get_definition` | Returns the compact `.llm` source snippet, line range, signature, fingerprint, and leading doc comment (prefers `///`, falling back to `//`) of a symbol. |
+| `get_diagnostics` | Runs parsing and full semantic verification (`E000–E033`) returning actionable `CODE (file:line): explanation` messages with auto-resolved `lib/` and optional `include_paths`. |
 | `find_callers` | Returns a list of functions that call a specific symbol. |
 | `structural_search` | Finds all functions in the project whose AST body shares the same comment-invariant structural fingerprint. |
 | `patch_symbol` | Span-splices a single function or shape using `new_source`, `new_body_llm`, or legacy `new_body_ast` (or appends with `create: true`), pre-validating before writing and preserving unrelated symbols and comments. |
@@ -93,7 +97,7 @@ Once you have the exact symbol name, fetch its compact `.llm` source snippet and
   "arguments": { "name": "calculate_tax" }
 }
 ```
-Leading `//` comment lines immediately above the symbol are attached as `Doc`, and line ranges, signature, calls, and fingerprint are included alongside `Source`.
+Leading `///` doc lines immediately above the symbol (stripping all three slashes, or falling back to plain `//` lines) are attached as `Doc`, and line ranges, signature, calls, and fingerprint are included alongside `Source`.
 
 ### 4. Execute a Semantic Patch
 Edit or create symbols directly in compact `.llm` syntax (`new_body_llm` or `new_source`; legacy `new_body_ast` is still supported):

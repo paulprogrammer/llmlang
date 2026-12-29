@@ -456,6 +456,100 @@ fn compute_harness_cache_key(
     hex::encode(hasher.finalize())
 }
 
+const DEFAULT_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+const DEFAULT_CACHE_MAX_ENTRIES: usize = 64;
+
+fn cache_max_bytes() -> u64 {
+    std::env::var("LLM_TEST_CACHE_MAX_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_CACHE_MAX_BYTES)
+}
+
+fn cache_max_entries() -> usize {
+    std::env::var("LLM_TEST_CACHE_MAX_ENTRIES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_CACHE_MAX_ENTRIES)
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in rd.flatten() {
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                total = total.saturating_add(dir_size_bytes(&entry.path()));
+            }
+        }
+    }
+    total
+}
+
+fn evict_cache_entries(cache_dir: &Path, keep_key: &str, max_bytes: u64, max_entries: usize) {
+    let Ok(rd) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let mut entries: Vec<(PathBuf, std::time::SystemTime, u64)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let mut kept_count: usize = 0;
+
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let path = entry.path();
+        if name_str.starts_with(".staging-") {
+            // Reap abandoned staging directories older than 1 hour.
+            if let Ok(meta) = entry.metadata() {
+                if let Ok(mtime) = meta.modified() {
+                    if now.duration_since(mtime).map(|d| d.as_secs() > 3600).unwrap_or(false) {
+                        let _ = std::fs::remove_dir_all(&path);
+                    }
+                }
+            }
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let sz = dir_size_bytes(&path);
+        total_bytes = total_bytes.saturating_add(sz);
+        if name_str == keep_key {
+            kept_count += 1;
+            continue;
+        }
+        let mtime = path
+            .join("llmtest_harness_bin")
+            .metadata()
+            .and_then(|m| m.modified())
+            .or_else(|_| meta.modified())
+            .unwrap_or(UNIX_EPOCH);
+        entries.push((path, mtime, sz));
+    }
+
+    entries.sort_by_key(|(_, mtime, _)| *mtime);
+    let mut count = entries.len() + kept_count;
+    for (path, _, sz) in entries {
+        if total_bytes <= max_bytes && count <= max_entries {
+            break;
+        }
+        if std::fs::remove_dir_all(&path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(sz);
+            count = count.saturating_sub(1);
+        }
+    }
+}
+
 fn get_or_compile_harness(
     source_path: &str,
     production: &[Expr],
@@ -483,8 +577,13 @@ fn get_or_compile_harness(
         let entry_dir = cache_dir.join(&key);
         let cached_bin = entry_dir.join("llmtest_harness_bin");
         if is_secure_cached_bin(&cached_bin) {
+            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&cached_bin) {
+                let _ = f.set_modified(std::time::SystemTime::now());
+            }
             return Ok((cached_bin, None));
         }
+
+        evict_cache_entries(&cache_dir, &key, cache_max_bytes(), cache_max_entries().saturating_sub(1));
 
         let nonce = std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -516,18 +615,29 @@ fn get_or_compile_harness(
                     return Err(format!("cannot create cache entry dir: {}", e));
                 }
                 match std::fs::rename(&built_bin, &cached_bin) {
-                    Ok(()) if is_secure_cached_bin(&cached_bin) => Ok((cached_bin, None)),
+                    Ok(()) if is_secure_cached_bin(&cached_bin) => {
+                        evict_cache_entries(&cache_dir, &key, cache_max_bytes(), cache_max_entries());
+                        Ok((cached_bin, None))
+                    }
                     Ok(()) => Err("cached test binary failed ownership/mode verification".to_string()),
                     Err(rename_err) => {
                         if is_secure_cached_bin(&cached_bin) {
                             Ok((cached_bin, None))
                         } else {
-                            Err(format!("cannot finalize cached test binary: {}", rename_err))
+                            Err(format!(
+                                "cannot finalize cached test binary in {} (disable cache with LLM_TEST_CACHE_DIR=off): {}",
+                                cache_dir.display(),
+                                rename_err
+                            ))
                         }
                     }
                 }
             }
-            Err(e) => Err(e),
+            Err(e) => Err(format!(
+                "{} (test binary cache dir: {}; disable with LLM_TEST_CACHE_DIR=off)",
+                e,
+                cache_dir.display()
+            )),
         };
         let _ = std::fs::remove_dir_all(&staging_dir);
         res
@@ -899,6 +1009,34 @@ mod tests {
         assert!(ensure_secure_cache_dir(&link).is_err());
 
         let _ = std::fs::set_permissions(&ww, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn evicts_oldest_cache_entries_when_over_budget() {
+        let base = std::env::temp_dir().join(format!("llm-cache-evict-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let now = std::time::SystemTime::now();
+        for (idx, name) in ["old1", "old2", "mid3", "new4", "keep5"].iter().enumerate() {
+            let entry = base.join(name);
+            std::fs::create_dir_all(&entry).unwrap();
+            let bin = entry.join("llmtest_harness_bin");
+            std::fs::write(&bin, vec![b'x'; 100]).unwrap();
+            let ts = now - std::time::Duration::from_secs((10 - idx as u64) * 60);
+            let f = std::fs::OpenOptions::new().write(true).open(&bin).unwrap();
+            let _ = f.set_modified(ts);
+        }
+
+        // Budget allows at most 3 entries and 300 bytes; keep5 must never be evicted.
+        evict_cache_entries(&base, "keep5", 300, 3);
+        assert!(!base.join("old1").exists(), "oldest entry should be evicted");
+        assert!(!base.join("old2").exists(), "second oldest entry should be evicted");
+        assert!(base.join("mid3").exists(), "third newest entry should remain");
+        assert!(base.join("new4").exists(), "second newest entry should remain");
+        assert!(base.join("keep5").exists(), "kept entry must remain");
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

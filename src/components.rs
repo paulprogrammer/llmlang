@@ -223,7 +223,7 @@ pub fn parse_manifest(text: &str, dir: &Path) -> Result<Manifest, String> {
     })
 }
 
-fn tokenize_source(source: &str) -> Vec<crate::compiler::lexer::Token> {
+fn tokenize_source_with_lines(source: &str) -> Vec<(crate::compiler::lexer::Token, usize)> {
     use crate::compiler::lexer::{Lexer, Token};
     let mut lex = Lexer::new(source);
     let mut toks = Vec::new();
@@ -231,9 +231,13 @@ fn tokenize_source(source: &str) -> Vec<crate::compiler::lexer::Token> {
         if matches!(tok, Token::EOF) {
             break;
         }
-        toks.push(tok);
+        toks.push((tok, lex.line));
     }
     toks
+}
+
+fn tokenize_source(source: &str) -> Vec<crate::compiler::lexer::Token> {
+    tokenize_source_with_lines(source).into_iter().map(|(t, _)| t).collect()
 }
 
 /// Module names imported by an llmlang source (`I <module> <symbol>`).
@@ -297,7 +301,7 @@ struct SourceTriggers {
 
 fn collect_source_triggers(source: &str) -> SourceTriggers {
     use crate::compiler::lexer::Token;
-    let toks = tokenize_source(source);
+    let toks = tokenize_source_with_lines(source);
     let mut trig = SourceTriggers::default();
     let push_uniq = |vec: &mut Vec<String>, val: String| {
         if !vec.contains(&val) {
@@ -311,34 +315,42 @@ fn collect_source_triggers(source: &str) -> SourceTriggers {
         }
     };
 
-    for (i, t) in toks.iter().enumerate() {
+    for (i, (t, line)) in toks.iter().enumerate() {
         match t {
             Token::String(s) => {
                 push_uniq(&mut trig.literals, s.clone());
             }
             Token::Identifier(id) if id == "connect" || id == "connect_binding" => {
-                if let Some(Token::String(drv)) = toks.get(i + 1) {
+                if let Some((Token::String(drv), _)) = toks.get(i + 1) {
                     push_uniq(&mut trig.drivers, drv.clone());
                 }
             }
             Token::OtelEmit(_) => push_imp(&mut trig.imports, "otel", "*"),
             // `http method url body` vs `I http ...`
-            Token::HttpClient if i == 0 || !matches!(toks[i - 1], Token::Import) => {
+            Token::HttpClient if i == 0 || !matches!(toks[i - 1].0, Token::Import) => {
                 push_imp(&mut trig.imports, "http", "fetch");
             }
             Token::Import => {
                 let module = match toks.get(i + 1) {
-                    Some(Token::Identifier(m)) => m.as_str(),
-                    Some(Token::HttpClient) => "http",
-                    Some(Token::Str) => "str",
-                    _ => "",
-                };
-                let symbol = match toks.get(i + 2) {
-                    Some(Token::Identifier(s)) => s.as_str(),
+                    Some((Token::Identifier(m), _)) => m.as_str(),
+                    Some((Token::HttpClient, _)) => "http",
+                    Some((Token::Str, _)) => "str",
                     _ => "",
                 };
                 if !module.is_empty() {
-                    push_imp(&mut trig.imports, module, symbol);
+                    let mut j = i + 2;
+                    let mut any_sym = false;
+                    while let Some((Token::Identifier(s), sym_line)) = toks.get(j) {
+                        if j > i + 2 && *sym_line != *line {
+                            break;
+                        }
+                        push_imp(&mut trig.imports, module, s.as_str());
+                        any_sym = true;
+                        j += 1;
+                    }
+                    if !any_sym {
+                        push_imp(&mut trig.imports, module, "");
+                    }
                 }
             }
             _ => {}

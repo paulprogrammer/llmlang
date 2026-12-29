@@ -66,7 +66,11 @@ long llm_read(long handle) {
         llm_set_error(400, "io read: null handle");
         return 0;
     }
-    LlmRtHeader* header = (LlmRtHeader*)(handle - sizeof(LlmRtHeader));
+    LlmRtHeader* header = llm_rt_header(handle);
+    if (!header) {
+        llm_set_error(400, "io read: invalid handle");
+        return 0;
+    }
     if (header->magic == LLM_RT_MAGIC && header->type == RT_TYPE_SOCKET) {
         int* sub_type = (int*)handle;
         if (*sub_type == 1) { // HttpServer
@@ -98,6 +102,9 @@ long llm_read(long handle) {
         int overflow = 0;
         int ch;
         while ((ch = getc_unlocked(lf->fp)) != EOF) {
+            if (ch == '\n') {
+                break;
+            }
             if (len >= max_line) {
                 overflow = 1;
                 while (ch != '\n' && ch != EOF) {
@@ -118,9 +125,6 @@ long llm_read(long handle) {
                 }
                 line = tmp;
                 cap = new_cap;
-            }
-            if (ch == '\n') {
-                break;
             }
             line[len++] = (char)ch;
         }
@@ -163,7 +167,11 @@ long llm_write(long handle, long s) {
         llm_set_error(400, "io write: null handle or data");
         return 0;
     }
-    LlmRtHeader* header = (LlmRtHeader*)(handle - sizeof(LlmRtHeader));
+    LlmRtHeader* header = llm_rt_header(handle);
+    if (!header) {
+        llm_set_error(400, "io write: invalid handle");
+        return 0;
+    }
     if (header->magic == LLM_RT_MAGIC && header->type == RT_TYPE_SOCKET) {
         int* sub_type = (int*)handle;
         if (*sub_type == 2) { // HttpRequest

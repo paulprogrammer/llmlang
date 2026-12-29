@@ -5,8 +5,12 @@
 
 use llm_rt_sys as rt;
 
+mod dict;
 mod str_eq;
+mod str_ops;
+pub use dict::*;
 pub use str_eq::*;
+pub use str_ops::*;
 
 #[cfg(test)]
 extern crate llm_memory;
@@ -135,10 +139,21 @@ fn b64_val(c: u8, url: bool) -> i32 {
 }
 
 /// Strict RFC 4648 decoder: rejects characters outside the chosen alphabet,
-/// impossible lengths, and non-canonical trailing bits. Padding is optional.
+/// impossible lengths, invalid '=' padding, and non-canonical trailing bits.
+/// Padding is optional, but when present total length must be a multiple of 4
+/// with at most two trailing '=' characters.
 pub fn decode_b64_strict(mut inp: &[u8], url: bool) -> Option<Vec<u8>> {
+    let orig_len = inp.len();
+    let mut pad = 0usize;
     while let Some(&b'=') = inp.last() {
+        pad += 1;
+        if pad > 2 {
+            return None;
+        }
         inp = &inp[..inp.len() - 1];
+    }
+    if pad > 0 && orig_len % 4 != 0 {
+        return None;
     }
     if inp.len() % 4 == 1 {
         return None;
@@ -353,6 +368,30 @@ pub extern "C" fn llm_bytes_eq(a: c_long, b: c_long) -> c_long {
 }
 
 #[no_mangle]
+pub extern "C" fn bytes_cmp(a: c_long, b: c_long) -> c_long {
+    rt::guard("bytes_cmp", 0, || {
+        let res = with_bytes_only(a, |da| {
+            with_bytes_only(b, |db| match da.cmp(db) {
+                std::cmp::Ordering::Less => -1i64,
+                std::cmp::Ordering::Equal => 0i64,
+                std::cmp::Ordering::Greater => 1i64,
+            })
+        })
+        .flatten();
+        match res {
+            Some(v) => {
+                rt::clear_error();
+                v
+            }
+            None => {
+                rt::set_error(400, "bytes cmp: invalid bytes argument");
+                0
+            }
+        }
+    }) as c_long
+}
+
+#[no_mangle]
 pub extern "C" fn bytes_eq(a: c_long, b: c_long) -> c_long {
     rt::with_arg_bytes(a as i64, |da| {
         rt::with_arg_bytes(b as i64, |db| c_long::from(ct_eq(da, db)))
@@ -420,29 +459,36 @@ pub extern "C" fn bytes_from_hex(s: c_long) -> c_long {
 #[no_mangle]
 pub extern "C" fn bytes_read_file(path: c_long, max_len: c_long) -> c_long {
     rt::with_arg_cstr_bytes(path as i64, |path_bytes| {
-        let cap: u64 = if max_len > 0 { max_len as u64 } else { 64 << 20 };
+        let cap: usize = if max_len > 0 {
+            (max_len as u64).min(usize::MAX as u64) as usize
+        } else {
+            64 << 20
+        };
         let Ok(mut file) = File::open(Path::new(OsStr::from_bytes(path_bytes))) else {
             return 0;
         };
         let Ok(meta) = file.metadata() else {
             return 0;
         };
-        if !meta.is_file() || meta.len() > cap {
+        if !meta.is_file() || meta.len() > cap as u64 {
             return 0;
         }
-        let want = meta.len() as usize;
-        new_bytes_with(want, |dst| {
-            let mut got = 0usize;
-            while got < want {
-                match file.read(&mut dst[got..]) {
-                    Ok(0) => break,
-                    Ok(n) => got += n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
+        let mut buf = Vec::with_capacity((meta.len() as usize).min(cap));
+        let mut chunk = [0u8; 8192];
+        loop {
+            match file.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len().saturating_add(n) > cap {
+                        return 0;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return 0,
             }
-            Some(got)
-        }) as c_long
+        }
+        rt::new_bytes(&buf) as c_long
     })
     .unwrap_or(0)
 }
@@ -502,6 +548,14 @@ mod tests {
         assert!(decode_b64_strict(b"Zh", true).is_none());
         assert!(decode_b64_strict(b"Zm9v+A", true).is_none());
         assert!(decode_b64_strict(b"Zm9v-A", false).is_none());
+        // #62: reject invalid '=' padding lengths and excess '=' characters
+        assert!(decode_b64_strict(b"===", false).is_none());
+        assert!(decode_b64_strict(b"====", false).is_none());
+        assert!(decode_b64_strict(b"Zm9v=", false).is_none());
+        assert!(decode_b64_strict(b"Zg==========", false).is_none());
+        assert!(decode_b64_strict(b"Zg=", false).is_none());
+        assert_eq!(decode_b64_strict(b"Zg", false).as_deref(), Some(b"f".as_slice()));
+        assert_eq!(decode_b64_strict(b"Zm8", false).as_deref(), Some(b"fo".as_slice()));
     }
 
     #[test]

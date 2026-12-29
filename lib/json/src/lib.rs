@@ -16,12 +16,14 @@ use serde_json::Value;
 use std::ffi::c_long;
 use std::mem::size_of;
 
+mod getters;
 mod money;
 mod soa_pack;
 mod soa_unpack;
 
 use soa_pack::push_json_str;
 
+pub use getters::*;
 pub use soa_pack::{llm_pack, llm_pack_row, llm_pack_rows};
 pub use soa_unpack::llm_unpack;
 
@@ -50,7 +52,7 @@ pub extern "C" fn llm_drop_json(s: c_long) {
     });
 }
 
-fn json_handle(node: *const Value, root: c_long) -> i64 {
+pub(crate) fn json_handle(node: *const Value, root: c_long) -> i64 {
     let p = rt::rt_alloc(size_of::<LlmJson>(), rt::RT_TYPE_JSON) as *mut LlmJson;
     if p.is_null() {
         return 0;
@@ -63,7 +65,7 @@ fn json_handle(node: *const Value, root: c_long) -> i64 {
     p as i64
 }
 
-fn json_child(root: i64, item: &Value) -> i64 {
+pub(crate) fn json_child(root: i64, item: &Value) -> i64 {
     let dup = rt::dup_value(root) as c_long;
     let h = json_handle(item as *const Value, dup);
     if h == 0 {
@@ -72,7 +74,7 @@ fn json_child(root: i64, item: &Value) -> i64 {
     h
 }
 
-fn with_json<R>(handle: i64, f: impl FnOnce(i64, &Value) -> R) -> Option<R> {
+pub(crate) fn with_json<R>(handle: i64, f: impl FnOnce(i64, &Value) -> R) -> Option<R> {
     let (ty, owned) = rt::probe_and_dup(handle)?;
     let _guard = if owned { Some(rt::RtVal::from_raw(handle)) } else { None };
     if ty != rt::RT_TYPE_JSON {
@@ -114,114 +116,6 @@ pub extern "C" fn json_parse(str_ptr: i64) -> i64 {
         }
         rt::clear_error();
         h
-    })
-}
-
-#[no_mangle]
-pub extern "C" fn json_stringify(handle: i64) -> i64 {
-    rt::guard("json_stringify", 0, || {
-        with_json(handle, |_, node| {
-            let s = serde_json::to_string(node).unwrap_or_default();
-            rt::new_string(&s)
-        })
-        .unwrap_or_else(rt::empty_string)
-    })
-}
-
-#[no_mangle]
-pub extern "C" fn json_get_int(handle: i64, key_ptr: i64) -> i64 {
-    rt::guard("json_get_int", 0, || {
-        with_json(handle, |_, node| {
-            rt::with_arg_cstr_str(key_ptr, |key| match node.get(key) {
-                Some(Value::Number(n)) => n
-                    .as_i64()
-                    .or_else(|| n.as_f64().map(|d| d as i64))
-                    .unwrap_or(0),
-                _ => 0,
-            })
-            .unwrap_or(0)
-        })
-        .unwrap_or(0)
-    })
-}
-
-#[no_mangle]
-pub extern "C" fn json_get_float(handle: i64, key_ptr: i64) -> f64 {
-    rt::guard_f64("json_get_float", 0.0, || {
-        with_json(handle, |_, node| {
-            rt::with_arg_cstr_str(key_ptr, |key| match node.get(key) {
-                Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
-                _ => 0.0,
-            })
-            .unwrap_or(0.0)
-        })
-        .unwrap_or(0.0)
-    })
-}
-
-#[no_mangle]
-pub extern "C" fn json_get_str(handle: i64, key_ptr: i64) -> i64 {
-    rt::guard("json_get_str", 0, || {
-        with_json(handle, |_, node| {
-            rt::with_arg_cstr_str(key_ptr, |key| match node.get(key) {
-                Some(Value::String(s)) => rt::new_string(s),
-                _ => rt::empty_string(),
-            })
-            .unwrap_or_else(rt::empty_string)
-        })
-        .unwrap_or_else(rt::empty_string)
-    })
-}
-
-#[no_mangle]
-pub extern "C" fn json_get_obj(handle: i64, key_ptr: i64) -> i64 {
-    rt::guard("json_get_obj", 0, || {
-        with_json(handle, |root, node| {
-            rt::with_arg_cstr_str(key_ptr, |key| match node.get(key) {
-                Some(item) if item.is_object() => json_child(root, item),
-                _ => 0,
-            })
-            .unwrap_or(0)
-        })
-        .unwrap_or(0)
-    })
-}
-
-#[no_mangle]
-pub extern "C" fn json_get_arr(handle: i64, key_ptr: i64) -> i64 {
-    rt::guard("json_get_arr", 0, || {
-        with_json(handle, |root, node| {
-            rt::with_arg_cstr_str(key_ptr, |key| match node.get(key) {
-                Some(item) if item.is_array() => json_child(root, item),
-                _ => 0,
-            })
-            .unwrap_or(0)
-        })
-        .unwrap_or(0)
-    })
-}
-
-#[no_mangle]
-pub extern "C" fn json_arr_len(handle: i64) -> i64 {
-    rt::guard("json_arr_len", 0, || {
-        with_json(handle, |_, node| node.as_array().map(|a| a.len() as i64).unwrap_or(0))
-            .unwrap_or(0)
-    })
-}
-
-#[no_mangle]
-pub extern "C" fn json_arr_get(handle: i64, index: i64) -> i64 {
-    rt::guard("json_arr_get", 0, || {
-        if index < 0 {
-            return 0;
-        }
-        with_json(handle, |root, node| {
-            match node.as_array().and_then(|a| a.get(index as usize)) {
-                Some(item) => json_child(root, item),
-                None => 0,
-            }
-        })
-        .unwrap_or(0)
     })
 }
 
@@ -291,6 +185,178 @@ mod tests {
         rt::drop_value(h);
         rt::drop_value(good);
         rt::drop_value(bad);
+    }
+
+    #[test]
+    fn json_getters_complete_positive_and_negative() {
+        let doc_str = rt::new_string(
+            r#"{"active":true,"disabled":false,"price":19.99,"fee":"0.50","sci":1e2,"bad_money":"1.23456","nothing":null,"count":42,"ratio":2.5,"name":"Ada","nums":[10,20],"flags":[true,false],"tags":["x","y"],"amounts":[1.25,"3.50"],"meta":{"b":2,"a":1}}"#,
+        );
+        let root = json_parse(doc_str);
+        assert_ne!(root, 0);
+
+        let k = |s: &str| rt::new_string(s);
+        let read_str = |ptr: i64| -> String {
+            let out = rt::with_arg_cstr_str(ptr, |s| s.to_string()).unwrap_or_default();
+            rt::drop_value(ptr);
+            out
+        };
+
+        // Group 1: get_bool, get_money, get, has, is_null
+        let ka = k("active");
+        let kd = k("disabled");
+        let kp = k("price");
+        let kf = k("fee");
+        let ks = k("sci");
+        let kbm = k("bad_money");
+        let kn = k("nothing");
+        let km = k("missing");
+        let kc = k("count");
+
+        assert_eq!(json_get_bool(root, ka), 1);
+        assert_eq!(rt::error_code(), 0);
+        assert_eq!(json_get_bool(root, kd), 0);
+        assert_eq!(rt::error_code(), 0);
+
+        assert_eq!(json_get_money(root, kp), 199_900);
+        assert_eq!(rt::error_code(), 0);
+        assert_eq!(json_get_money(root, kf), 5_000);
+        assert_eq!(rt::error_code(), 0);
+        assert_eq!(json_get_money(root, ks), 1_000_000);
+        assert_eq!(rt::error_code(), 0);
+
+        assert_eq!(json_has(root, ka), 1);
+        assert_eq!(json_has(root, kn), 1);
+        assert_eq!(json_has(root, km), 0);
+        assert_eq!(rt::error_code(), 0);
+
+        let null_node = json_get(root, kn);
+        assert_ne!(null_node, 0);
+        assert_eq!(json_is_null(null_node), 1);
+        assert_eq!(read_str(json_type_of(null_node)), "null");
+        rt::drop_value(null_node);
+
+        let active_node = json_get(root, ka);
+        assert_eq!(json_is_null(active_node), 0);
+        assert_eq!(read_str(json_type_of(active_node)), "bool");
+        assert_eq!(json_as_bool(active_node), 1);
+        rt::drop_value(active_node);
+
+        // Group 2: primitive array extraction & top-level scalar extraction
+        let k_tags = k("tags");
+        let tags = json_get_arr(root, k_tags);
+        let t0 = json_arr_get(tags, 0);
+        assert_eq!(read_str(json_type_of(t0)), "string");
+        assert_eq!(read_str(json_as_str(t0)), "x");
+        rt::drop_value(t0);
+        rt::drop_value(tags);
+        rt::drop_value(k_tags);
+
+        let k_nums = k("nums");
+        let nums = json_get_arr(root, k_nums);
+        let n1 = json_arr_get(nums, 1);
+        assert_eq!(read_str(json_type_of(n1)), "number");
+        assert_eq!(json_as_int(n1), 20);
+        assert!((json_as_float(n1) - 20.0).abs() < 1e-9);
+        rt::drop_value(n1);
+        rt::drop_value(nums);
+        rt::drop_value(k_nums);
+
+        let k_flags = k("flags");
+        let flags = json_get_arr(root, k_flags);
+        let f0 = json_arr_get(flags, 0);
+        let f1 = json_arr_get(flags, 1);
+        assert_eq!(json_as_bool(f0), 1);
+        assert_eq!(json_as_bool(f1), 0);
+        rt::drop_value(f0);
+        rt::drop_value(f1);
+        rt::drop_value(flags);
+        rt::drop_value(k_flags);
+
+        let k_amounts = k("amounts");
+        let amounts = json_get_arr(root, k_amounts);
+        let a0 = json_arr_get(amounts, 0);
+        let a1 = json_arr_get(amounts, 1);
+        assert_eq!(json_as_money(a0), 12_500);
+        assert_eq!(json_as_money(a1), 35_000);
+        rt::drop_value(a0);
+        rt::drop_value(a1);
+        rt::drop_value(amounts);
+        rt::drop_value(k_amounts);
+
+        // Group 3: object key enumeration (deterministic BTreeMap order: "a", "b")
+        let k_meta = k("meta");
+        let meta = json_get_obj(root, k_meta);
+        assert_eq!(read_str(json_type_of(meta)), "object");
+        assert_eq!(json_obj_len(meta), 2);
+        assert_eq!(read_str(json_obj_key(meta, 0)), "a");
+        assert_eq!(read_str(json_obj_key(meta, 1)), "b");
+        assert_eq!(rt::error_code(), 0);
+
+        // O(N) keys array handle
+        let keys_arr = json_keys(meta);
+        assert_ne!(keys_arr, 0);
+        assert_eq!(rt::error_code(), 0);
+        assert_eq!(json_arr_len(keys_arr), 2);
+        let k0 = json_arr_get(keys_arr, 0);
+        let k1 = json_arr_get(keys_arr, 1);
+        assert_eq!(read_str(json_as_str(k0)), "a");
+        assert_eq!(read_str(json_as_str(k1)), "b");
+        rt::drop_value(k0);
+        rt::drop_value(k1);
+        rt::drop_value(keys_arr);
+        assert_eq!(json_keys(0), 0);
+        assert_eq!(rt::error_code(), 400);
+
+        // Negative cases: missing key (404), wrong type (400), OOB (400), invalid handle (400)
+        assert_eq!(json_get_bool(root, km), 0);
+        assert_eq!(rt::error_code(), 404);
+        assert_eq!(json_get_bool(root, kc), 0);
+        assert_eq!(rt::error_code(), 400);
+        assert_eq!(json_get_money(root, kbm), 0);
+        assert_eq!(rt::error_code(), 400);
+        assert_eq!(json_get_money(root, ka), 0);
+        assert_eq!(rt::error_code(), 400);
+        assert_eq!(json_get(root, km), 0);
+        assert_eq!(rt::error_code(), 404);
+
+        assert_eq!(json_as_bool(meta), 0);
+        assert_eq!(rt::error_code(), 400);
+        assert_eq!(json_as_int(meta), 0);
+        assert_eq!(rt::error_code(), 400);
+        assert_eq!(json_as_float(meta), 0.0);
+        assert_eq!(rt::error_code(), 400);
+        assert_eq!(read_str(json_as_str(meta)), "");
+        assert_eq!(rt::error_code(), 400);
+        assert_eq!(json_as_money(meta), 0);
+        assert_eq!(rt::error_code(), 400);
+
+        assert_eq!(read_str(json_obj_key(meta, -1)), "");
+        assert_eq!(rt::error_code(), 400);
+        assert_eq!(read_str(json_obj_key(meta, 2)), "");
+        assert_eq!(rt::error_code(), 400);
+        assert_eq!(json_arr_len(meta), 0);
+        assert_eq!(rt::error_code(), 400);
+        assert_eq!(json_arr_get(meta, 0), 0);
+        assert_eq!(rt::error_code(), 400);
+
+        // Invalid / null handle checks
+        assert_eq!(json_has(0, ka), 0);
+        assert_eq!(rt::error_code(), 400);
+        assert_eq!(json_is_null(0), 0);
+        assert_eq!(rt::error_code(), 400);
+        assert_eq!(read_str(json_type_of(0)), "");
+        assert_eq!(rt::error_code(), 400);
+        assert_eq!(json_obj_len(0), 0);
+        assert_eq!(rt::error_code(), 400);
+
+        rt::drop_value(meta);
+        rt::drop_value(k_meta);
+        for key in [ka, kd, kp, kf, ks, kbm, kn, km, kc] {
+            rt::drop_value(key);
+        }
+        rt::drop_value(root);
+        rt::drop_value(doc_str);
     }
 
     #[test]

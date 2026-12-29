@@ -4,7 +4,8 @@ use crate::includes::{
 use crate::index::{paths_match, CodebaseIndex};
 use crate::patch::{parse_module_with_includes, verify_parsed_module};
 use crate::transport::{
-    tool_definitions, RpcError, ERR_INVALID_REQUEST, ERR_PARSE, LLM_SPEC, MCP_GUIDE,
+    tool_definitions, RpcError, ERR_INVALID_REQUEST, ERR_PARSE, LLM_SPEC, LLM_SPEC_CONCURRENCY,
+    LLM_SPEC_DATABASES, LLM_SPEC_HTTP, MCP_GUIDE, RUNTIME_INTERNALS,
 };
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -223,9 +224,33 @@ impl MCPServerState {
                 "resources": [
                     {
                         "uri": "llm://spec",
-                        "name": "llmlang Specification",
+                        "name": "llmlang Core Specification (Plain Text)",
+                        "mimeType": "text/plain",
+                        "description": "Core grammar, ownership, shapes, types, JSON, everyday modules, common mistakes, and index of optional spec fragments"
+                    },
+                    {
+                        "uri": "llm://spec/http",
+                        "name": "llmlang Spec: HTTP, Routing, Guards, and Crypto",
+                        "mimeType": "text/plain",
+                        "description": "Load for HTTP/HTTPS servers, rt routers, route guards, ctx_* request context, outbound http/fetch, and crypto/cms"
+                    },
+                    {
+                        "uri": "llm://spec/databases",
+                        "name": "llmlang Spec: Databases, Row Helpers, and Joins",
+                        "mimeType": "text/plain",
+                        "description": "Load for SQL databases (I db), named :param queries, row helpers (insert, get), and in-memory joins (jn)"
+                    },
+                    {
+                        "uri": "llm://spec/concurrency",
+                        "name": "llmlang Spec: Structured Concurrency and Channels",
+                        "mimeType": "text/plain",
+                        "description": "Load for par, fan, pmap, typed bounded channels (chan/csend/crecv/cclose), and max_fork_depth"
+                    },
+                    {
+                        "uri": "llm://runtime-internals",
+                        "name": "llmlang Runtime Internals and Limits",
                         "mimeType": "text/markdown",
-                        "description": "Token-by-token grammar, operator specification, memory safety rules, and canonical patterns"
+                        "description": "ABI headers, SoA memory layout, regex cache, rt lowering, SSRF env vars, unwinding, and LLM_* limits"
                     },
                     {
                         "uri": "llm://agent-workflow",
@@ -241,9 +266,13 @@ impl MCPServerState {
                     .get("uri")
                     .and_then(Value::as_str)
                     .ok_or_else(|| RpcError::invalid_params("Missing uri"))?;
-                let content = match uri {
-                    "llm://spec" | "llm://fundamentals" => LLM_SPEC,
-                    "llm://agent-workflow" => MCP_GUIDE,
+                let (mime_type, content) = match uri {
+                    "llm://spec" | "llm://fundamentals" => ("text/plain", LLM_SPEC),
+                    "llm://spec/http" => ("text/plain", LLM_SPEC_HTTP),
+                    "llm://spec/databases" => ("text/plain", LLM_SPEC_DATABASES),
+                    "llm://spec/concurrency" => ("text/plain", LLM_SPEC_CONCURRENCY),
+                    "llm://runtime-internals" => ("text/markdown", RUNTIME_INTERNALS),
+                    "llm://agent-workflow" => ("text/markdown", MCP_GUIDE),
                     _ => {
                         return Err(RpcError::invalid_params(format!(
                             "Unknown resource: {}",
@@ -254,7 +283,7 @@ impl MCPServerState {
                 Ok(json!({
                     "contents": [{
                         "uri": uri,
-                        "mimeType": "text/markdown",
+                        "mimeType": mime_type,
                         "text": content
                     }]
                 }))
@@ -708,6 +737,127 @@ mod tests {
         assert!(state
             .call_tool("analyze_codebase", &json!({ "path": traversal }))
             .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diagnostics_and_index_cover_new_language_features() {
+        let dir = temp_test_dir("new_features");
+        let good = dir.join("modern.llm");
+        let good_src = "\
+I dict new len set_int get_int_or
+I str trim pad_left rfind
+I bytes from_str cmp
+I args parser add_opt has
+I io dir_open dir_next entry_name
+I json parse get_bool as_str keys
+
+# Entry id:int label:str
+
+// Appends a row and sets fields.
+: add_entry:int rows:Entry v:int name:str
+    L idx A $ rows
+    . S $ rows id $ idx $ v
+    . S $ rows label $ idx $ name
+    sl $ rows
+
+// Structurally identical to add_entry (different names).
+: push_entry:int tbl:Entry n:int tag:str
+    L r A $ tbl
+    . S $ tbl id $ r $ n
+    . S $ tbl label $ r $ tag
+    sl $ tbl
+
+: main:int
+    L d @0 new
+    . @3 set_int $ d \"k\" 7
+    L v @3 get_int_or $ d \"k\" 0
+    L s @2 pad_left @1 trim \" hi \" 4
+    L bc @2 cmp @1 from_str \"a\" @1 from_str \"b\"
+    L p @1 parser \"v\"
+    . @4 add_opt $ p \"v\" \"verbose\" 0
+    L dir @1 dir_open \".\"
+    L j @1 parse \"{\\\"ok\\\":true}\"
+    L ok @2 get_bool $ j \"ok\"
+    L rows N Entry 0
+    L n @3 add_entry $ rows $ v $ s
+    + $ n + $ bc + $ ok + @2 has $ p \"v\" + @1 len $ d @1 dir_next $ dir
+";
+        std::fs::write(&good, good_src).unwrap();
+
+        let mut state = MCPServerState::new();
+        let diag = state
+            .call_tool("get_diagnostics", &json!({ "path": good.display().to_string() }))
+            .unwrap();
+        assert_eq!(diag, "No errors found");
+
+        let idx = state
+            .call_tool("analyze_codebase", &json!({ "path": good.display().to_string() }))
+            .unwrap();
+        assert!(idx.contains("Indexed 3 functions") && idx.contains("1 shapes"), "{}", idx);
+
+        let callers = state
+            .call_tool("find_callers", &json!({ "symbol": "add_entry" }))
+            .unwrap();
+        assert!(callers.contains("main"), "{}", callers);
+
+        let similar = state
+            .call_tool("structural_search", &json!({ "function_name": "add_entry" }))
+            .unwrap();
+        assert!(
+            similar.contains("add_entry") && similar.contains("push_entry"),
+            "{}",
+            similar
+        );
+
+        // Negative: reserved keyword 'A' -> E002
+        let bad_kw = dir.join("bad_kw_a.llm");
+        std::fs::write(&bad_kw, "# A id:int\n: main:int 0\n").unwrap();
+        let d_kw = state
+            .call_tool("get_diagnostics", &json!({ "path": bad_kw.display().to_string() }))
+            .unwrap();
+        assert!(d_kw.contains("E002") && d_kw.contains("reserved keyword 'A'"), "{}", d_kw);
+
+        // Negative: extra trailing token after function body -> E001
+        let bad_trail = dir.join("bad_trailing.llm");
+        std::fs::write(&bad_trail, ": main:int\n    + 1 2\n    0\n").unwrap();
+        let d_trail = state
+            .call_tool("get_diagnostics", &json!({ "path": bad_trail.display().to_string() }))
+            .unwrap();
+        assert!(d_trail.contains("E001"), "{}", d_trail);
+
+        // Negative: A on non-shape -> E024
+        let bad_append = dir.join("bad_append.llm");
+        std::fs::write(&bad_append, ": main:int\n    L x 1\n    A $ x\n").unwrap();
+        let d_app = state
+            .call_tool("get_diagnostics", &json!({ "path": bad_append.display().to_string() }))
+            .unwrap();
+        assert!(d_app.contains("E024"), "{}", d_app);
+
+        // Negative: captured shape append inside par -> E032
+        let bad_par = dir.join("bad_par_append.llm");
+        std::fs::write(
+            &bad_par,
+            "# Row v:int\n: main:int\n    L r N Row 1\n    par 2 2\n        a A $ r\n        b 1\n        + > a > b\n",
+        )
+        .unwrap();
+        let d_par = state
+            .call_tool("get_diagnostics", &json!({ "path": bad_par.display().to_string() }))
+            .unwrap();
+        assert!(d_par.contains("E032"), "{}", d_par);
+
+        // Negative: I dict set_int with str value -> E024
+        let bad_dict = dir.join("bad_dict.llm");
+        std::fs::write(
+            &bad_dict,
+            "I dict new set_int\n: main:int\n    L d @0 new\n    @3 set_int $ d \"k\" \"not-an-int\"\n",
+        )
+        .unwrap();
+        let d_dict = state
+            .call_tool("get_diagnostics", &json!({ "path": bad_dict.display().to_string() }))
+            .unwrap();
+        assert!(d_dict.contains("E024"), "{}", d_dict);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

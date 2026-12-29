@@ -73,6 +73,8 @@ pub struct CodeGen<'ctx> {
             inkwell::basic_block::BasicBlock<'ctx>,
         )>,
     >,
+    /// True while emitting the body of a function with an active OTel span.
+    pub in_otel_span: std::cell::Cell<bool>,
 }
 
 impl<'ctx> CodeGen<'ctx> {
@@ -180,6 +182,12 @@ impl<'ctx> CodeGen<'ctx> {
         return_type: &ParamType,
         is_main: bool,
     ) -> inkwell::types::FunctionType<'ctx> {
+        if is_main && param_types.is_empty() {
+            let i32_ty: BasicMetadataTypeEnum<'ctx> = self.context.i32_type().into();
+            let ptr_ty: BasicMetadataTypeEnum<'ctx> =
+                self.context.ptr_type(inkwell::AddressSpace::default()).into();
+            return self.context.i64_type().fn_type(&[i32_ty, ptr_ty], false);
+        }
         let i64_ty: BasicMetadataTypeEnum<'ctx> = self.context.i64_type().into();
         let f64_ty: BasicMetadataTypeEnum<'ctx> = self.context.f64_type().into();
         let args: Vec<BasicMetadataTypeEnum<'ctx>> = param_types
@@ -253,7 +261,18 @@ impl<'ctx> CodeGen<'ctx> {
             synth_id: std::cell::Cell::new(0),
             current_line: std::cell::Cell::new(1),
             fn_return_target: std::cell::RefCell::new(None),
+            in_otel_span: std::cell::Cell::new(false),
         }
+    }
+
+    /// Returns true if `resolved` refers to an `@ffi` imported symbol (which
+    /// borrows refcounted arguments instead of dropping them).
+    pub(crate) fn is_ffi_symbol(&self, resolved: &str) -> bool {
+        let ffi = self.ffi_modules.borrow();
+        self.imports
+            .borrow()
+            .iter()
+            .any(|(sym, m)| ffi.contains(m) && (resolved == sym || resolved == format!("{}_{}", m, sym)))
     }
 
     pub(crate) fn err(&self, code: &str) -> CompileError {
@@ -290,7 +309,8 @@ impl<'ctx> CodeGen<'ctx> {
             }
         }
         drops.extend(extra.iter().copied());
-        if drops.is_empty() {
+        let exit_otel = self.in_otel_span.get();
+        if drops.is_empty() && !exit_otel {
             let meta: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
                 args.iter().map(|a| (*a).into()).collect();
             return self.builder.build_call(function, &meta, name).unwrap();
@@ -326,6 +346,15 @@ impl<'ctx> CodeGen<'ctx> {
             if v.is_int_value() {
                 self.emit_drop(v);
             }
+        }
+        if exit_otel {
+            let exit_span_fn = self.get_or_add_external_fn(
+                "llm_otel_exit_span",
+                self.context.void_type().fn_type(&[], false),
+            );
+            self.builder
+                .build_call(exit_span_fn, &[], "unwind_exit_span")
+                .unwrap();
         }
         self.builder.build_resume(lp).unwrap();
         self.builder.position_at_end(cont);

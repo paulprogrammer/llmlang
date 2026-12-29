@@ -243,6 +243,7 @@ pub enum Expr {
     New(String, Box<Expr>),                 // N shape_name count
     Get(Box<Expr>, String, Box<Expr>),      // G instance field index
     Set(Box<Expr>, String, Box<Expr>, Box<Expr>), // S instance field index value
+    Append(Box<Expr>),                      // A instance (append zeroed row, return index)
     If(Box<Expr>, Box<Expr>, Box<Expr>),    // ? cond true_branch false_branch
     Expand(String),                         // ` name (reference to expand param)
     Let(String, Box<Expr>, Box<Expr>),      // L name val body

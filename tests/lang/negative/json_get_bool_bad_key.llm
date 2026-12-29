@@ -1,0 +1,6 @@
+I json parse
+I json get_bool
+
+: main:int
+    L doc @1 parse "{\"ok\":true}"
+    @2 get_bool $ doc 123

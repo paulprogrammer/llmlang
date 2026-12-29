@@ -157,6 +157,14 @@ if [ -f "$ROOT/lib/duckdb/fetch_libduckdb.sh" ]; then
     chmod +x "$OUT/lib/duckdb/fetch_libduckdb.sh"
 fi
 
+if [ -f "$ROOT/LLM_SPEC.txt" ]; then
+    mkdir -p "$OUT/spec"
+    cp -f "$ROOT/LLM_SPEC.txt" "$OUT/spec/LLM_SPEC.txt"
+    for sp in "$ROOT"/docs/spec/*.txt; do
+        [ -f "$sp" ] && cp -f "$sp" "$OUT/spec/"
+    done
+fi
+
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)"
 LIBC_KIND="system"
 if [ "$(uname -s)" = "Linux" ]; then

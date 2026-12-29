@@ -1,7 +1,7 @@
 // Prompt: Write an llmlang HTTP server on port 8083 using rt and http decode with routes for /user/:id, POST /posts/:id/comments/:comment_id, /search, /groups/:groupid, /home, and a 404 fallback, including recursive query-string parsing helpers find_query_param and get_query.
 // HTTP Dynamic Router & Query Test
 
-I http decode 1
+I http decode
 
 // Prompt: Write the user profile response for the captured id parameter to the request handle and return the write result.
 : h_user:int req:handle id:str
@@ -61,5 +61,5 @@ I http decode 1
 
 // Prompt: Start the HTTP router on port 8083 with dynamic path and query routes plus a 404 fallback, returning 0 when it stops.
 : main:int
-    rt "8083" 5 "GET" "/user/:id" h_user "POST" "/posts/:id/comments/:comment_id" h_comment "GET" "/search" h_search "GET" "/groups/:groupid" h_group "GET" "/home" h_home h_fallback
+    . rt "8083" 5 "GET" "/user/:id" h_user "POST" "/posts/:id/comments/:comment_id" h_comment "GET" "/search" h_search "GET" "/groups/:groupid" h_group "GET" "/home" h_home h_fallback
     0

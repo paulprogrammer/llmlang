@@ -55,19 +55,19 @@ I err code
     . ? = crecv_to $ qi 5 22 0 R 9
     L empty_v crecv_to $ qi 5
     . ? = @0 code 410 0 R 10
-    ? = $ empty_v 0 0 R 11
+    . ? = $ empty_v 0 0 R 11
 
     // 2. chan:f64 preserves IEEE float bits
     L qf chan f64 2
-    ? = @ send_f64 > qf 3.25 0 R 12
+    . ? = @ send_f64 > qf 3.25 0 R 12
 
     // 3. Producer + Consumer under par with backpressure (cap=2, 120 items)
     L qj chan Job 2
     L total par 2 2
         p @2 producer $ qj 120
         c @2 consumer $ qj 0
-        ? = > p 1 > c -1
-    ? = $ total 7260 0 R 13
+        ? = > p 1 $ c -1
+    . ? = $ total 7260 0 R 13
 
     // 4. Sibling panic cancels blocked crecv immediately (no deadlock at any thread count)
     L qcancel chan int 1
@@ -77,5 +77,5 @@ I err code
             b @ panicking_prod $ qcancel
             + > a > b
         ? = env "LLM_PANIC_MSG" "producer failed mid-flight" 1 0
-    ? = $ cancelled 1 0 R 14
+    . ? = $ cancelled 1 0 R 14
     0

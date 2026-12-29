@@ -147,7 +147,7 @@ cat > "$WORK/unit.llm" <<'EOF'
 
 M "test" "math" : test_double:int
     L r @ double 21
-    ? = $ r 42 0 ! "expected 42"
+    . ? = $ r 42 0 ! "expected 42"
     0
 EOF
 test_out="$(run_in_work "$SYM_BIN/llmlang" test "$WORK/unit.llm")"

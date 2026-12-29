@@ -2,7 +2,11 @@ use crate::tools::MCPServerState;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
-pub const LLM_SPEC: &str = include_str!("../../../LLM_SPEC.md");
+pub const LLM_SPEC: &str = include_str!("../../../LLM_SPEC.txt");
+pub const LLM_SPEC_HTTP: &str = include_str!("../../../docs/spec/http.txt");
+pub const LLM_SPEC_DATABASES: &str = include_str!("../../../docs/spec/databases.txt");
+pub const LLM_SPEC_CONCURRENCY: &str = include_str!("../../../docs/spec/concurrency.txt");
+pub const RUNTIME_INTERNALS: &str = include_str!("../../../docs/runtime-internals.md");
 pub const MCP_GUIDE: &str = include_str!("../../../docs/mcp-guide.md");
 
 pub const ERR_PARSE: i64 = -32700;
@@ -222,5 +226,61 @@ mod tests {
         assert_eq!(lines[2]["error"]["code"], json!(ERR_METHOD_NOT_FOUND));
         assert_eq!(lines[3]["error"]["code"], json!(ERR_INVALID_PARAMS));
         assert!(lines[4]["result"]["tools"].as_array().unwrap().len() >= 8);
+    }
+
+    #[test]
+    fn lists_and_reads_embedded_plain_text_spec_fragments() {
+        let input = "\
+{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/list\"}\n\
+{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":\"llm://spec\"}}\n\
+{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/read\",\"params\":{\"uri\":\"llm://fundamentals\"}}\n\
+{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/read\",\"params\":{\"uri\":\"llm://spec/http\"}}\n\
+{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/read\",\"params\":{\"uri\":\"llm://spec/databases\"}}\n\
+{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"resources/read\",\"params\":{\"uri\":\"llm://spec/concurrency\"}}\n\
+{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"resources/read\",\"params\":{\"uri\":\"llm://runtime-internals\"}}\n\
+{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"resources/read\",\"params\":{\"uri\":\"llm://agent-workflow\"}}\n";
+        let mut out = Vec::new();
+        let mut state = MCPServerState::new();
+        serve_stdio(&mut state, Cursor::new(input), &mut out).unwrap();
+
+        let lines: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 8);
+
+        let resources = lines[0]["result"]["resources"].as_array().unwrap();
+        let uris: Vec<&str> = resources
+            .iter()
+            .map(|r| r["uri"].as_str().unwrap())
+            .collect();
+        for expected in [
+            "llm://spec",
+            "llm://spec/http",
+            "llm://spec/databases",
+            "llm://spec/concurrency",
+            "llm://runtime-internals",
+            "llm://agent-workflow",
+        ] {
+            assert!(uris.contains(&expected), "missing resource {}", expected);
+        }
+
+        // Core & optional spec fragments are served as plain text
+        for idx in 1..=5 {
+            let item = &lines[idx]["result"]["contents"][0];
+            assert_eq!(item["mimeType"], json!("text/plain"));
+            assert!(item["text"].as_str().unwrap().len() > 200);
+        }
+        assert_eq!(
+            lines[1]["result"]["contents"][0]["text"],
+            lines[2]["result"]["contents"][0]["text"]
+        );
+        // Runtime internals and agent workflow are served as markdown
+        for idx in 6..=7 {
+            let item = &lines[idx]["result"]["contents"][0];
+            assert_eq!(item["mimeType"], json!("text/markdown"));
+            assert!(item["text"].as_str().unwrap().len() > 200);
+        }
     }
 }

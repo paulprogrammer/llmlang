@@ -17,6 +17,7 @@ pub struct ModuleLowerEnv {
     pub fn_final_names: HashMap<String, String>,
     pub fn_max_fork_depth: HashMap<String, usize>,
     pub fn_mutates_shape_param: HashMap<String, Vec<bool>>,
+    pub fn_readonly_params: HashMap<String, Vec<bool>>,
     pub imports: HashMap<String, String>,
     pub ffi_modules: HashSet<String>,
     pub db_helpers: HashSet<String>,
@@ -89,6 +90,8 @@ impl ModuleLowerEnv {
 
         let fn_mutates_shape_param =
             crate::compiler::analysis::concurrency::compute_mutated_shape_params(exprs);
+        let fn_readonly_params =
+            crate::compiler::analysis::readonly::compute_readonly_params(exprs, &fn_final_names);
 
         Self {
             filename: opts.filename.clone(),
@@ -103,6 +106,7 @@ impl ModuleLowerEnv {
             fn_final_names,
             fn_max_fork_depth,
             fn_mutates_shape_param,
+            fn_readonly_params,
             imports,
             ffi_modules: opts.ffi_modules.clone(),
             db_helpers,

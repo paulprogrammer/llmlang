@@ -163,7 +163,14 @@ pub fn lower_module(exprs: &[Expr], opts: &LowerOptions) -> Result<HirModule, Co
                     lower_single_function(name, params, body, *exported, ret_ty, otel_span, &env)?;
                 functions.push(hir_fn);
             }
-            _ => {}
+            _ => {
+                return Err(CompileError::with_message(
+                    "E001",
+                    "unexpected top-level expression (only definitions ':', shapes '#', imports 'I', exports 'X', and metadata 'M' are allowed at top level)",
+                    &opts.filename,
+                    1,
+                ));
+            }
         }
     }
 
@@ -203,14 +210,19 @@ pub fn lower_single_function(
         .or_else(|| env.fn_max_fork_depth.get(&final_name))
         .copied()
         .unwrap_or(0);
+    let readonly_flags = env
+        .fn_readonly_params
+        .get(name)
+        .or_else(|| env.fn_readonly_params.get(&final_name));
     let mut hir_params = Vec::with_capacity(params.len());
 
-    for p in params {
+    for (idx, p) in params.iter().enumerate() {
         let id = lowerer.alloc_local();
         let ty = HirType::from_param_type(&p.ty);
-        let own = if p.ty.callee_drops() {
+        let is_readonly = readonly_flags.and_then(|v| v.get(idx)).copied().unwrap_or(false);
+        let own = if p.ty.callee_drops() && !is_readonly {
             Ownership::Owned
-        } else if matches!(p.ty, ParamType::Shape(_) | ParamType::AnyShape) {
+        } else if is_readonly || matches!(p.ty, ParamType::Shape(_) | ParamType::AnyShape) {
             Ownership::Borrowed
         } else {
             Ownership::Scalar
@@ -283,7 +295,9 @@ pub fn lower_single_function(
     }
 
     for (i, param) in hir_params.iter().enumerate() {
-        if param.param_ty.callee_drops() && lowerer.bindings[i].state == VariableState::Available {
+        if lowerer.bindings[i].own == Ownership::Owned
+            && lowerer.bindings[i].state == VariableState::Available
+        {
             if body_val.ty != HirType::Never {
                 lowerer.emit_drop(param.id);
             }
@@ -337,6 +351,7 @@ pub fn verify_single_expr(
         fn_final_names: HashMap::new(),
         fn_max_fork_depth: HashMap::new(),
         fn_mutates_shape_param: HashMap::new(),
+        fn_readonly_params: HashMap::new(),
         imports: HashMap::new(),
         ffi_modules: HashSet::new(),
         db_helpers: ctx.db_helpers.clone(),
@@ -864,7 +879,7 @@ mod tests {
     #[test]
     fn explicit_dup_and_drop_for_borrowed_arg_to_owned_param() {
         let m = lower_src(
-            ": take_str:int s:str\n    sl $ s\n\
+            "X : take_str:int s:str\n    sl $ s\n\
              : caller:int\n    L s sc \"a\" \"b\"\n    @1 take_str $ s\n",
         );
         let stmts = &m.functions[1].body.stmts;

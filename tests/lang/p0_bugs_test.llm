@@ -1,0 +1,53 @@
+// Prompt: End-to-end sanitizer test for P0 bug batch (#60, #61, #62):
+// - #60: @ffi map (I str trim) leaks zero refs; M "otel" panic unwinds cleanly inside ^
+// - #61: llm_read accepts exact LLM_IO_MAX_LINE line length
+// - #62: strict base64 rejects invalid '=' padding; bytes read_file handles virtual files
+
+I str trim
+I bytes from_b64 read_file len
+I err code clear
+I file open close
+I io remove
+
+# Row s:str
+
+: assert_true:int cond:int msg:str
+    ? $ cond 0 ! $ msg
+
+: boom:int x:int
+    ? = $ x 0 ! "boom-in-otel" 1
+
+M "otel" "p0_span" : traced_boom:int x:int
+    @1 boom $ x
+
+: main:int
+    // #60a: @ffi map on str column must not leak refcounts
+    L r N Row 2
+    . S $ r s 0 "  alpha  "
+    . S $ r s 1 "  beta  "
+    L trimmed map $ r "s" trim
+    . @2 assert_true = G $ trimmed s 0 "alpha" "ffi map trim row 0"
+    . @2 assert_true = G $ trimmed s 1 "beta" "ffi map trim row 1"
+
+    // #60b: panicking inside M "otel" function caught by trap must unwind cleanly
+    L caught ^ @1 traced_boom 0 99
+    . @2 assert_true = $ caught 99 "otel panic trapped"
+
+    // #62a: invalid '=' base64 padding rejected
+    . @2 assert_true = @1 from_b64 "===" 0 "reject ==="
+    . @2 assert_true = @1 from_b64 "Zm9v=" 0 "reject Zm9v="
+    . @2 assert_true = @1 from_b64 "Zg==========" 0 "reject excess ="
+    L ok_b64 @1 from_b64 "Zg=="
+    . @2 assert_true = @1 len $ ok_b64 1 "accept valid Zg=="
+
+    // #61: exact-length line read roundtrip (tested with default + env override)
+    L p "/tmp/llmlang_p0_read_test.txt"
+    L wf @2 open $ p "w"
+    . ) $ wf "12345678\n"
+    . @1 close $ wf
+    L rf @2 open $ p "r"
+    L line ( $ rf
+    . @1 close $ rf
+    . @1 remove $ p
+    . @2 assert_true = $ line "12345678" "exact line read"
+    0

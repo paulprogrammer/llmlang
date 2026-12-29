@@ -450,4 +450,82 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn patch_symbol_handles_grouped_imports_growable_shapes_and_rejects_bad_patches() {
+        let dir = temp_test_dir("patch_modern");
+        let file_path = dir.join("modern_patch.llm");
+        let original = "\
+I dict new set_int get_int_or
+I str trim cmp
+
+# Item id:int
+
+// Appends one item.
+: grow:int rows:Item v:int
+    L i A $ rows
+    . S $ rows id $ i $ v
+    sl $ rows
+
+: main:int
+    L r N Item 0
+    @2 grow $ r 1
+";
+        std::fs::write(&file_path, original).unwrap();
+        let file_str = file_path.display().to_string();
+
+        let mut state = MCPServerState::new();
+        state
+            .call_tool("analyze_codebase", &json!({ "path": file_str }))
+            .unwrap();
+
+        // Reject trailing extra token in new_body_llm without modifying disk.
+        let bad_trailing = state.call_tool(
+            "patch_symbol",
+            &json!({
+                "symbol_name": "grow",
+                "path": file_str,
+                "new_body_llm": "L i A $ rows\n    . S $ rows id $ i $ v\n    sl $ rows\n    0"
+            }),
+        );
+        assert!(bad_trailing.is_err());
+        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), original);
+
+        // Reject captured-shape A inside par (E032) without modifying disk.
+        let bad_par = state.call_tool(
+            "patch_symbol",
+            &json!({
+                "symbol_name": "grow",
+                "path": file_str,
+                "new_body_llm": "par 2 2\n        a A $ rows\n        b $ v\n        + > a > b"
+            }),
+        );
+        assert!(bad_par.is_err());
+        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), original);
+
+        // Valid body patch keeps grouped imports, shape, doc comments, and main intact.
+        state
+            .call_tool(
+                "patch_symbol",
+                &json!({
+                    "symbol_name": "grow",
+                    "path": file_str,
+                    "new_body_llm": "L i A $ rows\n    . S $ rows id $ i + $ v 10\n    sl $ rows"
+                }),
+            )
+            .unwrap();
+        let updated = std::fs::read_to_string(&file_path).unwrap();
+        assert!(updated.contains("I dict new set_int get_int_or"));
+        assert!(updated.contains("I str trim cmp"));
+        assert!(updated.contains("// Appends one item."));
+        assert!(updated.contains("+ $ v 10"));
+        assert!(updated.contains(": main:int"));
+
+        let diag = state
+            .call_tool("get_diagnostics", &json!({ "path": file_str }))
+            .unwrap();
+        assert_eq!(diag, "No errors found");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

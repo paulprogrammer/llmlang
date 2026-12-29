@@ -11,7 +11,54 @@ pub struct FsSignatureResolver;
 impl SignatureResolver for FsSignatureResolver {
     fn resolve(&self, module: &str, import_paths: &[String], filename: &str) -> Result<String, String> {
         if module == "io" {
-            return Ok("@ffi\n: stdin 0 -> handle\n: stdout 0 -> handle\n: stderr 0 -> handle\n".to_string());
+            return Ok("@ffi\n\
+: stdin 0 -> handle\n\
+: stdout 0 -> handle\n\
+: stderr 0 -> handle\n\
+: dir_open 1 -> handle path:str\n\
+: dir_next 1 -> bool dir:handle\n\
+: dir_close 1 -> int dir:handle\n\
+: entry_name 1 -> str dir:handle\n\
+: entry_path 1 -> str dir:handle\n\
+: entry_type 1 -> str dir:handle\n\
+: entry_is_dir 1 -> bool dir:handle\n\
+: entry_is_file 1 -> bool dir:handle\n\
+: entry_is_symlink 1 -> bool dir:handle\n\
+: entry_size 1 -> int dir:handle\n\
+: entry_mtime 1 -> int dir:handle\n\
+: mkdir 1 -> bool path:str\n\
+: mkdir_all 1 -> bool path:str\n\
+: rmdir 1 -> bool path:str\n\
+: remove 1 -> bool path:str\n\
+: rename 2 -> bool old_path:str new_path:str\n\
+: exists 1 -> bool path:str\n\
+: is_dir 1 -> bool path:str\n\
+: is_file 1 -> bool path:str\n\
+: is_symlink 1 -> bool path:str\n\
+: file_size 1 -> int path:str\n\
+: file_mtime 1 -> int path:str\n\
+: cwd 0 -> str\n\
+: chdir 1 -> bool path:str\n".to_string());
+        }
+        if module == "args" {
+            return Ok("@ffi\n\
+: count 0 -> int\n\
+: get 1 -> str idx:int\n\
+: program 0 -> str\n\
+: parser 1 -> handle spec:str\n\
+: parser_from 2 -> handle spec:str args_nl:str\n\
+: add_arg 2 -> int p:handle arg:str\n\
+: add_opt 4 -> int p:handle short_opt:str long_opt:str has_arg:int\n\
+: next 1 -> str p:handle\n\
+: value 1 -> str p:handle\n\
+: opt 1 -> str p:handle\n\
+: parse 1 -> bool p:handle\n\
+: has 2 -> bool p:handle name:str\n\
+: opt_count 2 -> int p:handle name:str\n\
+: get_opt 2 -> str p:handle name:str\n\
+: get_opt_or 3 -> str p:handle name:str fallback:str\n\
+: pos_count 1 -> int p:handle\n\
+: pos 2 -> str p:handle idx:int\n".to_string());
         }
         if module == "http" {
             return Ok("@ffi\n\
@@ -60,11 +107,25 @@ impl SignatureResolver for FsSignatureResolver {
             return Ok("@ffi\n\
 : parse 1 -> handle s:str\n\
 : stringify 1 -> str h:handle\n\
+: get 2 -> handle h:handle key:str\n\
 : get_int 2 -> int h:handle key:str\n\
 : get_float 2 -> f64 h:handle key:str\n\
+: get_bool 2 -> bool h:handle key:str\n\
+: get_money 2 -> money h:handle key:str\n\
 : get_str 2 -> str h:handle key:str\n\
 : get_obj 2 -> handle h:handle key:str\n\
 : get_arr 2 -> handle h:handle key:str\n\
+: has 2 -> bool h:handle key:str\n\
+: is_null 1 -> bool h:handle\n\
+: type_of 1 -> str h:handle\n\
+: as_int 1 -> int h:handle\n\
+: as_float 1 -> f64 h:handle\n\
+: as_bool 1 -> bool h:handle\n\
+: as_money 1 -> money h:handle\n\
+: as_str 1 -> str h:handle\n\
+: obj_len 1 -> int h:handle\n\
+: obj_key 2 -> str h:handle idx:int\n\
+: keys 1 -> handle h:handle\n\
 : arr_len 1 -> int h:handle\n\
 : arr_get 2 -> handle h:handle idx:int\n".to_string());
         }
@@ -91,9 +152,40 @@ impl SignatureResolver for FsSignatureResolver {
 : eq_flat 2 -> bool a:str b:str\n\
 : eq_opts 3 -> bool a:str b:str flags:int\n\
 : fold 2 -> str s:str flags:int\n\
+: cmp 2 -> int a:str b:str\n\
+: trim 1 -> str s:str\n\
+: trim_left 1 -> str s:str\n\
+: trim_right 1 -> str s:str\n\
+: repeat 2 -> str s:str n:int\n\
+: pad_left 2 -> str s:str width:int\n\
+: pad_right 2 -> str s:str width:int\n\
+: rfind 2 -> int hay:str needle:str\n\
 : regex_cache_config 2 -> int cap:int policy:str\n\
 : regex_cache_clear 0 -> int\n\
 : regex_cache_stats 0 -> str\n".to_string());
+        }
+        if module == "dict" {
+            return Ok("@ffi\n\
+: new 0 -> handle\n\
+: len 1 -> int d:handle\n\
+: has 2 -> bool d:handle key:str\n\
+: remove 2 -> bool d:handle key:str\n\
+: clear 1 -> int d:handle\n\
+: key_at 2 -> str d:handle idx:int\n\
+: set_int 3 -> int d:handle key:str val:int\n\
+: get_int 2 -> int d:handle key:str\n\
+: get_int_or 3 -> int d:handle key:str fb:int\n\
+: set_money 3 -> int d:handle key:str val:money\n\
+: get_money 2 -> money d:handle key:str\n\
+: get_money_or 3 -> money d:handle key:str fb:money\n\
+: set_float 3 -> int d:handle key:str val:f64\n\
+: get_float 2 -> f64 d:handle key:str\n\
+: get_float_or 3 -> f64 d:handle key:str fb:f64\n\
+: set_str 3 -> int d:handle key:str val:str\n\
+: get_str 2 -> str d:handle key:str\n\
+: get_str_or 3 -> str d:handle key:str fb:str\n\
+: set_bytes 3 -> int d:handle key:str val:bytes\n\
+: get_bytes 2 -> bytes d:handle key:str\n".to_string());
         }
         if module == "bytes" {
             // core-bytes. Return types determine ownership deterministically via returns_ptr().
@@ -105,6 +197,7 @@ impl SignatureResolver for FsSignatureResolver {
 : slice 3 -> bytes b:bytes off:int len:int\n\
 : concat 2 -> bytes a:bytes b:bytes\n\
 : eq 2 -> bool a:bytes b:bytes\n\
+: cmp 2 -> int a:bytes b:bytes\n\
 : find 2 -> int hay:bytes needle:bytes\n\
 : rfind 2 -> int hay:bytes needle:bytes\n\
 : b64url 1 -> str b:bytes\n\
@@ -255,18 +348,18 @@ pub fn parse_signature_detailed(content: &str) -> Result<Signature, (String, Str
             funcs.push((parts[0].to_string(), arity));
             params.insert(parts[0].to_string(), param_types);
             returns.insert(parts[0].to_string(), rt);
-        } else if line.starts_with('#') {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() < 2 {
+        } else if let Some(rest) = line.strip_prefix('#') {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.is_empty() {
                 return Err((
                     "E022".to_string(),
                     format!("malformed shape interface entry '{}'", line),
                 ));
             }
-            let name = parts[1].to_string();
-            let mut fields = Vec::new();
+            let name = parts[0].to_string();
+            let mut fields: Vec<String> = Vec::new();
             let mut types = Vec::new();
-            for p in &parts[2..] {
+            for p in &parts[1..] {
                 let Some((f, t)) = p.split_once(':') else {
                     return Err((
                         "E022".to_string(),
@@ -279,6 +372,12 @@ pub fn parse_signature_detailed(content: &str) -> Result<Signature, (String, Str
                         format!("interface field '{}:{}' on '{}' has unknown type", f, t, name),
                     ));
                 };
+                if fields.iter().any(|existing| existing == f) {
+                    return Err((
+                        "E023".to_string(),
+                        format!("interface shape '{}' declares field '{}' twice", name, f),
+                    ));
+                }
                 fields.push(f.to_string());
                 types.push(ft);
             }
@@ -331,7 +430,7 @@ mod tests {
     #[test]
     fn resolves_builtin_modules_and_missing_module_e017() {
         let r = FsSignatureResolver;
-        for m in ["io", "http", "db", "json", "file", "crypto", "cms", "num", "err", "bytes"] {
+        for m in ["io", "args", "http", "db", "json", "file", "crypto", "cms", "num", "err", "str", "dict", "bytes"] {
             let src = r.resolve(m, &[], "test.llm").unwrap();
             let sig = parse_signature(&src).unwrap();
             assert!(sig.ffi);

@@ -2,6 +2,55 @@
 
 All notable changes to llmlang. Versions follow [SemVer](https://semver.org/) (see `docs/design/release-and-soak.md`); entries are grouped by kind, newest release first. Commit hashes point at the change itself.
 
+## [2.1.0] - 2026-12-28
+
+### Added
+- **Growable shapes (`A <inst>`) (#76).** Replaced unused `flags`/`_pad` fields in the 32-byte `LlmSoaPrefix` with `capacity: u64` and added `llm_soa_append` with O(1) fast path and geometric doubling with atomic OOM rollback. `sl` tracks rows in use separately from capacity; borrowed `G` cells stay valid across growth; captured-shape `A` inside `par`/`fan` fails with `E032`.
+- **Inclusive & inequality comparisons (`ge`, `le`, `ne`) (#64).** Added `ge`, `le`, and `ne` across `int`, `money`, and `f64` (ordered IEEE 754 `oge`/`ole`, `une` for `NaN`), plus `str`/`json` and `bytes` for `ne`, keeping `eq` unreserved.
+- **2-operand guard (`?! cond body`) (#71).** Added `?!` desugaring to `? cond body 0` for early-return guards without a dummy trailing `0`.
+- **Optional expression grouping (`[ expr ]`) (#82).** Added `[` / `]` single-expression grouping (no codegen effect) reporting `E001` at the group boundary for empty `[]`, missing operands, or extra tokens.
+- **Row-0 shape access (`x.f` / `S x.f val`) (#69).** Added shorthand for row-0 `G`/`S` access with identical `E007`/`E024`/`E032` checking.
+- **Optional `@N` call arity (#68).** Added `pre_scan_local_fns`, `imported_fn_arities`, and callback-aware `parse_fn_ref_box` so known functions in scope can be called without `@N` (including forward references and 0-arg calls) while keeping callback refs, local shadowing, and explicit `@N` arity checks (`E024`).
+- **`///` doc comments & CLI tooling (#66).** Added `src/compiler/docs.rs` (`extract_triple_slash_doc`, `extract_leading_doc`, `extract_file_doc`, `strip_doc_comments`, `extract_module_docs_json`), `.llmi` doc emission in `--emit-sig`, `///` precedence in `llm-mcp`, and `llmlang docs <file>` / `llmlang strip-docs <file>` subcommands.
+- **Split plain-text specs & embedded `llm-mcp` resources (#78, #79, #80, #81).** Moved runtime internals and `LLM_*` limits to `docs/runtime-internals.md`, split `LLM_SPEC.md` into core + `docs/spec/{http,databases,concurrency}.md`, added `scripts/gen-plain-spec.py` (+ `--check` in CI and `stability_contract.rs`), added §7 Common Mistakes (wrong vs right), updated examples to prefer bare-name borrows (#67), and embedded all plain-text spec fragments and runtime internals as `llm-mcp` resources.
+
+### Fixed
+- **Test binary cache eviction (#65).** Added LRU/mtime eviction (`LLM_TEST_CACHE_MAX_BYTES=256 MiB`, `LLM_TEST_CACHE_MAX_ENTRIES=64`), stale `.staging-*` reaping, and cache-dir hints on link failure.
+- **C runtime `io.c`/`file.c` bounds & handle validation (#61).** Fixed `llm_read` exact `LLM_IO_MAX_LINE` off-by-one and validated handles with `llm_rt_header`.
+- **`lib/bytes` strict base64 & streaming `read_file` (#62).** Rejected >2 `=` pad bytes and unaligned padded lengths; streamed `bytes_read_file` with error propagation and support for 0-byte virtual files (`/proc/*`).
+- **Codegen leaks & unwind gaps (#60).** Skipped `llm_dup` before `@ffi` `map`/`flt` callbacks, emitted `llm_otel_exit_span()` in unwind cleanup landing pads, and added `flt_dst_underflow` check for impure predicates.
+- **Parser, lexer, `.llmi`, pretty-printer, & HIR validation (#57, #58, #59, #63).** Parsed `.llmi` `#Name` without space and rejected duplicate fields (`E023`); unmangled `mod_Shape`, escaped strings in `ju`/`jn`/`map`/`pmap`, and rejected lowercase shapes; rejected overflow floats (`E001`), reserved keywords with `:type` (`E002`), duplicate params (`E023`), and duplicate imported shapes (`E028`); rejected `f64` bitwise/`?` conditions (`E024`), propagated `Never` in `?`, and checked expanded template return types (`E024`).
+
+## [2.0.8] - 2026-12-28
+
+### Added
+- **Read-only parameter refcount elision & inline `I bytes at` (#77).** Elided `llm_dup`/`llm_drop` on read-only refcounted parameters in private functions and inlined `bytes_at` on typed `bytes` operands as a bounds-checked byte load.
+- **Keyed map (`I dict`) (#74).** Added O(1) insertion-ordered hash map (`str` -> `int`/`money`/`f64`/`str`/`bytes`) backed by safe `HandleType<Mutex<DictInner>>` handles with auto-drop and panic-unwind safety.
+- **Grouped imports & stdlib string/bytes helpers (#70, #73, #75).** Allowed multiple symbols per `I mod sym1 sym2 ...` line; added `cmp` to `I str` and `I bytes`, plus `trim`, `trim_left`, `trim_right`, `repeat`, `pad_left`, `pad_right`, and `rfind` to `I str`, and `I json keys`.
+- **Documented `N` zero-initialization (#72).**
+
+## [2.0.7] - 2026-12-28
+
+### Fixed
+- **Self-hosted test suite cleanup uncovered by `E001`.** Fixed 11 existing test files (`float_ffi_money_test`, `typed_params_test`, `str_eq_test`, `structured_fan_pmap_test`, `structured_par_test`, `typed_channels_test`, `leak/structured_concurrency_leak`, and the 4 `http_*_test` suites) that contained missing `.` sequence operators, dangling extra literals, or pre-2.0 import arities previously masked by silent top-level expression dropping.
+
+## [2.0.6] - 2026-12-28
+
+### Fixed
+- **Reject stray trailing tokens at module top level (`E001`).** `parse_module` and `lower_module` now reject non-declaration top-level expressions (such as trailing tokens after a function body like `+ $ n 1 7 8 $ n`) with `E001` at the exact source line instead of silently dropping them.
+- **`ju` unpacks ordinary JSON objects and row arrays, and reports errors.** `llm_unpack` now accepts single JSON objects (`{"Path":"a"}`, `jpo` format) and arrays of row objects (`[{"Path":"a"}]`, `jpa` format) in addition to columnar SoA (`jp`), and sets `I err code = 400` on empty/unmatched/invalid inputs instead of silently returning `0`.
+
+## [2.0.5] - 2026-12-28
+
+### Added
+- **Complete `I json` getters, scalar extractors, and object key iteration.** Added object getters/predicates (`get`, `get_bool`, `get_money`, `has`, `is_null`), node-level extractors for primitive arrays and root scalars (`type_of`, `as_int`, `as_float`, `as_bool`, `as_money`, `as_str`), and deterministic object key iteration (`obj_len`, `obj_key`), with consistent `I err` signaling (`404` missing key, `400` type/handle/index error, cleared on success).
+
+## [2.0.4] - 2026-12-27
+
+### Added
+- **Native command-line arguments (`I args`).** Captured OS `argc`/`argv` in zero-parameter `main` via `llm_args_init` and added a native, refcounted, zero-global-state `args` module supporting direct `argv` access (`count`, `get`, `program`), iterative `getopt`/`getopt_long` parsing (`parser`, `parser_from`, `add_arg`, `add_opt`, `next`, `value`, `opt`), and declarative one-shot parsing (`parse`, `has`, `opt_count`, `get_opt`, `get_opt_or`, `pos_count`, `pos`).
+- **Directory listings and filesystem entry management (`I io`).** Expanded `io` with streaming directory cursors (`dir_open`, `dir_next`, `dir_close`, `entry_name`, `entry_path`, `entry_type`, `entry_is_dir`, `entry_is_file`, `entry_is_symlink`, `entry_size`, `entry_mtime`) and path/entry routines (`mkdir`, `mkdir_all`, `rmdir`, `remove`, `rename`, `exists`, `is_dir`, `is_file`, `is_symlink`, `file_size`, `file_mtime`, `cwd`, `chdir`), with TAI64 timestamps and HTTP-style `I err` status mapping.
+
 ## [2.0.3] - 2026-12-23
 
 ### Fixed

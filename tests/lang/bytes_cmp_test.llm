@@ -1,0 +1,17 @@
+// Prompt: Write an llmlang test using grouped bytes imports (from_str, from_hex, cmp) to verify unsigned 3-way bytes comparison across empty values, prefixes, and bytes above 127.
+I bytes from_str from_hex cmp
+I err code
+
+// Prompt: Verify bytes cmp ordering and error state, returning 0 on success.
+: main:int
+    L b_lo @1 from_hex "7f"
+    L b_hi @1 from_hex "80"
+    L b_pre @1 from_hex "80ff"
+    L b_empty @1 from_str ""
+    . ? = @2 cmp $ b_lo $ b_hi -1 0 ! "bytes cmp 0x7f < 0x80"
+    . ? = @2 cmp $ b_hi $ b_lo 1 0 ! "bytes cmp 0x80 > 0x7f"
+    . ? = @2 cmp $ b_hi $ b_pre -1 0 ! "bytes cmp prefix"
+    . ? = @2 cmp $ b_pre $ b_hi 1 0 ! "bytes cmp longer"
+    . ? = @2 cmp $ b_empty $ b_empty 0 0 ! "bytes cmp empty"
+    . ? = @2 cmp $ b_empty $ b_lo -1 0 ! "bytes cmp empty < non-empty"
+    ? = @0 code 0 0 ! "expected clean error state"

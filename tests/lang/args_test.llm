@@ -1,0 +1,162 @@
+// Prompt: Write an llmlang test verifying the native args library: direct argv access (count, program, get), live process argv parsing (parser), iterative getopt-style parsing (parser_from, add_opt, add_arg, next, value, opt), one-shot parsing (parse, has, opt_count, get_opt, get_opt_or, pos_count, pos), multiline argument injection, and error reporting via I err code.
+I args count
+I args get
+I args program
+I args parser
+I args parser_from
+I args add_arg
+I args add_opt
+I args next
+I args value
+I args opt
+I args parse
+I args has
+I args opt_count
+I args get_opt
+I args get_opt_or
+I args pos_count
+I args pos
+I err code
+
+// Prompt: Iteratively consume all options from parser p, accumulating verbose flag count and verifying -o value.
+: walk_opts:int p:handle v_acc:int
+    L tok @1 next $ p
+    ? = $ tok ""
+        $ v_acc
+        match $ tok 2
+            "v" @2 walk_opts $ p + $ v_acc 1
+            "o" . ? = @1 value $ p "out.bin"
+                    0
+                    ! "iterative -o value mismatch"
+                  @2 walk_opts $ p $ v_acc
+            ! sc "unexpected option: " $ tok
+
+// Prompt: When invoked with live CLI arguments (-vv --port=8080 -- --lit pos1), verify process argv parsing end-to-end.
+: check_live_cli:int live:handle
+    . ? = @2 opt_count $ live "v" 2
+        0
+        ! "live argv expected -vv count 2"
+    . ? = @2 get_opt $ live "port" "8080"
+        0
+        ! "live argv expected --port=8080"
+    . ? = @1 pos_count $ live 2
+        0
+        ! "live argv expected 2 positionals"
+    . ? = @2 pos $ live 0 "--lit"
+        0
+        ! "live argv pos 0 mismatch"
+    ? = @2 pos $ live 1 "pos1"
+        0
+        ! "live argv pos 1 mismatch"
+
+// Prompt: Verify direct argv access, live CLI parsing, iterative getopt parsing, lossless add_arg, declarative one-shot parsing, and error handling.
+: main:int
+    // 1. Direct argv access
+    . ? gt @0 count 0
+        0
+        ! "args count must be > 0"
+    L prog @0 program
+    . ? gt sl $ prog 0
+        0
+        ! "args program must be non-empty"
+    L arg0 @1 get 0
+    . ? = $ arg0 $ prog
+        0
+        ! "args get 0 must match program"
+    L oob @1 get 9999
+    . ? = @0 code 400
+        0
+        ! "args get out of bounds must set error 400"
+
+    // 1b. Live process argv via parser (0-arg under default llm-test; full check when CLI args passed)
+    L live @1 parser "v"
+    . @4 add_opt $ live "p" "port" 1
+    . ? @1 parse $ live
+        0
+        ! "live process argv parse failed"
+    . ? gt @0 count 1
+        @1 check_live_cli $ live
+        0
+
+    // 2. Iterative getopt loop (bundled flags, attached arg, -- end-of-options)
+    L iter @2 parser_from "vo:" "-vv\n-oout.bin\nfirst\n--\n--literal"
+    L v_total @2 walk_opts $ iter 0
+    . ? = $ v_total 2
+        0
+        ! "expected 2 -v flags in iterative mode"
+    . ? = @1 pos_count $ iter 2
+        0
+        ! "expected 2 positionals in iterative mode"
+    . ? = @2 pos $ iter 0 "first"
+        0
+        ! "pos 0 mismatch"
+    . ? = @2 pos $ iter 1 "--literal"
+        0
+        ! "pos 1 after -- mismatch"
+
+    // 3. One-shot declarative mode with short + long aliases
+    L p @2 parser_from "" "-vv\n--verbose\n--port=9090\nalpha\nbeta"
+    . @4 add_opt $ p "v" "verbose" 0
+    . @4 add_opt $ p "p" "port" 1
+    . @4 add_opt $ p "h" "host" 1
+    . ? @1 parse $ p
+        0
+        ! "one-shot parse failed"
+    . ? @2 has $ p "verbose"
+        0
+        ! "expected verbose flag"
+    . ? = @2 opt_count $ p "v" 3
+        0
+        ! "expected verbose count 3"
+    . ? = @2 get_opt $ p "p" "9090"
+        0
+        ! "expected port 9090"
+    . ? = @3 get_opt_or $ p "host" "localhost" "localhost"
+        0
+        ! "expected fallback host localhost"
+    . ? = @1 pos_count $ p 2
+        0
+        ! "expected 2 positionals in one-shot mode"
+    . ? = @2 pos $ p 0 "alpha"
+        0
+        ! "one-shot pos 0 mismatch"
+    . ? = @2 pos $ p 1 "beta"
+        0
+        ! "one-shot pos 1 mismatch"
+
+    // 3b. Lossless add_arg injection (embedded newlines and empty string)
+    L ml @2 parser_from "" ""
+    . @4 add_opt $ ml "q" "query" 1
+    . @2 add_arg $ ml "--query"
+    . @2 add_arg $ ml "SELECT 1\nFROM dual"
+    . @2 add_arg $ ml "pos\nline"
+    . ? @1 parse $ ml
+        0
+        ! "multiline add_arg parse failed"
+    . ? = @2 get_opt $ ml "query" "SELECT 1\nFROM dual"
+        0
+        ! "multiline option value mismatch"
+    . ? = @2 pos $ ml 0 "pos\nline"
+        0
+        ! "multiline positional mismatch"
+
+    // 4. Error handling on unknown option and missing required arg
+    L bad @2 parser_from "o:" "--nope"
+    . ? = @1 parse $ bad 0
+        0
+        ! "unknown option should fail parse"
+    . ? = @0 code 400
+        0
+        ! "unknown option should set error 400"
+    . ? = @1 opt $ bad "--nope"
+        0
+        ! "offending option should be --nope"
+
+    L miss @2 parser_from "o:" "-o"
+    L mtok @1 next $ miss
+    . ? = $ mtok ":"
+        0
+        ! "missing required arg should return :"
+    ? = @0 code 400
+        0
+        ! "missing required arg should set error 400"

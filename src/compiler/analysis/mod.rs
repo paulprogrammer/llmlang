@@ -1,5 +1,6 @@
 pub mod concurrency;
 pub mod db_helpers;
+pub mod readonly;
 pub mod sql_params;
 pub mod verify;
 
@@ -132,6 +133,7 @@ impl Expr {
                 idx.collect_calls(calls);
                 val.collect_calls(calls);
             }
+            Expr::Append(inst) => inst.collect_calls(calls),
             Expr::Sub(s, b, l) | Expr::Split(s, b, l) => { s.collect_calls(calls); b.collect_calls(calls); l.collect_calls(calls); }
             Expr::HttpClient(method, url, body) => { method.collect_calls(calls); url.collect_calls(calls); body.collect_calls(calls); }
             Expr::HttpServer(op, arg) => { op.collect_calls(calls); arg.collect_calls(calls); }
@@ -257,6 +259,10 @@ impl Expr {
                 inst.collect_fingerprint(s);
                 idx.collect_fingerprint(s);
                 val.collect_fingerprint(s);
+            }
+            Expr::Append(inst) => {
+                s.push_str("A");
+                inst.collect_fingerprint(s);
             }
             Expr::Define(_, params, body, _, _) => {
                 s.push_str(":");

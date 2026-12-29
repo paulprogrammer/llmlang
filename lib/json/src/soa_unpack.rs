@@ -1,8 +1,8 @@
 use llm_rt_sys as rt;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::ffi::{c_char, c_long};
 
-use crate::money::{money_parse, parse_fields, FieldType};
+use crate::money::{parse_fields, value_to_money, FieldType};
 
 // ------------------------------------------------------------ unpack (ju)
 
@@ -15,53 +15,6 @@ fn json_kind_name(v: &Value) -> &'static str {
         Value::Object(_) => "an object",
         Value::Null => "null",
     }
-}
-
-fn normalize_money_sci(s: &str) -> Option<String> {
-    let (mant, exp_str) = s.split_once(['e', 'E'])?;
-    let exp: i32 = exp_str.parse().ok()?;
-    if !(-30..=30).contains(&exp) {
-        return None;
-    }
-    let (neg, unsigned) = match mant.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, mant.strip_prefix('+').unwrap_or(mant)),
-    };
-    let (int_part, frac_part) = match unsigned.split_once('.') {
-        Some((i, f)) => (i, f),
-        None => (unsigned, ""),
-    };
-    if int_part.is_empty() && frac_part.is_empty() {
-        return None;
-    }
-    if !int_part.bytes().all(|b| b.is_ascii_digit())
-        || !frac_part.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
-    digits.push_str(int_part);
-    digits.push_str(frac_part);
-    let dec_pos = int_part.len() as i32 + exp;
-    let mut out = if neg { String::from("-") } else { String::new() };
-    if dec_pos <= 0 {
-        out.push_str("0.");
-        for _ in 0..(-dec_pos) {
-            out.push('0');
-        }
-        out.push_str(&digits);
-    } else if (dec_pos as usize) >= digits.len() {
-        out.push_str(&digits);
-        for _ in 0..(dec_pos as usize - digits.len()) {
-            out.push('0');
-        }
-    } else {
-        let split = dec_pos as usize;
-        out.push_str(&digits[..split]);
-        out.push('.');
-        out.push_str(&digits[split..]);
-    }
-    Some(out)
 }
 
 pub(crate) fn unpack_cell(
@@ -93,21 +46,8 @@ pub(crate) fn unpack_cell(
             }
         }
         FieldType::Money => {
-            if let Value::Number(n) = item {
-                let raw = n.to_string();
-                if let Some(v) = money_parse(&raw) {
-                    return Ok((v as c_long, false));
-                }
-                if let Some(norm) = normalize_money_sci(&raw) {
-                    if let Some(v) = money_parse(&norm) {
-                        return Ok((v as c_long, false));
-                    }
-                }
-            }
-            if let Value::String(s) = item {
-                if let Some(v) = money_parse(s) {
-                    return Ok((v as c_long, false));
-                }
+            if let Some(v) = value_to_money(item) {
+                return Ok((v as c_long, false));
             }
         }
         FieldType::F64 => {
@@ -154,29 +94,125 @@ pub(crate) fn unpack_cell(
     ))
 }
 
+fn unpack_row_array(rows: &[Value], fields: &[(&str, FieldType)], col_types: &[u8]) -> i64 {
+    if rows.is_empty() {
+        rt::set_error(400, "ju: empty JSON array");
+        return 0;
+    }
+    let Some(mut soa) = rt::SoaBuilder::new(col_types, rows.len()) else {
+        rt::set_error(500, "ju: allocation failed");
+        return 0;
+    };
+    for (j, row_val) in rows.iter().enumerate() {
+        let Some(obj) = row_val.as_object() else {
+            rt::set_error(
+                400,
+                &format!("ju: row {} must be an object, got {}", j, json_kind_name(row_val)),
+            );
+            return 0;
+        };
+        for (i, &(name, ty)) in fields.iter().enumerate() {
+            match unpack_cell(ty, name, obj.get(name)) {
+                Ok((val, _owned)) => soa.set(i, j, val),
+                Err(msg) => {
+                    rt::set_error(400, &msg);
+                    return 0;
+                }
+            }
+        }
+    }
+    let instance = soa.finish();
+    rt::clear_error();
+    instance as i64
+}
+
+fn unpack_columnar_object(
+    map: &Map<String, Value>,
+    fields: &[(&str, FieldType)],
+    col_types: &[u8],
+) -> i64 {
+    let count = fields
+        .iter()
+        .find_map(|&(name, _)| map.get(name).and_then(|v| v.as_array()))
+        .map(|a| a.len())
+        .unwrap_or(0);
+    if count == 0 {
+        rt::set_error(400, "ju: empty column array");
+        return 0;
+    }
+    let Some(mut soa) = rt::SoaBuilder::new(col_types, count) else {
+        rt::set_error(500, "ju: allocation failed");
+        return 0;
+    };
+    for (i, &(name, ty)) in fields.iter().enumerate() {
+        let Some(val) = map.get(name) else {
+            continue;
+        };
+        let Some(arr) = val.as_array() else {
+            rt::set_error(
+                400,
+                &format!(
+                    "ju: columnar field '{}' must be an array, got {}",
+                    name,
+                    json_kind_name(val)
+                ),
+            );
+            return 0;
+        };
+        for j in 0..count {
+            match unpack_cell(ty, name, arr.get(j)) {
+                Ok((cell, _owned)) => soa.set(i, j, cell),
+                Err(msg) => {
+                    rt::set_error(400, &msg);
+                    return 0;
+                }
+            }
+        }
+    }
+    let instance = soa.finish();
+    rt::clear_error();
+    instance as i64
+}
+
+fn unpack_single_object(
+    map: &Map<String, Value>,
+    fields: &[(&str, FieldType)],
+    col_types: &[u8],
+) -> i64 {
+    let Some(mut soa) = rt::SoaBuilder::new(col_types, 1) else {
+        rt::set_error(500, "ju: allocation failed");
+        return 0;
+    };
+    for (i, &(name, ty)) in fields.iter().enumerate() {
+        match unpack_cell(ty, name, map.get(name)) {
+            Ok((cell, _owned)) => soa.set(i, 0, cell),
+            Err(msg) => {
+                rt::set_error(400, &msg);
+                return 0;
+            }
+        }
+    }
+    let instance = soa.finish();
+    rt::clear_error();
+    instance as i64
+}
+
 #[no_mangle]
 pub extern "C" fn llm_unpack(json: *const c_char, fields_csv: *const c_char) -> c_long {
     rt::guard("llm_unpack", 0, || {
         let Some(csv) = rt::arg_cstr_string(fields_csv as i64) else {
+            rt::set_error(400, "ju: invalid field schema");
             return 0;
         };
         let Some(root) = rt::with_arg_cstr_str(json as i64, |s| serde_json::from_str::<Value>(s).ok())
             .flatten()
         else {
-            if !json.is_null() {
-                rt::set_error(400, "ju: not valid JSON");
-            }
+            rt::set_error(400, "ju: not valid JSON");
             return 0;
         };
         let fields = parse_fields(&csv);
-
-        let count = fields
-            .first()
-            .and_then(|&(name, _)| root.get(name))
-            .and_then(|v| v.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0);
-        if count == 0 {
+        if fields.is_empty() {
+            rt::set_error(400, "ju: shape has no fields");
             return 0;
         }
 
@@ -189,37 +225,50 @@ pub extern "C" fn llm_unpack(json: *const c_char, fields_csv: *const c_char) -> 
                 _ => rt::SOA_COL_INT,
             })
             .collect();
-        let Some(mut soa) = rt::SoaBuilder::new(&col_types, count) else {
-            return 0;
-        };
-        let mut err_msg: Option<String> = None;
 
-        'outer: for (i, &(name, ty)) in fields.iter().enumerate() {
-            let Some(arr) = root.get(name).and_then(|v| v.as_array()) else {
-                continue;
-            };
-            for j in 0..count {
-                match unpack_cell(ty, name, arr.get(j)) {
-                    Ok((val, _owned)) => {
-                        soa.set(i, j, val);
-                    }
-                    Err(msg) => {
-                        err_msg = Some(msg);
-                        break 'outer;
+        match &root {
+            Value::Array(rows) => unpack_row_array(rows, &fields, &col_types),
+            Value::Object(map) => {
+                let mut any_present = false;
+                let mut any_non_json_present = false;
+                let mut all_non_json_arrays = true;
+                for &(name, ty) in &fields {
+                    if let Some(v) = map.get(name) {
+                        any_present = true;
+                        if ty != FieldType::Json {
+                            any_non_json_present = true;
+                            if !v.is_array() {
+                                all_non_json_arrays = false;
+                            }
+                        }
                     }
                 }
+                if !any_present {
+                    rt::set_error(400, "ju: JSON object has none of the expected shape fields");
+                    return 0;
+                }
+                let is_columnar = if any_non_json_present {
+                    all_non_json_arrays
+                } else {
+                    fields
+                        .iter()
+                        .find_map(|&(name, _)| map.get(name))
+                        .is_some_and(|v| v.is_array())
+                };
+                if is_columnar {
+                    unpack_columnar_object(map, &fields, &col_types)
+                } else {
+                    unpack_single_object(map, &fields, &col_types)
+                }
+            }
+            other => {
+                rt::set_error(
+                    400,
+                    &format!("ju: expected JSON object or array, got {}", json_kind_name(other)),
+                );
+                0
             }
         }
-
-        if let Some(msg) = err_msg {
-            // `soa` drops here and frees all populated cells, columns, and prefix.
-            rt::set_error(400, &msg);
-            return 0;
-        }
-
-        let instance = soa.finish();
-        rt::clear_error();
-        instance as i64
     }) as c_long
 }
 
@@ -253,5 +302,57 @@ mod tests {
         assert!(unpack_cell(FieldType::Int, "n", Some(&u64_2_63)).is_err());
         let f64_2_63: Value = serde_json::from_str("9223372036854775808.0").unwrap();
         assert!(unpack_cell(FieldType::Int, "n", Some(&f64_2_63)).is_err());
+    }
+
+    #[test]
+    fn unpack_supports_single_object_row_array_and_sets_errors() {
+        let schema = rt::new_string("Path:str,Size:int");
+        let read_cell_str = |inst: i64, col: usize, row: usize| -> String {
+            unsafe {
+                let p = inst as *const i64;
+                let col_ptr = *p.add(1 + col) as *const i64;
+                let cell = *col_ptr.add(row);
+                rt::with_arg_cstr_str(cell, |s| s.to_string()).unwrap_or_default()
+            }
+        };
+        let read_cell_int = |inst: i64, col: usize, row: usize| -> i64 {
+            unsafe {
+                let p = inst as *const i64;
+                let col_ptr = *p.add(1 + col) as *const i64;
+                *col_ptr.add(row)
+            }
+        };
+        let row_count = |inst: i64| -> i64 { unsafe { *(inst as *const i64) } };
+
+        let single_j = rt::new_string(r#"{"Path":"a"}"#);
+        let inst = llm_unpack(single_j as *const c_char, schema as *const c_char) as i64;
+        assert_ne!(inst, 0);
+        assert_eq!(rt::error_code(), 0);
+        assert_eq!(row_count(inst), 1);
+        assert_eq!(read_cell_str(inst, 0, 0), "a");
+        assert_eq!(read_cell_int(inst, 1, 0), 0);
+        rt::drop_value(inst);
+        rt::drop_value(single_j);
+
+        let arr_j = rt::new_string(r#"[{"Path":"a","Size":10},{"Path":"b","Size":20}]"#);
+        let inst2 = llm_unpack(arr_j as *const c_char, schema as *const c_char) as i64;
+        assert_ne!(inst2, 0);
+        assert_eq!(rt::error_code(), 0);
+        assert_eq!(row_count(inst2), 2);
+        assert_eq!(read_cell_str(inst2, 0, 1), "b");
+        assert_eq!(read_cell_int(inst2, 1, 1), 20);
+        rt::drop_value(inst2);
+        rt::drop_value(arr_j);
+
+        for bad in ["{}", "[]", r#"{"Other":"x"}"#, "42", r#"{"Path":123}"#, r#"[{"Path":"a"},99]"#] {
+            let s = rt::new_string(bad);
+            rt::clear_error();
+            let r = llm_unpack(s as *const c_char, schema as *const c_char);
+            assert_eq!(r, 0, "expected 0 for {}", bad);
+            assert_eq!(rt::error_code(), 400, "expected error 400 for {}", bad);
+            rt::drop_value(s);
+        }
+
+        rt::drop_value(schema);
     }
 }

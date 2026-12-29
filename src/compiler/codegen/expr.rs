@@ -244,6 +244,27 @@ impl<'ctx> CodeGen<'ctx> {
                             .unwrap();
                         Ok(Some(self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into()))
                     }
+                    Token::Ge => {
+                        let cmp = self
+                            .builder
+                            .build_int_compare(inkwell::IntPredicate::SGE, l, r, "ge")
+                            .unwrap();
+                        Ok(Some(self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into()))
+                    }
+                    Token::Le => {
+                        let cmp = self
+                            .builder
+                            .build_int_compare(inkwell::IntPredicate::SLE, l, r, "le")
+                            .unwrap();
+                        Ok(Some(self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into()))
+                    }
+                    Token::Ne => {
+                        let cmp = self
+                            .builder
+                            .build_int_compare(inkwell::IntPredicate::NE, l, r, "ne")
+                            .unwrap();
+                        Ok(Some(self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into()))
+                    }
                     Token::BitAnd => Ok(Some(self.builder.build_and(l, r, "and").unwrap().into())),
                     Token::BitOr => Ok(Some(self.builder.build_or(l, r, "or").unwrap().into())),
                     Token::BitXor => Ok(Some(self.builder.build_xor(l, r, "xor").unwrap().into())),
@@ -276,6 +297,27 @@ impl<'ctx> CodeGen<'ctx> {
                         let cmp = self
                             .builder
                             .build_float_compare(inkwell::FloatPredicate::OGT, l, r, "fgt")
+                            .unwrap();
+                        Ok(Some(self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into()))
+                    }
+                    Token::Ge => {
+                        let cmp = self
+                            .builder
+                            .build_float_compare(inkwell::FloatPredicate::OGE, l, r, "fge")
+                            .unwrap();
+                        Ok(Some(self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into()))
+                    }
+                    Token::Le => {
+                        let cmp = self
+                            .builder
+                            .build_float_compare(inkwell::FloatPredicate::OLE, l, r, "fle")
+                            .unwrap();
+                        Ok(Some(self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into()))
+                    }
+                    Token::Ne => {
+                        let cmp = self
+                            .builder
+                            .build_float_compare(inkwell::FloatPredicate::UNE, l, r, "fne")
                             .unwrap();
                         Ok(Some(self.builder.build_int_z_extend(cmp, i64_ty, "zext").unwrap().into()))
                     }
@@ -528,6 +570,50 @@ impl<'ctx> CodeGen<'ctx> {
                 }
                 Ok(Some(v))
             }
+            HirRvalue::SoaAppend { inst, unwind_drops } => {
+                let ptr_int = self.as_int(self.local_val(locals, *inst)?)?;
+                let is_null = self
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::EQ,
+                        ptr_int,
+                        i64_ty.const_int(0, false),
+                        "a_null",
+                    )
+                    .unwrap();
+                self.emit_panic_if(is_null, "SoA null shape dereference", unwind_drops, locals, &[]);
+                let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+                let struct_ptr = self
+                    .builder
+                    .build_int_to_ptr(ptr_int, ptr_ty, "struct_ptr")
+                    .unwrap();
+                let append_fn = self.get_or_add_external_fn(
+                    "llm_soa_append",
+                    i64_ty.fn_type(&[ptr_ty.into()], false),
+                );
+                let call = self
+                    .builder
+                    .build_call(append_fn, &[struct_ptr.into()], "append_idx")
+                    .unwrap();
+                let res = self.as_int(self.get_call_res(call)?)?;
+                let failed = self
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::SLT,
+                        res,
+                        i64_ty.const_int(0, false),
+                        "a_fail",
+                    )
+                    .unwrap();
+                self.emit_panic_if(
+                    failed,
+                    "SoA append failed (invalid shape or out of memory)",
+                    unwind_drops,
+                    locals,
+                    &[],
+                );
+                Ok(Some(res.into()))
+            }
             HirRvalue::SoaMap {
                 inst,
                 col_types,
@@ -560,6 +646,82 @@ impl<'ctx> CodeGen<'ctx> {
                 is_ffi,
                 unwind_drops,
             } => {
+                // Inline `I bytes at` (#77): LlmBytes layout is `[len: i64][data: u8[]]`.
+                // Statically typed `bytes` operand becomes a bounds check + single byte load.
+                if *is_ffi && callee == "bytes_at" && args.len() == 2 {
+                    let b_val = self.as_int(self.local_val(locals, args[0])?)?;
+                    let idx_val = self.as_int(self.local_val(locals, args[1])?)?;
+                    let zero = i64_ty.const_int(0, false);
+                    let neg_one = i64_ty.const_int((-1i64) as u64, true);
+                    let parent_func = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                    let check_bb = self.context.append_basic_block(parent_func, "bytes_at_check");
+                    let load_bb = self.context.append_basic_block(parent_func, "bytes_at_load");
+                    let oob_bb = self.context.append_basic_block(parent_func, "bytes_at_oob");
+                    let done_bb = self.context.append_basic_block(parent_func, "bytes_at_done");
+
+                    let non_null = self
+                        .builder
+                        .build_int_compare(inkwell::IntPredicate::NE, b_val, zero, "b_nn")
+                        .unwrap();
+                    let non_neg = self
+                        .builder
+                        .build_int_compare(inkwell::IntPredicate::SGE, idx_val, zero, "idx_ge0")
+                        .unwrap();
+                    let pre_ok = self.builder.build_and(non_null, non_neg, "pre_ok").unwrap();
+                    self.builder
+                        .build_conditional_branch(pre_ok, check_bb, oob_bb)
+                        .unwrap();
+
+                    self.builder.position_at_end(check_bb);
+                    let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+                    let b_ptr = self
+                        .builder
+                        .build_int_to_ptr(b_val, ptr_ty, "b_ptr")
+                        .unwrap();
+                    let len_val = self
+                        .builder
+                        .build_load(i64_ty, b_ptr, "b_len")
+                        .unwrap()
+                        .into_int_value();
+                    let in_bounds = self
+                        .builder
+                        .build_int_compare(inkwell::IntPredicate::ULT, idx_val, len_val, "in_b")
+                        .unwrap();
+                    self.builder
+                        .build_conditional_branch(in_bounds, load_bb, oob_bb)
+                        .unwrap();
+
+                    self.builder.position_at_end(load_bb);
+                    let data_off = self
+                        .builder
+                        .build_int_add(idx_val, i64_ty.const_int(8, false), "data_off")
+                        .unwrap();
+                    let byte_ptr = self.build_gep_elem(
+                        self.context.i8_type().into(),
+                        b_ptr,
+                        data_off,
+                        "byte_ptr",
+                    );
+                    let byte_u8 = self
+                        .builder
+                        .build_load(self.context.i8_type(), byte_ptr, "byte_u8")
+                        .unwrap()
+                        .into_int_value();
+                    let byte_i64 = self
+                        .builder
+                        .build_int_z_extend(byte_u8, i64_ty, "byte_i64")
+                        .unwrap();
+                    self.builder.build_unconditional_branch(done_bb).unwrap();
+
+                    self.builder.position_at_end(oob_bb);
+                    self.builder.build_unconditional_branch(done_bb).unwrap();
+
+                    self.builder.position_at_end(done_bb);
+                    let phi = self.builder.build_phi(i64_ty, "bytes_at_res").unwrap();
+                    phi.add_incoming(&[(&byte_i64, load_bb), (&neg_one, oob_bb)]);
+                    return Ok(Some(phi.as_basic_value()));
+                }
+
                 let function = if let Some(f) = self.module.get_function(callee) {
                     f
                 } else {

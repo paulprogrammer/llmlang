@@ -1,0 +1,168 @@
+// Prompt: Write an llmlang test exercising the expanded io directory listing and entry management routines (mkdir, mkdir_all, rmdir, remove, rename, exists, is_dir, is_file, file_size, file_mtime, dir_open, dir_next, entry_name, entry_path, entry_type, entry_is_dir, entry_is_file, entry_size, entry_mtime, dir_close, cwd) with trap-guarded temp directory cleanup.
+I io mkdir
+I io mkdir_all
+I io rmdir
+I io remove
+I io rename
+I io exists
+I io is_dir
+I io is_file
+I io file_size
+I io file_mtime
+I io dir_open
+I io dir_next
+I io dir_close
+I io entry_name
+I io entry_path
+I io entry_type
+I io entry_is_dir
+I io entry_is_file
+I io entry_size
+I io entry_mtime
+I io cwd
+I file close
+I err code
+
+// Prompt: Best-effort cleanup of temp files and directories on panic so failed test runs leave nothing on disk.
+: cleanup_tree:int base:str sub:str f1:str f2:str
+    . @1 remove $ f1
+    . @1 remove $ f2
+    . @1 rmdir $ sub
+    @1 rmdir $ base
+
+// Prompt: Recursively iterate a directory handle, counting regular files and subdirectories and validating entry metadata.
+: scan_dir:int dh:handle files:int dirs:int
+    ? @1 dir_next $ dh
+        L name @1 entry_name $ dh
+        L fpath @1 entry_path $ dh
+        L ty @1 entry_type $ dh
+        ? @1 entry_is_file $ dh
+            . ? = $ ty "file"
+                0
+                ! "expected entry_type file"
+            . ? = $ name "note.txt"
+                0
+                ! "unexpected file entry name"
+            . ? = @1 entry_size $ dh 12
+                0
+                ! "expected entry_size 12"
+            . ? gt tg @1 entry_mtime $ dh 0 2020
+                0
+                ! "expected valid TAI64 entry_mtime year"
+            . ? gt sl $ fpath sl $ name
+                0
+                ! "expected entry_path longer than entry_name"
+            @3 scan_dir $ dh + $ files 1 $ dirs
+            ? @1 entry_is_dir $ dh
+                . ? = $ ty "dir"
+                    0
+                    ! "expected entry_type dir"
+                @3 scan_dir $ dh $ files + $ dirs 1
+                @3 scan_dir $ dh $ files $ dirs
+        + * $ files 10 $ dirs
+
+// Prompt: Execute directory and entry checks inside a temporary directory tree.
+: run_dir_tests:int base:str sub:str f1:str f2:str
+    . ? @1 mkdir $ base
+        0
+        ! "mkdir base failed"
+    . ? @1 mkdir $ base
+        ! "duplicate mkdir should fail"
+        0
+    . ? = @0 code 409
+        0
+        ! "duplicate mkdir should set 409"
+
+    . ? @1 mkdir_all $ sub
+        0
+        ! "mkdir_all failed"
+    . ? @1 exists $ sub
+        0
+        ! "sub should exist"
+    . ? @1 is_dir $ sub
+        0
+        ! "sub should be a directory"
+
+    // Write 12 bytes to note.txt
+    L fh fo $ f1 "w"
+    . ) $ fh "hello dir io"
+    . @1 close $ fh
+
+    . ? @1 is_file $ f1
+        0
+        ! "note.txt should be a file"
+    . ? = @1 file_size $ f1 12
+        0
+        ! "file_size should be 12"
+    . ? gt tg @1 file_mtime $ f1 0 2020
+        0
+        ! "file_mtime should convert via tg"
+
+    // List directory with trailing slash and verify 1 file + 1 dir (1*10 + 1 = 11)
+    L dh @1 dir_open sc $ base "/"
+    . ? = $ dh 0
+        ! "dir_open failed"
+        0
+    L counts @3 scan_dir $ dh 0 0
+    . @1 dir_close $ dh
+    . ? = $ counts 11
+        0
+        ! "expected 1 file and 1 dir in listing"
+
+    // Rename and remove
+    . ? @2 rename $ f1 $ f2
+        0
+        ! "rename failed"
+    . ? @1 exists $ f1
+        ! "old path should not exist after rename"
+        0
+    . ? @1 exists $ f2
+        0
+        ! "new path should exist after rename"
+    . ? @1 remove $ f2
+        0
+        ! "remove failed"
+
+    // rmdir non-empty should fail with 409
+    . ? @1 rmdir $ base
+        ! "rmdir on non-empty dir should fail"
+        0
+    . ? = @0 code 409
+        0
+        ! "rmdir on non-empty dir should set 409"
+
+    // Clean up directories
+    . ? @1 rmdir $ sub
+        0
+        ! "rmdir sub failed"
+    . ? @1 rmdir $ base
+        0
+        ! "rmdir base failed"
+    . ? @1 exists $ base
+        ! "base should be removed"
+        0
+
+    // cwd check
+    L cur @0 cwd
+    . ? gt sl $ cur 0
+        0
+        ! "cwd should be non-empty"
+
+    // Missing directory should return 0 with 404
+    L missing @1 dir_open "/tmp/llmlang_missing_dir_does_not_exist"
+    . ? = $ missing 0
+        0
+        ! "opening missing dir should return 0"
+    ? = @0 code 404
+        0
+        ! "opening missing dir should set 404"
+
+// Prompt: Run directory IO tests with trap-guarded cleanup on failure.
+: main:int
+    L base sc "/tmp/llmlang_dir_io_" str tns
+    L sub sc $ base "/sub"
+    L f1 sc $ base "/note.txt"
+    L f2 sc $ base "/moved.txt"
+    ^ @4 run_dir_tests $ base $ sub $ f1 $ f2
+      . @4 cleanup_tree $ base $ sub $ f1 $ f2
+        ! env "LLM_PANIC_MSG"

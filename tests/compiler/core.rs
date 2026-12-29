@@ -680,3 +680,298 @@ fn test_tn_disambiguation_and_map_flt_callbacks_49_52() {
     let e52c = lower_err("# Row x:int\n: tmpl:int a:int`\n    $ a\n: main:Row r:Row\n    map $ r \"x\" tmpl\n");
     assert_eq!(e52c.code, "E024", "{}", e52c);
 }
+
+#[test]
+fn test_issue_81_common_mistake_wrong_forms_fail_to_compile() {
+    // 1. Extra trailing token after function body (missing `.`) -> E001
+    let mut p1 = new_parser(
+        Lexer::new(": h_404:int r:handle\n    0\n: main:int\n    rt \"8080\" 0 h_404\n    0\n"),
+        "test.llm".to_string(),
+    );
+    let e1 = p1.parse_module().unwrap_err();
+    assert_eq!(e1.code, "E001", "{}", e1);
+
+    // 2. Two sequential steps without `.` -> E001
+    let mut p2 = new_parser(
+        Lexer::new(": noop:int x:int\n    $ x\n: main:int\n    @1 noop 1\n    0\n"),
+        "test.llm".to_string(),
+    );
+    let e2 = p2.parse_module().unwrap_err();
+    assert_eq!(e2.code, "E001", "{}", e2);
+
+    // 3. `?` with only two operands (missing else branch) -> E001
+    let mut p3 = new_parser(
+        Lexer::new(": f:int x:int\n    ? = $ x 0 1\n"),
+        "test.llm".to_string(),
+    );
+    let e3 = p3.parse_module().unwrap_err();
+    assert_eq!(e3.code, "E001", "{}", e3);
+
+    // 4. `!=` / `! =` is not negation (`!` is panic expecting str) -> E024 in HIR
+    for bad_not_eq in [
+        ": f:int x:int y:int\n    != $ x $ y\n",
+        ": f:int x:int y:int\n    ! = $ x $ y\n",
+    ] {
+        let exprs = parse_module(bad_not_eq);
+        let context = Context::create();
+        let codegen = CodeGen::new(&context, "test.llm", llmlang::Config::default());
+        let opts = codegen.lower_options(false, Default::default(), Default::default());
+        let err = llmlang::compiler::hir::lower::lower_module(&exprs, &opts)
+            .expect_err("expected E024 for `!` applied to bool comparison");
+        assert_eq!(err.code, "E024", "{}", err);
+    }
+}
+
+#[test]
+fn test_p1_issues_57_58_59_63() {
+    use llmlang::compiler::ast::{FieldType, Param, ParamType};
+    use llmlang::compiler::ast::display::PrettyExpr;
+    use llmlang::compiler::parser::signature::parse_signature_detailed;
+
+    // #59: .llmi `#Name field:type` without space + duplicate field rejection
+    let sig = parse_signature_detailed("#Item id:int label:str\n").expect("#Item without space");
+    assert_eq!(sig.shapes.len(), 1);
+    assert_eq!(sig.shapes[0].0, "Item");
+    assert_eq!(sig.shapes[0].1, vec!["id", "label"]);
+    assert_eq!(sig.shapes[0].2, vec![FieldType::Int, FieldType::Str]);
+    let dup_sig = match parse_signature_detailed("# Item id:int id:str\n") {
+        Err(e) => e,
+        Ok(_) => panic!("expected E023 for duplicate .llmi field"),
+    };
+    assert_eq!(dup_sig.0, "E023");
+
+    // #58: PrettyExpr unmangles mod_Shape, escapes strings in ju/jn/map/pmap, and parser rejects lowercase shapes
+    let def_mod_shape = Expr::Define(
+        "f".to_string(),
+        vec![Param {
+            name: "j".to_string(),
+            expand: false,
+            ty: ParamType::Shape("jobs_Job".to_string()),
+        }],
+        Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(0)))),
+        false,
+        ParamType::Shape("jobs_Job".to_string()),
+    );
+    let rendered = format!("{}", PrettyExpr::new(&def_mod_shape, 0));
+    assert!(rendered.contains(": f:Job j:Job"), "{}", rendered);
+    let map_escaped = Expr::Map(
+        Box::new(Expr::Integer(0)),
+        "a\"b\\c".to_string(),
+        Box::new(Expr::Identifier("f".to_string())),
+    );
+    let map_rendered = format!("{}", PrettyExpr::new(&map_escaped, 0));
+    assert!(map_rendered.contains("\"a\\\"b\\\\c\""), "{}", map_rendered);
+
+    let mut p_lower = new_parser(Lexer::new("# badShape id:int\n: main:int 0\n"), "t.llm".to_string());
+    assert_eq!(p_lower.parse_module().unwrap_err().code, "E022");
+
+    // #57: duplicate params, float overflow to inf, reserved keywords with :type
+    let mut p_dup = new_parser(Lexer::new(": f:int x:int x:str\n    0\n"), "t.llm".to_string());
+    assert_eq!(p_dup.parse_module().unwrap_err().code, "E023");
+
+    let huge_float = format!(": main:f64\n    {}.0\n", "9".repeat(315));
+    let mut p_inf = new_parser(Lexer::new(&huge_float), "t.llm".to_string());
+    assert_eq!(p_inf.parse_module().unwrap_err().code, "E001");
+
+    for kw_src in [
+        "# Box N:int\n: main:int 0\n",
+        ": R:int\n    0\n",
+        ": f:int G:int\n    0\n",
+    ] {
+        let mut p_kw = new_parser(Lexer::new(kw_src), "t.llm".to_string());
+        assert_eq!(p_kw.parse_module().unwrap_err().code, "E002", "for {}", kw_src);
+    }
+
+    // #63: f64 bitwise, f64 ? condition, Never propagation in ?, expand template return type check
+    let lower_res = |src: &str| {
+        let exprs = parse_module(src);
+        let context = Context::create();
+        let codegen = CodeGen::new(&context, "t.llm", llmlang::Config::default());
+        let opts = codegen.lower_options(false, Default::default(), Default::default());
+        llmlang::compiler::hir::lower::lower_module(&exprs, &opts)
+    };
+    assert_eq!(lower_res(": main:int\n    & 1.5 2.5\n").unwrap_err().code, "E024");
+    assert_eq!(lower_res(": main:int\n    ? 0.5 1 2\n").unwrap_err().code, "E024");
+    assert!(
+        lower_res(": main:int\n    ? ! \"boom\" 1 \"dead\"\n").is_ok(),
+        "diverging ? condition should propagate Never"
+    );
+    assert_eq!(
+        lower_res(": tmpl:int x:int`\n    \"not-an-int\"\n: main:int\n    @1 tmpl 1\n")
+            .unwrap_err()
+            .code,
+        "E024"
+    );
+}
+
+#[test]
+fn test_p2_features_64_66_68_69_71_82() {
+    use llmlang::compiler::docs::{extract_file_doc, extract_triple_slash_doc, strip_doc_comments};
+    use llmlang::compiler::parser::signature::parse_signature_detailed;
+
+    let lower_res = |src: &str| {
+        let mut parser = new_parser(Lexer::new(src), "p2.llm".to_string());
+        let exprs = parser.parse_module()?;
+        let imp_params: std::collections::HashMap<_, _> = parser
+            .imported_params
+            .iter()
+            .map(|(s, (_, t))| (s.clone(), t.clone()))
+            .collect();
+        let imp_returns: std::collections::HashMap<_, _> = parser
+            .imported_returns
+            .iter()
+            .map(|(s, (_, t))| (s.clone(), t.clone()))
+            .collect();
+        let context = Context::create();
+        let codegen = CodeGen::new(&context, "p2.llm", llmlang::Config::default());
+        let opts = codegen.lower_options(false, imp_params, imp_returns);
+        llmlang::compiler::hir::lower::lower_module(&exprs, &opts)
+    };
+
+    // #64: ge, le, ne on int, money, f64, str, bytes; E024 on ge/le with str
+    assert!(lower_res(
+        "I bytes from_str\n\
+         : main:int\n\
+             L a ge 5 5\n\
+             L b le 💰1.00 💰2.00\n\
+             L c ge 1.5 1.0\n\
+             L d ne \"a\" \"b\"\n\
+             L e ne from_str \"x\" from_str \"y\"\n\
+             + a + b + c + d e\n"
+    ).is_ok());
+    assert_eq!(lower_res(": main:int\n    ge \"a\" \"b\"\n").unwrap_err().code, "E024");
+    assert_eq!(lower_res(": main:int\n    le \"a\" \"b\"\n").unwrap_err().code, "E024");
+    assert_eq!(lower_res(": main:int\n    ne \"a\" 5\n").unwrap_err().code, "E024");
+
+    // #71: ?! 2-operand guard without dummy else 0; existing 3-operand ? unchanged
+    assert!(lower_res(
+        ": check:int n:int\n\
+             . ?! = n 0 R -1\n\
+             . ?! lt n 0 ! \"neg\"\n\
+             + n 1\n\
+         : old_check:int n:int\n\
+             . ? = n 0 R -1 0\n\
+             + n 1\n\
+         : main:int\n\
+             + check 3 old_check 4\n"
+    ).is_ok());
+
+    // #82: optional [...] grouping localizes miscounts at the group
+    assert!(lower_res(": f:int x:int\n    [ ? = x 0 [ + x 1 ] [ - x 1 ] ]\n").is_ok());
+    let e_empty = lower_res(": main:int\n    []\n").unwrap_err();
+    assert_eq!(e_empty.code, "E001");
+    assert!(e_empty.to_string().contains("empty '[]'"), "{}", e_empty);
+    let e_short = lower_res(": main:int\n    [ + 1 ]\n").unwrap_err();
+    assert_eq!(e_short.code, "E001");
+    assert!(e_short.to_string().contains("']'"), "{}", e_short);
+    let e_extra = lower_res(": main:int\n    [ + 1 2 3 ]\n").unwrap_err();
+    assert_eq!(e_extra.code, "E001");
+    assert!(e_extra.to_string().contains("']'"), "{}", e_extra);
+
+    // #69: x.f and S x.f v type-check identically to G/S row 0 (E007, E024, E032)
+    assert!(lower_res(
+        "# Box val:int name:str\n\
+         : main:int\n\
+             L b N Box 1\n\
+             . S b.val 42\n\
+             . S b.name \"ok\"\n\
+             + b.val sl b.name\n"
+    ).is_ok());
+    assert_eq!(
+        lower_res("# Box val:int\n: main:int\n    L b N Box 1\n    b.missing\n")
+            .unwrap_err()
+            .code,
+        "E007"
+    );
+    assert_eq!(
+        lower_res("# Box val:int\n: main:int\n    L b N Box 1\n    S b.val \"bad\"\n")
+            .unwrap_err()
+            .code,
+        "E024"
+    );
+    assert_eq!(
+        lower_res("# Box val:int\n: main:int\n    L b N Box 1\n    par 2 2\n        a S b.val 1\n        b 2\n        + > a > b\n")
+            .unwrap_err()
+            .code,
+        "E032"
+    );
+
+    // #68: bare calls (forward, 0-arg), callback refs stay refs, @N mismatch still E024, local shadows fn
+    assert!(lower_res(
+        "I err code\n\
+         I http set_guard_deny\n\
+         # Row v:int\n\
+         : main:int\n\
+             L r N Row 1\n\
+             . S r.v forward_add 2 3\n\
+             L m map r \"v\" double\n\
+             L f flt m is_pos\n\
+             . set_guard_deny deny_fn\n\
+             + code + f.v shadow_test 7\n\
+         : forward_add:int a:int b:int\n\
+             + a b\n\
+         : double:int x:int\n\
+             * x 2\n\
+         : is_pos:int x:int\n\
+             gt x 0\n\
+         : deny_fn:int req:handle\n\
+             0\n\
+         : shadow_test:int double:int\n\
+             + double 1\n"
+    ).is_ok());
+    assert_eq!(
+        lower_res(": add:int a:int b:int\n    + a b\n: main:int\n    @1 add 1\n")
+            .unwrap_err()
+            .code,
+        "E024"
+    );
+
+    // #66: /// doc extraction, .llmi emission with docs (re-parseable), strip_doc_comments
+    let doc_src = "\
+/// File-level module docs.
+
+/// Row shape doc.
+X # Item id:int
+
+// Plain maintenance note (not in .llmi)
+/// Computes doubled id.
+X : dbl:int x:int
+    * x 2
+
+: main:int
+    @1 dbl 3
+";
+    let mut parser = new_parser(Lexer::new(doc_src), "docsmod.llm".to_string());
+    let exprs = parser.parse_module().unwrap();
+    let file_doc = extract_file_doc(doc_src);
+    assert_eq!(file_doc.as_deref(), Some("File-level module docs."));
+    let mut docs_map = std::collections::HashMap::new();
+    let mut prev_end = 0usize;
+    for sp in &parser.top_level_spans {
+        if let Some(ref name) = sp.name {
+            if let Some(d) = extract_triple_slash_doc(doc_src, sp.start_byte, prev_end) {
+                docs_map.insert(name.clone(), d);
+            }
+        }
+        prev_end = sp.end_byte.max(prev_end);
+    }
+    assert_eq!(docs_map.get("Item").map(String::as_str), Some("Row shape doc."));
+    assert_eq!(docs_map.get("dbl").map(String::as_str), Some("Computes doubled id."));
+
+    let context = Context::create();
+    let codegen = CodeGen::new(&context, "docsmod.llm", llmlang::Config::default());
+    let opts = codegen.lower_options(false, Default::default(), Default::default());
+    let hir = llmlang::compiler::hir::lower::lower_module(&exprs, &opts).unwrap();
+    codegen.emit_hir_module(&hir).unwrap();
+    let llmi = codegen.emit_signature_file_with_docs(&docs_map, file_doc.as_deref());
+    assert!(llmi.contains("// File-level module docs."), "{}", llmi);
+    assert!(llmi.contains("// Row shape doc."), "{}", llmi);
+    assert!(llmi.contains("// Computes doubled id."), "{}", llmi);
+    assert!(!llmi.contains("Plain maintenance note"), "{}", llmi);
+    assert!(parse_signature_detailed(&llmi).is_ok(), "emitted .llmi must re-parse:\n{}", llmi);
+
+    let stripped = strip_doc_comments(doc_src);
+    assert!(!stripped.contains("///"));
+    assert!(stripped.contains("// Plain maintenance note"));
+    assert!(stripped.contains("X : dbl:int x:int"));
+}
