@@ -95,6 +95,38 @@ run_in_work() {
     (cd "$WORK" && env PATH="$NO_CARGO_PATH" "$@")
 }
 
+# 0. Compiler binary shared-library allowlist (rejects unused z3 / unexpected libs)
+if [ "$(uname -s)" = "Darwin" ]; then
+    comp_libs="$(otool -L "$INSTALL/llmlang" | tail -n +2 | awk '{print $1}')"
+    if echo "$comp_libs" | grep -Eq 'libz3'; then
+        echo "FAIL prebuilt/llmlang-deps: must not link libz3: $comp_libs" >&2
+        exit 1
+    fi
+    bad_libs="$(echo "$comp_libs" | grep -Ev '^(/usr/lib/|/System/Library/|.*/libzstd(\.[0-9]+)*\.dylib$)' || true)"
+    if [ -n "$bad_libs" ]; then
+        echo "FAIL prebuilt/llmlang-deps: unexpected dylib(s): $bad_libs" >&2
+        exit 1
+    fi
+    echo "[PASS] prebuilt/llmlang-deps: $(echo "$comp_libs" | tr '\n' ' ')"
+elif command -v readelf >/dev/null 2>&1; then
+    comp_libs="$(readelf -d "$INSTALL/llmlang" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p')"
+    if echo "$comp_libs" | grep -Eq 'libz3|libcurl|libpq|libsqlite3|libduckdb|libssl|libcrypto|libmbed'; then
+        echo "FAIL prebuilt/llmlang-deps: disallowed shared library: $comp_libs" >&2
+        exit 1
+    fi
+    if ldd --version 2>&1 | grep -qiE "glibc|gnu libc"; then
+        allow='^(libc\.so|libm\.so|libdl\.so|libpthread\.so|librt\.so|libgcc_s\.so|libstdc\+\+\.so|ld-linux.*\.so|libz\.so|libzstd\.so|libtinfo\.so|libxml2\.so|libffi\.so|libedit\.so|libncurses.*\.so)'
+    else
+        allow='^(ld-musl-|libc\.musl-|libLLVM.*\.so|libgcc_s\.so|libstdc\+\+\.so|libz\.so|libzstd\.so|libffi\.so|libxml2\.so)'
+    fi
+    bad_libs="$(echo "$comp_libs" | grep -Ev "$allow" || true)"
+    if [ -n "$bad_libs" ]; then
+        echo "FAIL prebuilt/llmlang-deps: unexpected shared library(s): $bad_libs" >&2
+        exit 1
+    fi
+    echo "[PASS] prebuilt/llmlang-deps: $(echo "$comp_libs" | tr '\n' ' ')"
+fi
+
 # 1. Core-only program (compiled from outside the repo without -I flags)
 cat > "$WORK/hello.llm" <<'EOF'
 I io stdout

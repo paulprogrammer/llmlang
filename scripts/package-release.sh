@@ -50,6 +50,36 @@ cp -f "$MCP_BIN" "$OUT/llm-mcp"
 cp -f "./llm-clang" "$OUT/llm-clang"
 chmod +x "$OUT/llmlang" "$OUT/llm-mcp" "$OUT/llm-clang"
 
+echo "0. Checking compiler shared-library allowlist..."
+if [ "$(uname -s)" = "Darwin" ]; then
+    comp_libs="$(otool -L "$OUT/llmlang" | tail -n +2 | awk '{print $1}')"
+    if echo "$comp_libs" | grep -Eq 'libz3'; then
+        echo "Error: packaged llmlang must not link libz3: $comp_libs" >&2
+        exit 1
+    fi
+    bad_libs="$(echo "$comp_libs" | grep -Ev '^(/usr/lib/|/System/Library/|.*/libzstd(\.[0-9]+)*\.dylib$)' || true)"
+    if [ -n "$bad_libs" ]; then
+        echo "Error: packaged llmlang links unexpected dylib(s): $bad_libs" >&2
+        exit 1
+    fi
+elif command -v readelf >/dev/null 2>&1; then
+    comp_libs="$(readelf -d "$OUT/llmlang" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p')"
+    if echo "$comp_libs" | grep -Eq 'libz3|libcurl|libpq|libsqlite3|libduckdb|libssl|libcrypto|libmbed'; then
+        echo "Error: packaged llmlang links disallowed shared library: $comp_libs" >&2
+        exit 1
+    fi
+    if ldd --version 2>&1 | grep -qiE "glibc|gnu libc"; then
+        allow='^(libc\.so|libm\.so|libdl\.so|libpthread\.so|librt\.so|libgcc_s\.so|libstdc\+\+\.so|ld-linux.*\.so|libz\.so|libzstd\.so|libtinfo\.so|libxml2\.so|libffi\.so|libedit\.so|libncurses.*\.so)'
+    else
+        allow='^(ld-musl-|libc\.musl-|libLLVM.*\.so|libgcc_s\.so|libstdc\+\+\.so|libz\.so|libzstd\.so|libffi\.so|libxml2\.so)'
+    fi
+    bad_libs="$(echo "$comp_libs" | grep -Ev "$allow" || true)"
+    if [ -n "$bad_libs" ]; then
+        echo "Error: packaged llmlang links unexpected shared library(s): $bad_libs" >&2
+        exit 1
+    fi
+fi
+
 # Extra include paths for macOS Homebrew (openssl@3)
 EXTRA_CFLAGS=""
 if [ "$(uname -s)" = "Darwin" ]; then
@@ -67,6 +97,10 @@ trap 'rm -rf "$OBJ_WORK"' EXIT
 
 RT_DIR="$ROOT/src/runtime"
 UNWIND_FLAGS="-fexceptions -funwind-tables"
+RT_SECTION_FLAGS=""
+if [ "$(uname -s)" != "Darwin" ]; then
+    RT_SECTION_FLAGS="-ffunction-sections -fdata-sections"
+fi
 
 echo "1. Building prebuilt core runtime (libllm_rt.a)..."
 mkdir -p "$OBJ_WORK/rt"
@@ -82,7 +116,7 @@ rt_objs=()
 for src in "${rt_srcs[@]}"; do
     [ -f "$src" ] || continue
     obj="$OBJ_WORK/rt/$(basename "${src%.*}").o"
-    "$CC_BIN" -O2 $UNWIND_FLAGS -fPIC -c "$src" -o "$obj" -I"$RT_DIR" $EXTRA_CFLAGS
+    "$CC_BIN" -O2 $UNWIND_FLAGS $RT_SECTION_FLAGS -fPIC -c "$src" -o "$obj" -I"$RT_DIR" $EXTRA_CFLAGS
     rt_objs+=("$obj")
 done
 ar rcs "$OUT/runtime/libllm_rt.a" "${rt_objs[@]}"

@@ -46,7 +46,7 @@ on_link_done() {
     [ "$2" -ne 0 ] && fail=1
 }
 
-UNWANTED_ALL='libcurl|libpq|libsqlite3|libmbed|libssl|libcrypto'
+UNWANTED_ALL='libcurl|libpq|libsqlite3|libmbed|libssl|libcrypto|libm'
 llm_pool_init
 llm_pool_spawn on_link_done "$OUT/api_only.out" check_one api_only tests/link/api_only.llm "" "$UNWANTED_ALL"
 llm_pool_spawn on_link_done "$OUT/sqlite_ledger.out" check_one sqlite_ledger tests/link/sqlite_ledger.llm "libsqlite3" 'libcurl|libpq|libmbed|libssl|libcrypto'
@@ -59,6 +59,16 @@ if pkg-config --exists openssl 2>/dev/null; then
     llm_pool_spawn on_link_done "$OUT/pg_auto.out" check_one pg_auto tests/link/pg_auto.llm "libssl|libcrypto" 'libpq|libcurl|libsqlite3|libmbed'
 fi
 llm_pool_drain on_link_done
+
+if [ "$(uname -s)" = "Linux" ] && ldd --version 2>&1 | grep -qiE "glibc|gnu libc" && [ -x "$OUT/api_only" ]; then
+    unused_out="$(ldd -u "$OUT/api_only" 2>&1 || true)"
+    if echo "$unused_out" | grep -q "libm\.so"; then
+        echo "FAIL api_only: unused direct dependency libm.so reported by ldd -u"
+        fail=1
+    else
+        echo "ok   api_only: no unused libm.so dependency"
+    fi
+fi
 
 # Programs run: the ledger works, and a driver chosen at runtime without
 # its component fails with 501 naming the import.

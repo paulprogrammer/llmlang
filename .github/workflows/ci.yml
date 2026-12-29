@@ -155,6 +155,8 @@ jobs:
       run: lib/duckdb/fetch_libduckdb.sh
 
     - name: Build
+      env:
+        RUSTFLAGS: "-C link-arg=-Wl,-dead_strip_dylibs"
       run: cargo build --verbose --no-default-features --features target-aarch64
 
     - name: Run Rust tests

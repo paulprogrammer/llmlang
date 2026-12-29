@@ -744,6 +744,7 @@ fn compile_harness(
     let llm_clang = find_llm_clang(Path::new(source_path))?;
     let mut cmd = Command::new(&llm_clang);
     cmd.arg(&obj_path);
+    cmd.arg("--scan-components").arg(source_path);
     for p in import_paths {
         cmd.arg("-I").arg(p);
     }

@@ -99,6 +99,7 @@ compile_only=false
 debug_flags=""
 output_file=""
 llm_files=()
+scan_component_files=()
 
 # Extract compiler-specific flags and inputs
 i=0
@@ -112,6 +113,10 @@ while [ $i -lt ${#args[@]} ]; do
             ;;
         --cpu=*)
             compiler_args+=("$arg")
+            ;;
+        --scan-components)
+            i=$((i + 1))
+            scan_component_files+=("${args[$i]}")
             ;;
         --sanitize)
             LLM_SANITIZE=1
@@ -252,7 +257,11 @@ else
     if [ -n "$debug_flags" ]; then
         build_mode="debug"
     fi
-    build_mode="$build_mode|$UNWIND_FLAGS|$LLM_RT_CFLAGS"
+    build_mode="$build_mode|$UNWIND_FLAGS|$LLM_RT_CFLAGS|gc"
+    RT_SECTION_FLAGS=""
+    if [ "$(uname -s)" != "Darwin" ]; then
+        RT_SECTION_FLAGS="-ffunction-sections -fdata-sections"
+    fi
 
     (
         if command -v flock >/dev/null 2>&1; then
@@ -293,7 +302,7 @@ else
             base="$(basename "$c_file")"
             obj_file="$RT_OBJ_DIR/${base%.*}.o"
             if [ ! -f "$obj_file" ] || [ "$c_file" -nt "$obj_file" ] || [ "$newest_h" -nt "$obj_file" ]; then
-                if ! "$CC_BIN" $debug_flags $UNWIND_FLAGS $SAN_FLAGS $LLM_RT_CFLAGS -fPIC -c "$c_file" -o "$obj_file" -I"$RT_DIR" $EXTRA_CFLAGS; then
+                if ! "$CC_BIN" $debug_flags $UNWIND_FLAGS $RT_SECTION_FLAGS $SAN_FLAGS $LLM_RT_CFLAGS -fPIC -c "$c_file" -o "$obj_file" -I"$RT_DIR" $EXTRA_CFLAGS; then
                     echo "Error: failed to compile runtime file $(basename "$c_file")" >&2
                     rm -f "$obj_file"
                     exit 1
@@ -388,7 +397,7 @@ init_syms=()
 plugin_paths=()
 # A library object built from a .llm source (lib/jwt.o from lib/jwt.llm)
 # carries that source's component imports into the link.
-scan_files=("${llm_files[@]}")
+scan_files=("${llm_files[@]}" "${scan_component_files[@]}")
 for arg in "${processed_args[@]}"; do
     if [[ "$arg" == *.o ]] && [ -f "${arg%.o}.llm" ]; then
         scan_files+=("${arg%.o}.llm")
@@ -614,7 +623,7 @@ LINK_RET=0
 if [ "$(uname -s)" = "Darwin" ]; then
     force_load=()
     for a in "${comp_whole[@]}"; do force_load+=("-Wl,-force_load,$a"); done
-    "$CC_BIN" $SAN_FLAGS "${final_args[@]}" "${force_load[@]}" "${comp_link[@]}" "${rust_link[@]}" -Wl,-force_load,"$RT_OBJ_DIR/libllm_rt.a" -lpthread "${comp_ldflags[@]}" $EXTRA_LDFLAGS $LLM_EXTRA_LDFLAGS || LINK_RET=$?
+    "$CC_BIN" $SAN_FLAGS -Wl,-dead_strip_dylibs "${final_args[@]}" "${force_load[@]}" "${comp_link[@]}" "${rust_link[@]}" -Wl,-force_load,"$RT_OBJ_DIR/libllm_rt.a" -lpthread "${comp_ldflags[@]}" $EXTRA_LDFLAGS $LLM_EXTRA_LDFLAGS || LINK_RET=$?
 else
     whole=()
     if [ ${#comp_whole[@]} -gt 0 ]; then

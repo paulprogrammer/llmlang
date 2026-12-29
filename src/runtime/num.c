@@ -155,6 +155,18 @@ long num_money(long s_ptr) {
     return (long)out;
 }
 
+static long long round_half_away(double x) {
+    // IEEE-754 doubles with |x| >= 2^52 are already exact integers.
+    if (x >= 4503599627370496.0 || x <= -4503599627370496.0) {
+        return (long long)x;
+    }
+    long long t = (long long)x;
+    double frac = x - (double)t;
+    if (frac >= 0.5) return t + 1;
+    if (frac <= -0.5) return t - 1;
+    return t;
+}
+
 long num_to_money(double x) {
     if (!isfinite(x)) {
         llm_set_error(400, "num to_money: non-finite float");
@@ -166,7 +178,7 @@ long num_to_money(double x) {
         llm_set_error(400, "num to_money: value out of money range");
         return 0;
     }
-    long long m = llround(scaled);
+    long long m = round_half_away(scaled);
     llm_clear_error();
     return (long)m;
 }

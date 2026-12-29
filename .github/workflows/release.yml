@@ -136,7 +136,7 @@ jobs:
       if: matrix.os != 'alpine'
       run: |
         if [ "${{ matrix.os }}" = "macos" ]; then
-          cargo build --release --verbose --bin llmlang --no-default-features --features target-aarch64
+          RUSTFLAGS="-C link-arg=-Wl,-dead_strip_dylibs" cargo build --release --verbose --bin llmlang --no-default-features --features target-aarch64
         else
           cargo build --release --verbose --bin llmlang
         fi

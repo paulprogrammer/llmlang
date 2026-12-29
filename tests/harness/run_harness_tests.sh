@@ -116,7 +116,8 @@ check "failures mapped to 64-char AST fingerprints with exact messages" test "$M
 
 echo "== Build cache =="
 CACHE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/llmtest-cache-check.XXXXXX")
-trap 'rm -rf "$CACHE_DIR"' EXIT
+COMP_TMP=$(mktemp -d "${TMPDIR:-/tmp}/llmtest-comp-check.XXXXXX")
+trap 'rm -rf "$CACHE_DIR" "$COMP_TMP"' EXIT
 check "cold test run populates fingerprint cache" \
     env LLM_TEST_CACHE_DIR="$CACHE_DIR" $LLMLANG test tests/harness/pass_suite.llm --test-data-dir tests/harness/data
 BIN_CACHED=$(find "$CACHE_DIR" -name llmtest_harness_bin -type f | head -n 1)
@@ -131,6 +132,52 @@ check "LLM_TEST_CACHE_DIR=off bypasses cache" \
     env LLM_TEST_CACHE_DIR=off $LLMLANG test tests/harness/pass_suite.llm --test-data-dir tests/harness/data
 AFTER_CNT=$(find "$CACHE_DIR" -type f | wc -l)
 check "disabled cache writes no entries into cache dir" test "$BEFORE_CNT" = "$AFTER_CNT"
+
+echo "== Component discovery (#90) =="
+mkdir -p "$COMP_TMP/components/mycomp"
+cat > "$COMP_TMP/components/mycomp/component.toml" <<'EOF'
+name = "mycomp"
+sources = ["mycomp.c"]
+init = "mycomp_init"
+EOF
+cat > "$COMP_TMP/components/mycomp/mycomp.llmi" <<'EOF'
+@ffi
+: val 0 -> int
+EOF
+cat > "$COMP_TMP/components/mycomp/mycomp.c" <<'EOF'
+static int initialized = 0;
+void mycomp_init(void) { initialized = 42; }
+long mycomp_val(void) { return initialized; }
+EOF
+cat > "$COMP_TMP/mycomp_test.llm" <<'EOF'
+I mycomp val
+
+M "test" "ext_comp" : test_mycomp_init:int
+    L v @0 val
+    . ? = $ v 42 0 ! "expected mycomp_init() to set 42"
+    0
+EOF
+EXT_COMP_OUT=$(env LLM_TEST_CACHE_DIR=off $LLMLANG test "$COMP_TMP/mycomp_test.llm" -I "$COMP_TMP/components" 2>&1); EXT_COMP_RC=$?
+check "llmlang test links external -I C component and runs init constructor" \
+    test "$EXT_COMP_RC" -eq 0
+check "external component test reports 1 passed" \
+    grep -q "1 passed, 0 failed" <<<"$EXT_COMP_OUT"
+
+cat > "$COMP_TMP/crypto_unit.llm" <<'EOF'
+I crypto sha256
+I bytes from_str hex
+
+M "test" "crypto" : test_sha256_abc:int
+    L d @1 sha256 @1 from_str "abc"
+    L h @1 hex $ d
+    . ? = $ h "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" 0 ! "sha256 mismatch"
+    0
+EOF
+CRYPTO_UNIT_OUT=$(env LLM_TEST_CACHE_DIR=off $LLMLANG test "$COMP_TMP/crypto_unit.llm" -I lib 2>&1); CRYPTO_UNIT_RC=$?
+check "llmlang test links opt-in bundled crypto component" \
+    test "$CRYPTO_UNIT_RC" -eq 0
+check "bundled crypto test reports 1 passed" \
+    grep -q "1 passed, 0 failed" <<<"$CRYPTO_UNIT_OUT"
 
 echo "------------------------------------"
 echo -e "Summary: ${GREEN}$PASSED passed${NC}, ${RED}$FAILED failed${NC}"
