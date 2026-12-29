@@ -7,7 +7,7 @@ This project is a compiler for `llmlang`, a programming language optimized for L
 - **Backend:** LLVM (via `inkwell`)
 - **Philosophy:** Performance, Token Efficiency, and Structural Predictability.
 - **Design:** See [docs/design/architecture.md](./docs/design/architecture.md) and the plain-text model spec [LLM_SPEC.txt](./LLM_SPEC.txt) (optional parts in `docs/spec/{http,databases,concurrency}.txt`; human-formatted Markdown in [LLM_SPEC.md](./LLM_SPEC.md); runtime internals in [docs/runtime-internals.md](./docs/runtime-internals.md)).
-- **Versioning:** No version bumps (Cargo.toml, README, tags) without explicit HITL approval.
+- **Versioning:** No version bumps (Cargo.toml, README, tags) without explicit HITL approval. Always commit and push the version bump (`Cargo.toml`, `Cargo.lock`, `README.md`, `CHANGELOG.md`) to `main` and confirm the push succeeds before creating or pushing the release tag (`vX.Y.Z`)—never push `main` and the tag in the same command—otherwise release details get out of sync.
 - **Dependencies:** If you add an external dependency, ensure it is added to the CI runner configuration (e.g. `.github/workflows/ci.yml` and `.github/workflows/release.yml`).
 
 ## Workflow
