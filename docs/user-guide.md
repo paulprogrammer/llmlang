@@ -44,7 +44,7 @@ In addition to compiling `.llm` files directly (`llmlang <INPUT> [OPTIONS]`), th
 | :--- | :--- | :--- |
 | `-o <path>` | Set output binary/object path. | `a.out` |
 | `-S, --emit-ir` | Emit LLVM IR instead of an object/binary. | `false` |
-| `--emit-sig` | Emit a `.llmi` interface file alongside compilation (includes `///` doc comments when present). | `false` |
+| `--emit-sig` | Emit a `.llmi` interface file alongside compilation (carries `///` doc comments into the `.llmi` as `//` lines when present). | `false` |
 | `-I <path>` | Add a directory to the module and component search path (repeatable). | none |
 | `-c, --config <file>` | Load a JSON config file. | `None` |
 | `--threads <n>` | Number of worker threads in the compute pool (`LLM_THREADS` env overrides at runtime). | `8` |
@@ -258,11 +258,14 @@ I args pos
 : main:int
     L p @1 parser "v"
     . @4 add_opt $ p "p" "port" 1
-    . ? @1 parse $ p 0 1
+    . ? @1 parse $ p 0 R 1
     L port @3 get_opt_or $ p "port" "8080"
     L verbose @2 has $ p "v"
     ? gt sl $ port 0 $ verbose 0
 ```
+
+* **Option lookup names fail silently:** `has`, `opt_count`, `get_opt`, and `get_opt_or` expect names **without leading dashes** (e.g. `"port"`, `"v"`). Lookups for an undeclared option name (including passing `"--port"`) return the default (`0`, `""`, or `fallback`) and clear `I err` silently rather than raising an error, so `get_opt_or p "--port" "8080"` always returns `"8080"`.
+* **`next` vs `opt`:** `next` returns the declared canonical name without dashes (the short name if declared, e.g. `"v"` for both `-v` and `--verbose`, otherwise the long name). `opt` returns what the user actually typed with leading dashes (`"-v"` or `"--verbose"`). Match on `next` when iterating so both short and long forms hit the same branch; use `opt` when formatting diagnostics.
 
 ### Directory Listings & Filesystem IO (`I io`)
 `I io` provides streaming, auto-closing directory cursors (`dir_open`, `dir_next` skipping `.`/`..`, `dir_close`, `entry_name`, `entry_path`, `entry_type`, `entry_is_dir`, `entry_is_file`, `entry_is_symlink`, `entry_size`, `entry_mtime` as TAI64) alongside path management (`mkdir`, `mkdir_all`, `rmdir`, `remove`, `rename`, `exists`, `is_dir`, `is_file`, `is_symlink`, `file_size`, `file_mtime`, `cwd`, `chdir`). Failures map `errno` to HTTP-style `I err code` values (`404`, `403`, `409`, `400`, `500`):
@@ -286,19 +289,19 @@ I io dir_close
 ```
 
 ### JSON Inspection & Unpacking (`I json` & `ju`)
-`I json` supports object getters (`get`, `get_int`, `get_float`, `get_bool`, `get_money`, `get_str`, `get_obj`, `get_arr`, `has`), node-level extractors for primitive arrays and root scalars (`is_null`, `type_of`, `as_int`, `as_float`, `as_bool`, `as_money`, `as_str`), and deterministic object key iteration (`obj_len`, `obj_key`, and $O(N)$ `keys` returning a JSON array handle), setting `I err code` (`404` on missing key, `400` on type/handle/index error) and clearing it on success. `ju` unpacks columnar SoA (`jp`), single JSON objects (`jpo`), and arrays of row objects (`jpa`) directly into typed shapes.
+`I json` supports object getters (`get`, `get_int`, `get_float`, `get_bool`, `get_money`, `get_str`, `get_obj`, `get_arr`, `has`), node-level extractors for primitive arrays and root scalars (`is_null`, `type_of`, `as_int`, `as_float`, `as_bool`, `as_money`, `as_str`), and lexicographically sorted object key iteration (not document order) via `obj_len`, `obj_key`, and $O(N)$ `keys` returning a JSON array handle, setting `I err code` (`404` on missing key, `400` on type/handle/index error) and clearing it on success. `ju` unpacks columnar SoA (`jp`), single JSON objects (`jpo`), and arrays of row objects (`jpa`) directly into typed shapes.
 
 ### Keyed Maps (`I dict`)
-`I dict` provides an O(1) insertion-ordered hash map from `str` to typed values (`int`, `money`, `f64`, `str`, `bytes`), backed by auto-dropped, thread-safe handles (`new`, `len`, `has`, `remove`, `clear`, `key_at`, `set_{int,money,float,str,bytes}`, `get_{int,money,float,str,bytes}`, and `get_{int,money,float,str}_or`).
+`I dict` provides an O(1) insertion-ordered hash map from `str` to typed values (`int`, `money`, `f64`, `str`, `bytes`), backed by auto-dropped, thread-safe handles (`new`, `len`, `has`, `remove`, `clear`, `key_at`, `set_{int,money,float,str,bytes}`, `get_{int,money,float,str,bytes}`, and `get_{int,money,float,str}_or`). `dict` does not distinguish `int` from `money` — both share the same 64-bit integer slot, so `set_int d "k" 1` followed by `get_money d "k"` returns `0.0001` with no error.
 
 ### Growable Shapes (`A`) & Row-0 Record Access (`x.f`)
 Start with `N Shape 0` and append zero-initialized rows with `A inst` (returns the new row index and grows column storage geometrically in place; `sl inst` reports rows in use separately from allocated capacity). Borrowed `G` cells remain valid across `A`. For single-row record shapes, `x.f` reads row 0 (`G $ x f 0`) and `S x.f val` writes row 0 (`S $ x f 0 val`).
 
 ### String & Bytes Helpers (`I str` / `I bytes`)
-In addition to equality and Unicode folding, `I str` provides `cmp` (3-way unsigned byte order: `-1`/`0`/`1`), `trim`, `trim_left`, `trim_right`, `repeat`, `pad_left`/`pad_right` (Unicode scalar width), and `rfind`. `I bytes` adds `cmp` alongside `at` (inlined as a bounds-checked load on typed `bytes`), `find`, `rfind`, `slice`, `concat`, base64/base64url, hex, and file I/O.
+In addition to equality and Unicode folding, `I str` provides `cmp` (3-way unsigned byte order: `-1`/`0`/`1`), `trim`, `trim_left`, `trim_right`, `repeat`, `pad_left`/`pad_right` (Unicode scalar width), and `rfind`. `I bytes` adds `cmp` alongside `at` (inlined as a bounds-checked load on typed `bytes`), `find`, `rfind`, `slice`, `concat`, base64/base64url, hex, and file I/O. Unlike other modules, `I bytes` decoders (`from_b64`, `from_b64url`, `from_hex`) and `read_file` do not set `I err`; they signal failure only by returning null (`0`).
 
 ### Doc Comments (`///`)
-Contiguous `///` lines directly above a top-level definition document that symbol (file-level `///` comments are separated from the first declaration by a blank line). `///` comments are carried into `.llmi` files by `--emit-sig`, preferred over plain `//` notes by `llm-mcp`, extracted as JSON by `llmlang docs <file>`, and removed by `llmlang strip-docs <file>`.
+Contiguous `///` lines directly above a top-level definition document that symbol (file-level `///` comments are separated from the first declaration by a blank line). `///` comments are carried into `.llmi` files as `//` lines by `--emit-sig`, preferred over plain `//` notes by `llm-mcp`, extracted as JSON by `llmlang docs <file>`, and removed by `llmlang strip-docs <file>`.
 
 ### Standard Libraries
 For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://github.com/paulprogrammer/llmlang-math) implementation. It serves as a reference for creating and importing portable modules.
@@ -519,6 +522,16 @@ oe 2 > payload "" ""
 The standard library `lib/otel.llm` provides the `OtelLog` shape and `emit_span` wrapper for structured manual telemetry.
 
 ## 10. Runtime Shutdown & Error Reporting
-* **Last Error (`I err`):** Core runtime calls (`fo`/`I file open`, `(`, `)`, `I io` dir/fs, `I args`, `sr`, `I json` parse/getters/extractors/`ju`, `I num`, `I db`, `I crypto`, `I cms`) set a per-task error (`I err code` / `I err msg`, cleared via `I err clear` or on subsequent success).
-* **Bounded Shutdown (`LLM_SHUTDOWN_TIMEOUT_MS`):** At process exit, `llm_runtime_shutdown` drains structured-concurrency compute (`LLM_THREADS` worker pool, `LLM_MAX_FORK_DEPTH` default `8`) and blocking pool workers up to `LLM_SHUTDOWN_TIMEOUT_MS` (default `5000` ms), flushes OTel spans, and cancels/terminates service carrier threads cleanly.
-* **Runtime Limits:** `LLM_HTTP_MAX_BODY` (10 MiB), `LLM_HTTP_MAX_HEADER` (64 KiB), `MAX_HEADERS` (100/request), `LLM_HTTP_MAX_CONNECTIONS` (1024), outbound `DEFAULT_MAX_RESPONSE` (64 MiB), `http fetch` max request headers (32), outbound idle pool (`32` total / `8` per host / `60s`), `LLM_OTEL_STACK_DEPTH` (256), coroutine `STACK_CACHE_CAP` (32/carrier).
+* **Last Error (`I err`):** Core runtime calls (`fo`/`I file open`, `(`, `)`, `I io` dir/fs, `I args`, `sr`, `I json` parse/getters/extractors/`ju`, `I num`, `I db`, `I crypto`, `I cms`, `I http` helpers) set a per-task error (`I err code` / `I err msg`, cleared via `I err clear` or on subsequent success). Exception: `I bytes` decoders (`from_b64`, `from_b64url`, `from_hex`) and `read_file` signal failure only by returning null (`0`) without setting `I err`.
+* **Bounded Shutdown (`LLM_SHUTDOWN_TIMEOUT_MS`):** At process exit, `llm_runtime_shutdown` drains structured-concurrency compute (`LLM_THREADS` worker pool, `LLM_MAX_FORK_DEPTH` default `8`) and blocking pool workers (`LLM_BLOCKING_THREADS`, default `4`) up to `LLM_SHUTDOWN_TIMEOUT_MS` (default `5000` ms), flushes OTel spans, and cancels/terminates service carrier threads cleanly.
+* **Runtime Limits:** `LLM_HTTP_MAX_BODY` (10 MiB), `LLM_HTTP_MAX_HEADER` (64 KiB), `MAX_HEADERS` (100/request), `LLM_HTTP_MAX_CONNECTIONS` (1024), `LLM_HTTP_HEADER_TIMEOUT_MS` (`10000` ms), `LLM_HTTP_BODY_TIMEOUT_MS` (`30000` ms), `LLM_HTTP_IDLE_TIMEOUT_MS` (`5000` ms), `LLM_HTTP_WRITE_TIMEOUT_MS` (`30000` ms), `LLM_HTTP_DRAIN_MS` (`10000` ms), outbound `DEFAULT_MAX_RESPONSE` (64 MiB), `http fetch` max request headers (32), outbound idle pool (`32` total / `8` per host / `60s`), `LLM_CARRIERS` (default `min(ncpu, 64)`), `LLM_TASK_STACK_KB` (`8192` KiB), `LLM_OTEL_STACK_DEPTH` (256), `LLM_OTEL_QUEUE_MAX` (`16384`), coroutine `STACK_CACHE_CAP` (32/carrier). See [runtime-internals.md](./runtime-internals.md) for the complete table.
+
+## 11. Upgrading from v2.0.x to v2.1
+When upgrading existing `.llm` sources from v2.0.3 to v2.1:
+* **New reserved keywords:** `A` (standalone uppercase keyword), `ge`, `le`, and `ne` (lowercase keywords) are reserved and can no longer be used as identifiers (`E002`). Multi-character identifiers starting with `A` (`Amount`, `A1`) remain valid.
+* **Stricter compile-time checks on code accepted by v2.0.3:**
+  * Trailing tokens or stray expressions after a function body fail with `E001`.
+  * Lowercase shape names fail with `E022`.
+  * Duplicate function parameter names fail with `E023`.
+  * `f64` conditions in `?` / `?!` and `f64` operands to bitwise `&` / `|` / `xor` fail with `E024`.
+  * Duplicate imported shapes fail with `E028`.

@@ -57,11 +57,20 @@ At parse time, `rt port N [method path handler]... fallback` expands to:
 | `LLM_HTTP_MAX_BODY` | `10 MiB` | Inbound HTTP request body |
 | `LLM_HTTP_MAX_HEADER` | `64 KiB` | Inbound HTTP header block |
 | `MAX_HEADERS` | `100` | Headers per inbound HTTP request |
+| `LLM_HTTP_HEADER_TIMEOUT_MS` | `10000` ms | Inbound HTTP request header read timeout |
+| `LLM_HTTP_BODY_TIMEOUT_MS` | `30000` ms | Inbound HTTP request body read timeout |
+| `LLM_HTTP_IDLE_TIMEOUT_MS` | `5000` ms | Inbound HTTP keep-alive idle timeout |
+| `LLM_HTTP_WRITE_TIMEOUT_MS` | `30000` ms | Inbound HTTP response write timeout |
 | `LLM_HTTP_MAX_CONNECTIONS` | `1024` | Concurrent HTTP connections |
+| `LLM_HTTP_DRAIN_MS` | `10000` ms | Graceful `SIGTERM`/`SIGINT` in-flight HTTP drain timeout |
 | Outbound `DEFAULT_MAX_RESPONSE` | `64 MiB` | Outbound HTTP response body |
 | Outbound `http fetch` request headers | `32` | Max `\n`-separated headers |
 | Outbound keep-alive pool | `32` idle / `8` per host / `60s` age | `http fetch` pooling |
+| `LLM_CARRIERS` | `min(ncpu, 64)` (`1..256`) | Coroutine reactor carrier OS threads |
+| `LLM_TASK_STACK_KB` | `8192` KiB (`64..1048576`) | Per-coroutine stack size (lower under `vm.overcommit_memory=2`) |
+| `LLM_BLOCKING_THREADS` | `4` (`1..256`) | Blocking offload worker threads (`llm_rt_blocking`) |
 | `LLM_OTEL_STACK_DEPTH` | `256` frames | Active OTel spans |
+| `LLM_OTEL_QUEUE_MAX` | `16384` (`1..1048576`) | Async OTel MPSC emission queue capacity |
 | Coroutine `STACK_CACHE_CAP` | `32` per carrier | HTTP coroutine stack cache |
 | `LLM_SHUTDOWN_TIMEOUT_MS` | `5000` ms | Shutdown drain timeout |
 | `LLM_TEST_CACHE_DIR` | `$TMPDIR/llmlang-test-cache-<user>` | `llmlang test` binary cache (`off`/`0` disables) |

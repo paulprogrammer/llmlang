@@ -1,7 +1,6 @@
-// Prompt: Write an llmlang program demonstrating automatic parallelism with a heavy_math function that sums its integer argument eleven times and a main function that adds @ heavy_math 100 and @ heavy_math 200, printing the result to stdout.
+// Prompt: Write an llmlang program demonstrating explicit structured concurrency (par) with a heavy_math function that sums its integer argument eleven times and a main function that runs heavy_math 100 and heavy_math 200 concurrently via par, printing the combined result to stdout.
 // parallel_bench.llm
-// Demonstrates automatic parallelism pass
-// The compiler will lift heavy pure sub-trees into threads.
+// Demonstrates explicit structured concurrency with `par`.
 
 I io stdout
 
@@ -9,9 +8,11 @@ I io stdout
 : heavy_math:int n:int
     + + + + + + + + + + ^0 ^0 ^0 ^0 ^0 ^0 ^0 ^0 ^0 ^0 ^0
 
-// Prompt: Compute and print the combined heavy_math results for 100 and 200 to stdout, then return 0.
+// Prompt: Compute heavy_math 100 and heavy_math 200 concurrently with par, print the sum to stdout, and return 0.
 : main:int
-    // This addition of heavy functions will be auto-parallelized
-    L result + @ heavy_math 100 @ heavy_math 200
+    L result par 2 2
+        a @ heavy_math 100
+        b @ heavy_math 200
+        + $ a $ b
     . ) @0 stdout sc "Result: " sc str > result "\n"
     0
