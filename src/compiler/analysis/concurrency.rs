@@ -43,19 +43,12 @@ fn collect_call_edges(expr: &Expr, in_fork: bool, out: &mut Vec<Edge>) {
             }
             collect_call_edges(join_body, in_fork, out);
         }
-        Expr::Fan {
-            limit,
-            count,
-            task_body,
-            init,
-            reduce_body,
-            ..
-        } => {
-            collect_call_edges(limit, in_fork, out);
-            collect_call_edges(count, in_fork, out);
-            collect_call_edges(task_body, true, out);
-            collect_call_edges(init, in_fork, out);
-            collect_call_edges(reduce_body, in_fork, out);
+        Expr::Fan(b) => {
+            collect_call_edges(&b.limit, in_fork, out);
+            collect_call_edges(&b.count, in_fork, out);
+            collect_call_edges(&b.task_body, true, out);
+            collect_call_edges(&b.init, in_fork, out);
+            collect_call_edges(&b.reduce_body, in_fork, out);
         }
         Expr::ParMap(limit, inst, _, func) => {
             collect_call_edges(limit, in_fork, out);
@@ -91,7 +84,6 @@ fn collect_call_edges(expr: &Expr, in_fork: bool, out: &mut Vec<Edge>) {
         | Expr::TimeGet(l, r)
         | Expr::Get(l, _, r)
         | Expr::PackRow(l, r)
-        | Expr::Join(l, r, _, _)
         | Expr::Trap(l, r)
         | Expr::HttpServer(l, r)
         | Expr::HttpHeader(l, r)
@@ -132,6 +124,10 @@ fn collect_call_edges(expr: &Expr, in_fork: bool, out: &mut Vec<Edge>) {
             collect_call_edges(val, in_fork, out);
             collect_call_edges(body, in_fork, out);
         }
+        Expr::Join(b) => {
+            collect_call_edges(&b.0, in_fork, out);
+            collect_call_edges(&b.1, in_fork, out);
+        }
         Expr::Match(scrut, arms, def) => {
             collect_call_edges(scrut, in_fork, out);
             for (p, b) in arms {
@@ -140,7 +136,7 @@ fn collect_call_edges(expr: &Expr, in_fork: bool, out: &mut Vec<Edge>) {
             }
             collect_call_edges(def, in_fork, out);
         }
-        Expr::Define(_, _, body, _, _) => collect_call_edges(body, in_fork, out),
+        Expr::Define(b) => collect_call_edges(&b.2, in_fork, out),
         Expr::Integer(_)
         | Expr::Float(_)
         | Expr::DeBruijn(_)
@@ -168,7 +164,8 @@ pub fn check_fork_cycles(
 
     for expr in exprs {
         let depth_opt = expr.max_fork_depth();
-        if let Expr::Define(name, _params, body, _, _) = unwrap_meta(expr) {
+        if let Expr::Define(b) = unwrap_meta(expr) {
+            let (name, _params, body, _, _) = b.as_ref();
             defined.insert(name.clone());
             if let Some(d) = depth_opt {
                 max_fork_depths.insert(name.clone(), d);
@@ -268,7 +265,8 @@ pub fn compute_mutated_shape_params(exprs: &[Expr]) -> HashMap<String, Vec<bool>
     let mut mutated: HashMap<String, Vec<bool>> = HashMap::new();
 
     for expr in exprs {
-        if let Expr::Define(name, params, body, _, _) = unwrap_meta(expr) {
+        if let Expr::Define(b) = unwrap_meta(expr) {
+            let (name, params, body, _, _) = b.as_ref();
             if params.iter().any(|p| p.expand) {
                 continue;
             }
@@ -394,24 +392,17 @@ pub fn compute_mutated_shape_params(exprs: &[Expr]) -> HashMap<String, Vec<bool>
                     env.pop();
                 }
             }
-            Expr::Fan {
-                limit,
-                count,
-                task_body,
-                init,
-                reduce_body,
-                ..
-            } => {
-                changed |= walk_mutations(limit, env, cur_muts, fn_flags);
-                changed |= walk_mutations(count, env, cur_muts, fn_flags);
+            Expr::Fan(b) => {
+                changed |= walk_mutations(&b.limit, env, cur_muts, fn_flags);
+                changed |= walk_mutations(&b.count, env, cur_muts, fn_flags);
                 env.push(Vec::new());
-                changed |= walk_mutations(task_body, env, cur_muts, fn_flags);
+                changed |= walk_mutations(&b.task_body, env, cur_muts, fn_flags);
                 env.pop();
-                changed |= walk_mutations(init, env, cur_muts, fn_flags);
+                changed |= walk_mutations(&b.init, env, cur_muts, fn_flags);
                 env.push(Vec::new());
                 env.push(Vec::new());
                 env.push(Vec::new());
-                changed |= walk_mutations(reduce_body, env, cur_muts, fn_flags);
+                changed |= walk_mutations(&b.reduce_body, env, cur_muts, fn_flags);
                 env.pop();
                 env.pop();
                 env.pop();
@@ -420,6 +411,10 @@ pub fn compute_mutated_shape_params(exprs: &[Expr]) -> HashMap<String, Vec<bool>
                 changed |= walk_mutations(limit, env, cur_muts, fn_flags);
                 changed |= walk_mutations(inst, env, cur_muts, fn_flags);
                 changed |= walk_mutations(func, env, cur_muts, fn_flags);
+            }
+            Expr::Join(b) => {
+                changed |= walk_mutations(&b.0, env, cur_muts, fn_flags);
+                changed |= walk_mutations(&b.1, env, cur_muts, fn_flags);
             }
             Expr::Match(s, arms, def) => {
                 changed |= walk_mutations(s, env, cur_muts, fn_flags);
@@ -464,7 +459,6 @@ pub fn compute_mutated_shape_params(exprs: &[Expr]) -> HashMap<String, Vec<bool>
             | Expr::TimeGet(l, r)
             | Expr::Get(l, _, r)
             | Expr::PackRow(l, r)
-            | Expr::Join(l, r, _, _)
             | Expr::Trap(l, r)
             | Expr::HttpServer(l, r)
             | Expr::HttpHeader(l, r)

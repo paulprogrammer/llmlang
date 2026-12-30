@@ -84,7 +84,8 @@ pub fn discover_tests(expressions: Vec<Expr>) -> Result<(Vec<DiscoveredTest>, Ve
                 while let Expr::Metadata(_, _, t) = inner {
                     inner = t;
                 }
-                if let Expr::Define(name, params, body, _, _) = inner {
+                if let Expr::Define(b) = inner {
+                    let (name, params, body) = (&b.0, &b.1, &b.2);
                     if name.starts_with(RESERVED_TEST_PREFIX) {
                         return Err(format!(
                             "E019: test function '{}' uses reserved '{}' prefix",
@@ -196,7 +197,8 @@ fn collect_import_signatures(
         while let Expr::Metadata(_, _, t) = inner {
             inner = t;
         }
-        if let Expr::Import(m, _, _) = inner {
+        if let Expr::Import(b) = inner {
+            let m = &b.0;
             modules.insert(m.clone());
         }
     }
@@ -675,7 +677,7 @@ fn compile_harness(
             }
             e
         };
-        if matches!(inner, Expr::Define(name, _, _, _, _) if name == "main") {
+        if matches!(inner, Expr::Define(b) if b.0 == "main") {
             continue;
         }
         exprs.push(expr.clone());
@@ -688,8 +690,8 @@ fn compile_harness(
             synth_fn_lines.insert(sym.clone(), line);
         }
         let renamed = match &t.define {
-            Expr::Define(_, params, body, exported, ret_ty) => {
-                Expr::Define(sym, params.clone(), body.clone(), *exported, ret_ty.clone())
+            Expr::Define(b) => {
+                Expr::Define(Box::new((sym, b.1.clone(), b.2.clone(), b.3, b.4.clone())))
             }
             other => other.clone(),
         };
@@ -932,7 +934,8 @@ mod tests {
         let exprs = parser.parse_module().unwrap();
         assert_eq!(exprs.len(), 3);
         match &exprs[2] {
-            Expr::Define(name, params, _, _, _) => {
+            Expr::Define(b) => {
+                let (name, params) = (&b.0, &b.1);
                 assert_eq!(name, "main");
                 assert!(params.is_empty());
             }

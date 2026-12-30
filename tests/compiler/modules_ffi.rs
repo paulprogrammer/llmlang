@@ -14,13 +14,14 @@ fn test_positive_export_sig() {
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
     let exprs = parser.parse_module().unwrap();
     for expr in &exprs {
-        if let Expr::Shape(n, f, exported, t) = expr {
-            codegen.gen_shape(n, f, t, *exported);
+        if let Expr::Shape(b) = expr {
+            codegen.gen_shape(&b.0, &b.1, &b.3, b.2);
         }
     }
     codegen.analyze_module_types(&exprs);
     for expr in exprs {
-        if let Expr::Define(n, p, b, exported, rt) = expr {
+        if let Expr::Define(b) = expr {
+            let (n, p, b, exported, rt) = *b;
             codegen.gen_function_typed(&n, p, &b, exported, rt, None).unwrap();
         }
     }
@@ -47,8 +48,9 @@ fn test_positive_import() {
     codegen.analyze_module_types(&exprs);
     for expr in exprs {
         match expr {
-            Expr::Import(m, s, a) => codegen.gen_import(&m, &s, a),
-            Expr::Define(n, p, b, exported, rt) => {
+            Expr::Import(b) => codegen.gen_import(&b.0, &b.1, b.2),
+            Expr::Define(b) => {
+                let (n, p, b, exported, rt) = *b;
                 codegen.gen_function_typed(&n, p, &b, exported, rt, None).unwrap();
             }
             _ => {}
@@ -75,8 +77,9 @@ fn test_positive_system_ops() {
     codegen.analyze_module_types(&exprs);
     for expr in exprs {
         match expr {
-            Expr::Import(m, s, a) => codegen.gen_import(&m, &s, a),
-            Expr::Define(name, params, body, exported, rt) => {
+            Expr::Import(b) => codegen.gen_import(&b.0, &b.1, b.2),
+            Expr::Define(b) => {
+                let (name, params, body, exported, rt) = *b;
                 codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
             }
             _ => {}
@@ -134,7 +137,8 @@ fn test_positive_import_search_path() {
     let _ = remove_dir_all(temp_dir);
 
     assert_eq!(exprs.len(), 1);
-    if let Expr::Import(module, symbol, arity) = &exprs[0] {
+    if let Expr::Import(b) = &exprs[0] {
+        let (module, symbol, arity) = b.as_ref();
         assert_eq!(module, "temp_lib2");
         assert_eq!(symbol, "existing_symbol");
         assert_eq!(*arity, 2);
@@ -153,7 +157,8 @@ fn test_positive_namespaced_codegen() {
     codegen.analyze_module_types(&exprs);
 
     for expr in exprs {
-        if let Expr::Define(name, params, body, exported, rt) = expr {
+        if let Expr::Define(b) = expr {
+            let (name, params, body, exported, rt) = *b;
             codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
         }
     }
@@ -180,7 +185,8 @@ fn test_custom_signature_resolver() {
     parser.resolver = Box::new(MockResolver);
     let exprs = parser.parse_module().unwrap();
     assert_eq!(exprs.len(), 1);
-    if let Expr::Import(module, symbol, arity) = &exprs[0] {
+    if let Expr::Import(b) = &exprs[0] {
+        let (module, symbol, arity) = b.as_ref();
         assert_eq!(module, "math");
         assert_eq!(symbol, "sin");
         assert_eq!(*arity, 1);
@@ -218,17 +224,19 @@ fn test_negative_self_hosted() {
                     codegen.analyze_module_types(&expressions);
                     for expr in expressions {
                         match expr {
-                            Expr::Shape(name, fields, exported, types) => {
+                            Expr::Shape(b) => {
+                                let (name, fields, exported, types) = *b;
                                 codegen.gen_shape(&name, &fields, &types, exported);
                             }
-                            Expr::Define(name, params, body, exported, ret_ty) => {
+                            Expr::Define(b) => {
+                                let (name, params, body, exported, ret_ty) = *b;
                                 if codegen.gen_function_typed(&name, params, &body, exported, ret_ty, None).is_err() {
                                     compiles = false;
                                     break;
                                 }
                             }
-                            Expr::Import(module, symbol, arity) => {
-                                codegen.gen_import(&module, &symbol, arity);
+                            Expr::Import(b) => {
+                                codegen.gen_import(&b.0, &b.1, b.2);
                             }
                             _ => {}
                         }
@@ -307,8 +315,8 @@ X : read_fx:f64 doc:handle
     codegen.analyze_module_types(&exprs);
     for expr in exprs {
         match expr {
-            Expr::Import(m, s, a) => codegen.gen_import(&m, &s, a),
-            Expr::Define(n, p, b, ex, rt) => { codegen.gen_function_typed(&n, p, &b, ex, rt, None).unwrap(); }
+            Expr::Import(b) => codegen.gen_import(&b.0, &b.1, b.2),
+            Expr::Define(b) => { let (n, p, b, ex, rt) = *b; codegen.gen_function_typed(&n, p, &b, ex, rt, None).unwrap(); }
             _ => {}
         }
     }

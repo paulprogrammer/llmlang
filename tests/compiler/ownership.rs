@@ -11,7 +11,8 @@ fn test_positive_move_borrow() {
     let input = "X : test:int x:int + $ ^0 > ^0";
     let ast = parse_expr(input);
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    if let Expr::Define(name, params, body, exported, rt) = ast {
+    if let Expr::Define(b) = ast {
+        let (name, params, body, exported, rt) = *b;
         codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
     }
 }
@@ -22,7 +23,8 @@ fn test_negative_double_move() {
     let input = "X : test:int x:int + > ^0 > ^0";
     let ast = parse_expr(input);
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    if let Expr::Define(name, params, body, _, rt) = ast {
+    if let Expr::Define(b) = ast {
+        let (name, params, body, _, rt) = *b;
         let result = catch_unwind(AssertUnwindSafe(|| {
             codegen.gen_function_typed(&name, params, &body, false, rt, None).unwrap();
         }));
@@ -173,15 +175,15 @@ I bytes from_str
     codegen.register_imported_params(&parser.imported_params);
     codegen.register_imported_returns(&parser.imported_returns);
     for expr in &exprs {
-        if let Expr::Shape(n, f, exported, t) = expr {
-            codegen.gen_shape(n, f, t, *exported);
+        if let Expr::Shape(b) = expr {
+            codegen.gen_shape(&b.0, &b.1, &b.3, b.2);
         }
     }
     codegen.analyze_module_types(&exprs);
     for expr in exprs {
         match expr {
-            Expr::Import(m, s, a) => codegen.gen_import(&m, &s, a),
-            Expr::Define(n, p, b, ex, rt) => { codegen.gen_function_typed(&n, p, &b, ex, rt, None).unwrap(); }
+            Expr::Import(b) => codegen.gen_import(&b.0, &b.1, b.2),
+            Expr::Define(b) => { let (n, p, b, ex, rt) = *b; codegen.gen_function_typed(&n, p, &b, ex, rt, None).unwrap(); }
             _ => {}
         }
     }

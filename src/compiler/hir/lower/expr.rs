@@ -8,7 +8,8 @@ use crate::compiler::analysis::{sql_params, VariableState};
 use crate::compiler::ast::{Expr, FieldType, ParamType};
 use crate::compiler::error::CompileError;
 use crate::compiler::hir::{
-    field_type_to_soa_col, HirRvalue, HirStmt, HirType, LocalId, Ownership, RuntimeOp,
+    field_type_to_soa_col, HirCall, HirIf, HirMatch, HirRvalue, HirSoaFilter, HirSoaMap, HirStmt,
+    HirTrap, HirType, LocalId, Ownership, RuntimeOp,
 };
 use crate::compiler::lexer::Token;
 
@@ -38,9 +39,8 @@ impl<'a> FnLowerer<'a> {
         }
         let d = depth + 1;
         match expr {
-            Expr::New(name, _) | Expr::Unpack(_, name) | Expr::Join(_, _, _, name) => {
-                Some(name.clone())
-            }
+            Expr::New(name, _) | Expr::Unpack(_, name) => Some(name.clone()),
+            Expr::Join(b) => Some(b.3.clone()),
             Expr::Map(e, _, _)
             | Expr::Filter(e, _)
             | Expr::ParMap(_, e, _, _)
@@ -226,7 +226,7 @@ impl<'a> FnLowerer<'a> {
             Expr::PackRow(e, idx_expr) => self.lower_json_pack_row(e, idx_expr),
             Expr::PackRows(e) => self.lower_json_pack_rows(e),
             Expr::Unpack(e, shape_name) => self.lower_json_unpack(e, shape_name),
-            Expr::Join(left, right, key, out) => self.lower_join(left, right, key, out),
+            Expr::Join(b) => self.lower_join(&b.0, &b.1, &b.2, &b.3),
             Expr::Map(inst_expr, field_name, func_expr) => {
                 self.lower_soa_map(inst_expr, field_name, func_expr)
             }
@@ -256,14 +256,7 @@ impl<'a> FnLowerer<'a> {
             | Expr::FileOpen(..)
             | Expr::OtelEmit(..) => self.lower_runtime_builtin(expr),
             Expr::Par(limit, branches, join_body) => self.lower_par(limit, branches, join_body),
-            Expr::Fan {
-                limit,
-                count,
-                task_body,
-                init,
-                reduce_body,
-                ..
-            } => self.lower_fan(limit, count, task_body, init, reduce_body),
+            Expr::Fan(b) => self.lower_fan(&b.limit, &b.count, &b.task_body, &b.init, &b.reduce_body),
             Expr::ParMap(limit, inst, field, func) => self.lower_par_map(limit, inst, field, func),
             Expr::ChanNew(..)
             | Expr::ChanSend(..)
@@ -284,7 +277,7 @@ impl<'a> FnLowerer<'a> {
                     is_shared_borrow: false,
                 })
             }
-            Expr::Define(_, _, body, _, _) => self.lower_expr(body),
+            Expr::Define(b) => self.lower_expr(&b.2),
         }
     }
 
@@ -524,7 +517,7 @@ impl<'a> FnLowerer<'a> {
                 let unwind_drops = self.live_owned.clone();
                 let id = self.emit_let(
                     res_ty.clone(),
-                    HirRvalue::Trap {
+                    HirRvalue::Trap(Box::new(HirTrap {
                         captures,
                         try_num_locals,
                         try_block,
@@ -532,7 +525,7 @@ impl<'a> FnLowerer<'a> {
                         fallback_block,
                         result_is_f64: res_ty.is_f64(),
                         unwind_drops,
-                    },
+                    })),
                 );
                 let res = LoweredVal {
                     id,
@@ -941,11 +934,11 @@ impl<'a> FnLowerer<'a> {
 
         let res_id = self.emit_let(
             res_ty.clone(),
-            HirRvalue::If {
+            HirRvalue::If(Box::new(HirIf {
                 cond: cond.id,
                 then_block,
                 else_block,
-            },
+            })),
         );
         self.live_owned = post_live;
         let res = LoweredVal {
@@ -1204,13 +1197,13 @@ impl<'a> FnLowerer<'a> {
 
         let res_id = self.emit_let(
             res_ty.clone(),
-            HirRvalue::Match {
+            HirRvalue::Match(Box::new(HirMatch {
                 scrutinee: scrut.id,
                 scrut_ty: scrut.ty,
                 drop_scrutinee,
                 arms: hir_arms,
                 default_block,
-            },
+            })),
         );
         self.live_owned = post_live;
         let res = LoweredVal {
@@ -1723,13 +1716,13 @@ impl<'a> FnLowerer<'a> {
         let unwind_drops = self.live_owned.clone();
         let res_id = self.emit_let(
             inst.ty.clone(),
-            HirRvalue::SoaMap {
+            HirRvalue::SoaMap(Box::new(HirSoaMap {
                 inst: inst.id,
                 col_types,
                 field_idx,
                 func_name,
                 unwind_drops,
-            },
+            })),
         );
         let res = LoweredVal {
             id: res_id,
@@ -1830,12 +1823,12 @@ impl<'a> FnLowerer<'a> {
         let unwind_drops = self.live_owned.clone();
         let res_id = self.emit_let(
             inst.ty.clone(),
-            HirRvalue::SoaFilter {
+            HirRvalue::SoaFilter(Box::new(HirSoaFilter {
                 inst: inst.id,
                 col_types,
                 pred_name,
                 unwind_drops,
-            },
+            })),
         );
         let res = LoweredVal {
             id: res_id,
@@ -2023,12 +2016,12 @@ impl<'a> FnLowerer<'a> {
         let unwind_drops = self.live_owned.clone();
         let call_id = self.emit_let(
             ret_ty.clone(),
-            HirRvalue::Call {
+            HirRvalue::Call(Box::new(HirCall {
                 callee: resolved,
                 args: arg_ids,
                 is_ffi: false,
                 unwind_drops,
-            },
+            })),
         );
         for val in &drop_after {
             self.consume_or_drop_temp(val);
@@ -2353,12 +2346,12 @@ impl<'a> FnLowerer<'a> {
         }
         let call_id = self.emit_let(
             ret_ty.clone(),
-            HirRvalue::Call {
+            HirRvalue::Call(Box::new(HirCall {
                 callee: resolved.to_string(),
                 args: arg_ids,
                 is_ffi: true,
                 unwind_drops: Vec::new(),
-            },
+            })),
         );
         for val in &lowered_args {
             self.consume_or_drop_temp(val);

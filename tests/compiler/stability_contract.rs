@@ -154,7 +154,7 @@ X : handler:int req:handle\n\
         0\n";
     let mut parser = new_parser(Lexer::new(src), "contract.llm".to_string());
     let exprs = parser.parse_module().expect("contract grammar must parse");
-    assert!(exprs.iter().any(|e| matches!(e, Expr::Import(m, s, _) if m == "db" && s == "load_driver")));
+    assert!(exprs.iter().any(|e| matches!(e, Expr::Import(b) if b.0 == "db" && b.1 == "load_driver")));
     let imp_params: HashMap<_, _> = parser
         .imported_params
         .iter()

@@ -98,7 +98,8 @@ impl<'a> fmt::Display for PrettyExpr<'a> {
             Expr::Move(expr) => write!(f, "> {}", PrettyExpr::new(expr, self.depth)),
             Expr::Borrow(expr) => write!(f, "$ {}", PrettyExpr::new(expr, self.depth)),
             Expr::MutBorrow(expr) => write!(f, "~ {}", PrettyExpr::new(expr, self.depth)),
-            Expr::Define(name, params, body, exported, ret_ty) => {
+            Expr::Define(b) => {
+                let (name, params, body, exported, ret_ty) = b.as_ref();
                 let exp = if *exported { "X " } else { "" };
                 write!(f, "{}: {}:{}", exp, name, format_param_type(ret_ty))?;
                 for p in params {
@@ -109,7 +110,8 @@ impl<'a> fmt::Display for PrettyExpr<'a> {
                 }
                 write!(f, "\n    {}{}", ind, PrettyExpr::new(body, self.depth + 1))
             }
-            Expr::Shape(name, fields, exported, types) => {
+            Expr::Shape(b) => {
+                let (name, fields, exported, types) = b.as_ref();
                 let exp = if *exported { "X " } else { "" };
                 write!(f, "{}# {}", exp, name)?;
                 for (i, field) in fields.iter().enumerate() {
@@ -133,7 +135,7 @@ impl<'a> fmt::Display for PrettyExpr<'a> {
             }
             // The parser reads `I <module> <symbol>` and looks the arity up in the
             // module signature; emitting it would re-parse as a stray integer.
-            Expr::Import(module, sym, _arity) => write!(f, "I {} {}", module, sym),
+            Expr::Import(b) => write!(f, "I {} {}", b.0, b.1),
             Expr::String(s) => write!(f, "\"{}\"", escape_string(s)),
             Expr::Len(expr) => write!(f, "sl {}", PrettyExpr::new(expr, self.depth)),
             Expr::Cat(l, r) => write!(f, "sc {} {}", PrettyExpr::new(l, self.depth), PrettyExpr::new(r, self.depth)),
@@ -158,7 +160,7 @@ impl<'a> fmt::Display for PrettyExpr<'a> {
             Expr::Metadata(tag, val, t) => write!(f, "M {} {} {}", PrettyExpr::new(tag, self.depth), PrettyExpr::new(val, self.depth), PrettyExpr::new(t, self.depth)),
             Expr::OtelEmit(t, a1, a2, a3) => write!(f, "oe {} {} {} {}", PrettyExpr::new(t, self.depth), PrettyExpr::new(a1, self.depth), PrettyExpr::new(a2, self.depth), PrettyExpr::new(a3, self.depth)),
             Expr::Unpack(expr, shape) => write!(f, "ju {} \"{}\"", PrettyExpr::new(expr, self.depth), escape_string(shape)),
-            Expr::Join(l, r, key, out) => write!(f, "jn {} {} \"{}\" \"{}\"", PrettyExpr::new(l, self.depth), PrettyExpr::new(r, self.depth), escape_string(key), escape_string(out)),
+            Expr::Join(b) => write!(f, "jn {} {} \"{}\" \"{}\"", PrettyExpr::new(&b.0, self.depth), PrettyExpr::new(&b.1, self.depth), escape_string(&b.2), escape_string(&b.3)),
             Expr::Map(inst, field, func) => write!(f, "map {} \"{}\" {}", PrettyExpr::new(inst, self.depth), escape_string(field), PrettyExpr::new(func, self.depth)),
             Expr::Filter(inst, func) => write!(f, "flt {} {}", PrettyExpr::new(inst, self.depth), PrettyExpr::new(func, self.depth)),
             Expr::MoneyOp(tok, a, b) => write!(f, "💰{} {} {}", format_token(tok), PrettyExpr::new(a, self.depth), PrettyExpr::new(b, self.depth)),
@@ -192,28 +194,19 @@ impl<'a> fmt::Display for PrettyExpr<'a> {
                 }
                 write!(f, "\n    {}{}", ind, PrettyExpr::new(join_body, self.depth + 1))
             }
-            Expr::Fan {
-                limit,
-                count,
-                idx_name,
-                task_body,
-                acc_name,
-                val_name,
-                init,
-                reduce_body,
-            } => write!(
+            Expr::Fan(b) => write!(
                 f,
                 "fan {} {} {} {}\n    {}{} {} {}\n    {}{}",
-                PrettyExpr::new(limit, self.depth),
-                PrettyExpr::new(count, self.depth),
-                idx_name,
-                PrettyExpr::new(task_body, self.depth + 1),
+                PrettyExpr::new(&b.limit, self.depth),
+                PrettyExpr::new(&b.count, self.depth),
+                b.idx_name,
+                PrettyExpr::new(&b.task_body, self.depth + 1),
                 ind,
-                acc_name,
-                val_name,
-                PrettyExpr::new(init, self.depth),
+                b.acc_name,
+                b.val_name,
+                PrettyExpr::new(&b.init, self.depth),
                 ind,
-                PrettyExpr::new(reduce_body, self.depth + 1),
+                PrettyExpr::new(&b.reduce_body, self.depth + 1),
             ),
             Expr::ParMap(limit, inst, field, func) => write!(
                 f,

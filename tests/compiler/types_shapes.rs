@@ -8,7 +8,8 @@ fn test_typed_shape_fields_parse_and_round_trip() {
     let src = "# Bill number:str vendor:str cents:money qty:int paid:bool fx:f64 scan:bytes";
     let expr = parse_expr(src);
     match &expr {
-        Expr::Shape(name, fields, exported, types) => {
+        Expr::Shape(b) => {
+            let (name, fields, exported, types) = b.as_ref();
             assert_eq!(name, "Bill");
             assert_eq!(fields, &vec!["number", "vendor", "cents", "qty", "paid", "fx", "scan"]);
             assert!(!exported);
@@ -33,8 +34,8 @@ fn test_typed_shape_fields_parse_and_round_trip() {
 fn test_typed_shape_definition_still_follows() {
     // `y:int` then a newline and `: main:int`: the colon on `: main:int` starts the definition.
     let module = parse_module("# Point x:int y:int\n: main:int\n    0\n");
-    assert!(matches!(&module[0], Expr::Shape(_, f, _, t) if f.len() == 2 && t.len() == 2));
-    assert!(matches!(&module[1], Expr::Define(n, _, _, _, _) if n == "main"));
+    assert!(matches!(&module[0], Expr::Shape(b) if b.1.len() == 2 && b.3.len() == 2));
+    assert!(matches!(&module[1], Expr::Define(b) if b.0 == "main"));
 }
 
 #[test]
@@ -54,7 +55,8 @@ fn test_typed_params_parse_and_round_trip() {
     use llmlang::compiler::ast::{FieldType, ParamType};
     let module = parse_module("# Bill number:str cents:money\n: late_fee:int b:Bill days:int memo:str note:str\n    0\n");
     match &module[1] {
-        Expr::Define(name, params, _, _, _) => {
+        Expr::Define(b) => {
+            let (name, params, _, _, _) = b.as_ref();
             assert_eq!(name, "late_fee");
             let types: Vec<ParamType> = params.iter().map(|p| p.ty.clone()).collect();
             assert_eq!(
@@ -80,7 +82,8 @@ fn test_typed_params_parse_and_round_trip() {
     // Typed and expanded together: the type comes first, then the backtick.
     let module = parse_module(": twice:int n:int`\n    + $ n $ n\n");
     match &module[0] {
-        Expr::Define(_, params, _, _, _) => {
+        Expr::Define(b) => {
+            let params = &b.1;
             assert!(params[0].expand);
             assert_eq!(params[0].kind(), Some(FieldType::Int));
         }
@@ -131,10 +134,10 @@ fn test_typed_params_checked_across_modules() {
     let check = |src: &str| {
         let mut parser = new_parser(Lexer::new(src), "test.llm".to_string());
         let mut exprs = parser.parse_module().expect("parses");
-        exprs.insert(0, Expr::Import("lib_ap".into(), "memo_len".into(), 1));
-        exprs.insert(0, Expr::Import("lib_ap".into(), "bill_total".into(), 2));
-        exprs.insert(0, Expr::Shape("lib_ap_Bill".into(), vec!["number".into()], false, vec![FieldType::Str]));
-        llmlang::compiler::analysis::verify::verify_module_with(&exprs, "test.llm", &imported, &imported_returns).err().map(|e| e.code)
+        exprs.insert(0, Expr::Import(Box::new(("lib_ap".into(), "memo_len".into(), 1))));
+        exprs.insert(0, Expr::Import(Box::new(("lib_ap".into(), "bill_total".into(), 2))));
+        exprs.insert(0, Expr::Shape(Box::new(("lib_ap_Bill".into(), vec!["number".into()], false, vec![FieldType::Str]))));
+        llmlang::compiler::analysis::verify::verify_module_with(&exprs, "test.llm", &imported, &imported_returns).err().map(|e| e.code.clone())
     };
     assert_eq!(check(": main:int\n    @1 memo_len \"remit INV-7731\"\n"), None);
     assert_eq!(check(": main:int\n    @1 memo_len 99000000000\n").as_deref(), Some("E024"));
@@ -180,7 +183,8 @@ fn test_return_types_declared_inferred_and_llmi() {
     // Declared return type parses and round-trips through PrettyExpr.
     let module = parse_module("# Bill cents:money\nX : fee:money b:Bill rate:f64\n    💰0.00\n");
     match &module[1] {
-        Expr::Define(name, params, _, exported, ret_ty) => {
+        Expr::Define(b) => {
+            let (name, params, _, exported, ret_ty) = b.as_ref();
             assert_eq!(name, "fee");
             assert!(*exported);
             assert_eq!(ret_ty, &ParamType::Kind(FieldType::Money));

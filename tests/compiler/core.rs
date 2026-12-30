@@ -30,9 +30,10 @@ fn test_positive_div() {
 fn test_positive_rem() {
     let context = Context::create();
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    if let Expr::Define(name, params, body, exported, rt) =
+    if let Expr::Define(b) =
         parse_module("X : main:int x:int y:int % $ x $ y")[0].clone()
     {
+        let (name, params, body, exported, rt) = *b;
         codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
     }
     let ir = codegen.module.print_to_string().to_string();
@@ -77,7 +78,8 @@ fn test_positive_comparisons() {
     let context = Context::create();
     let input = "X : main:int x:int y:int < $ ^1 $ ^0";
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    if let Expr::Define(name, params, body, exported, rt) = parse_module(input)[0].clone() {
+    if let Expr::Define(b) = parse_module(input)[0].clone() {
+        let (name, params, body, exported, rt) = *b;
         codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
     }
     let ir = codegen.module.print_to_string().to_string();
@@ -90,7 +92,8 @@ fn test_positive_bitwise() {
     let context = Context::create();
     let input = "X : main:int x:int y:int | & $ ^1 $ ^0 xor $ ^1 $ ^0";
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    if let Expr::Define(name, params, body, exported, rt) = parse_module(input)[0].clone() {
+    if let Expr::Define(b) = parse_module(input)[0].clone() {
+        let (name, params, body, exported, rt) = *b;
         codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
     }
     let ir = codegen.module.print_to_string().to_string();
@@ -105,7 +108,8 @@ fn test_positive_debruijn() {
     let input = "X : add_one:int x:int + ^0 1";
     let ast = parse_expr(input);
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    if let Expr::Define(name, params, body, exported, rt) = ast {
+    if let Expr::Define(b) = ast {
+        let (name, params, body, exported, rt) = *b;
         codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
     }
     let ir = codegen.module.print_to_string().to_string();
@@ -118,7 +122,8 @@ fn test_positive_let() {
     let input = "X : test:int x:int L y + ^0 1 > ^0";
     let ast = parse_expr(input);
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    if let Expr::Define(name, params, body, exported, rt) = ast {
+    if let Expr::Define(b) = ast {
+        let (name, params, body, exported, rt) = *b;
         codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
     }
     let ir = codegen.module.print_to_string().to_string();
@@ -131,7 +136,8 @@ fn test_positive_recursion() {
     let input = "X : fact:int n:int ? ^0 * $ ^0 @ fact - > ^0 1 > ^0";
     let ast = parse_expr(input);
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    if let Expr::Define(name, params, body, exported, rt) = ast {
+    if let Expr::Define(b) = ast {
+        let (name, params, body, exported, rt) = *b;
         codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
     }
     let ir = codegen.module.print_to_string().to_string();
@@ -146,7 +152,8 @@ fn test_positive_expansion() {
     let ast = parse_expr(input);
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
     codegen.gen_shape("Point", &["x".to_string()], &[FieldType::Int], false);
-    if let Expr::Define(name, params, body, exported, rt) = ast {
+    if let Expr::Define(b) = ast {
+        let (name, params, body, exported, rt) = *b;
         codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
     }
     let call_input = "@ poly N Point 1";
@@ -182,7 +189,8 @@ fn test_positive_multi_arity_codegen() {
     let exprs = parser.parse_module().unwrap();
     codegen.analyze_module_types(&exprs);
     for expr in exprs {
-        if let Expr::Define(name, params, body, exported, rt) = expr {
+        if let Expr::Define(b) = expr {
+            let (name, params, body, exported, rt) = *b;
             codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
         }
     }
@@ -200,7 +208,8 @@ fn test_positive_nested_multi_arity() {
     let exprs = parser.parse_module().unwrap();
     codegen.analyze_module_types(&exprs);
     for expr in exprs {
-        if let Expr::Define(name, params, body, exported, rt) = expr {
+        if let Expr::Define(b) = expr {
+            let (name, params, body, exported, rt) = *b;
             codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
         }
     }
@@ -248,7 +257,8 @@ fn test_positive_string_ops() {
     let context = Context::create();
     let input = "X : main:str sc \"a\" \"b\"";
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    if let Expr::Define(name, params, body, exported, rt) = parse_module(input)[0].clone() {
+    if let Expr::Define(b) = parse_module(input)[0].clone() {
+        let (name, params, body, exported, rt) = *b;
         codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
     }
     let ir = codegen.module.print_to_string().to_string();
@@ -260,7 +270,8 @@ fn test_positive_regex() {
     let context = Context::create();
     let input = "X : main:bool sr \"hello\" \"h.*o\"";
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    if let Expr::Define(name, params, body, exported, rt) = parse_module(input)[0].clone() {
+    if let Expr::Define(b) = parse_module(input)[0].clone() {
+        let (name, params, body, exported, rt) = *b;
         codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
     }
     let ir = codegen.module.print_to_string().to_string();
@@ -272,7 +283,8 @@ fn test_positive_split_op() {
     let context = Context::create();
     let input = "X : main:str sp \"a,b,c\" \",\" 1";
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    if let Expr::Define(name, params, body, exported, rt) = parse_module(input)[0].clone() {
+    if let Expr::Define(b) = parse_module(input)[0].clone() {
+        let (name, params, body, exported, rt) = *b;
         codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
     }
     let ir = codegen.module.print_to_string().to_string();
@@ -284,7 +296,8 @@ fn test_positive_temporal() {
     let context = Context::create();
     let input = "X : main:int L t tn L y tg $ ^0 0 ts > ^0 1 1 0 0 0";
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    if let Expr::Define(name, params, body, exported, rt) = parse_module(input)[0].clone() {
+    if let Expr::Define(b) = parse_module(input)[0].clone() {
+        let (name, params, body, exported, rt) = *b;
         codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
     }
     let ir = codegen.module.print_to_string().to_string();
@@ -298,7 +311,8 @@ fn test_positive_env() {
     let context = Context::create();
     let input = "X : main:str env \"HOME\"";
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    if let Expr::Define(name, params, body, exported, rt) = parse_module(input)[0].clone() {
+    if let Expr::Define(b) = parse_module(input)[0].clone() {
+        let (name, params, body, exported, rt) = *b;
         codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
     }
     let ir = codegen.module.print_to_string().to_string();
@@ -310,7 +324,8 @@ fn test_positive_money() {
     let context = Context::create();
     let input = "X : main:str x:money y:money 💰str 💰+ $ ^1 $ ^0";
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
-    if let Expr::Define(name, params, body, exported, rt) = parse_module(input)[0].clone() {
+    if let Expr::Define(b) = parse_module(input)[0].clone() {
+        let (name, params, body, exported, rt) = *b;
         codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
     }
     let ir = codegen.module.print_to_string().to_string();
@@ -373,8 +388,8 @@ fn test_analysis_dfe() {
     let names: Vec<String> = exprs
         .iter()
         .filter_map(|e| {
-            if let Expr::Define(n, _, _, _, _) = e {
-                Some(n.clone())
+            if let Expr::Define(b) = e {
+                Some(b.0.clone())
             } else {
                 None
             }
@@ -398,8 +413,8 @@ fn test_analysis_dfe_map_filter() {
     let names: Vec<String> = exprs
         .iter()
         .filter_map(|e| {
-            if let Expr::Define(n, _, _, _, _) = e {
-                Some(n.clone())
+            if let Expr::Define(b) = e {
+                Some(b.0.clone())
             } else {
                 None
             }
@@ -741,7 +756,7 @@ fn test_p1_issues_57_58_59_63() {
     assert_eq!(dup_sig.0, "E023");
 
     // #58: PrettyExpr unmangles mod_Shape, escapes strings in ju/jn/map/pmap, and parser rejects lowercase shapes
-    let def_mod_shape = Expr::Define(
+    let def_mod_shape = Expr::Define(Box::new((
         "f".to_string(),
         vec![Param {
             name: "j".to_string(),
@@ -751,7 +766,7 @@ fn test_p1_issues_57_58_59_63() {
         Box::new(Expr::Borrow(Box::new(Expr::DeBruijn(0)))),
         false,
         ParamType::Shape("jobs_Job".to_string()),
-    );
+    )));
     let rendered = format!("{}", PrettyExpr::new(&def_mod_shape, 0));
     assert!(rendered.contains(": f:Job j:Job"), "{}", rendered);
     let map_escaped = Expr::Map(

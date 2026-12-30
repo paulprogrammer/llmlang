@@ -81,12 +81,12 @@ pub fn desugar(
             inner = t;
         }
         match inner {
-            Expr::Define(name, params, _, _, _) => {
-                arity.insert(name.clone(), params.len());
+            Expr::Define(b) => {
+                arity.insert(b.0.clone(), b.1.len());
             }
-            Expr::Import(module, symbol, a) => {
-                arity.insert(symbol.clone(), *a);
-                import_origin.insert(symbol.clone(), module.clone());
+            Expr::Import(b) => {
+                arity.insert(b.1.clone(), b.2);
+                import_origin.insert(b.1.clone(), b.0.clone());
             }
             _ => {}
         }
@@ -138,7 +138,7 @@ pub fn desugar(
             continue;
         }
         let (name, params, body, exported, ret_ty) = match cur {
-            Expr::Define(n, p, b, x, r) => (n, p, b, x, r),
+            Expr::Define(b) => *b,
             _ => unreachable!("guard/deny target checked by the parser"),
         };
         if guards.is_empty() {
@@ -248,8 +248,8 @@ pub fn desugar(
             );
             wrapper = Expr::If(Box::new(check), Box::new(wrapper), Box::new(deny(deny_fn, req)));
         }
-        out.push(Expr::Define(inner_name, params.clone(), body, false, ret_ty.clone()));
-        let mut outer = Expr::Define(name, params, Box::new(wrapper), exported, ret_ty);
+        out.push(Expr::Define(Box::new((inner_name, params.clone(), body, false, ret_ty.clone()))));
+        let mut outer = Expr::Define(Box::new((name, params, Box::new(wrapper), exported, ret_ty)));
         for (tag, val) in others.into_iter().rev() {
             outer = Expr::Metadata(Box::new(tag), Box::new(val), Box::new(outer));
         }
@@ -272,7 +272,7 @@ pub fn desugar(
                 ));
             }
         } else {
-            out.insert(0, Expr::Import("http".to_string(), "guard_reset".to_string(), 0));
+            out.insert(0, Expr::Import(Box::new(("http".to_string(), "guard_reset".to_string(), 0))));
         }
     }
     if used_default_deny {
@@ -292,7 +292,7 @@ pub fn desugar(
                 ));
             }
         } else {
-            out.insert(0, Expr::Import("http".to_string(), "guard_deny".to_string(), 1));
+            out.insert(0, Expr::Import(Box::new(("http".to_string(), "guard_deny".to_string(), 1))));
         }
     }
     Ok(out)

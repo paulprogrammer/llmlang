@@ -311,7 +311,8 @@ fn test_positive_trap() {
     let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
     let exprs = parser.parse_module().unwrap();
-    if let Expr::Define(name, params, body, exported, rt) = exprs[0].clone() {
+    if let Expr::Define(b) = exprs[0].clone() {
+        let (name, params, body, exported, rt) = *b;
         codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
     }
     let ir = codegen.module.print_to_string().to_string();
@@ -327,7 +328,8 @@ fn test_integration_nested_traps() {
     let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
     let exprs = parser.parse_module().unwrap();
-    if let Expr::Define(name, params, body, exported, rt) = exprs[0].clone() {
+    if let Expr::Define(b) = exprs[0].clone() {
+        let (name, params, body, exported, rt) = *b;
         codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
     }
     let ir = codegen.module.print_to_string().to_string();
@@ -346,7 +348,8 @@ fn test_unwinding_calls_only_where_the_frame_owns_something() {
     let exprs = parser.parse_module().unwrap();
     codegen.analyze_module_types(&exprs);
     for expr in exprs {
-        if let Expr::Define(n, p, b, exported, rt) = expr {
+        if let Expr::Define(b) = expr {
+            let (n, p, b, exported, rt) = *b;
             codegen.gen_function_typed(&n, p, &b, exported, rt, None).unwrap();
         }
     }
@@ -381,8 +384,8 @@ fn test_integration_complex_fault_tolerance() {
     codegen.analyze_module_types(&exprs);
     for expr in exprs {
         match expr {
-            Expr::Import(m, s, a) => codegen.gen_import(&m, &s, a),
-            Expr::Define(n, p, b, exported, rt) => { codegen.gen_function_typed(&n, p, &b, exported, rt, None).unwrap(); }
+            Expr::Import(b) => codegen.gen_import(&b.0, &b.1, b.2),
+            Expr::Define(b) => { let (n, p, b, exported, rt) = *b; codegen.gen_function_typed(&n, p, &b, exported, rt, None).unwrap(); }
             _ => {}
         }
     }
@@ -398,7 +401,8 @@ fn test_esoteric_multi_move_error() {
     let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
     let codegen = CodeGen::new(&context, "test", llmlang::Config::default());
     let exprs = parser.parse_module().unwrap();
-    if let Expr::Define(name, params, body, _, rt) = exprs[0].clone() {
+    if let Expr::Define(b) = exprs[0].clone() {
+        let (name, params, body, _, rt) = *b;
         let result = catch_unwind(AssertUnwindSafe(|| {
             codegen.gen_function_typed(&name, params, &body, false, rt, None).unwrap();
         }));

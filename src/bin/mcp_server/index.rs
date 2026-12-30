@@ -161,7 +161,8 @@ impl CodebaseIndex {
         let mut guarded_bodies: HashMap<&str, &Expr> = HashMap::new();
         for expr in expressions {
             let (_, inner) = expr.metadata_chain();
-            if let Expr::Define(name, _, body, _, _) = inner {
+            if let Expr::Define(b) = inner {
+                let (name, body) = (&b.0, &b.2);
                 if let Some(orig_name) = name.strip_suffix("__guarded") {
                     guarded_bodies.insert(orig_name, body);
                 }
@@ -173,7 +174,8 @@ impl CodebaseIndex {
         for expr in expressions {
             let (_, inner) = expr.metadata_chain();
             match inner {
-                Expr::Define(name, params, body, exported, ret_ty) => {
+                Expr::Define(b) => {
+                    let (name, params, body, exported, ret_ty) = b.as_ref();
                     let Some(&(sp, min_byte)) = fn_spans.get(name.as_str()) else {
                         continue;
                     };
@@ -202,7 +204,8 @@ impl CodebaseIndex {
                         });
                     fn_count += 1;
                 }
-                Expr::Shape(name, fields, _, types) => {
+                Expr::Shape(b) => {
+                    let (name, fields, _, types) = b.as_ref();
                     let Some(&(sp, min_byte)) = shape_spans.get(name.as_str()) else {
                         continue;
                     };

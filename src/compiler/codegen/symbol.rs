@@ -483,7 +483,8 @@ impl<'ctx> CodeGen<'ctx> {
         }
         for expr in exprs {
             let actual_expr = crate::compiler::hir::lower::unwrap_metadata(expr);
-            if let Expr::Define(name, params, _, exported, _) = actual_expr {
+            if let Expr::Define(b) = actual_expr {
+                let (name, params, _, exported, _) = b.as_ref();
                 let decl: Vec<ParamType> = params.iter().map(|p| p.ty.clone()).collect();
                 let pnames: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
                 let mut keys = vec![

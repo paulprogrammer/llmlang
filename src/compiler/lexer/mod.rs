@@ -78,8 +78,8 @@ pub enum Token {
     Router,     // rt
     HttpHeader, // hdr
     Identifier(String),
-    TypedName(String, String), // field:type, no spaces (shape/fn declarations)
-    FieldAccess(String, String), // var.field, no spaces (row-0 shape access)
+    TypedName(Box<(String, String)>), // field:type, no spaces (shape/fn declarations)
+    FieldAccess(Box<(String, String)>), // var.field, no spaces (row-0 shape access)
     Integer(i64),
     Float(f64),
     EOF,
@@ -345,7 +345,7 @@ impl Lexer {
                     self.pos += 1;
                 }
             }
-            return Token::TypedName(id_str, ty);
+            return Token::TypedName(Box::new((id_str, ty)));
         }
         // `row.field`: row-0 shape field access, written without spaces around `.`.
         if !is_reserved_keyword(&id_str)
@@ -361,7 +361,7 @@ impl Lexer {
                 field.push(self.input[self.pos]);
                 self.pos += 1;
             }
-            return Token::FieldAccess(id_str, field);
+            return Token::FieldAccess(Box::new((id_str, field)));
         }
         match id_str.as_str() {
             "N" => Token::New,

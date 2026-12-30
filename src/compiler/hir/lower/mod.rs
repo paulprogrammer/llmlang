@@ -71,7 +71,8 @@ pub fn lower_module(exprs: &[Expr], opts: &LowerOptions) -> Result<HirModule, Co
         let otel_span = expr.otel_span();
         let actual = unwrap_metadata(expr);
         match actual {
-            Expr::Shape(name, fields, exported, types) => {
+            Expr::Shape(b) => {
+                let (name, fields, exported, types) = b.as_ref();
                 if !seen_shapes.insert(name.clone()) {
                     return Err(CompileError::with_message(
                         "E023",
@@ -87,7 +88,8 @@ pub fn lower_module(exprs: &[Expr], opts: &LowerOptions) -> Result<HirModule, Co
                     exported: *exported,
                 });
             }
-            Expr::Import(module, symbol, arity) => {
+            Expr::Import(b) => {
+                let (module, symbol, arity) = b.as_ref();
                 let mangled_name = if module == "main" || module == "test" {
                     symbol.clone()
                 } else {
@@ -111,7 +113,8 @@ pub fn lower_module(exprs: &[Expr], opts: &LowerOptions) -> Result<HirModule, Co
                     return_type,
                 });
             }
-            Expr::Define(name, params, body, exported, ret_ty) => {
+            Expr::Define(b) => {
+                let (name, params, body, exported, ret_ty) = b.as_ref();
                 let fn_line = env.fn_lines.get(name).copied().unwrap_or(1);
                 if !seen_functions.insert(name.clone()) {
                     return Err(CompileError::with_message(
@@ -922,9 +925,9 @@ mod tests {
             .iter()
             .filter_map(|st| match st {
                 HirStmt::Let {
-                    rvalue: HirRvalue::Call { callee, unwind_drops, .. },
+                    rvalue: HirRvalue::Call(b),
                     ..
-                } if callee.ends_with("may_fail") => Some(unwind_drops),
+                } if b.callee.ends_with("may_fail") => Some(&b.unwind_drops),
                 _ => None,
             })
             .collect();
@@ -941,9 +944,9 @@ mod tests {
         // Borrowed branch must Dup so both branches yield Owned Str.
         let has_dup_in_else = stmts.iter().any(|st| match st {
             HirStmt::Let {
-                rvalue: HirRvalue::If { else_block, .. },
+                rvalue: HirRvalue::If(b),
                 ..
-            } => else_block
+            } => b.else_block
                 .stmts
                 .iter()
                 .any(|bst| matches!(bst, HirStmt::Let { rvalue: HirRvalue::Dup(_), .. })),

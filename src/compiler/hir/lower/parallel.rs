@@ -3,8 +3,8 @@ use crate::compiler::analysis::VariableState;
 use crate::compiler::ast::{Expr, FieldType, ParamType};
 use crate::compiler::error::CompileError;
 use crate::compiler::hir::{
-    field_type_to_soa_col, Capture, HirBlock, HirParTask, HirRvalue, HirStmt, HirType, LocalId,
-    Ownership,
+    field_type_to_soa_col, Capture, HirBlock, HirFanScope, HirParMap, HirParScope, HirParTask,
+    HirRvalue, HirStmt, HirType, LocalId, Ownership,
 };
 
 impl<'a> FnLowerer<'a> {
@@ -154,14 +154,14 @@ impl<'a> FnLowerer<'a> {
         let unwind_drops = self.live_owned.clone();
         self.emit_let(
             HirType::Int,
-            HirRvalue::ParScope {
+            HirRvalue::ParScope(Box::new(HirParScope {
                 limit: limit.id,
                 max_fork_depth: self.max_fork_depth,
                 captures,
                 tasks: tasks.clone(),
                 result_locals: result_locals.clone(),
                 unwind_drops,
-            },
+            })),
         );
 
         for (i, val) in branch_vals.iter().enumerate() {
@@ -441,7 +441,7 @@ impl<'a> FnLowerer<'a> {
         let unwind_drops = self.live_owned.clone();
         let res_id = self.emit_let(
             init.ty.clone(),
-            HirRvalue::FanScope {
+            HirRvalue::FanScope(Box::new(HirFanScope {
                 limit: limit.id,
                 count: count.id,
                 init: init.id,
@@ -456,7 +456,7 @@ impl<'a> FnLowerer<'a> {
                 acc_is_f64: init.ty.is_f64(),
                 acc_is_ref,
                 unwind_drops,
-            },
+            })),
         );
 
         let res = LoweredVal {
@@ -574,7 +574,7 @@ impl<'a> FnLowerer<'a> {
         let unwind_drops = self.live_owned.clone();
         let res_id = self.emit_let(
             inst.ty.clone(),
-            HirRvalue::ParMap {
+            HirRvalue::ParMap(Box::new(HirParMap {
                 limit: limit.id,
                 max_fork_depth: self.max_fork_depth,
                 inst: inst.id,
@@ -582,7 +582,7 @@ impl<'a> FnLowerer<'a> {
                 field_idx,
                 func_name: resolved,
                 unwind_drops,
-            },
+            })),
         );
         self.consume_or_drop_temp(&inst);
         let res = LoweredVal {

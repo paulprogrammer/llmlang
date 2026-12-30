@@ -248,18 +248,10 @@ impl HirBlock {
 impl HirRvalue {
     pub fn has_early_return(&self) -> bool {
         match self {
-            HirRvalue::If {
-                then_block,
-                else_block,
-                ..
-            } => then_block.has_early_return() || else_block.has_early_return(),
-            HirRvalue::Match {
-                arms,
-                default_block,
-                ..
-            } => {
-                default_block.has_early_return()
-                    || arms.iter().any(|arm| {
+            HirRvalue::If(b) => b.then_block.has_early_return() || b.else_block.has_early_return(),
+            HirRvalue::Match(b) => {
+                b.default_block.has_early_return()
+                    || b.arms.iter().any(|arm| {
                         arm.body.has_early_return()
                             || arm.pat_stmts.iter().any(|s| match s {
                                 HirStmt::Return { .. } => true,
@@ -335,6 +327,97 @@ pub struct HirMatchArm {
 }
 
 #[derive(Debug, Clone)]
+pub struct HirSoaMap {
+    pub inst: LocalId,
+    pub col_types: Vec<u8>,
+    pub field_idx: usize,
+    pub func_name: Option<String>,
+    pub unwind_drops: Vec<LocalId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirSoaFilter {
+    pub inst: LocalId,
+    pub col_types: Vec<u8>,
+    pub pred_name: Option<String>,
+    pub unwind_drops: Vec<LocalId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirCall {
+    pub callee: String,
+    pub args: Vec<LocalId>,
+    pub is_ffi: bool,
+    pub unwind_drops: Vec<LocalId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirIf {
+    pub cond: LocalId,
+    pub then_block: HirBlock,
+    pub else_block: HirBlock,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirMatch {
+    pub scrutinee: LocalId,
+    pub scrut_ty: HirType,
+    pub drop_scrutinee: bool,
+    pub arms: Vec<HirMatchArm>,
+    pub default_block: HirBlock,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirTrap {
+    pub captures: Vec<Capture>,
+    pub try_num_locals: u32,
+    pub try_block: HirBlock,
+    pub fallback_num_locals: u32,
+    pub fallback_block: HirBlock,
+    pub result_is_f64: bool,
+    pub unwind_drops: Vec<LocalId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirParScope {
+    pub limit: LocalId,
+    pub max_fork_depth: usize,
+    pub captures: Vec<Capture>,
+    pub tasks: Vec<HirParTask>,
+    pub result_locals: Vec<LocalId>,
+    pub unwind_drops: Vec<LocalId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirFanScope {
+    pub limit: LocalId,
+    pub count: LocalId,
+    pub init: LocalId,
+    pub max_fork_depth: usize,
+    pub captures: Vec<Capture>,
+    pub task_num_locals: u32,
+    pub task_body: HirBlock,
+    pub val_is_f64: bool,
+    pub val_is_ref: bool,
+    pub reduce_num_locals: u32,
+    pub reduce_body: HirBlock,
+    pub acc_is_f64: bool,
+    pub acc_is_ref: bool,
+    pub unwind_drops: Vec<LocalId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirParMap {
+    pub limit: LocalId,
+    pub max_fork_depth: usize,
+    pub inst: LocalId,
+    pub col_types: Vec<u8>,
+    pub field_idx: usize,
+    pub func_name: String,
+    pub unwind_drops: Vec<LocalId>,
+}
+
+#[derive(Debug, Clone)]
 pub enum HirRvalue {
     IntConst(i64),
     FloatConst(f64),
@@ -398,83 +481,19 @@ pub enum HirRvalue {
         inst: LocalId,
         unwind_drops: Vec<LocalId>,
     },
-    SoaMap {
-        inst: LocalId,
-        col_types: Vec<u8>,
-        field_idx: usize,
-        func_name: Option<String>,
-        unwind_drops: Vec<LocalId>,
-    },
-    SoaFilter {
-        inst: LocalId,
-        col_types: Vec<u8>,
-        pred_name: Option<String>,
-        unwind_drops: Vec<LocalId>,
-    },
-    Call {
-        callee: String,
-        args: Vec<LocalId>,
-        is_ffi: bool,
-        unwind_drops: Vec<LocalId>,
-    },
-    If {
-        cond: LocalId,
-        then_block: HirBlock,
-        else_block: HirBlock,
-    },
-    Match {
-        scrutinee: LocalId,
-        scrut_ty: HirType,
-        drop_scrutinee: bool,
-        arms: Vec<HirMatchArm>,
-        default_block: HirBlock,
-    },
+    SoaMap(Box<HirSoaMap>),
+    SoaFilter(Box<HirSoaFilter>),
+    Call(Box<HirCall>),
+    If(Box<HirIf>),
+    Match(Box<HirMatch>),
     Panic {
         msg: LocalId,
         unwind_drops: Vec<LocalId>,
     },
-    Trap {
-        captures: Vec<Capture>,
-        try_num_locals: u32,
-        try_block: HirBlock,
-        fallback_num_locals: u32,
-        fallback_block: HirBlock,
-        result_is_f64: bool,
-        unwind_drops: Vec<LocalId>,
-    },
-    ParScope {
-        limit: LocalId,
-        max_fork_depth: usize,
-        captures: Vec<Capture>,
-        tasks: Vec<HirParTask>,
-        result_locals: Vec<LocalId>,
-        unwind_drops: Vec<LocalId>,
-    },
-    FanScope {
-        limit: LocalId,
-        count: LocalId,
-        init: LocalId,
-        max_fork_depth: usize,
-        captures: Vec<Capture>,
-        task_num_locals: u32,
-        task_body: HirBlock,
-        val_is_f64: bool,
-        val_is_ref: bool,
-        reduce_num_locals: u32,
-        reduce_body: HirBlock,
-        acc_is_f64: bool,
-        acc_is_ref: bool,
-        unwind_drops: Vec<LocalId>,
-    },
-    ParMap {
-        limit: LocalId,
-        max_fork_depth: usize,
-        inst: LocalId,
-        col_types: Vec<u8>,
-        field_idx: usize,
-        func_name: String,
-        unwind_drops: Vec<LocalId>,
-    },
+    Trap(Box<HirTrap>),
+    ParScope(Box<HirParScope>),
+    FanScope(Box<HirFanScope>),
+    ParMap(Box<HirParMap>),
     ChanNew {
         cap: LocalId,
         elem_is_ref: bool,
@@ -519,5 +538,75 @@ impl Default for LowerOptions {
             expr_lines: HashMap::new(),
             fn_lines: HashMap::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::ast::{Expr, FanExpr, Param, ParamType};
+    use crate::compiler::error::CompileError;
+    use std::mem::size_of;
+
+    #[test]
+    fn compiler_core_type_size_bounds() {
+        assert!(
+            size_of::<CompileError>() <= size_of::<usize>(),
+            "CompileError grew to {} bytes",
+            size_of::<CompileError>()
+        );
+        assert!(
+            size_of::<Token>() <= 32,
+            "Token grew to {} bytes",
+            size_of::<Token>()
+        );
+        assert!(
+            size_of::<Expr>() <= 56,
+            "Expr grew to {} bytes",
+            size_of::<Expr>()
+        );
+        assert!(
+            size_of::<HirRvalue>() <= 72,
+            "HirRvalue grew to {} bytes",
+            size_of::<HirRvalue>()
+        );
+        assert!(
+            size_of::<HirStmt>() <= 120,
+            "HirStmt grew to {} bytes",
+            size_of::<HirStmt>()
+        );
+    }
+
+    #[test]
+    fn boxed_ast_and_token_preserve_serde_json_wire_format() {
+        let tok_tn = Token::TypedName(Box::new(("id".into(), "int".into())));
+        let json_tn = serde_json::to_string(&tok_tn).unwrap();
+        assert_eq!(json_tn, r#"{"TypedName":["id","int"]}"#);
+        assert_eq!(serde_json::from_str::<Token>(&json_tn).unwrap(), tok_tn);
+
+        let expr_def = Expr::Define(Box::new((
+            "f".into(),
+            vec![Param::new("x", ParamType::Kind(FieldType::Int))],
+            Box::new(Expr::Borrow(Box::new(Expr::Identifier("x".into())))),
+            false,
+            ParamType::Kind(FieldType::Int),
+        )));
+        let json_def = serde_json::to_string(&expr_def).unwrap();
+        assert!(json_def.starts_with(r#"{"Define":["f",[{"name":"x""#), "{}", json_def);
+        assert_eq!(serde_json::from_str::<Expr>(&json_def).unwrap(), expr_def);
+
+        let expr_fan = Expr::Fan(Box::new(FanExpr {
+            limit: Box::new(Expr::Integer(2)),
+            count: Box::new(Expr::Integer(3)),
+            idx_name: "i".into(),
+            task_body: Box::new(Expr::Integer(1)),
+            acc_name: "a".into(),
+            val_name: "v".into(),
+            init: Box::new(Expr::Integer(0)),
+            reduce_body: Box::new(Expr::Integer(0)),
+        }));
+        let json_fan = serde_json::to_string(&expr_fan).unwrap();
+        assert!(json_fan.starts_with(r#"{"Fan":{"limit":{"Integer":2}"#), "{}", json_fan);
+        assert_eq!(serde_json::from_str::<Expr>(&json_fan).unwrap(), expr_fan);
     }
 }

@@ -67,19 +67,12 @@ impl Expr {
                 }
                 join_body.collect_calls(calls);
             }
-            Expr::Fan {
-                limit,
-                count,
-                task_body,
-                init,
-                reduce_body,
-                ..
-            } => {
-                limit.collect_calls(calls);
-                count.collect_calls(calls);
-                task_body.collect_calls(calls);
-                init.collect_calls(calls);
-                reduce_body.collect_calls(calls);
+            Expr::Fan(b) => {
+                b.limit.collect_calls(calls);
+                b.count.collect_calls(calls);
+                b.task_body.collect_calls(calls);
+                b.init.collect_calls(calls);
+                b.reduce_body.collect_calls(calls);
             }
             Expr::ParMap(limit, inst, _, func) => {
                 limit.collect_calls(calls);
@@ -105,10 +98,10 @@ impl Expr {
                 calls.push(shape.clone());
                 expr.collect_calls(calls);
             }
-            Expr::Join(l, r, _, out) => {
-                calls.push(out.clone());
-                l.collect_calls(calls);
-                r.collect_calls(calls);
+            Expr::Join(b) => {
+                calls.push(b.3.clone());
+                b.0.collect_calls(calls);
+                b.1.collect_calls(calls);
             }
             Expr::New(shape, count) => {
                 calls.push(shape.clone());
@@ -151,7 +144,8 @@ impl Expr {
                 val.collect_calls(calls);
                 body.collect_calls(calls);
             }
-            Expr::Define(_, params, body, _, ret_ty) => {
+            Expr::Define(b) => {
+                let (_, params, body, _, ret_ty) = b.as_ref();
                 for p in params {
                     if let Some(s) = p.ty.referenced_shape() {
                         calls.push(s.to_string());
@@ -233,10 +227,11 @@ impl Expr {
             Expr::PackRows(e) => { s.push_str("jpa"); e.collect_fingerprint(s); }
             Expr::OtelEmit(t, a1, a2, a3) => { s.push_str("oe"); t.collect_fingerprint(s); a1.collect_fingerprint(s); a2.collect_fingerprint(s); a3.collect_fingerprint(s); }
             Expr::Unpack(e, shape) => { s.push_str("ju"); s.push_str(shape); e.collect_fingerprint(s); }
-            Expr::Join(l, r, key, out) => { s.push_str("jn"); s.push_str(key); s.push_str(out); l.collect_fingerprint(s); r.collect_fingerprint(s); }
+            Expr::Join(b) => { s.push_str("jn"); s.push_str(&b.2); s.push_str(&b.3); b.0.collect_fingerprint(s); b.1.collect_fingerprint(s); }
             Expr::Map(e, _, f) => { s.push_str("map"); e.collect_fingerprint(s); f.collect_fingerprint(s); }
             Expr::Filter(e, f) => { s.push_str("flt"); e.collect_fingerprint(s); f.collect_fingerprint(s); }
-            Expr::Shape(_, fields, _, types) => {
+            Expr::Shape(b) => {
+                let (_, fields, _, types) = b.as_ref();
                 s.push_str("#");
                 for i in 0..fields.len() {
                     s.push_str("t");
@@ -264,10 +259,10 @@ impl Expr {
                 s.push_str("A");
                 inst.collect_fingerprint(s);
             }
-            Expr::Define(_, params, body, _, _) => {
+            Expr::Define(b) => {
                 s.push_str(":");
-                for _ in params { s.push_str("p"); }
-                body.collect_fingerprint(s);
+                for _ in &b.1 { s.push_str("p"); }
+                b.2.collect_fingerprint(s);
             }
             Expr::HttpClient(method, url, body) => {
                 s.push_str("http");
@@ -293,13 +288,13 @@ impl Expr {
                 }
                 join_body.collect_fingerprint(s);
             }
-            Expr::Fan { limit, count, task_body, init, reduce_body, .. } => {
+            Expr::Fan(b) => {
                 s.push_str("fan");
-                limit.collect_fingerprint(s);
-                count.collect_fingerprint(s);
-                task_body.collect_fingerprint(s);
-                init.collect_fingerprint(s);
-                reduce_body.collect_fingerprint(s);
+                b.limit.collect_fingerprint(s);
+                b.count.collect_fingerprint(s);
+                b.task_body.collect_fingerprint(s);
+                b.init.collect_fingerprint(s);
+                b.reduce_body.collect_fingerprint(s);
             }
             Expr::ParMap(limit, inst, _, func) => {
                 s.push_str("pmap");
@@ -336,8 +331,8 @@ pub fn function_result_types(
             Expr::Metadata(_, _, t) => &**t,
             _ => e,
         };
-        if let Expr::Define(name, _, _, _, ret_ty) = actual {
-            out.insert(name.clone(), ret_ty.clone());
+        if let Expr::Define(b) = actual {
+            out.insert(b.0.clone(), b.4.clone());
         }
     }
     out
@@ -359,13 +354,15 @@ pub fn prune_dead_code(expressions: Vec<Expr>) -> Vec<Expr> {
     for expr in &expressions {
         let actual = unwrap_metadata(expr);
         match actual {
-            Expr::Define(name, _, _, exported, _) => {
+            Expr::Define(b) => {
+                let (name, _, _, exported, _) = b.as_ref();
                 if name == "main" || *exported {
                     reachable.insert(name.clone());
                     to_visit.push(expr);
                 }
             }
-            Expr::Shape(name, _, exported, _) => {
+            Expr::Shape(b) => {
+                let (name, _, exported, _) = b.as_ref();
                 if *exported {
                     reachable.insert(name.clone());
                 }
@@ -385,14 +382,14 @@ pub fn prune_dead_code(expressions: Vec<Expr>) -> Vec<Expr> {
         }
         
         // Mark as visited so we don't process same definition twice
-        if let Expr::Define(name, _, _, _, _) = unwrap_metadata(expr) {
-            visited.insert(name.clone());
+        if let Expr::Define(b) = unwrap_metadata(expr) {
+            visited.insert(b.0.clone());
         }
 
         // Find any newly reachable definitions to visit
         for def in &expressions {
-            if let Expr::Define(name, _, _, _, _) = unwrap_metadata(def) {
-                if reachable.contains(name) && !visited.contains(name) {
+            if let Expr::Define(b) = unwrap_metadata(def) {
+                if reachable.contains(&b.0) && !visited.contains(&b.0) {
                     to_visit.push(def);
                 }
             }
@@ -403,9 +400,9 @@ pub fn prune_dead_code(expressions: Vec<Expr>) -> Vec<Expr> {
     expressions.into_iter().filter(|expr| {
         let actual = unwrap_metadata(expr);
         match actual {
-            Expr::Define(name, _, _, _, _) => reachable.contains(name),
-            Expr::Import(_, symbol, _) => reachable.contains(symbol),
-            Expr::Shape(name, _, exported, _) => reachable.contains(name) || *exported,
+            Expr::Define(b) => reachable.contains(&b.0),
+            Expr::Import(b) => reachable.contains(&b.1),
+            Expr::Shape(b) => reachable.contains(&b.0) || b.2,
             _ => true, 
         }
     }).collect()

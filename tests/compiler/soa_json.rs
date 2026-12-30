@@ -31,10 +31,12 @@ fn test_negative_shape_field_mismatch() {
 
     for expr in exprs {
         match expr {
-            Expr::Shape(name, fields, exported, types) => {
+            Expr::Shape(b) => {
+                let (name, fields, exported, types) = *b;
                 codegen.gen_shape(&name, &fields, &types, exported);
             }
-            Expr::Define(name, params, body, exported, rt) => {
+            Expr::Define(b) => {
+                let (name, params, body, exported, rt) = *b;
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
                 }));
@@ -53,7 +55,8 @@ fn test_positive_json() {
     codegen.gen_shape("User", &["id".to_string(), "age".to_string()], &[FieldType::Int, FieldType::Int], false);
     let input = "X : main:User L u N User 1 . jp $ ^0 ju \"{}\" \"User\"";
     let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
-    if let Expr::Define(name, params, body, exported, rt) = parser.parse_module().unwrap()[0].clone() {
+    if let Expr::Define(b) = parser.parse_module().unwrap()[0].clone() {
+        let (name, params, body, exported, rt) = *b;
         codegen.gen_function_typed(&name, params, &body, exported, rt, None).unwrap();
     }
     let ir = codegen.module.print_to_string().to_string();
@@ -72,7 +75,8 @@ fn test_integration_json_filter() {
     let exprs = parser.parse_module().unwrap();
     codegen.analyze_module_types(&exprs);
     for expr in exprs {
-        if let Expr::Define(n, p, b, exported, rt) = expr {
+        if let Expr::Define(b) = expr {
+            let (n, p, b, exported, rt) = *b;
             codegen.gen_function_typed(&n, p, &b, exported, rt, None).unwrap();
         }
     }
@@ -123,13 +127,14 @@ X : wrap_meta:json raw:json
     let ctx = Context::create();
     let cg = CodeGen::new(&ctx, "envlib.llm", llmlang::Config::default());
     for e in &lib_exprs {
-        if let Expr::Shape(n, f, ex, t) = e {
-            cg.gen_shape(n, f, t, *ex);
+        if let Expr::Shape(b) = e {
+            cg.gen_shape(&b.0, &b.1, &b.3, b.2);
         }
     }
     cg.analyze_module_types(&lib_exprs);
     for e in lib_exprs {
-        if let Expr::Define(n, p, b, ex, rt) = e {
+        if let Expr::Define(b) = e {
+            let (n, p, b, ex, rt) = *b;
             cg.gen_function_typed(&n, p, &b, ex, rt, None).unwrap();
         }
     }

@@ -614,38 +614,26 @@ impl<'ctx> CodeGen<'ctx> {
                 );
                 Ok(Some(res.into()))
             }
-            HirRvalue::SoaMap {
-                inst,
-                col_types,
-                field_idx,
-                func_name,
-                unwind_drops,
-            } => Ok(Some(self.emit_soa_map(
-                *inst,
-                col_types,
-                *field_idx,
-                func_name.as_deref(),
-                unwind_drops,
+            HirRvalue::SoaMap(b) => Ok(Some(self.emit_soa_map(
+                b.inst,
+                &b.col_types,
+                b.field_idx,
+                b.func_name.as_deref(),
+                &b.unwind_drops,
                 locals,
             )?)),
-            HirRvalue::SoaFilter {
-                inst,
-                col_types,
-                pred_name,
-                unwind_drops,
-            } => Ok(Some(self.emit_soa_filter(
-                *inst,
-                col_types,
-                pred_name.as_deref(),
-                unwind_drops,
+            HirRvalue::SoaFilter(b) => Ok(Some(self.emit_soa_filter(
+                b.inst,
+                &b.col_types,
+                b.pred_name.as_deref(),
+                &b.unwind_drops,
                 locals,
             )?)),
-            HirRvalue::Call {
-                callee,
-                args,
-                is_ffi,
-                unwind_drops,
-            } => {
+            HirRvalue::Call(b) => {
+                let callee = &b.callee;
+                let args = &b.args;
+                let is_ffi = &b.is_ffi;
+                let unwind_drops = &b.unwind_drops;
                 // Inline `I bytes at` (#77): LlmBytes layout is `[len: i64][data: u8[]]`.
                 // Statically typed `bytes` operand becomes a bounds check + single byte load.
                 if *is_ffi && callee == "bytes_at" && args.len() == 2 {
@@ -750,12 +738,8 @@ impl<'ctx> CodeGen<'ctx> {
                 };
                 Ok(Some(self.get_call_res(call)?))
             }
-            HirRvalue::If {
-                cond,
-                then_block,
-                else_block,
-            } => {
-                let cond_val = self.as_int(self.local_val(locals, *cond)?)?;
+            HirRvalue::If(b) => {
+                let cond_val = self.as_int(self.local_val(locals, b.cond)?)?;
                 let cond_bool = self
                     .builder
                     .build_int_compare(
@@ -775,29 +759,27 @@ impl<'ctx> CodeGen<'ctx> {
 
                 let mut incomings = Vec::with_capacity(2);
                 self.builder.position_at_end(true_bb);
-                if let Some(true_val) = self.emit_hir_block(then_block, locals)? {
+                if let Some(true_val) = self.emit_hir_block(&b.then_block, locals)? {
                     self.builder.build_unconditional_branch(merge_bb).unwrap();
                     let final_bb = self.builder.get_insert_block().unwrap();
-                    incomings.push((true_val, final_bb, then_block.result_ty == HirType::Never));
+                    incomings.push((true_val, final_bb, b.then_block.result_ty == HirType::Never));
                 }
 
                 self.builder.position_at_end(false_bb);
-                if let Some(false_val) = self.emit_hir_block(else_block, locals)? {
+                if let Some(false_val) = self.emit_hir_block(&b.else_block, locals)? {
                     self.builder.build_unconditional_branch(merge_bb).unwrap();
                     let final_bb = self.builder.get_insert_block().unwrap();
-                    incomings.push((false_val, final_bb, else_block.result_ty == HirType::Never));
+                    incomings.push((false_val, final_bb, b.else_block.result_ty == HirType::Never));
                 }
 
                 self.merge_branch_values(incomings, merge_bb, "iftmp")
             }
-            HirRvalue::Match {
-                scrutinee,
-                scrut_ty,
-                drop_scrutinee,
-                arms,
-                default_block,
-            } => {
-                let scrut_val = self.local_val(locals, *scrutinee)?;
+            HirRvalue::Match(b) => {
+                let scrut_val = self.local_val(locals, b.scrutinee)?;
+                let scrut_ty = &b.scrut_ty;
+                let drop_scrutinee = &b.drop_scrutinee;
+                let arms = &b.arms;
+                let default_block = &b.default_block;
                 let parent_func = self.builder.get_insert_block().unwrap().get_parent().unwrap();
                 let merge_bb = self.context.append_basic_block(parent_func, "match_cont");
                 let mut reachable_arms = Vec::with_capacity(arms.len());
@@ -941,31 +923,23 @@ impl<'ctx> CodeGen<'ctx> {
                 self.build_unwinding_call(panic_fn, &[msg_val], "", unwind_drops, locals, &[]);
                 Ok(Some(i64_ty.const_int(0, false).into()))
             }
-            HirRvalue::Trap {
-                captures,
-                try_num_locals,
-                try_block,
-                fallback_num_locals,
-                fallback_block,
-                result_is_f64,
-                unwind_drops,
-            } => {
+            HirRvalue::Trap(b) => {
                 let trap_id = self.next_synth_id();
                 let try_fn = self.emit_hir_sub_fn(
                     &format!("trap_try_{}", trap_id),
-                    captures,
-                    *try_num_locals,
-                    try_block,
-                    *result_is_f64,
+                    &b.captures,
+                    b.try_num_locals,
+                    &b.try_block,
+                    b.result_is_f64,
                 )?;
                 let fallback_fn = self.emit_hir_sub_fn(
                     &format!("trap_fallback_{}", trap_id),
-                    captures,
-                    *fallback_num_locals,
-                    fallback_block,
-                    *result_is_f64,
+                    &b.captures,
+                    b.fallback_num_locals,
+                    &b.fallback_block,
+                    b.result_is_f64,
                 )?;
-                let env_int = self.emit_capture_env(captures, locals)?;
+                let env_int = self.emit_capture_env(&b.captures, locals)?;
                 let try_fn_type = i64_ty.fn_type(
                     &[i64_ty.into(), i64_ty.into(), i64_ty.into(), i64_ty.into()],
                     false,
@@ -996,81 +970,51 @@ impl<'ctx> CodeGen<'ctx> {
                         env_int.into(),
                     ],
                     "try_res",
-                    unwind_drops,
+                    &b.unwind_drops,
                     locals,
                     &[],
                 );
                 let raw = self.get_call_res(call)?;
-                if *result_is_f64 {
+                if b.result_is_f64 {
                     Ok(Some(self.builder.build_bit_cast(raw, f64_ty, "try_f64").unwrap()))
                 } else {
                     Ok(Some(raw))
                 }
             }
-            HirRvalue::ParScope {
-                limit,
-                max_fork_depth,
-                captures,
-                tasks,
-                result_locals,
-                unwind_drops,
-            } => self.emit_par_scope(
-                *limit,
-                *max_fork_depth,
-                captures,
-                tasks,
-                result_locals,
-                unwind_drops,
+            HirRvalue::ParScope(b) => self.emit_par_scope(
+                b.limit,
+                b.max_fork_depth,
+                &b.captures,
+                &b.tasks,
+                &b.result_locals,
+                &b.unwind_drops,
                 locals,
             ),
-            HirRvalue::FanScope {
-                limit,
-                count,
-                init,
-                max_fork_depth,
-                captures,
-                task_num_locals,
-                task_body,
-                val_is_f64,
-                val_is_ref,
-                reduce_num_locals,
-                reduce_body,
-                acc_is_f64,
-                acc_is_ref,
-                unwind_drops,
-            } => self.emit_fan_scope(
-                *limit,
-                *count,
-                *init,
-                *max_fork_depth,
-                captures,
-                *task_num_locals,
-                task_body,
-                *val_is_f64,
-                *val_is_ref,
-                *reduce_num_locals,
-                reduce_body,
-                *acc_is_f64,
-                *acc_is_ref,
-                unwind_drops,
+            HirRvalue::FanScope(b) => self.emit_fan_scope(
+                b.limit,
+                b.count,
+                b.init,
+                b.max_fork_depth,
+                &b.captures,
+                b.task_num_locals,
+                &b.task_body,
+                b.val_is_f64,
+                b.val_is_ref,
+                b.reduce_num_locals,
+                &b.reduce_body,
+                b.acc_is_f64,
+                b.acc_is_ref,
+                &b.unwind_drops,
                 locals,
             ),
-            HirRvalue::ParMap {
-                limit,
-                max_fork_depth,
-                inst,
-                col_types,
-                field_idx,
-                func_name,
-                unwind_drops,
-            } => self.emit_par_map(
-                *limit,
-                *max_fork_depth,
-                *inst,
-                col_types,
-                *field_idx,
-                func_name,
-                unwind_drops,
+            HirRvalue::ParMap(b) => self.emit_par_map(
+                b.limit,
+                b.max_fork_depth,
+                b.inst,
+                &b.col_types,
+                b.field_idx,
+                &b.func_name,
+                &b.unwind_drops,
                 locals,
             ),
             HirRvalue::ChanNew {

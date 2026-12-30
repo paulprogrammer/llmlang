@@ -23,7 +23,7 @@ pub fn parse_module(input: &str) -> Vec<Expr> {
 pub fn module_error(input: &str) -> Option<String> {
     let mut parser = new_parser(Lexer::new(input), "test.llm".to_string());
     match parser.parse_module() {
-        Err(e) => Some(e.code),
+        Err(e) => Some(e.code.clone()),
         Ok(exprs) => {
             let imp_params: std::collections::HashMap<_, _> = parser
                 .imported_params
@@ -42,7 +42,7 @@ pub fn module_error(input: &str) -> Option<String> {
                 &imp_returns,
             )
             .err()
-            .map(|e| e.code)
+            .map(|e| e.code.clone())
         }
     }
 }

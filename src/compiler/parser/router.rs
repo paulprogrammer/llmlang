@@ -197,13 +197,13 @@ impl Parser {
         );
         let raw_path_let = Expr::Let("raw_path".to_string(), Box::new(raw_path_val), Box::new(path_let));
 
-        let dispatch_def = Expr::Define(
+        let dispatch_def = Expr::Define(Box::new((
             loop_name.clone(),
             vec![Param { name: "req".to_string(), expand: false, ty: ParamType::Handle }],
             Box::new(raw_path_let),
             false,
             ParamType::Kind(FieldType::Int),
-        );
+        )));
         if let Some(imp) = self.ensure_builtin_import("http", "serve_rt")? {
             self.generated_funcs.push(imp);
         }
@@ -247,7 +247,7 @@ mod tests {
     fn count_reg_exprs(e: &Expr) -> usize {
         match e {
             Expr::Reg(a, b) => 1 + count_reg_exprs(a) + count_reg_exprs(b),
-            Expr::Define(_, _, body, _, _) => count_reg_exprs(body),
+            Expr::Define(b) => count_reg_exprs(&b.2),
             Expr::If(c, a, b) => count_reg_exprs(c) + count_reg_exprs(a) + count_reg_exprs(b),
             Expr::BinaryOp(_, a, b) | Expr::Let(_, a, b) | Expr::Seq(a, b) => {
                 count_reg_exprs(a) + count_reg_exprs(b)
@@ -264,7 +264,7 @@ mod tests {
         let exprs = parser.parse_module().unwrap();
         let dispatch = exprs
             .iter()
-            .find(|e| matches!(e, Expr::Define(n, ..) if n == "_rt_dispatch_1"))
+            .find(|e| matches!(e, Expr::Define(b) if b.0 == "_rt_dispatch_1"))
             .unwrap();
         assert_eq!(count_reg_exprs(dispatch), 0, "static routes must not emit regexes");
 
@@ -273,7 +273,7 @@ mod tests {
         let dyn_exprs = p_dyn.parse_module().unwrap();
         let dyn_dispatch = dyn_exprs
             .iter()
-            .find(|e| matches!(e, Expr::Define(n, ..) if n == "_rt_dispatch_1"))
+            .find(|e| matches!(e, Expr::Define(b) if b.0 == "_rt_dispatch_1"))
             .unwrap();
         assert_eq!(count_reg_exprs(dyn_dispatch), 1, "only dynamic path pattern uses regex, method uses =");
     }
@@ -283,14 +283,14 @@ mod tests {
         let src = ": h:int r:handle i:str\n    0\n: nf:int r:handle\n    0\n: main:int\n    rt \"8080\" 1 \"GET\" \"/u/:id\" h nf\n";
         let mut parser = Parser::new(Lexer::new(src), "rt.llm".to_string()).unwrap();
         let exprs = parser.parse_module().unwrap();
-        assert!(exprs.iter().any(|e| matches!(e, Expr::Define(n, ..) if n == "_rt_dispatch_1")));
+        assert!(exprs.iter().any(|e| matches!(e, Expr::Define(b) if b.0 == "_rt_dispatch_1")));
 
         let bad_count = ": main:int\n    rt \"8080\" \"one\" nf\n";
         let mut p2 = Parser::new(Lexer::new(bad_count), "bad.llm".to_string()).unwrap();
-        assert_eq!(p2.parse_module().err().map(|e| e.code), Some("E001".to_string()));
+        assert_eq!(p2.parse_module().err().map(|e| e.code.clone()), Some("E001".to_string()));
 
         let bad_method = ": main:int\n    rt \"8080\" 1 123 \"/\" h nf\n";
         let mut p3 = Parser::new(Lexer::new(bad_method), "bad2.llm".to_string()).unwrap();
-        assert_eq!(p3.parse_module().err().map(|e| e.code), Some("E001".to_string()));
+        assert_eq!(p3.parse_module().err().map(|e| e.code.clone()), Some("E001".to_string()));
     }
 }

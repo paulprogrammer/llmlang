@@ -228,6 +228,18 @@ impl Expr {
 }
 
 #[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
+pub struct FanExpr {
+    pub limit: Box<Expr>,
+    pub count: Box<Expr>,
+    pub idx_name: String,
+    pub task_body: Box<Expr>,
+    pub acc_name: String,
+    pub val_name: String,
+    pub init: Box<Expr>,
+    pub reduce_body: Box<Expr>,
+}
+
+#[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 pub enum Expr {
     Integer(i64),
     Float(f64),
@@ -238,8 +250,8 @@ pub enum Expr {
     Move(Box<Expr>),                       // > expr
     Borrow(Box<Expr>),                     // $ expr
     MutBorrow(Box<Expr>),                  // ~ expr
-    Define(String, Vec<Param>, Box<Expr>, bool, ParamType), // : name:ret (args) body, exported?, ret_ty
-    Shape(String, Vec<String>, bool, Vec<FieldType>), // # name field:type ..., exported?, field types
+    Define(Box<(String, Vec<Param>, Box<Expr>, bool, ParamType)>), // : name:ret (args) body, exported?, ret_ty
+    Shape(Box<(String, Vec<String>, bool, Vec<FieldType>)>), // # name field:type ..., exported?, field types
     New(String, Box<Expr>),                 // N shape_name count
     Get(Box<Expr>, String, Box<Expr>),      // G instance field index
     Set(Box<Expr>, String, Box<Expr>, Box<Expr>), // S instance field index value
@@ -247,7 +259,7 @@ pub enum Expr {
     If(Box<Expr>, Box<Expr>, Box<Expr>),    // ? cond true_branch false_branch
     Expand(String),                         // ` name (reference to expand param)
     Let(String, Box<Expr>, Box<Expr>),      // L name val body
-    Import(String, String, usize),          // I module_alias symbol_name arity
+    Import(Box<(String, String, usize)>),   // I module_alias symbol_name arity
     String(String),
     Len(Box<Expr>),                         // sl expr
     Cat(Box<Expr>, Box<Expr>),              // sc left right
@@ -268,7 +280,7 @@ pub enum Expr {
     PackRow(Box<Expr>, Box<Expr>),          // jpo inst idx (Row-oriented single JSON object)
     PackRows(Box<Expr>),                    // jpa inst (Row-oriented JSON array of objects)
     Unpack(Box<Expr>, String),              // ju expr "Shape" (Deserialize / JSON unpack)
-    Join(Box<Expr>, Box<Expr>, String, String), // jn left right "key" "Out" (inner equi-join)
+    Join(Box<(Box<Expr>, Box<Expr>, String, String)>), // jn left right "key" "Out" (inner equi-join)
     Metadata(Box<Expr>, Box<Expr>, Box<Expr>), // M tag value target
     OtelEmit(Box<Expr>, Box<Expr>, Box<Expr>, Box<Expr>), // oe type arg1 arg2 arg3
     Map(Box<Expr>, String, Box<Expr>),      // map inst "field" func
@@ -286,16 +298,7 @@ pub enum Expr {
     HttpHeader(Box<Expr>, Box<Expr>),       // hdr req header_name
     FileOpen(Box<Expr>, Box<Expr>),         // fo path mode
     Par(Box<Expr>, Vec<(String, Expr)>, Box<Expr>), // par limit N [name expr]... join_body
-    Fan {
-        limit: Box<Expr>,
-        count: Box<Expr>,
-        idx_name: String,
-        task_body: Box<Expr>,
-        acc_name: String,
-        val_name: String,
-        init: Box<Expr>,
-        reduce_body: Box<Expr>,
-    },
+    Fan(Box<FanExpr>),
     ParMap(Box<Expr>, Box<Expr>, String, Box<Expr>), // pmap limit inst "field" func
     ChanNew(ParamType, Box<Expr>),                   // chan Type cap
     ChanSend(Box<Expr>, Box<Expr>),                  // csend ch val

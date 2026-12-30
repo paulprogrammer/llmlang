@@ -51,7 +51,7 @@ fn collect_address_taken(expr: &Expr, known_fns: &HashSet<String>, out: &mut Has
             }
             collect_address_taken(target, known_fns, out);
         }
-        Expr::Define(_, _, body, _, _) => collect_address_taken(body, known_fns, out),
+        Expr::Define(b) => collect_address_taken(&b.2, known_fns, out),
         Expr::Let(_, val, body) => {
             collect_address_taken(val, known_fns, out);
             collect_address_taken(body, known_fns, out);
@@ -76,12 +76,12 @@ fn collect_address_taken(expr: &Expr, known_fns: &HashSet<String>, out: &mut Has
             }
             collect_address_taken(join_body, known_fns, out);
         }
-        Expr::Fan { limit, count, task_body, init, reduce_body, .. } => {
-            collect_address_taken(limit, known_fns, out);
-            collect_address_taken(count, known_fns, out);
-            collect_address_taken(task_body, known_fns, out);
-            collect_address_taken(init, known_fns, out);
-            collect_address_taken(reduce_body, known_fns, out);
+        Expr::Fan(b) => {
+            collect_address_taken(&b.limit, known_fns, out);
+            collect_address_taken(&b.count, known_fns, out);
+            collect_address_taken(&b.task_body, known_fns, out);
+            collect_address_taken(&b.init, known_fns, out);
+            collect_address_taken(&b.reduce_body, known_fns, out);
         }
         Expr::BinaryOp(_, l, r)
         | Expr::Seq(l, r)
@@ -98,11 +98,14 @@ fn collect_address_taken(expr: &Expr, known_fns: &HashSet<String>, out: &mut Has
         | Expr::TimeGet(l, r)
         | Expr::Get(l, _, r)
         | Expr::PackRow(l, r)
-        | Expr::Join(l, r, _, _)
         | Expr::ChanSend(l, r)
         | Expr::ChanRecvTimeout(l, r) => {
             collect_address_taken(l, known_fns, out);
             collect_address_taken(r, known_fns, out);
+        }
+        Expr::Join(b) => {
+            collect_address_taken(&b.0, known_fns, out);
+            collect_address_taken(&b.1, known_fns, out);
         }
         Expr::Sub(a, b, c)
         | Expr::Split(a, b, c)
@@ -179,12 +182,12 @@ fn mark_moved_params(expr: &Expr, num_params: usize, depth: usize, moved: &mut [
             }
             mark_moved_params(join_body, num_params, depth + branches.len(), moved);
         }
-        Expr::Fan { limit, count, task_body, init, reduce_body, .. } => {
-            mark_moved_params(limit, num_params, depth, moved);
-            mark_moved_params(count, num_params, depth, moved);
-            mark_moved_params(task_body, num_params, depth + 1, moved);
-            mark_moved_params(init, num_params, depth, moved);
-            mark_moved_params(reduce_body, num_params, depth + 3, moved);
+        Expr::Fan(b) => {
+            mark_moved_params(&b.limit, num_params, depth, moved);
+            mark_moved_params(&b.count, num_params, depth, moved);
+            mark_moved_params(&b.task_body, num_params, depth + 1, moved);
+            mark_moved_params(&b.init, num_params, depth, moved);
+            mark_moved_params(&b.reduce_body, num_params, depth + 3, moved);
         }
         Expr::Apply(callee, args) => {
             mark_moved_params(callee, num_params, depth, moved);
@@ -220,13 +223,16 @@ fn mark_moved_params(expr: &Expr, num_params: usize, depth: usize, moved: &mut [
         | Expr::TimeGet(l, r)
         | Expr::Get(l, _, r)
         | Expr::PackRow(l, r)
-        | Expr::Join(l, r, _, _)
         | Expr::Map(l, _, r)
         | Expr::Filter(l, r)
         | Expr::ChanSend(l, r)
         | Expr::ChanRecvTimeout(l, r) => {
             mark_moved_params(l, num_params, depth, moved);
             mark_moved_params(r, num_params, depth, moved);
+        }
+        Expr::Join(b) => {
+            mark_moved_params(&b.0, num_params, depth, moved);
+            mark_moved_params(&b.1, num_params, depth, moved);
         }
         Expr::Sub(a, b, c)
         | Expr::Split(a, b, c)
@@ -290,8 +296,8 @@ pub fn compute_readonly_params(
 ) -> HashMap<String, Vec<bool>> {
     let mut known_fns = HashSet::new();
     for expr in exprs {
-        if let Expr::Define(name, _, _, _, _) = unwrap_metadata(expr) {
-            known_fns.insert(name.clone());
+        if let Expr::Define(b) = unwrap_metadata(expr) {
+            known_fns.insert(b.0.clone());
         }
     }
 
@@ -302,9 +308,10 @@ pub fn compute_readonly_params(
 
     let mut result = HashMap::new();
     for expr in exprs {
-        let Expr::Define(name, params, body, exported, _) = unwrap_metadata(expr) else {
+        let Expr::Define(b) = unwrap_metadata(expr) else {
             continue;
         };
+        let (name, params, body, exported, _) = b.as_ref();
         if *exported
             || name == "main"
             || address_taken.contains(name)

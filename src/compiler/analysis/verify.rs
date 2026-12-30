@@ -75,5 +75,5 @@ pub fn verify_module_with_spans(
 }
 
 pub fn verify_expr(expr: &Expr, context: &mut VerificationContext) -> Result<(), String> {
-    crate::compiler::hir::lower::verify_single_expr(expr, context).map_err(|e| e.code)
+    crate::compiler::hir::lower::verify_single_expr(expr, context).map_err(|e| e.code.clone())
 }

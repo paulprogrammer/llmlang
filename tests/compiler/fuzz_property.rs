@@ -276,13 +276,13 @@ fn fuzz_frontend_never_panics() {
     for _ in 0..(MAX_EXPR_DEPTH + 20) {
         ast_expr = Expr::BinaryOp(Token::Add, Box::new(Expr::Integer(1)), Box::new(ast_expr));
     }
-    let module = vec![Expr::Define(
+    let module = vec![Expr::Define(Box::new((
         "main".to_string(),
         Vec::new(),
         Box::new(ast_expr),
         false,
         ParamType::Kind(FieldType::Int),
-    )];
+    )))];
     let lower_err = lower_module(&module, &LowerOptions::default()).unwrap_err();
     assert_eq!(lower_err.code, "E030");
 }

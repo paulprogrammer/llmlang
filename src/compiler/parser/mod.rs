@@ -1,5 +1,5 @@
 use crate::compiler::lexer::{Token, Lexer};
-use crate::compiler::ast::{Expr, FieldType, Param, ParamType};
+use crate::compiler::ast::{Expr, FanExpr, FieldType, Param, ParamType};
 use crate::compiler::error::CompileError;
 
 pub mod guards;
@@ -167,14 +167,15 @@ impl Parser {
                 let Some(next) = advance(&mut scan_lexer) else {
                     break;
                 };
-                if let Token::TypedName(fn_name, _) = next {
+                if let Token::TypedName(box_fn) = next {
+                    let fn_name = box_fn.0;
                     let mut ptypes = Vec::new();
                     let mut next_tok = match advance(&mut scan_lexer) {
                         Some(t) => t,
                         None => break,
                     };
-                    while let Token::TypedName(_, p_ty_str) = next_tok {
-                        let parsed = ParamType::parse(&p_ty_str).unwrap_or(ParamType::Kind(FieldType::Int));
+                    while let Token::TypedName(box_pt) = next_tok {
+                        let parsed = ParamType::parse(&box_pt.1).unwrap_or(ParamType::Kind(FieldType::Int));
                         ptypes.push(parsed);
                         next_tok = match advance(&mut scan_lexer) {
                             Some(t) => t,
@@ -323,7 +324,7 @@ impl Parser {
             }
             self.imported_shapes.push((name.clone(), module.clone()));
             let mangled_name = format!("{}_{}", module, name);
-            Ok(Expr::Shape(mangled_name, fields.clone(), false, types.clone()))
+            Ok(Expr::Shape(Box::new((mangled_name, fields.clone(), false, types.clone()))))
         } else if let Some((_, arity)) = sig.funcs.iter().find(|(name, _)| name == &symbol) {
             if let Some(prev) = self.imported_fns.get(&symbol) {
                 if prev != &module {
@@ -367,7 +368,7 @@ impl Parser {
                 let ret_ty = rewrite_imported_type(ret_ty, &module, &exported_shapes);
                 self.imported_returns.insert(symbol.clone(), (module.clone(), ret_ty));
             }
-            Ok(Expr::Import(module, symbol, *arity))
+            Ok(Expr::Import(Box::new((module, symbol, *arity))))
         } else {
             Err(self.error_msg(
                 "E018",
@@ -399,7 +400,7 @@ impl Parser {
     pub(super) fn describe_token(tok: &Token) -> String {
         match tok {
             Token::Identifier(s) => format!("identifier '{}'", s),
-            Token::TypedName(n, t) => format!("'{}:{}'", n, t),
+            Token::TypedName(b) => format!("'{}:{}'", b.0, b.1),
             Token::Integer(n) => format!("integer {}", n),
             Token::Float(f) => format!("float {}", f),
             Token::String(s) => format!("string \"{}\"", s),
@@ -429,7 +430,7 @@ impl Parser {
             Token::Guard => "operator '?!'".to_string(),
             Token::LBracket => "'['".to_string(),
             Token::RBracket => "']'".to_string(),
-            Token::FieldAccess(v, f) => format!("'{}.{}'", v, f),
+            Token::FieldAccess(b) => format!("'{}.{}'", b.0, b.1),
             other => format!("token {:?}", other),
         }
     }
@@ -486,14 +487,14 @@ impl Parser {
                 self.consume()?;
                 Ok(Expr::Float(val))
             }
-            Token::TypedName(_, _) => self.parse_unexpected_token(),
+            Token::TypedName(_) => self.parse_unexpected_token(),
             Token::Identifier(s) => {
                 let val = s.clone();
                 self.parse_ident_or_call(val)
             }
-            Token::FieldAccess(var, field) => {
-                let var = var.clone();
-                let field = field.clone();
+            Token::FieldAccess(b) => {
+                let var = b.0.clone();
+                let field = b.1.clone();
                 self.parse_field_access(var, field)
             }
             Token::LBracket => self.parse_group(),
@@ -677,11 +678,11 @@ impl Parser {
     #[inline(never)]
     fn parse_unexpected_token(&self) -> Result<Expr, CompileError> {
         match &self.current_token {
-            Token::TypedName(f, t) => Err(self.error_msg(
+            Token::TypedName(b) => Err(self.error_msg(
                 "E022",
                 format!(
                     "'{}:{}': types are written on shape fields (# Name {}:{}) and function parameters (: fn {}:{})",
-                    f, t, f, t, f, t
+                    b.0, b.1, b.0, b.1, b.0, b.1
                 ),
             )),
             Token::RBracket => Err(self.error_msg(
@@ -698,12 +699,12 @@ impl Parser {
     #[inline(never)]
     fn parse_let(&mut self) -> Result<Expr, CompileError> {
         self.consume()?;
-        if let Token::TypedName(f, t) = &self.current_token {
+        if let Token::TypedName(b) = &self.current_token {
             return Err(self.error_msg(
                 "E022",
                 format!(
                     "'L {}:{}': bindings take the type of their value; types are written on shape fields and function parameters",
-                    f, t
+                    b.0, b.1
                 ),
             ));
         }
@@ -735,7 +736,8 @@ impl Parser {
                     format!("function '{}' must declare a return type (e.g. ': {}:int ...')", s, s),
                 ));
             }
-            Token::TypedName(s, t) => {
+            Token::TypedName(b) => {
+                let (s, t) = *b;
                 if crate::compiler::lexer::is_reserved_keyword(&s) {
                     return Err(self.error_msg(
                         "E002",
@@ -778,7 +780,9 @@ impl Parser {
                         ),
                     ));
                 }
-                Token::TypedName(p, t) => {
+                Token::TypedName(b) => {
+                    let p = &b.0;
+                    let t = &b.1;
                     if crate::compiler::lexer::is_reserved_keyword(p) {
                         return Err(self.error_msg(
                             "E002",
@@ -831,7 +835,7 @@ impl Parser {
             ));
         }
         self.pop_scope();
-        Ok(Expr::Define(name, params, body, false, ret_ty))
+        Ok(Expr::Define(Box::new((name, params, body, false, ret_ty))))
     }
 
     #[inline(never)]
@@ -854,7 +858,9 @@ impl Parser {
                         format!("field '{}' of shape '{}' must declare a type (types: {})", f, name, FieldType::NAMES),
                     ));
                 }
-                Token::TypedName(f, t) => {
+                Token::TypedName(b) => {
+                    let f = &b.0;
+                    let t = &b.1;
                     if crate::compiler::lexer::is_reserved_keyword(f) {
                         return Err(self.error_msg(
                             "E002",
@@ -883,7 +889,7 @@ impl Parser {
             types.push(ty);
             self.consume()?;
         }
-        Ok(Expr::Shape(name, fields, false, types))
+        Ok(Expr::Shape(Box::new((name, fields, false, types))))
     }
 
     #[inline(never)]
@@ -915,19 +921,19 @@ impl Parser {
                     _ => String::new(),
                 };
                 match inner {
-                    Expr::Define(name, params, _, _, _) if !params.is_empty() => {
+                    Expr::Define(b) if !b.1.is_empty() => {
                         if guards::parse_spec(&spec).is_none() {
                             return Err(self.error_msg(
                                 "E026",
                                 format!("M \"guard\" \"{}\": expected \"name\" or \"name:arg\" with an identifier name", spec),
                             ));
                         }
-                        self.guard_sites.push(guards::GuardSite { handler: name.clone(), spec, line: self.lexer.line });
+                        self.guard_sites.push(guards::GuardSite { handler: b.0.clone(), spec, line: self.lexer.line });
                     }
-                    Expr::Define(name, _, _, _, _) => {
+                    Expr::Define(b) => {
                         return Err(self.error_msg(
                             "E026",
-                            format!("guarded function '{}' takes no parameters; its first parameter must be the request", name),
+                            format!("guarded function '{}' takes no parameters; its first parameter must be the request", b.0),
                         ));
                     }
                     _ => {
@@ -945,19 +951,19 @@ impl Parser {
                     _ => String::new(),
                 };
                 match inner {
-                    Expr::Define(name, params, _, _, _) if !params.is_empty() => {
+                    Expr::Define(b) if !b.1.is_empty() => {
                         if !guards::is_ident(&spec) {
                             return Err(self.error_msg(
                                 "E026",
                                 format!("M \"deny\" \"{}\": expected a deny handler function name (identifier)", spec),
                             ));
                         }
-                        self.deny_sites.push(guards::GuardSite { handler: name.clone(), spec, line: self.lexer.line });
+                        self.deny_sites.push(guards::GuardSite { handler: b.0.clone(), spec, line: self.lexer.line });
                     }
-                    Expr::Define(name, _, _, _, _) => {
+                    Expr::Define(b) => {
                         return Err(self.error_msg(
                             "E026",
-                            format!("guarded function '{}' takes no parameters; its first parameter must be the request", name),
+                            format!("guarded function '{}' takes no parameters; its first parameter must be the request", b.0),
                         ));
                     }
                     _ => {
@@ -970,7 +976,7 @@ impl Parser {
                 while let Expr::Metadata(_, _, t) = inner {
                     inner = t;
                 }
-                if !matches!(inner, Expr::Define(_, _, _, _, _)) {
+                if !matches!(inner, Expr::Define(..)) {
                     return Err(self.error_msg("E019", "M \"test\" must be attached to a function definition (:)"));
                 }
             }
@@ -979,7 +985,7 @@ impl Parser {
                 while let Expr::Metadata(_, _, t) = inner {
                     inner = t;
                 }
-                if !matches!(inner, Expr::Define(_, _, _, _, _)) {
+                if !matches!(inner, Expr::Define(..)) {
                     return Err(self.error_msg(
                         "E031",
                         "M \"max_fork_depth\" must be attached to a function definition (:)",
@@ -1011,8 +1017,8 @@ impl Parser {
         self.consume()?;
         let mut inner = self.parse_expr()?;
         match &mut inner {
-            Expr::Define(_, _, _, exported, _) => *exported = true,
-            Expr::Shape(_, _, exported, _) => *exported = true,
+            Expr::Define(b) => b.3 = true,
+            Expr::Shape(b) => b.2 = true,
             _ => {
                 return Err(self.error_msg(
                     "E015",
@@ -1204,9 +1210,9 @@ impl Parser {
             }
             Token::Set => {
                 self.consume()?;
-                if let Token::FieldAccess(var, field) = &self.current_token {
-                    let var = var.clone();
-                    let field = field.clone();
+                if let Token::FieldAccess(b) = &self.current_token {
+                    let var = b.0.clone();
+                    let field = b.1.clone();
                     let line = self.cur_start_line;
                     self.consume()?;
                     let base = if let Some(idx) = self.resolve_variable(&var) {
@@ -1260,7 +1266,7 @@ impl Parser {
                         ));
                     }
                 };
-                Ok(Expr::Join(left, right, key, out))
+                Ok(Expr::Join(Box::new((left, right, key, out))))
             }
             Token::Pack(arity) => {
                 let arity = *arity;
@@ -1401,7 +1407,7 @@ impl Parser {
         }
         let reduce_body = reduce_body?;
 
-        Ok(Expr::Fan {
+        Ok(Expr::Fan(Box::new(FanExpr {
             limit,
             count,
             idx_name,
@@ -1410,7 +1416,7 @@ impl Parser {
             val_name,
             init,
             reduce_body,
-        })
+        })))
     }
 
     #[inline(never)]
@@ -1661,20 +1667,20 @@ impl Parser {
             let end_line = self.prev_end_line;
             let (_, inner) = expr.metadata_chain();
             let span = match inner {
-                Expr::Define(name, _, _, exported, _) => TopLevelSpan {
+                Expr::Define(b) => TopLevelSpan {
                     kind: "function",
-                    name: Some(name.clone()),
-                    exported: *exported,
+                    name: Some(b.0.clone()),
+                    exported: b.3,
                     start_byte,
                     end_byte,
                     start_line,
                     end_line,
                     body_span: self.last_define_body_span,
                 },
-                Expr::Shape(name, _, exported, _) => TopLevelSpan {
+                Expr::Shape(b) => TopLevelSpan {
                     kind: "shape",
-                    name: Some(name.clone()),
-                    exported: *exported,
+                    name: Some(b.0.clone()),
+                    exported: b.2,
                     start_byte,
                     end_byte,
                     start_line,
@@ -1713,7 +1719,8 @@ impl Parser {
         let deny_sites = std::mem::take(&mut self.deny_sites);
         let expressions = guards::desugar(expressions, &self.filename, &sites, &deny_sites)?;
         for e in &expressions {
-            if let Expr::Import(m, s, _) = e {
+            if let Expr::Import(b) = e {
+                let (m, s, _) = b.as_ref();
                 if !self.imported_fns.contains_key(s) {
                     let _ = self.import_symbol(m.clone(), s.clone())?;
                 }
@@ -1768,11 +1775,11 @@ mod tests {
 
     #[test]
     fn rejects_invalid_syntax_metadata_and_duplicate_imports() {
-        assert_eq!(parse_src(": f:int\n    : inner:int 1\n").err().map(|e| e.code), Some("E001".to_string()));
-        assert_eq!(parse_src(": f x:int\n    1\n").err().map(|e| e.code), Some("E022".to_string()));
-        assert_eq!(parse_src("# Bad x:int x:str\n").err().map(|e| e.code), Some("E023".to_string()));
-        assert_eq!(parse_src("M \"test\" 1 42\n").err().map(|e| e.code), Some("E019".to_string()));
-        assert_eq!(parse_src("I http get\nI db get\n").err().map(|e| e.code), Some("E028".to_string()));
+        assert_eq!(parse_src(": f:int\n    : inner:int 1\n").err().map(|e| e.code.clone()), Some("E001".to_string()));
+        assert_eq!(parse_src(": f x:int\n    1\n").err().map(|e| e.code.clone()), Some("E022".to_string()));
+        assert_eq!(parse_src("# Bad x:int x:str\n").err().map(|e| e.code.clone()), Some("E023".to_string()));
+        assert_eq!(parse_src("M \"test\" 1 42\n").err().map(|e| e.code.clone()), Some("E019".to_string()));
+        assert_eq!(parse_src("I http get\nI db get\n").err().map(|e| e.code.clone()), Some("E028".to_string()));
         let e002 = parse_src("# R id:int\n").err().unwrap();
         assert_eq!(e002.code, "E002");
         assert!(e002.to_string().contains("reserved keyword 'R'"), "{}", e002);

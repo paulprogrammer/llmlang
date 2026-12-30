@@ -44,11 +44,13 @@ impl ModuleLowerEnv {
             let depth_opt = expr.max_fork_depth();
             let actual = unwrap_metadata(expr);
             match actual {
-                Expr::Shape(name, fields, _, types) => {
+                Expr::Shape(b) => {
+                    let (name, fields, _, types) = b.as_ref();
                     shapes.insert(name.clone(), fields.clone());
                     shape_types.insert(name.clone(), types.clone());
                 }
-                Expr::Import(module, symbol, arity) => {
+                Expr::Import(b) => {
+                    let (module, symbol, arity) = b.as_ref();
                     imports.insert(symbol.clone(), module.clone());
                     functions.insert(symbol.clone(), *arity);
                     if module == "db" && (symbol == "insert" || symbol == "get") {
@@ -61,7 +63,8 @@ impl ModuleLowerEnv {
                     };
                     fn_final_names.insert(symbol.clone(), mangled);
                 }
-                Expr::Define(name, params, body, exported, ret_ty) => {
+                Expr::Define(b) => {
+                    let (name, params, body, exported, ret_ty) = b.as_ref();
                     functions.insert(name.clone(), params.len());
                     param_types.insert(name.clone(), params.iter().map(|p| p.ty.clone()).collect());
                     param_names.insert(name.clone(), params.iter().map(|p| p.name.clone()).collect());
@@ -279,13 +282,13 @@ mod tests {
     #[test]
     fn typed_fields_csv_and_ffi_lookup_behave_as_expected() {
         let exprs = vec![
-            Expr::Shape(
+            Expr::Shape(Box::new((
                 "Row".to_string(),
                 vec!["id".to_string(), "raw".to_string()],
                 false,
                 vec![FieldType::Int, FieldType::Json],
-            ),
-            Expr::Import("json".to_string(), "pack".to_string(), 2),
+            ))),
+            Expr::Import(Box::new(("json".to_string(), "pack".to_string(), 2))),
         ];
         let mut opts = LowerOptions::default();
         opts.ffi_modules.insert("json".to_string());
