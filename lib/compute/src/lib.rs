@@ -186,8 +186,8 @@ unsafe extern "C" fn compute_try_map_hook(
 
     let d = &*desc;
     let res = match &rt_state.backend {
-        SelectedBackend::Cuda(c) => c.dispatch(d, in_ptr, out_ptr, count),
-        SelectedBackend::Vulkan(v) => v.dispatch(d, in_ptr, out_ptr, count),
+        SelectedBackend::Cuda(c) => c.dispatch_kernel(d, in_ptr, out_ptr, count),
+        SelectedBackend::Vulkan(v) => v.dispatch_kernel(d, in_ptr, out_ptr, count),
         SelectedBackend::None => {
             CPU_FALLBACK.fetch_add(1, Ordering::Relaxed);
             return 0;

@@ -1,4 +1,4 @@
-// Prompt: Write an llmlang HTTP server on port 8085 routing GET /test-db to h_db (with exported shapes User, QueryParams, DummyParams) that creates and queries a SQLite users table, checks that an unlinked redis connection sets error code 501, verifies a sqlite service binding via connect_binding, and returns a summary string.
+// Prompt: Write an llmlang HTTP server on port 8085 routing GET /test-db to h_db (with exported shapes User, QueryParams, DummyParams) that creates and queries a SQLite users table, checks that an unlinked mysql connection sets error code 501, verifies a sqlite service binding via connect_binding, and returns a summary string.
 // HTTP Database Connectors Integration Test
 I db connect
 I db connect_binding
@@ -12,7 +12,7 @@ X # User id:int name:str age:int
 X # QueryParams min_age:int
 X # DummyParams val:int
 
-// Prompt: Populate and query a SQLite users table, verify unlinked Redis sets error 501 and K8s service binding returns matching rows, and write the summary response to the request handle.
+// Prompt: Populate and query a SQLite users table, verify unlinked MySQL sets error 501 and K8s service binding returns matching rows, and write the summary response to the request handle.
 : h_db:int req:handle
     L conn @2 connect "sqlite" "sqlite://test.db"
     
@@ -45,9 +45,9 @@ X # DummyParams val:int
     L bob_name G $ results name 0
     
     // Unlinked datastore drivers must return null sentinel (0) and set error code 501
-    L redis_conn @2 connect "redis" "redis://127.0.0.1:6379"
-    L redis_code @0 code
-    L redis_status ? $ redis_conn "ERR_CONNECTED" str $ redis_code
+    L mysql_conn @2 connect "mysql" "mysql://127.0.0.1:3306"
+    L mysql_code @0 code
+    L mysql_status ? $ mysql_conn "ERR_CONNECTED" str $ mysql_code
 
     // Verify K8s Service Binding
     L k8s_conn @2 connect_binding "sqlite" "db-primary"
@@ -55,7 +55,7 @@ X # DummyParams val:int
     L k_count sl $ k8s_res
 
     L part1 sc "SQLite Bob: " > bob_name
-    L part2 sc ", Redis unlinked: " > redis_status
+    L part2 sc ", MySQL unlinked: " > mysql_status
     L part3 ", K8s Count: "
     L body sc $ part1 sc $ part2 sc $ part3 str $ k_count
     

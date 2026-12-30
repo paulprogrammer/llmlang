@@ -627,7 +627,7 @@ impl VulkanBackend {
         Ok((buf, mem))
     }
 
-    pub(crate) unsafe fn dispatch(
+    pub(crate) unsafe fn dispatch_kernel(
         &self,
         desc: &ComputeKernelDesc,
         in_ptr: *const u64,

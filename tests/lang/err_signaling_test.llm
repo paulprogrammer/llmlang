@@ -35,7 +35,7 @@ I err clear
     . ? = sl $ m3 0 ! "Expected error message on malformed JSON" 0
 
     // 5. Unlinked DB driver sets 501
-    L d @2 connect "redis" "redis://127.0.0.1:6379"
+    L d @2 connect "mysql" "mysql://127.0.0.1:3306"
     L c4 @0 code
     . ? = $ c4 501 0 ! "Expected 501 on unlinked DB driver"
 
