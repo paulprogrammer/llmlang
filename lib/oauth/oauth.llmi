@@ -1,0 +1,12 @@
+@ffi
+: discover 1 -> str issuer_url:str
+: pkce_verifier 0 -> str
+: pkce_challenge 1 -> str verifier:str
+: authorize_url 7 -> str auth_endpoint:str client_id:str redirect_uri:str scope:str state:str nonce:str code_challenge:str
+: exchange_code 6 -> str token_endpoint:str client_id:str client_secret:str code:str redirect_uri:str code_verifier:str
+: verify_id_token 4 -> str id_token:str issuer:str audience:str expected_nonce:str
+: client_credentials 4 -> str token_endpoint:str client_id:str client_secret:str scope:str
+: jwt_bearer 2 -> str token_endpoint:str assertion:str
+: jwt_bearer_rs256 6 -> str token_endpoint:str iss:str sub:str scope:str pem:str kid:str
+: refresh_token 4 -> str token_endpoint:str client_id:str client_secret:str refresh_token:str
+: cache_clear 0 -> int

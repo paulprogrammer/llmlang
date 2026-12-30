@@ -28,6 +28,7 @@ fetch = ["dep:llm-fetch"]
 pg = ["dep:llm-pg"]
 duckdb = ["dep:llm-duckdb"]
 jose = ["dep:llm-jose"]
+oauth = ["dep:llm-oauth"]
 multipart = ["dep:llm-multipart"]
 store_gcs = ["dep:llm-store-gcs"]
 tls = ["dep:llm-tls"]
@@ -48,6 +49,7 @@ llm-fetch = { path = "../fetch", optional = true }
 llm-pg = { path = "../pg", optional = true }
 llm-duckdb = { path = "../duckdb", optional = true }
 llm-jose = { path = "../jose", optional = true }
+llm-oauth = { path = "../oauth", optional = true }
 llm-multipart = { path = "../multipart", optional = true }
 llm-store-gcs = { path = "../store_gcs", optional = true }
 llm-tls = { path = "../tls", optional = true }

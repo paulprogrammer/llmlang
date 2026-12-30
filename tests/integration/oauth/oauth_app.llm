@@ -1,0 +1,81 @@
+// Integration server for lib/oauth (#96): drives OIDC discovery, PKCE,
+// authorization_code exchange, ID token verification, and cached M2M flows.
+I http reply query_param form_param
+I err code msg
+I bytes read_file to_str
+I oauth discover pkce_verifier pkce_challenge authorize_url exchange_code verify_id_token client_credentials jwt_bearer jwt_bearer_rs256 refresh_token cache_clear
+
+: deny:int req:handle
+    L c @0 code
+    L m @0 msg
+    @4 reply > req $ c "Content-Type: text/plain" $ m
+
+: reply_or_deny:int req:handle ctype:str val:str
+    ? = $ val 0
+        @1 deny > req
+        @4 reply > req 200 $ ctype $ val
+
+: h_discover:int req:handle
+    L doc @1 discover env "OAUTH_ISSUER"
+    @3 reply_or_deny > req "Content-Type: application/json" > doc
+
+: h_pkce:int req:handle
+    L v @0 pkce_verifier
+    L ch @1 pkce_challenge $ v
+    L auth @7 authorize_url env "OAUTH_AUTH_EP" "web-client" "http://127.0.0.1:9999/cb" "openid profile" "st-1" "nn-1" $ ch
+    L json sc "{\"verifier\":\"" sc $ v sc "\",\"challenge\":\"" sc $ ch sc "\",\"url\":\"" sc $ auth "\"}"
+    @3 reply_or_deny > req "Content-Type: application/json" > json
+
+: h_exchange:int req:handle
+    L body srv 3 $ req
+    L code_val @2 form_param $ body "code"
+    L verif @2 form_param $ body "code_verifier"
+    L tok @6 exchange_code env "OAUTH_TOKEN_EP" "web-client" "sec-1" $ code_val "http://127.0.0.1:9999/cb" $ verif
+    @3 reply_or_deny > req "Content-Type: application/json" > tok
+
+: h_verify_id:int req:handle
+    L body srv 3 $ req
+    L id_tok @2 form_param $ body "id_token"
+    L nonce @2 form_param $ body "nonce"
+    L claims @4 verify_id_token $ id_tok env "OAUTH_ISSUER" "web-client" $ nonce
+    @3 reply_or_deny > req "Content-Type: application/json" > claims
+
+: h_m2m_cc:int req:handle
+    L tok @4 client_credentials env "OAUTH_TOKEN_EP" "m2m-client" "m2m-secret" "api.read"
+    @3 reply_or_deny > req "Content-Type: text/plain" > tok
+
+: h_m2m_jwt:int req:handle
+    L tok @2 jwt_bearer env "OAUTH_TOKEN_EP" @2 query_param $ req "assertion"
+    @3 reply_or_deny > req "Content-Type: text/plain" > tok
+
+: h_m2m_jwt_rs256:int req:handle
+    L pem @2 read_file env "SA_KEY_FILE" 65536
+    L pem_str @1 to_str $ pem
+    L tok @6 jwt_bearer_rs256 env "OAUTH_TOKEN_EP" "svc@acme.example" "svc@acme.example" "scope.admin" $ pem_str "sa-key-1"
+    @3 reply_or_deny > req "Content-Type: text/plain" > tok
+
+: h_m2m_refresh:int req:handle
+    L tok @4 refresh_token env "OAUTH_TOKEN_EP" "web-client" "sec-1" "rt-initial"
+    @3 reply_or_deny > req "Content-Type: text/plain" > tok
+
+: h_cache_clear:int req:handle
+    . @0 cache_clear
+    @4 reply > req 200 "Content-Type: text/plain" "cleared"
+
+: h_fallback:int req:handle
+    @4 reply > req 404 "" "no such route"
+
+: main:int
+    .
+        rt env "APP_PORT" 9
+            "GET" "/discover" h_discover
+            "GET" "/pkce" h_pkce
+            "POST" "/exchange" h_exchange
+            "POST" "/verify-id" h_verify_id
+            "GET" "/m2m/cc" h_m2m_cc
+            "GET" "/m2m/jwt" h_m2m_jwt
+            "GET" "/m2m/jwt-rs256" h_m2m_jwt_rs256
+            "GET" "/m2m/refresh" h_m2m_refresh
+            "POST" "/cache-clear" h_cache_clear
+            h_fallback
+        0

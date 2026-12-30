@@ -275,6 +275,7 @@ dependencies = [
  "llm-json",
  "llm-memory",
  "llm-multipart",
+ "llm-oauth",
  "llm-pg",
  "llm-spool",
  "llm-sqlite",
@@ -387,6 +388,19 @@ dependencies = [
  "llm-rt-sys",
  "llm-spool",
  "memchr",
+]
+
+[[package]]
+name = "llm-oauth"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "llm-bytes",
+ "llm-jose",
+ "llm-memory",
+ "llm-rt-sys",
+ "openssl",
+ "serde_json",
 ]
 
 [[package]]

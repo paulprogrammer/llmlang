@@ -34,6 +34,7 @@ suite_ceiling() {
     case "$1" in
         http_server) echo 70 ;;
         jose) echo 40 ;;
+        oauth) echo 40 ;;
         multipart) echo 25 ;;
         store) echo 65 ;;
         guards) echo 20 ;;
@@ -153,6 +154,11 @@ if pkg-config --exists openssl 2>/dev/null; then
     queue_suite pg tests/integration/pg/ap_ledger.llm AP_LEDGER_BIN tests/integration/test_pg.py
 else
     wanted pg && echo "[SKIP] pg (OpenSSL development files not found by pkg-config; install libssl-dev or set PKG_CONFIG_PATH)"
+fi
+if pkg-config --exists openssl 2>/dev/null; then
+    queue_suite oauth tests/integration/oauth/oauth_app.llm OAUTH_API_BIN tests/integration/test_oauth.py
+else
+    wanted oauth && echo "[SKIP] oauth (needs OpenSSL development files)"
 fi
 queue_suite http_server tests/integration/http/orders_api.llm ORDERS_API_BIN tests/integration/test_http_server.py
 if pkg-config --exists openssl 2>/dev/null; then

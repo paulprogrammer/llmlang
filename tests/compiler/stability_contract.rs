@@ -82,14 +82,14 @@ fn builtin_and_core_component_llmi_signatures_are_stable() {
         }
     }
 
-    for lib_mod in ["store", "multipart", "jose", "pg", "sqlite", "duckdb", "spool", "store_gcs"] {
+    for lib_mod in ["store", "multipart", "jose", "oauth", "pg", "sqlite", "duckdb", "spool", "store_gcs"] {
         let llmi = Path::new("lib").join(lib_mod).join(format!("{}.llmi", lib_mod));
         assert!(llmi.is_file(), "missing core component interface {}", llmi.display());
     }
     assert!(Path::new("lib/otel.llmi").is_file(), "missing lib/otel.llmi");
 
     for comp in [
-        "tls", "crypto", "fetch", "store", "multipart", "jose", "pg", "sqlite", "duckdb",
+        "tls", "crypto", "fetch", "store", "multipart", "jose", "oauth", "pg", "sqlite", "duckdb",
         "spool", "store_gcs",
     ] {
         let toml = Path::new("lib").join(comp).join("component.toml");

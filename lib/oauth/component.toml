@@ -1,0 +1,6 @@
+# OIDC discovery (TTL-cached), Authorization Code + PKCE (S256), ID token
+# verification with constant-time nonce check, and process-wide cached M2M
+# token exchange (client_credentials, RFC 7523 jwt-bearer, refresh_token).
+name = "oauth"
+rust = true
+depends = ["fetch", "crypto", "jose"]

@@ -1,6 +1,6 @@
 # llmlang Component Libraries Reference
 
-Services built in llmlang need object storage, IAP and OIDC token verification, multipart uploads, TLS, and pluggable database drivers. They ship as component libraries under `lib/`, and a program pays for one only when it imports it. This guide covers component linking and non-database components (`fetch`, `tls`, `crypto`, `jose`, `spool`, `multipart`, `store`, `store_gcs`); database connectors live in [databases.md](./databases.md), 3rd-party C ABI driver plugins in [driver-sdk.md](./driver-sdk.md), and architecture rationale in [architecture.md](./design/architecture.md).
+Services built in llmlang need object storage, IAP and OIDC token verification, OAuth 2.0 client/M2M flows, multipart uploads, TLS, and pluggable database drivers. They ship as component libraries under `lib/`, and a program pays for one only when it imports it. This guide covers component linking and non-database components (`fetch`, `tls`, `crypto`, `jose`, `oauth`, `spool`, `multipart`, `store`, `store_gcs`); database connectors live in [databases.md](./databases.md), 3rd-party C ABI driver plugins in [driver-sdk.md](./driver-sdk.md), and architecture rationale in [architecture.md](./design/architecture.md).
 
 A complete service that uses every component is in `tests/integration/e2e/payables.llm`.
 
@@ -49,7 +49,8 @@ The core runtime links only libc (and libdl, libpthread where separate), plus th
 
 | Component | Backing Library | Auto-linked via `component.toml` when source has |
 |---|---|---|
-| `fetch` | Rust (`ureq` + OpenSSL 3) | `I http get`, `I http post`, `I http fetch`, the `http method url body` expression, `oe`, `I otel`; and as a dependency of `jose` and `store_gcs` |
+| `fetch` | Rust (`ureq` + OpenSSL 3) | `I http get`, `I http post`, `I http fetch`, the `http method url body` expression, `oe`, `I otel`; and as a dependency of `jose`, `oauth`, and `store_gcs` |
+| `oauth` | Rust (`fetch` + `crypto` + `jose` + OpenSSL 3) | `I oauth ...` (`discover`, PKCE/Auth Code, `verify_id_token`, cached M2M grants) |
 | `tls` | Rust (OpenSSL 3) | `I http https_serve` |
 | `crypto` | Rust (OpenSSL 3) | `I crypto ...`, `I cms ...` |
 | `sqlite` | Rust (`rusqlite` + `libsqlite3`) | literal `"sqlite"` passed to `connect`/`connect_binding`, or `I sqlite enabled` |
@@ -141,6 +142,27 @@ Only ES256 and RS256 are accepted. `kid` is required; `iss` and `aud` must match
 Keys come from the JWK set and are checked before use: EC keys must be P-256 points on the curve, RSA keys 2048 to 8192 bits. ES256 signatures must use the RFC 7518 raw form; DER-encoded signatures are refused. All cryptography goes through OpenSSL 3 EVP, so the FIPS provider covers it (`tests/integration/run_fips_check.sh`).
 
 Legacy `jose_legacy_*` entry points and the `lib/jwt.llm` wrapper are disabled/removed by default; rebuild `llm-jose` with the `legacy-jwt` Cargo feature only if migrating old callers.
+
+## 3a. `oauth`: OIDC Discovery, PKCE, and Cached M2M Token Flows (Rust)
+
+Opt-in component (`depends = ["fetch", "crypto", "jose"]`, zero extra native dependencies beyond OpenSSL 3) providing protocol-level OIDC/OAuth 2.0 building blocks without bundling session stores, cookies, CSRF tokens, or app RBAC policy:
+
+```llm
+I oauth discover            // issuer_url -> cached OIDC discovery JSON (0 on error)
+I oauth pkce_verifier       // -> 43-char CSPRNG URL-safe verifier
+I oauth pkce_challenge      // verifier -> S256 base64url challenge
+I oauth authorize_url       // auth_ep client_id redirect_uri scope state nonce challenge -> URL
+I oauth exchange_code       // token_ep client_id secret code redirect_uri verifier -> token JSON
+I oauth verify_id_token     // id_token issuer audience expected_nonce -> claims JSON (ct nonce check)
+I oauth client_credentials  // token_ep client_id secret scope -> cached access_token
+I oauth jwt_bearer          // token_ep assertion -> cached access_token
+I oauth jwt_bearer_rs256    // token_ep iss sub scope pem kid -> cached access_token
+I oauth refresh_token       // token_ep client_id secret refresh_token -> cached access_token
+I oauth cache_clear         // -> 1 (flushes discovery and token caches)
+```
+
+* **Discovery & M2M Caching:** Discovery metadata and M2M `access_token` responses are cached process-wide with single-flight refresh (`AtomicBool`, no mutex held across `rt::fetch`). M2M cache keys use SHA-256 over parameter tuples, and tokens inside `OAUTH_TOKEN_SKEW_S` (default `60`, max `300`) trigger proactive refresh; `refresh_token` preserves rotated upstream refresh tokens in its cache slot.
+* **Security:** All endpoints require `https://` unless `OAUTH_ALLOW_INSECURE_HTTP=1` (tests only); discovery requires exact OIDC `issuer` match; `verify_id_token` enforces ES256/RS256 via `jose`, `azp` on multi-audience tokens, and constant-time `nonce` comparison (`OPENSSL` `CRYPTO_memcmp`); `jwt_bearer_rs256` zeroizes PEM buffers after signing.
 
 ## 4. `spool`: Managed Upload Files (Rust)
 

@@ -31,6 +31,8 @@ pub use llm_pg;
 pub use llm_duckdb;
 #[cfg(feature = "jose")]
 pub use llm_jose;
+#[cfg(feature = "oauth")]
+pub use llm_oauth;
 #[cfg(feature = "multipart")]
 pub use llm_multipart;
 #[cfg(feature = "store_gcs")]

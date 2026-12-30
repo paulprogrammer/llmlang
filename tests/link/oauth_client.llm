@@ -1,0 +1,9 @@
+// Link-closure fixture: imports oauth without database drivers or libcurl.
+I oauth pkce_verifier pkce_challenge
+
+: main:int
+    L v @0 pkce_verifier
+    . ?! = $ v 0
+        R 1
+    L ch @1 pkce_challenge $ v
+    ? = $ ch 0 1 0

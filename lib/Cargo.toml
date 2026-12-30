@@ -20,6 +20,7 @@ members = [
     "pg",
     "duckdb",
     "jose",
+    "oauth",
     "multipart",
     "store_gcs",
     "tls",
