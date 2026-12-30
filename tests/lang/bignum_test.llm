@@ -1,0 +1,47 @@
+// Cross-module import test for lib/bignum.llm (pure llmlang BigInt & BigDecimal).
+
+I bignum BigInt BigDecimal round_trunc round_half_away round_half_even bi_from_int bi_to_int bi_from_str bi_to_str bi_is_zero bi_sign bi_neg bi_abs bi_cmp bi_eq bi_lt bi_gt bi_add bi_sub bi_mul bi_div bi_rem bd_from_bigint bd_unscaled bd_scale bd_from_str bd_to_str bd_neg bd_abs bd_cmp bd_eq bd_add bd_sub bd_mul bd_round bd_div bd_from_money bd_to_money
+I err code clear
+
+: assert_true:int cond:int msg:str
+    ? $ cond 0 ! $ msg
+
+: main:int
+    // 1. BigInt 256-bit multiplication, division, remainder
+    L a bi_from_str "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+    L b bi_from_str "340282366920938463463374607431768211457"
+    L prod bi_mul a b
+    L q bi_div prod b
+    L r bi_rem prod b
+    . assert_true bi_eq q a "cross-module 256-bit mul/div exact"
+    . assert_true bi_is_zero r "cross-module exact remainder is zero"
+    . assert_true = bi_cmp bi_neg b b -1 "negative < positive"
+    . assert_true = bi_sign bi_abs bi_neg b 1 "abs sign 1"
+
+    // 2. BigInt int64 boundaries
+    L imin - - 0 9223372036000000000 854775808
+    . assert_true = bi_to_int bi_from_int imin imin "INT64_MIN across module"
+    L _ov bi_to_int a
+    . assert_true = @0 code 400 "256-bit to_int sets err 400"
+    . @0 clear
+
+    // 3. BigDecimal exact invoice / interest math + money conversion
+    L principal bd_from_str "10000000000000.00"
+    L rate bd_from_str "0.0525"
+    L gross bd_mul principal rate
+    L rounded bd_round gross 2 @0 round_half_even
+    . assert_true = bd_to_str rounded "525000000000.00" "10T interest rounded scale 2"
+    L u bd_unscaled rounded
+    . assert_true = bi_to_str u "52500000000000" "unscaled BigInt extracted"
+    . assert_true = bd_scale bd_from_bigint u 2 2 "bd_from_bigint scale preserved"
+    . assert_true = bd_cmp bd_sub rounded bd_from_str "525000000000" bd_from_str "0.00" 0 "bd_sub == 0"
+
+    L unit bd_div bd_from_str "100.00" bd_from_str "3" 6 @0 round_half_even
+    . assert_true = bd_to_str unit "33.333333" "bd_div scale 6"
+
+    L m 💰999.9950
+    L dm bd_from_money m
+    . assert_true = bd_to_str bd_abs bd_neg dm "999.9950" "bd_neg/abs roundtrip"
+    . assert_true = bd_to_money bd_from_str "1.00005" @0 round_trunc 💰1.0000 "bd_to_money round_trunc"
+    . assert_true = bd_to_money bd_from_str "1.00005" @0 round_half_away 💰1.0001 "bd_to_money round_half_away"
+    0

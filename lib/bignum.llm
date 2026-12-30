@@ -1,0 +1,885 @@
+/// Arbitrary-precision integers (BigInt) and fixed/arbitrary-scale decimal numbers (BigDecimal).
+/// Zero native dependencies: implemented purely in llmlang using base-10^9 SoA limbs.
+
+I err fail clear code
+I bytes from_str len at
+I str repeat
+I num money
+
+/// Arbitrary-precision signed integer stored in base-10^9 little-endian limbs (row 0 stores sign -1/0/1).
+X # BigInt v:int
+
+/// Arbitrary-precision signed base-10 decimal: unscaled * 10^(-scale) (row 0: v=sign, meta=scale).
+X # BigDecimal v:int meta:int
+
+/// Rounding mode 0: truncate toward zero (drop discarded fraction).
+X : round_trunc:int 0
+
+/// Rounding mode 1: round nearest, ties away from zero (commercial rounding).
+X : round_half_away:int 1
+
+/// Rounding mode 2: round nearest, ties to even (banker's rounding).
+X : round_half_even:int 2
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+: min_int:int a:int b:int
+    ? lt a b a b
+
+: max_int:int a:int b:int
+    ? gt a b a b
+
+: pow10_small:int k:int
+    match $ k 10
+        0 1
+        1 10
+        2 100
+        3 1000
+        4 10000
+        5 100000
+        6 1000000
+        7 10000000
+        8 100000000
+        9 1000000000
+        1
+
+: bi_zero:BigInt
+    L z N BigInt 1
+    . S z.v 0
+      $ z
+
+: bd_zero_scale:BigDecimal sc_val:int
+    L z N BigDecimal 1
+    . S z.v 0
+    . S z.meta sc_val
+      $ z
+
+: copy_bi_range:int src:BigInt sidx:int end_idx:int dst:BigInt didx:int
+    ? lt sidx end_idx
+        . S dst v didx G src v sidx
+          copy_bi_range src + sidx 1 end_idx dst + didx 1
+        0
+
+: copy_bi_to_bd:int src:BigInt sidx:int end_idx:int dst:BigDecimal didx:int
+    ? lt sidx end_idx
+        . S dst v didx G src v sidx
+          copy_bi_to_bd src + sidx 1 end_idx dst + didx 1
+        0
+
+: copy_bd_to_bi:int src:BigDecimal sidx:int end_idx:int dst:BigInt didx:int
+    ? lt sidx end_idx
+        . S dst v didx G src v sidx
+          copy_bd_to_bi src + sidx 1 end_idx dst + didx 1
+        0
+
+: find_top_limb:int a:BigInt idx:int
+    ? lt idx 1
+        0
+        ? ne G a v idx 0
+            $ idx
+            find_top_limb a - idx 1
+
+: bi_from_raw_limbs:BigInt raw:BigInt sgn:int
+    L top find_top_limb raw - sl raw 1
+    . ?! = top 0 R bi_zero
+    . ?! = sgn 0 R bi_zero
+    L out N BigInt + top 1
+    . S out.v sgn
+    . copy_bi_range raw 1 + top 1 out 1
+      $ out
+
+: bi_copy_with_sign:BigInt a:BigInt sgn:int
+    . ?! = a.v 0 R bi_zero
+    . ?! = sgn 0 R bi_zero
+    L n sl a
+    L out N BigInt n
+    . S out.v sgn
+    . copy_bi_range a 1 n out 1
+      $ out
+
+: mag_cmp_limbs:int a:BigInt b:BigInt idx:int
+    ? lt idx 1
+        0
+        L av G a v idx
+        L bv G b v idx
+        ? lt av bv
+            -1
+            ? gt av bv
+                1
+                mag_cmp_limbs a b - idx 1
+
+: mag_cmp:int a:BigInt b:BigInt
+    L la sl a
+    L lb sl b
+    ? lt la lb
+        -1
+        ? gt la lb
+            1
+            mag_cmp_limbs a b - la 1
+
+: mag_add_loop:int a:BigInt b:BigInt la:int lb:int idx:int max_idx:int carry:int out:BigInt
+    ? le idx max_idx
+        L av ? lt idx la G a v idx 0
+        L bv ? lt idx lb G b v idx 0
+        L sum + + av bv carry
+        L limb % sum 1000000000
+        L nc / sum 1000000000
+        . S out v idx limb
+          mag_add_loop a b la lb + idx 1 max_idx nc out
+        $ carry
+
+: mag_add:BigInt a:BigInt b:BigInt
+    L la sl a
+    L lb sl b
+    L max_idx - max_int la lb 1
+    . ?! = max_idx 0 R bi_zero
+    L out N BigInt + max_idx 2
+    L carry mag_add_loop a b la lb 1 max_idx 0 out
+    . S out v + max_idx 1 carry
+      bi_from_raw_limbs out 1
+
+: mag_sub_loop:int a:BigInt b:BigInt lb:int idx:int end_idx:int borrow:int out:BigInt
+    ? lt idx end_idx
+        L av G a v idx
+        L bv ? lt idx lb G b v idx 0
+        L diff - - av bv borrow
+        ? lt diff 0
+            . S out v idx + diff 1000000000
+              mag_sub_loop a b lb + idx 1 end_idx 1 out
+            . S out v idx diff
+              mag_sub_loop a b lb + idx 1 end_idx 0 out
+        0
+
+// Assumes magnitude of a is >= magnitude of b.
+: mag_sub:BigInt a:BigInt b:BigInt
+    L la sl a
+    L lb sl b
+    . ?! le la 1 R bi_zero
+    L out N BigInt la
+    . mag_sub_loop a b lb 1 la 0 out
+      bi_from_raw_limbs out 1
+
+: mag_add_one_loop:int a:BigInt idx:int la:int carry:int out:BigInt
+    ? lt idx la
+        L sum + G a v idx carry
+        ? ge sum 1000000000
+            . S out v idx - sum 1000000000
+              mag_add_one_loop a + idx 1 la 1 out
+            . S out v idx sum
+              mag_add_one_loop a + idx 1 la 0 out
+        $ carry
+
+: mag_add_one:BigInt a:BigInt
+    L la sl a
+    L out N BigInt + la 1
+    L carry mag_add_one_loop a 1 la 1 out
+    . S out v la carry
+      bi_from_raw_limbs out 1
+
+: mag_mul_limb_loop:int a:BigInt la:int m:int idx:int carry:int out:BigInt
+    ? lt idx la
+        L prod + * G a v idx m carry
+        L limb % prod 1000000000
+        L nc / prod 1000000000
+        . S out v idx limb
+          mag_mul_limb_loop a la m + idx 1 nc out
+        $ carry
+
+: mag_mul_limb:BigInt a:BigInt m:int
+    . ?! = m 0 R bi_zero
+    . ?! = a.v 0 R bi_zero
+    L la sl a
+    L out N BigInt + la 1
+    L carry mag_mul_limb_loop a la m 1 0 out
+    . S out v la carry
+      bi_from_raw_limbs out 1
+
+: mag_mul_inner:int a:BigInt bv:int ai:int na:int bi_idx:int carry:int out:BigInt
+    ? le ai na
+        L pos - + ai bi_idx 1
+        L cur + + G out v pos * G a v ai bv carry
+        L limb % cur 1000000000
+        L nc / cur 1000000000
+        . S out v pos limb
+          mag_mul_inner a bv + ai 1 na bi_idx nc out
+        . S out v + na bi_idx carry
+          0
+
+: mag_mul_outer:int a:BigInt b:BigInt na:int bi_idx:int nb:int out:BigInt
+    ? le bi_idx nb
+        . mag_mul_inner a G b v bi_idx 1 na bi_idx 0 out
+          mag_mul_outer a b na + bi_idx 1 nb out
+        0
+
+: mag_mul:BigInt a:BigInt b:BigInt
+    . ?! | = a.v 0 = b.v 0 R bi_zero
+    L na - sl a 1
+    L nb - sl b 1
+    L out N BigInt + + na nb 1
+    . mag_mul_outer a b na 1 nb out
+      bi_from_raw_limbs out 1
+
+: mag_shl_limbs:BigInt a:BigInt k:int
+    . ?! = a.v 0 R bi_zero
+    . ?! le k 0 R bi_copy_with_sign a 1
+    L n sl a
+    L out N BigInt + n k
+    . S out.v 1
+    . copy_bi_range a 1 n out + k 1
+      $ out
+
+: mag_div_limb_loop:int a:BigInt d:int idx:int rem:int out:BigInt
+    ? ge idx 1
+        L cur + * rem 1000000000 G a v idx
+        L q_i / cur d
+        L nrem % cur d
+        . S out v idx q_i
+          mag_div_limb_loop a d - idx 1 nrem out
+        $ rem
+
+: mag_div_limb:BigInt a:BigInt d:int
+    L la sl a
+    L out N BigInt la
+    . mag_div_limb_loop a d - la 1 0 out
+      bi_from_raw_limbs out 1
+
+: mag_shift_add_limb:BigInt a:BigInt low_limb:int
+    ? = a.v 0
+        ? = low_limb 0
+            bi_zero
+            L out N BigInt 2
+            . S out.v 1
+            . S out v 1 low_limb
+              $ out
+        L la sl a
+        L out N BigInt + la 1
+        . S out.v 1
+        . S out v 1 low_limb
+        . copy_bi_range a 1 la out 2
+          $ out
+
+: knuth_adjust:int rem:BigInt bnorm:BigInt q_hat:int prod:BigInt
+    ? gt mag_cmp prod rem 0
+        knuth_adjust rem bnorm - q_hat 1 mag_sub prod bnorm
+        $ q_hat
+
+: knuth_step:BigInt a:BigInt bnorm:BigInt m:int btop:int idx:int rem:BigInt q_raw:BigInt
+    ? ge idx 1
+        L rem1 mag_shift_add_limb rem G a v idx
+        L n_rem - sl rem1 1
+        L r_hi ? gt n_rem m G rem1 v + m 1 0
+        L r_lo ? ge n_rem m G rem1 v m 0
+        L r2 + * r_hi 1000000000 r_lo
+        L q_est min_int 999999999 / r2 btop
+        L prod0 mag_mul_limb bnorm q_est
+        L q_i knuth_adjust rem1 bnorm q_est prod0
+        L prod_final ? = q_i q_est prod0 mag_mul_limb bnorm q_i
+        L rem2 mag_sub rem1 prod_final
+        . S q_raw v idx q_i
+          knuth_step a bnorm m btop - idx 1 rem2 q_raw
+        $ rem
+
+// Populates q_raw (preallocated >= sl(a)) with raw limbs; returns exact remainder |a| mod |b|.
+: mag_divmod_core:BigInt a:BigInt b:BigInt q_raw:BigInt
+    L cmp mag_cmp a b
+    . ?! lt cmp 0 R bi_copy_with_sign a 1
+    . ?! = cmp 0 . S q_raw v 1 1 R bi_zero
+    L na - sl a 1
+    L nb - sl b 1
+    ? = nb 1
+        L d G b v 1
+        L rem_i mag_div_limb_loop a d na 0 q_raw
+        ? = rem_i 0
+            bi_zero
+            L rbi N BigInt 2
+            . S rbi.v 1
+            . S rbi v 1 rem_i
+              $ rbi
+        L b_top G b v nb
+        L d / 1000000000 + b_top 1
+        L anorm ? gt d 1 mag_mul_limb a d bi_copy_with_sign a 1
+        L bnorm ? gt d 1 mag_mul_limb b d bi_copy_with_sign b 1
+        L m - sl bnorm 1
+        L bnorm_top G bnorm v m
+        L na_norm - sl anorm 1
+        L rem_norm knuth_step anorm bnorm m bnorm_top na_norm bi_zero q_raw
+        ? gt d 1 mag_div_limb rem_norm d $ rem_norm
+
+// ---------------------------------------------------------------------------
+// BigInt Public API
+// ---------------------------------------------------------------------------
+
+/// Convert signed 64-bit integer to BigInt (handles INT64_MIN without overflow).
+X : bi_from_int:BigInt x:int
+    . ?! = x 0 R bi_zero
+    L sgn ? lt x 0 -1 1
+    L q0 / x 1000000000
+    L r0 % x 1000000000
+    L aq ? lt q0 0 - 0 q0 q0
+    L ar ? lt r0 0 - 0 r0 r0
+    L q1 / aq 1000000000
+    L r1 % aq 1000000000
+    L nlimbs ? gt q1 0 3 [ ? gt r1 0 2 1 ]
+    L out N BigInt + nlimbs 1
+    . S out.v sgn
+    . S out v 1 ar
+    . ?! ge nlimbs 2 . S out v 2 r1 0
+    . ?! = nlimbs 3 . S out v 3 q1 0
+      $ out
+
+/// Convert BigInt to signed 64-bit int; sets err code 400 and returns 0 on overflow.
+X : bi_to_int:int a:BigInt
+    . @0 clear
+    . ?! = a.v 0 R 0
+    L nlimbs - sl a 1
+    . ?! gt nlimbs 3 . fail 400 "BigInt overflow for int" R 0
+    L l1 G a v 1
+    L l2 ? ge nlimbs 2 G a v 2 0
+    L l3 ? = nlimbs 3 G a v 3 0
+    . ?! gt l3 9 . fail 400 "BigInt overflow for int" R 0
+    L hi + * l3 1000000000 l2
+    . ?! gt hi 9223372036 . fail 400 "BigInt overflow for int" R 0
+    ? = hi 9223372036
+        ? gt a.v 0
+            ? gt l1 854775807
+                . fail 400 "BigInt overflow for int"
+                  0
+                + * hi 1000000000 l1
+            ? gt l1 854775808
+                . fail 400 "BigInt overflow for int"
+                  0
+                - - 0 * hi 1000000000 l1
+        L mag + * hi 1000000000 l1
+        ? gt a.v 0 mag - 0 mag
+
+: check_all_digits:int b:bytes i:int n:int
+    ? lt i n
+        L ch at b i
+        ? & ge ch 48 le ch 57
+            check_all_digits b + i 1 n
+            0
+        1
+
+: skip_zero_bytes:int b:bytes i:int n:int
+    ? lt i n
+        ? = at b i 48
+            skip_zero_bytes b + i 1 n
+            $ i
+        $ i
+
+: parse_chunk_int:int b:bytes i:int end_i:int acc:int
+    ? lt i end_i
+        parse_chunk_int b + i 1 end_i + * acc 10 - at b i 48
+        $ acc
+
+: push_chunks_rtl:int b:bytes first_nz:int cur_end:int out:BigInt
+    ? gt cur_end first_nz
+        L start max_int first_nz - cur_end 9
+        L val parse_chunk_int b start cur_end 0
+        L r A out
+        . S out v r val
+          push_chunks_rtl b first_nz start out
+        0
+
+/// Parse decimal integer string (optional leading '+'/'-') into BigInt; sets err 400 on bad input.
+X : bi_from_str:BigInt s:str
+    . @0 clear
+    . ?! | = s 0 = sl s 0 . fail 400 "empty BigInt string" R bi_zero
+    L b from_str s
+    L n len b
+    L c0 at b 0
+    L has_sign | = c0 43 = c0 45
+    L start ? has_sign 1 0
+    L sgn ? = c0 45 -1 1
+    . ?! ge start n . fail 400 "invalid BigInt string" R bi_zero
+    . ?! = check_all_digits b start n 0 . fail 400 "invalid BigInt string" R bi_zero
+    L first_nz skip_zero_bytes b start n
+    . ?! = first_nz n R bi_zero
+    L out N BigInt 1
+    . S out.v sgn
+    . push_chunks_rtl b first_nz n out
+      $ out
+
+: pad9:str x:int
+    L s str x
+    L l sl s
+    ? lt l 9 sc repeat "0" - 9 l s $ s
+
+: format_mag_loop:str a:BigInt idx:int acc:str
+    ? ge idx 1
+        format_mag_loop a - idx 1 sc acc pad9 G a v idx
+        $ acc
+
+: format_mag_str:str a:BigInt
+    ? = a.v 0
+        "0"
+        L top - sl a 1
+        format_mag_loop a - top 1 str G a v top
+
+/// Format BigInt as canonical decimal string ("0", "-123456789012345").
+X : bi_to_str:str a:BigInt
+    ? = a.v 0
+        "0"
+        L digits format_mag_str a
+        ? lt a.v 0 sc "-" digits $ digits
+
+/// Return 1 if BigInt is zero, 0 otherwise.
+X : bi_is_zero:bool a:BigInt
+    = a.v 0
+
+/// Return sign of BigInt: -1 (negative), 0 (zero), or 1 (positive).
+X : bi_sign:int a:BigInt
+    $ a.v
+
+/// Return negated BigInt (-a).
+X : bi_neg:BigInt a:BigInt
+    @2 bi_copy_with_sign a - 0 a.v
+
+/// Return absolute value |a|.
+X : bi_abs:BigInt a:BigInt
+    @2 bi_copy_with_sign a ? = a.v 0 0 1
+
+/// Compare two BigInts: -1 if a < b, 0 if a == b, 1 if a > b.
+X : bi_cmp:int a:BigInt b:BigInt
+    L sa a.v
+    L sb b.v
+    ? lt sa sb
+        -1
+        ? gt sa sb
+            1
+            ? = sa 0
+                0
+                L mc mag_cmp a b
+                ? gt sa 0 mc - 0 mc
+
+/// Return 1 if a == b, 0 otherwise.
+X : bi_eq:bool a:BigInt b:BigInt
+    = bi_cmp a b 0
+
+/// Return 1 if a < b, 0 otherwise.
+X : bi_lt:bool a:BigInt b:BigInt
+    = bi_cmp a b -1
+
+/// Return 1 if a > b, 0 otherwise.
+X : bi_gt:bool a:BigInt b:BigInt
+    = bi_cmp a b 1
+
+/// Return a + b.
+X : bi_add:BigInt a:BigInt b:BigInt
+    . ?! = a.v 0 R bi_copy_with_sign b b.v
+    . ?! = b.v 0 R bi_copy_with_sign a a.v
+    ? = a.v b.v
+        bi_copy_with_sign mag_add a b a.v
+        L mc mag_cmp a b
+        . ?! = mc 0 R bi_zero
+        ? gt mc 0
+            bi_copy_with_sign mag_sub a b a.v
+            bi_copy_with_sign mag_sub b a b.v
+
+/// Return a - b.
+X : bi_sub:BigInt a:BigInt b:BigInt
+    . ?! = b.v 0 R bi_copy_with_sign a a.v
+    L nb bi_neg b
+    bi_add a nb
+
+/// Return a * b.
+X : bi_mul:BigInt a:BigInt b:BigInt
+    . ?! | = a.v 0 = b.v 0 R bi_zero
+    L p mag_mul a b
+    bi_copy_with_sign p * a.v b.v
+
+/// Truncating integer division a / b (sign follows a*b); sets err 400 and returns 0 on divisor 0.
+X : bi_div:BigInt a:BigInt b:BigInt
+    . @0 clear
+    . ?! = b.v 0 . fail 400 "BigInt division by zero" R bi_zero
+    . ?! = a.v 0 R bi_zero
+    L q_raw N BigInt + sl a 1
+    L _r mag_divmod_core a b q_raw
+    bi_from_raw_limbs q_raw * a.v b.v
+
+/// Truncating remainder a % b (sign follows dividend a); sets err 400 and returns 0 on divisor 0.
+X : bi_rem:BigInt a:BigInt b:BigInt
+    . @0 clear
+    . ?! = b.v 0 . fail 400 "BigInt division by zero" R bi_zero
+    . ?! = a.v 0 R bi_zero
+    L q_raw N BigInt + sl a 1
+    L rem mag_divmod_core a b q_raw
+    bi_copy_with_sign rem a.v
+
+// ---------------------------------------------------------------------------
+// BigDecimal Helpers & Public API
+// ---------------------------------------------------------------------------
+
+: scale_up_10:BigInt a:BigInt k:int
+    . ?! = a.v 0 R bi_zero
+    . ?! le k 0 R bi_copy_with_sign a 1
+    L full / k 9
+    L rem % k 9
+    L scaled mag_mul_limb a pow10_small rem
+    mag_shl_limbs scaled full
+
+: pow10_bigint:BigInt k:int
+    . ?! le k 0 R bi_from_int 1
+    L full / k 9
+    L rem % k 9
+    L base bi_from_int pow10_small rem
+    mag_shl_limbs base full
+
+: bd_pack:BigDecimal unscaled:BigInt sc_val:int
+    L n sl unscaled
+    L out N BigDecimal n
+    . S out.v unscaled.v
+    . S out.meta sc_val
+    . ?! gt n 1 copy_bi_to_bd unscaled 1 n out 1
+      $ out
+
+/// Construct BigDecimal = unscaled * 10^(-scale); requires scale >= 0 (sets err 400 otherwise).
+X : bd_from_bigint:BigDecimal unscaled:BigInt scale:int
+    . @0 clear
+    . ?! lt scale 0 . fail 400 "BigDecimal scale cannot be negative" R bd_zero_scale 0
+    bd_pack unscaled scale
+
+/// Return the unscaled integer mantissa of d as a BigInt.
+X : bd_unscaled:BigInt d:BigDecimal
+    . ?! = d.v 0 R bi_zero
+    L n sl d
+    L out N BigInt n
+    . S out.v d.v
+    . copy_bd_to_bi d 1 n out 1
+      $ out
+
+/// Return the non-negative decimal scale of d.
+X : bd_scale:int d:BigDecimal
+    $ d.meta
+
+: find_byte_from:int b:bytes i:int n:int ch1:int ch2:int
+    ? lt i n
+        L c at b i
+        ? | = c ch1 = c ch2
+            $ i
+            find_byte_from b + i 1 n ch1 ch2
+        $ n
+
+: parse_exp_digits:int b:bytes i:int n:int acc:int
+    ? lt i n
+        L c at b i
+        ? & ge c 48 le c 57
+            ? gt acc 1000000
+                -1
+                parse_exp_digits b + i 1 n + * acc 10 - c 48
+            -1
+        $ acc
+
+: push_bd_chunks_rtl:int b:bytes start_m:int cur_end:int dot_pos:int count:int cur_acc:int mul10:int out:BigInt
+    ? gt cur_end start_m
+        L idx - cur_end 1
+        ? = idx dot_pos
+            push_bd_chunks_rtl b start_m idx dot_pos count cur_acc mul10 out
+            L dig - at b idx 48
+            L nacc + cur_acc * dig mul10
+            L ncnt + count 1
+            ? = ncnt 9
+                L r A out
+                . S out v r nacc
+                  push_bd_chunks_rtl b start_m idx dot_pos 0 0 1 out
+                push_bd_chunks_rtl b start_m idx dot_pos ncnt nacc * mul10 10 out
+        ? gt count 0
+            L r A out
+            . S out v r cur_acc
+              0
+            0
+
+: check_mantissa_digits:int b:bytes i:int end_m:int seen_dot:int digits:int
+    ? lt i end_m
+        L c at b i
+        ? = c 46
+            ? seen_dot
+                -1
+                check_mantissa_digits b + i 1 end_m 1 digits
+            ? & ge c 48 le c 57
+                check_mantissa_digits b + i 1 end_m seen_dot + digits 1
+                -1
+        $ digits
+
+: skip_bd_zero_mantissa:int b:bytes i:int end_m:int
+    ? lt i end_m
+        L c at b i
+        ? | = c 48 = c 46
+            skip_bd_zero_mantissa b + i 1 end_m
+            $ i
+        $ i
+
+/// Parse decimal string ("123.45", "-0.005", "1.23e-4") into BigDecimal; sets err 400 on bad input.
+X : bd_from_str:BigDecimal s:str
+    . @0 clear
+    . ?! | = s 0 = sl s 0 . fail 400 "empty BigDecimal string" R bd_zero_scale 0
+    L b from_str s
+    L n len b
+    L c0 at b 0
+    L has_sign | = c0 43 = c0 45
+    L start_m ? has_sign 1 0
+    L sgn ? = c0 45 -1 1
+    L exp_pos find_byte_from b start_m n 101 69
+    L n_digits check_mantissa_digits b start_m exp_pos 0 0
+    . ?! le n_digits 0 . fail 400 "invalid BigDecimal mantissa" R bd_zero_scale 0
+    L dot_pos find_byte_from b start_m exp_pos 46 46
+    L frac_len ? lt dot_pos exp_pos - - exp_pos dot_pos 1 0
+    L exp_val ? lt exp_pos n
+        L es1 + exp_pos 1
+        . ?! ge es1 n . fail 400 "missing BigDecimal exponent" R bd_zero_scale 0
+        L ec0 at b es1
+        L e_has_sign | = ec0 43 = ec0 45
+        L es2 ? e_has_sign + es1 1 es1
+        . ?! ge es2 n . fail 400 "invalid BigDecimal exponent" R bd_zero_scale 0
+        L emag parse_exp_digits b es2 n 0
+        . ?! lt emag 0 . fail 400 "invalid BigDecimal exponent" R bd_zero_scale 0
+        ? = ec0 45 - 0 emag emag
+        0
+    . ?! @0 code R bd_zero_scale 0
+    L raw_scale - frac_len exp_val
+    . ?! | gt raw_scale 1000000 lt raw_scale -1000000 . fail 400 "BigDecimal scale out of range" R bd_zero_scale 0
+    L out_scale ? lt raw_scale 0 0 raw_scale
+    L first_nz skip_bd_zero_mantissa b start_m exp_pos
+    . ?! = first_nz exp_pos R bd_zero_scale out_scale
+    L raw_u N BigInt 1
+    . S raw_u.v sgn
+    . push_bd_chunks_rtl b first_nz exp_pos dot_pos 0 0 1 raw_u
+    L clean_u bi_from_raw_limbs raw_u sgn
+    L adj_u ? lt raw_scale 0 scale_up_10 clean_u - 0 raw_scale $ clean_u
+    bd_pack bi_copy_with_sign adj_u sgn out_scale
+
+/// Format BigDecimal in plain decimal form (no scientific notation), preserving scale digits after '.'.
+X : bd_to_str:str d:BigDecimal
+    L sc_val d.meta
+    L u bd_unscaled d
+    L digits format_mag_str u
+    L prefix ? lt d.v 0 "-" ""
+    . ?! = sc_val 0 R sc prefix digits
+    L l sl digits
+    ? le l sc_val
+        L zeros repeat "0" - sc_val l
+        sc prefix sc "0." sc zeros digits
+        L dot_i - l sc_val
+        sc prefix sc ss digits 0 dot_i sc "." ss digits dot_i sc_val
+
+/// Return negated BigDecimal (-d), preserving scale.
+X : bd_neg:BigDecimal d:BigDecimal
+    L u bd_unscaled d
+    bd_pack bi_neg u d.meta
+
+/// Return absolute value |d|, preserving scale.
+X : bd_abs:BigDecimal d:BigDecimal
+    L u bd_unscaled d
+    bd_pack bi_abs u d.meta
+
+/// Compare two BigDecimals numerically (aligning scales): -1, 0, or 1.
+X : bd_cmp:int a:BigDecimal b:BigDecimal
+    L ua bd_unscaled a
+    L ub bd_unscaled b
+    L sa a.meta
+    L sb b.meta
+    ? = sa sb
+        bi_cmp ua ub
+        ? lt sa sb
+            L au bi_copy_with_sign scale_up_10 ua - sb sa a.v
+            bi_cmp au ub
+            L bu bi_copy_with_sign scale_up_10 ub - sa sb b.v
+            bi_cmp ua bu
+
+/// Return 1 if a == b numerically (even with differing scales like 1.5 == 1.50), 0 otherwise.
+X : bd_eq:bool a:BigDecimal b:BigDecimal
+    = bd_cmp a b 0
+
+/// Return a + b at scale max(scale(a), scale(b)).
+X : bd_add:BigDecimal a:BigDecimal b:BigDecimal
+    L sa a.meta
+    L sb b.meta
+    L ua bd_unscaled a
+    L ub bd_unscaled b
+    L res_sc max_int sa sb
+    L aa ? lt sa res_sc bi_copy_with_sign scale_up_10 ua - res_sc sa a.v $ ua
+    L bb ? lt sb res_sc bi_copy_with_sign scale_up_10 ub - res_sc sb b.v $ ub
+    bd_pack bi_add aa bb res_sc
+
+/// Return a - b at scale max(scale(a), scale(b)).
+X : bd_sub:BigDecimal a:BigDecimal b:BigDecimal
+    @2 bd_add a bd_neg b
+
+/// Return a * b at exact scale (scale(a) + scale(b)).
+X : bd_mul:BigDecimal a:BigDecimal b:BigDecimal
+    L ua bd_unscaled a
+    L ub bd_unscaled b
+    L prod bi_mul ua ub
+    bd_pack prod + a.meta b.meta
+
+: should_round_inc:int q:BigInt r:BigInt den:BigInt mode:int
+    . ?! = r.v 0 R 0
+    . ?! = mode 0 R 0
+    L two_r mag_add r r
+    L cmp mag_cmp two_r den
+    ? gt cmp 0
+        1
+        ? lt cmp 0
+            0
+            ? = mode 1
+                1
+                ? = q.v 0 0 % G q v 1 2
+
+/// Rescale/round BigDecimal d to scale >= 0 using mode (round_trunc/round_half_away/round_half_even).
+X : bd_round:BigDecimal d:BigDecimal scale:int mode:int
+    . @0 clear
+    . ?! lt scale 0 . fail 400 "BigDecimal scale cannot be negative" R bd_zero_scale 0
+    . ?! | lt mode 0 gt mode 2 . fail 400 "invalid BigDecimal rounding mode" R bd_zero_scale 0
+    L cur_sc d.meta
+    . ?! = d.v 0 R bd_zero_scale scale
+    L u bd_unscaled d
+    ? le cur_sc scale
+        bd_pack bi_copy_with_sign scale_up_10 u - scale cur_sc d.v scale
+        L p10 pow10_bigint - cur_sc scale
+        L q_raw N BigInt + sl u 1
+        L rem mag_divmod_core u p10 q_raw
+        L q bi_from_raw_limbs q_raw 1
+        L inc should_round_inc q rem p10 mode
+        L q_adj ? inc mag_add_one q $ q
+        bd_pack bi_copy_with_sign q_adj d.v scale
+
+/// Divide a / b rounded to scale >= 0 using mode; sets err 400 and returns 0 on divisor 0 or bad args.
+X : bd_div:BigDecimal a:BigDecimal b:BigDecimal scale:int mode:int
+    . @0 clear
+    . ?! lt scale 0 . fail 400 "BigDecimal scale cannot be negative" R bd_zero_scale 0
+    . ?! | lt mode 0 gt mode 2 . fail 400 "invalid BigDecimal rounding mode" R bd_zero_scale 0
+    . ?! = b.v 0 . fail 400 "BigDecimal division by zero" R bd_zero_scale scale
+    . ?! = a.v 0 R bd_zero_scale scale
+    L ua bd_unscaled a
+    L ub bd_unscaled b
+    L shift + - b.meta a.meta scale
+    L num ? ge shift 0 scale_up_10 ua shift bi_copy_with_sign ua 1
+    L den ? lt shift 0 scale_up_10 ub - 0 shift bi_copy_with_sign ub 1
+    L q_raw N BigInt + sl num 1
+    L rem mag_divmod_core num den q_raw
+    L q bi_from_raw_limbs q_raw 1
+    L inc should_round_inc q rem den mode
+    L q_adj ? inc mag_add_one q $ q
+    bd_pack bi_copy_with_sign q_adj * a.v b.v scale
+
+/// Convert 4-decimal money value to BigDecimal (scale 4).
+X : bd_from_money:BigDecimal m:money
+    @1 bd_from_str 💰str m
+
+/// Round BigDecimal to scale 4 with given mode and convert to money; sets err 400 on overflow or bad mode.
+X : bd_to_money:money d:BigDecimal mode:int
+    L rounded bd_round d 4 mode
+    . ?! @0 code R 💰0
+    L u bd_unscaled rounded
+    L _i bi_to_int u
+    . ?! @0 code R 💰0
+    money bd_to_str rounded
+
+// ---------------------------------------------------------------------------
+// Colocated unit tests
+// ---------------------------------------------------------------------------
+
+: assert_ok:int cond:int msg:str
+    ? $ cond 0 ! $ msg
+
+M "test" "bi_from_to_int_extremes" : test_bi_from_to_int_extremes:int
+    L imax 9223372036854775807
+    L imin - - 0 9223372036000000000 854775808
+    . assert_ok = bi_to_int bi_from_int 0 0 "zero roundtrip"
+    . assert_ok = bi_to_int bi_from_int 42 42 "42 roundtrip"
+    . assert_ok = bi_to_int bi_from_int -42 -42 "-42 roundtrip"
+    . assert_ok = bi_to_int bi_from_int imax imax "INT64_MAX roundtrip"
+    . assert_ok = bi_to_int bi_from_int imin imin "INT64_MIN roundtrip"
+    . assert_ok = bi_to_str bi_from_int imin "-9223372036854775808" "INT64_MIN str"
+    L over bi_from_str "9223372036854775808"
+    L v bi_to_int over
+    . assert_ok & = v 0 = @0 code 400 "INT64_MAX+1 overflows with 400"
+    L under bi_from_str "-9223372036854775809"
+    L vu bi_to_int under
+    . assert_ok & = vu 0 = @0 code 400 "INT64_MIN-1 overflows with 400"
+    . assert_ok = bi_to_int bi_from_str "100000000000000000000000000000" 0 "4-limb overflow returns 0"
+    . assert_ok = @0 code 400 "4-limb overflow sets 400"
+    0
+
+M "test" "bi_str_and_pad9" : test_bi_str_and_pad9:int
+    . assert_ok = bi_to_str bi_from_str "-00000" "0" "-00000 normalizes to 0"
+    . assert_ok = bi_is_zero bi_from_str "+0" 1 "+0 is zero"
+    . assert_ok = bi_to_str bi_from_str "+001000000007000000005" "1000000007000000005" "9-digit zero padding"
+    . assert_ok = bi_to_str bi_from_str "-00987654321000000001000000009" "-987654321000000001000000009" "multi-limb padding"
+    L bad bi_from_str "12a34"
+    . assert_ok & bi_is_zero bad = @0 code 400 "non-digit sets err 400"
+    L empty bi_from_str ""
+    . assert_ok & bi_is_zero empty = @0 code 400 "empty sets err 400"
+    0
+
+M "test" "bi_arith_and_identities" : test_bi_arith_and_identities:int
+    L a bi_from_str "1234567890123456789012345678901234567890"
+    L b bi_from_str "987654321098765432109876543210987654321"
+    L sum bi_add a b
+    . assert_ok = bi_to_str sum "2222222211222222221122222222112222222211" "40-digit add"
+    . assert_ok = bi_to_str bi_sub sum b bi_to_str a "add/sub roundtrip"
+    . assert_ok bi_is_zero bi_add a bi_neg a "a + -a == 0"
+    L lhs bi_mul bi_add a b bi_sub a b
+    L rhs bi_sub bi_mul a a bi_mul b b
+    . assert_ok bi_eq lhs rhs "a+b * a-b == a^2-b^2"
+    L nines bi_from_str "999999999999999999999999999"
+    . assert_ok = bi_to_str bi_add nines bi_from_int 1 "1000000000000000000000000000" "multi-limb carry"
+    . assert_ok = bi_to_str bi_sub bi_from_str "1000000000000000000000000000" bi_from_int 1 "999999999999999999999999999" "multi-limb borrow"
+    0
+
+M "test" "bi_div_rem" : test_bi_div_rem:int
+    L a bi_from_str "-987654321098765432109876543210987654321"
+    L b bi_from_str "12345678901234567890123"
+    L q bi_div a b
+    L r bi_rem a b
+    . assert_ok = @0 code 0 "bi_div/rem succeed"
+    . assert_ok bi_eq bi_add bi_mul q b r a "q*b + r == a"
+    . assert_ok = bi_sign r -1 "rem sign matches dividend"
+    . assert_ok bi_lt bi_abs r bi_abs b "|r| < |b|"
+    L u bi_from_str "1000000000000000000000000000000000000"
+    L v bi_from_str "500000000000000000000000000000000001"
+    L q2 bi_div u v
+    L r2 bi_rem u v
+    . assert_ok = bi_to_str q2 "1" "tight quotient 1"
+    . assert_ok bi_eq bi_add bi_mul q2 v r2 u "tight div/rem identity"
+    L zq bi_div a bi_from_int 0
+    . assert_ok & bi_is_zero zq = @0 code 400 "div by zero sets 400"
+    0
+
+M "test" "bd_parse_arith_round" : test_bd_parse_arith_round:int
+    . assert_ok = bd_to_str bd_from_str "1.23e4" "12300" "sci exp +"
+    . assert_ok = bd_to_str bd_from_str "1.23E-4" "0.000123" "sci exp -"
+    . assert_ok = bd_to_str bd_from_str "-0.00" "0.00" "-0.00 keeps scale, clears sign"
+    . assert_ok bd_eq bd_from_str "1.5" bd_from_str "1.500" "1.5 == 1.500"
+    L x bd_from_str "0.1"
+    L y bd_from_str "0.2"
+    L z bd_from_str "0.3"
+    . assert_ok bd_eq bd_add x y z "0.1 + 0.2 == 0.3 exact"
+    . assert_ok = bd_to_str bd_mul bd_from_str "1.25" bd_from_str "0.04" "0.0500" "mul scale"
+    L p25 bd_from_str "2.5"
+    L p35 bd_from_str "3.5"
+    L n25 bd_from_str "-2.5"
+    L n35 bd_from_str "-3.5"
+    . assert_ok = bd_to_str bd_round p25 0 @0 round_trunc "2" "2.5 trunc -> 2"
+    . assert_ok = bd_to_str bd_round n25 0 @0 round_trunc "-2" "-2.5 trunc -> -2"
+    . assert_ok = bd_to_str bd_round p25 0 @0 round_half_away "3" "2.5 half_away -> 3"
+    . assert_ok = bd_to_str bd_round n25 0 @0 round_half_away "-3" "-2.5 half_away -> -3"
+    . assert_ok = bd_to_str bd_round p25 0 @0 round_half_even "2" "2.5 half_even -> 2"
+    . assert_ok = bd_to_str bd_round p35 0 @0 round_half_even "4" "3.5 half_even -> 4"
+    . assert_ok = bd_to_str bd_round n25 0 @0 round_half_even "-2" "-2.5 half_even -> -2"
+    . assert_ok = bd_to_str bd_round n35 0 @0 round_half_even "-4" "-3.5 half_even -> -4"
+    . assert_ok = bd_to_str bd_div bd_from_str "1" bd_from_str "3" 6 @0 round_half_even "0.333333" "1/3 scale 6"
+    . assert_ok = bd_to_str bd_div bd_from_str "5" bd_from_str "2" 0 @0 round_half_even "2" "5/2 half_even -> 2"
+    . assert_ok = bd_to_str bd_div bd_from_str "7" bd_from_str "2" 0 @0 round_half_even "4" "7/2 half_even -> 4"
+    . assert_ok = bd_to_str bd_div bd_from_str "-5" bd_from_str "2" 0 @0 round_half_away "-3" "-5/2 half_away -> -3"
+    L m 💰123.4567
+    L dm bd_from_money m
+    . assert_ok = bd_scale dm 4 "money scale 4"
+    . assert_ok = bd_to_str dm "123.4567" "money str"
+    . assert_ok = bd_to_money bd_from_str "12.34565" @0 round_half_even 💰12.3456 "bd_to_money half_even"
+    . assert_ok = bd_to_money bd_from_str "12.34565" @0 round_half_away 💰12.3457 "bd_to_money half_away"
+    L m_over bd_to_money bd_from_str "9999999999999999.00" @0 round_half_even
+    . assert_ok & = m_over 💰0 = @0 code 400 "bd_to_money overflow sets 400"
+    0

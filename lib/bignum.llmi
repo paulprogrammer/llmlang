@@ -1,0 +1,79 @@
+// Arbitrary-precision integers (BigInt) and fixed/arbitrary-scale decimal numbers (BigDecimal).
+// Zero native dependencies: implemented purely in llmlang using base-10^9 SoA limbs.
+
+// Arbitrary-precision signed base-10 decimal: unscaled * 10^(-scale) (row 0: v=sign, meta=scale).
+# BigDecimal v:int meta:int
+// Arbitrary-precision signed integer stored in base-10^9 little-endian limbs (row 0 stores sign -1/0/1).
+# BigInt v:int
+// Rounding mode 0: truncate toward zero (drop discarded fraction).
+: round_trunc 0 -> int
+// Rounding mode 1: round nearest, ties away from zero (commercial rounding).
+: round_half_away 0 -> int
+// Rounding mode 2: round nearest, ties to even (banker's rounding).
+: round_half_even 0 -> int
+// Convert signed 64-bit integer to BigInt (handles INT64_MIN without overflow).
+: bi_from_int 1 -> BigInt x:int
+// Convert BigInt to signed 64-bit int; sets err code 400 and returns 0 on overflow.
+: bi_to_int 1 -> int a:BigInt
+// Parse decimal integer string (optional leading '+'/'-') into BigInt; sets err 400 on bad input.
+: bi_from_str 1 -> BigInt s:str
+// Format BigInt as canonical decimal string ("0", "-123456789012345").
+: bi_to_str 1 -> str a:BigInt
+// Return 1 if BigInt is zero, 0 otherwise.
+: bi_is_zero 1 -> bool a:BigInt
+// Return sign of BigInt: -1 (negative), 0 (zero), or 1 (positive).
+: bi_sign 1 -> int a:BigInt
+// Return negated BigInt (-a).
+: bi_neg 1 -> BigInt a:BigInt
+// Return absolute value |a|.
+: bi_abs 1 -> BigInt a:BigInt
+// Compare two BigInts: -1 if a < b, 0 if a == b, 1 if a > b.
+: bi_cmp 2 -> int a:BigInt b:BigInt
+// Return 1 if a == b, 0 otherwise.
+: bi_eq 2 -> bool a:BigInt b:BigInt
+// Return 1 if a < b, 0 otherwise.
+: bi_lt 2 -> bool a:BigInt b:BigInt
+// Return 1 if a > b, 0 otherwise.
+: bi_gt 2 -> bool a:BigInt b:BigInt
+// Return a + b.
+: bi_add 2 -> BigInt a:BigInt b:BigInt
+// Return a - b.
+: bi_sub 2 -> BigInt a:BigInt b:BigInt
+// Return a * b.
+: bi_mul 2 -> BigInt a:BigInt b:BigInt
+// Truncating integer division a / b (sign follows a*b); sets err 400 and returns 0 on divisor 0.
+: bi_div 2 -> BigInt a:BigInt b:BigInt
+// Truncating remainder a % b (sign follows dividend a); sets err 400 and returns 0 on divisor 0.
+: bi_rem 2 -> BigInt a:BigInt b:BigInt
+// Construct BigDecimal = unscaled * 10^(-scale); requires scale >= 0 (sets err 400 otherwise).
+: bd_from_bigint 2 -> BigDecimal unscaled:BigInt scale:int
+// Return the unscaled integer mantissa of d as a BigInt.
+: bd_unscaled 1 -> BigInt d:BigDecimal
+// Return the non-negative decimal scale of d.
+: bd_scale 1 -> int d:BigDecimal
+// Parse decimal string ("123.45", "-0.005", "1.23e-4") into BigDecimal; sets err 400 on bad input.
+: bd_from_str 1 -> BigDecimal s:str
+// Format BigDecimal in plain decimal form (no scientific notation), preserving scale digits after '.'.
+: bd_to_str 1 -> str d:BigDecimal
+// Return negated BigDecimal (-d), preserving scale.
+: bd_neg 1 -> BigDecimal d:BigDecimal
+// Return absolute value |d|, preserving scale.
+: bd_abs 1 -> BigDecimal d:BigDecimal
+// Compare two BigDecimals numerically (aligning scales): -1, 0, or 1.
+: bd_cmp 2 -> int a:BigDecimal b:BigDecimal
+// Return 1 if a == b numerically (even with differing scales like 1.5 == 1.50), 0 otherwise.
+: bd_eq 2 -> bool a:BigDecimal b:BigDecimal
+// Return a + b at scale max(scale(a), scale(b)).
+: bd_add 2 -> BigDecimal a:BigDecimal b:BigDecimal
+// Return a - b at scale max(scale(a), scale(b)).
+: bd_sub 2 -> BigDecimal a:BigDecimal b:BigDecimal
+// Return a * b at exact scale (scale(a) + scale(b)).
+: bd_mul 2 -> BigDecimal a:BigDecimal b:BigDecimal
+// Rescale/round BigDecimal d to scale >= 0 using mode (round_trunc/round_half_away/round_half_even).
+: bd_round 3 -> BigDecimal d:BigDecimal scale:int mode:int
+// Divide a / b rounded to scale >= 0 using mode; sets err 400 and returns 0 on divisor 0 or bad args.
+: bd_div 4 -> BigDecimal a:BigDecimal b:BigDecimal scale:int mode:int
+// Convert 4-decimal money value to BigDecimal (scale 4).
+: bd_from_money 1 -> BigDecimal m:money
+// Round BigDecimal to scale 4 with given mode and convert to money; sets err 400 on overflow or bad mode.
+: bd_to_money 2 -> money d:BigDecimal mode:int

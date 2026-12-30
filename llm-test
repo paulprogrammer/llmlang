@@ -333,7 +333,7 @@ run_one_leak() {
     t0=$(llm_now)
     # x86-64-v2: valgrind cannot decode AVX-512, which a native build on an
     # AVX-512 machine emits for any loop the vectorizer touches (SIGILL).
-    LLM_CPU="$VALGRIND_CPU" run_limited "$T_VALGRIND" ./llm-clang "$f" "${OTHER_ARGS[@]}" -o "$bin" >/dev/null 2>&1 || rc=$?
+    LLM_CPU="$VALGRIND_CPU" run_limited "$T_VALGRIND" ./llm-clang "$f" "${LIB_OBJS[@]}" "${OTHER_ARGS[@]}" -o "$bin" >/dev/null 2>&1 || rc=$?
     if [ $rc -eq 0 ]; then
         out=$(run_limited "$T_VALGRIND" valgrind --leak-check=full --error-exitcode=9 "./$bin" 2>&1) || rc=$?
     fi
@@ -596,7 +596,7 @@ else
             "[SKIP]"*) echo -e "${YELLOW:-}[SKIP]${NC} san:${line#\[SKIP\] }" ;;
             *) echo "$line" ;;
         esac
-    done < <(LLM_TEST_JOBS="$JOBS" LLM_SANITIZE=1 LLM_SUITES="${LLM_SAN_SUITES:-http_server,jose,multipart,store,guards,pg,e2e_payables,duckdb,driver_plugin}" tests/integration/run_integration.sh 2>&1)
+    done < <(LLM_TEST_JOBS="$JOBS" LLM_SANITIZE=1 LLM_SUITES="${LLM_SAN_SUITES:-http_server,jose,oauth,multipart,store,guards,pg,e2e_payables,duckdb,driver_plugin}" tests/integration/run_integration.sh 2>&1)
 fi
 
 # Cleanup library objects and signatures

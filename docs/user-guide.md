@@ -304,7 +304,8 @@ In addition to equality and Unicode folding, `I str` provides `cmp` (3-way unsig
 Contiguous `///` lines directly above a top-level definition document that symbol (file-level `///` comments are separated from the first declaration by a blank line). `///` comments are carried into `.llmi` files as `//` lines by `--emit-sig`, preferred over plain `//` notes by `llm-mcp`, extracted as JSON by `llmlang docs <file>`, and removed by `llmlang strip-docs <file>`.
 
 ### Standard Libraries
-For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://github.com/paulprogrammer/llmlang-math) implementation. It serves as a reference for creating and importing portable modules.
+* **Arbitrary-precision numbers (`lib/bignum.llm`)**: Import `I bignum ...` for pure-llmlang arbitrary-precision `BigInt` (`bi_from_int`, `bi_to_int`, `bi_from_str`, `bi_to_str`, `bi_add`, `bi_sub`, `bi_mul`, `bi_div`, `bi_rem`, comparisons/signs) and arbitrary-scale `BigDecimal` (`bd_from_bigint`, `bd_from_str`, `bd_to_str`, `bd_add`, `bd_sub`, `bd_mul`, `bd_div`, `bd_round` with `round_trunc` / `round_half_away` / `round_half_even`, and `bd_from_money` / `bd_to_money`). Zero native dependencies; compile alongside `lib/bignum.llm` (or `-I lib`) and inspect `lib/bignum.llmi` for full signatures.
+* For common math functions (sin, cos, abs, etc.), see the [llmlang-math](https://github.com/paulprogrammer/llmlang-math) implementation. It serves as a reference for creating and importing portable modules.
 
 ## 5. Language Quick Reference
 

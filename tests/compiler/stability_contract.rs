@@ -87,6 +87,7 @@ fn builtin_and_core_component_llmi_signatures_are_stable() {
         assert!(llmi.is_file(), "missing core component interface {}", llmi.display());
     }
     assert!(Path::new("lib/otel.llmi").is_file(), "missing lib/otel.llmi");
+    assert!(Path::new("lib/bignum.llmi").is_file(), "missing lib/bignum.llmi");
 
     for comp in [
         "tls", "crypto", "fetch", "store", "multipart", "jose", "oauth", "pg", "sqlite", "duckdb",
