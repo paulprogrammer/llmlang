@@ -1,0 +1,21 @@
+[package]
+name = "llm-redis"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "llmlang redis component: pure-Rust async Redis/Valkey driver over RESP + OpenSSL on the task reactor"
+
+[lib]
+name = "llm_redis"
+path = "src/lib.rs"
+
+[dependencies]
+llm-rt-sys.workspace = true
+llm-db.workspace = true
+openssl.workspace = true
+bytes.workspace = true
+
+[dev-dependencies]
+llm-rt-sys = { workspace = true, features = ["stubs"] }
+llm-memory = { workspace = true, features = ["stubs"] }

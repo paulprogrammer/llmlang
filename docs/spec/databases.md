@@ -6,7 +6,7 @@ Load this part when using SQL databases (`I db`), named `:param` queries, row he
 ## 1. Named Parameters and Batch Execution
 * **Named parameters:** in a literal SQL string (`"..."` or raw `"""..."""`) passed to `db query`/`db exec`, `:name` binds the params shape's field `name` (repeatable, any order). Checked at compile time (`E025`). Details: `docs/databases.md`.
 * **Batch:** `db exec` binds row 0 of its params instance; one statement per row.
-* **Driver auto-linking:** passing literal `"sqlite"`, `"postgresql"`/`"postgres"`, or `"duckdb"` to `connect`/`connect_binding` links the corresponding driver automatically. Dynamic driver names require `I <driver> enabled` (or `I db load_driver` for 3rd-party drivers).
+* **Driver auto-linking:** passing literal `"sqlite"`, `"postgresql"`/`"postgres"`, `"duckdb"`, `"redis"`/`"valkey"`, or `"mongodb"`/`"mongo"` to `connect`/`connect_binding` links the corresponding driver automatically. Dynamic driver names require `I <driver> enabled` (`sqlite`, `pg`, `duckdb`, `redis`, `mongodb`, or `I db load_driver` for 3rd-party drivers).
 
 ## 2. Row Helpers and In-Memory Joins (`jn`)
 * **Insert:** `insert db "table" rows` (`I db insert`) inserts every row; columns are the shape's field names. Returns rows inserted, or `-1` with the error set (`"row N: ..."`). Not atomic: wrap in `pg begin`/`commit` (or `exec "BEGIN"`/`"COMMIT"`).

@@ -142,7 +142,7 @@ fi
 printf '%s\n' "$NATIVE_LIBS" > "$OUT/runtime/native-libs"
 
 echo "3. Building prebuilt all-components Rust archive (libllm_components.a)..."
-ALL_FEATS="bytes,join,json,db,memory,http,tasks,spool,store,sqlite,fetch,pg,duckdb,jose,oauth,multipart,store_gcs,tls,crypto"
+ALL_FEATS="bytes,join,json,db,memory,http,tasks,spool,store,sqlite,fetch,pg,duckdb,jose,oauth,multipart,store_gcs,tls,crypto,redis,mongodb"
 ALL_LOG="$OBJ_WORK/all-rust.log"
 if ! CARGO_TERM_COLOR=never cargo rustc --color never --release --quiet --lib \
         --manifest-path "$ROOT/lib/llm-components/Cargo.toml" \

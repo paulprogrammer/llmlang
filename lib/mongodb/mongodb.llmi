@@ -1,0 +1,9 @@
+@ffi
+: enabled 0 -> int
+: command 2 -> str db:handle cmd_json:str
+: find_json 3 -> str db:handle collection:str filter_json:str
+: insert_one 3 -> int db:handle collection:str doc_json:str
+: update_many 4 -> int db:handle collection:str filter_json:str update_json:str
+: delete_many 3 -> int db:handle collection:str filter_json:str
+: ping 1 -> int db:handle
+: stats 1 -> str db:handle

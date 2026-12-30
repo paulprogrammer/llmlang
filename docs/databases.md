@@ -70,8 +70,8 @@ X # DummyParams val:int
 
 ### A. Direct Connection (`connect`)
 * **Syntax**: `L conn @2 connect <driver: string> <connection_string: string>`
-* **Supported Drivers**: `"sqlite"`, `"postgresql"` / `"postgres"`, `"duckdb"`, plus any dynamically loaded 3rd-party driver plugin (`LlmDriverV1`) via `I db load_driver`, `LLM_DB_DRIVER_PATH`, or `-I <dir>/<drv>/component.toml` `plugin` (see [driver-sdk.md](./driver-sdk.md)); unlinked/unsupported drivers such as `"redis"` or `"mongodb"` return `0` with error code `501` — tracked in issue #28).
-* **Auto-linking database drivers:** passing the literal driver name (`"sqlite"`, `"postgresql"`, `"postgres"`, or `"duckdb"`) to `connect` or `connect_binding` links that driver automatically via its `component.toml` manifest (`implies_drivers`). When the driver name comes from runtime configuration (`connect env "DB_DRIVER" ...`), add `I <driver> enabled` (`sqlite`, `pg`, or `duckdb`); without it, `connect` fails with 501.
+* **Supported Drivers**: `"sqlite"`, `"postgresql"` / `"postgres"`, `"duckdb"`, `"redis"` / `"valkey"`, `"mongodb"` / `"mongo"`, plus any dynamically loaded 3rd-party driver plugin (`LlmDriverV1`) via `I db load_driver`, `LLM_DB_DRIVER_PATH`, or `-I <dir>/<drv>/component.toml` `plugin` (see [driver-sdk.md](./driver-sdk.md)); unknown unlinked drivers return `0` with error code `501`.
+* **Auto-linking database drivers:** passing the literal driver name (`"sqlite"`, `"postgresql"`, `"postgres"`, `"duckdb"`, `"redis"`, `"valkey"`, `"mongodb"`, `"mongo"`) to `connect` or `connect_binding` links that driver automatically via its `component.toml` manifest (`implies_drivers`). When the driver name comes from runtime configuration (`connect env "DB_DRIVER" ...`), add `I <driver> enabled` (`sqlite`, `pg`, `duckdb`, `redis`, or `mongodb`); without it, `connect` fails with 501.
 * **Example**:
   ```llm
   L conn @2 connect "sqlite" "sqlite://prod.db"
@@ -263,6 +263,49 @@ L db @2 connect "duckdb" "/srv/analytics/ap.duckdb?threads=4&memory_limit=2GB"
 |---|---|---|
 | `DUCKDB_STATEMENT_TIMEOUT_MS` | 30000 | Interrupts a running statement (0 disables); expiry returns 504. |
 | `DUCKDB_MAX_ROWS` | 100000 | Larger result sets return 413; aggregate or paginate instead. |
+
+## 8b. Redis / Valkey (`redis`: Key/Value Store over RESP2/RESP3 + OpenSSL 3)
+
+Passing literal `"redis"` or `"valkey"` to `connect`/`connect_binding` auto-links `redis` (or import `I redis enabled` for runtime-selected drivers), then connect via `redis://`, `rediss://`, `valkey://`, `valkeys://`, or `unix://`:
+
+```llm
+I db connect exec query
+I redis get set del ttl expire incr ping stats
+L r @2 connect "redis" "rediss://app:secret@cache.internal:6379/0?sslmode=verify-full"
+```
+
+* **Injection-safe RESP framing & TLS:** Every command argument is transmitted as a length-prefixed RESP bulk string (`$<len>\r\n<bytes>\r\n`), preventing CRLF/protocol smuggling. `rediss://` and `valkeys://` enforce TLS 1.2+ with `sslmode=verify-full` by default and reject `sslmode=disable`. Supports ACL `AUTH user pass` with legacy fallback for `"default"`.
+* **Typed `I redis` operations:** `get`, `get_bytes` (returns `404` when key is missing), `set` / `set_bytes` (pass `ttl_s > 0` for `EX`), `del`, `ttl`, `expire`, `incr` (uses `INCR` for 1, `INCRBY` otherwise), `ping`, and `stats` (`{"max","open","idle","in_use","waiting","created","timeouts"}`).
+* **`I db exec` / `I db query`:** Tokenizes commands and binds unquoted `?`, `?N`, or `$N` directly from the parameter shape as binary-safe bulk arguments. `query` projects scalar, pair (`HGETALL`, `ZRANGE ... WITHSCORES`), or nested array replies directly into the target SoA shape.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `REDIS_POOL_SIZE` | 10 | Max pooled connections per connection URL (503 on exhaust). |
+| `REDIS_ACQUIRE_TIMEOUT_MS` | 5000 | Max wait for a pooled connection (503). |
+| `REDIS_CONNECT_TIMEOUT_MS` | 5000 | TCP/Unix/TLS connect timeout. |
+| `REDIS_COMMAND_TIMEOUT_MS` | 15000 | Command read/write timeout (504). |
+| `REDIS_MAX_BULK_BYTES` | 67108864 | Max RESP bulk string response size (64 MiB; 413 if exceeded). |
+
+## 8c. MongoDB (`mongodb`: Document Store over `OP_MSG` + BSON + OpenSSL 3)
+
+Passing literal `"mongodb"` or `"mongo"` to `connect`/`connect_binding` auto-links `mongodb` (or import `I mongodb enabled`), then connect via `mongodb://[user:pass@]host[:port][/db][?query]`:
+
+```llm
+I db connect query exec
+I mongodb command find_json insert_one update_many delete_many ping stats
+L m @2 connect "mongodb" "mongodb://app:secret@doc.internal:27017/ledger?tls=true&authSource=admin"
+```
+
+* **Structured binding & SCRAM-SHA-256:** Command templates accept unquoted `?`, `?N`, or `:name` placeholders inside JSON commands (`I db query` / `I db exec`) and bind parameter values directly into typed BSON nodes (`Double`/`Int64`/`String`/`Binary`) without string re-parsing, preventing NoSQL operator injection. Authentication uses SCRAM-SHA-256 (`PBKDF2-HMAC-SHA-256` + constant-time server verifier check) over OpenSSL 3 TLS 1.2+ (`verify-full` default when `tls=true`).
+* **Typed `I mongodb` & cursor pagination:** `command`, `find_json`, `insert_one`, `update_many`, `delete_many`, `ping`, and `stats`. `db query` and `find_json` automatically drain `cursor.firstBatch` + `getMore` batches up to `MONGODB_MAX_ROWS` (exceeding issues `killCursors` and returns `413`), projecting scalar, binary, ObjectId hex, and dotted nested fields into the target SoA shape. Note: in JSON command literals passed to `db query`/`db exec`, put a space after `:` (`"ok": 1`) so `:name` parameter scanning does not treat unspaced keys as named SQL/BSON params.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `MONGODB_POOL_SIZE` | 10 | Max pooled connections per connection URL (503 on exhaust). |
+| `MONGODB_ACQUIRE_TIMEOUT_MS` | 5000 | Max wait for a pooled connection (503). |
+| `MONGODB_CONNECT_TIMEOUT_MS` | 5000 | TCP/TLS connect timeout. |
+| `MONGODB_COMMAND_TIMEOUT_MS` | 30000 | Wire command timeout (504). |
+| `MONGODB_MAX_ROWS` | 100000 | Max cursor rows per query (issues `killCursors` and returns 413). |
 
 | DuckDB error | Code |
 |---|---|

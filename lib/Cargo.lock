@@ -274,9 +274,11 @@ dependencies = [
  "llm-jose",
  "llm-json",
  "llm-memory",
+ "llm-mongodb",
  "llm-multipart",
  "llm-oauth",
  "llm-pg",
+ "llm-redis",
  "llm-spool",
  "llm-sqlite",
  "llm-store",
@@ -379,6 +381,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "llm-mongodb"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "llm-db",
+ "llm-memory",
+ "llm-rt-sys",
+ "openssl",
+ "serde_json",
+]
+
+[[package]]
 name = "llm-multipart"
 version = "0.1.0"
 dependencies = [
@@ -414,6 +428,17 @@ dependencies = [
  "llm-rt-sys",
  "openssl",
  "postgres-protocol",
+]
+
+[[package]]
+name = "llm-redis"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "llm-db",
+ "llm-memory",
+ "llm-rt-sys",
+ "openssl",
 ]
 
 [[package]]

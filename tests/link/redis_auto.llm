@@ -1,0 +1,10 @@
+// Auto-implication check for redis component: connecting with literal "redis"
+// links libllm_components (redis) + OpenSSL 3 without `I redis enabled`.
+I db connect
+
+: main:int
+    L url env "REDIS_URL"
+    ? = sl $ url 0
+        0
+        L c @2 connect "redis" $ url
+        ? $ c 0 0

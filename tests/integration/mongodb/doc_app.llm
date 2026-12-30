@@ -1,0 +1,134 @@
+// Integration server for lib/mongodb (#28): exercises command, find_json, insert_one,
+// update_many, delete_many, ping, stats, structured db query/exec parameter binding,
+// typed SoA projection (str/int/f64/bytes), and TLS verify-full.
+
+I http reply query_param
+I err code msg clear
+I db connect query exec
+I mongodb command find_json insert_one update_many delete_many ping stats
+
+# DocRow name:str age:int score:f64
+# FilterStr v:str
+# InsertParam name:str age:int score:f64 tag:bytes
+# DummyParam v:int
+
+: deny:int req:handle
+    L c @0 code
+    L m @0 msg
+    L st ? = $ c 0 500 $ c
+    @4 reply > req $ st "Content-Type: text/plain" $ m
+
+: conn_for:handle req:handle
+    L u @2 query_param $ req "url"
+    L eff ? gt sl $ u 0 $ u env "MONGODB_URL"
+    @2 connect "mongodb" $ eff
+
+: h_health:int req:handle
+    @4 reply > req 200 "Content-Type: text/plain" "ok"
+
+: h_ping:int req:handle
+    L c @1 conn_for $ req
+    . ?! = $ c 0 R @1 deny > req
+    L ok @1 ping $ c
+    . ?! = $ ok 0 R @1 deny > req
+    @4 reply > req 200 "Content-Type: text/plain" str $ ok
+
+: h_insert_one:int req:handle
+    L c @1 conn_for $ req
+    . ?! = $ c 0 R @1 deny > req
+    L body srv 3 $ req
+    L n @3 insert_one $ c "users" $ body
+    ? = @0 code 0
+        @4 reply > req 200 "Content-Type: text/plain" str $ n
+        @1 deny > req
+
+: h_find_json:int req:handle
+    L c @1 conn_for $ req
+    . ?! = $ c 0 R @1 deny > req
+    L filt @2 query_param $ req "filter"
+    L f ? gt sl $ filt 0 $ filt "{}"
+    L res @3 find_json $ c "users" $ f
+    ? = @0 code 0
+        @4 reply > req 200 "Content-Type: application/json" $ res
+        @1 deny > req
+
+: h_update_many:int req:handle
+    L c @1 conn_for $ req
+    . ?! = $ c 0 R @1 deny > req
+    L filt @2 query_param $ req "filter"
+    L upd @2 query_param $ req "update"
+    L n @4 update_many $ c "users" $ filt $ upd
+    ? = @0 code 0
+        @4 reply > req 200 "Content-Type: text/plain" str $ n
+        @1 deny > req
+
+: h_delete_many:int req:handle
+    L c @1 conn_for $ req
+    . ?! = $ c 0 R @1 deny > req
+    L filt @2 query_param $ req "filter"
+    L n @3 delete_many $ c "users" $ filt
+    ? = @0 code 0
+        @4 reply > req 200 "Content-Type: text/plain" str $ n
+        @1 deny > req
+
+: h_command:int req:handle
+    L c @1 conn_for $ req
+    . ?! = $ c 0 R @1 deny > req
+    L body srv 3 $ req
+    L rep @2 command $ c $ body
+    ? = @0 code 0
+        @4 reply > req 200 "Content-Type: application/json" $ rep
+        @1 deny > req
+
+: h_db_insert_param:int req:handle
+    L c @1 conn_for $ req
+    . ?! = $ c 0 R @1 deny > req
+    L name @2 query_param $ req "name"
+    L p N InsertParam 1
+    . S $ p name 0 $ name
+    . S $ p age 0 33
+    . S $ p score 0 9.5
+    L n @3 exec $ c "{\"insert\": \"users\", \"documents\": [{\"name\": :name, \"age\": :age, \"score\": :score}]}" $ p
+    ? = @0 code 0
+        @4 reply > req 200 "Content-Type: text/plain" str $ n
+        @1 deny > req
+
+: h_db_query_soa:int req:handle
+    L c @1 conn_for $ req
+    . ?! = $ c 0 R @1 deny > req
+    L name @2 query_param $ req "name"
+    L fp N FilterStr 1
+    . S $ fp v 0 $ name
+    L rows ? gt sl $ name 0
+        @4 query $ c "{\"find\": \"users\", \"filter\": {\"name\": ?}, \"batchSize\": 2}" "DocRow" $ fp
+        @4 query $ c "{\"find\": \"users\", \"filter\": {}, \"batchSize\": 2}" "DocRow" $ fp
+    ? = @0 code 0
+        @4 reply > req 200 "Content-Type: application/json" jp $ rows
+        @1 deny > req
+
+: h_stats:int req:handle
+    L c @1 conn_for $ req
+    . ?! = $ c 0 R @1 deny > req
+    L st @1 stats $ c
+    ? = @0 code 0
+        @4 reply > req 200 "Content-Type: application/json" $ st
+        @1 deny > req
+
+: h_fallback:int req:handle
+    @4 reply > req 404 "" "not found"
+
+: main:int
+    .
+        rt env "APP_PORT" 10
+            "GET" "/health" h_health
+            "GET" "/ping" h_ping
+            "POST" "/insert" h_insert_one
+            "GET" "/find" h_find_json
+            "POST" "/update" h_update_many
+            "POST" "/delete" h_delete_many
+            "POST" "/command" h_command
+            "POST" "/db-insert-param" h_db_insert_param
+            "GET" "/db-query-soa" h_db_query_soa
+            "GET" "/stats" h_stats
+            h_fallback
+        0

@@ -19,6 +19,8 @@ members = [
     "fetch",
     "pg",
     "duckdb",
+    "redis",
+    "mongodb",
     "jose",
     "oauth",
     "multipart",
@@ -47,6 +49,8 @@ llm-sqlite = { path = "sqlite" }
 llm-fetch = { path = "fetch" }
 llm-pg = { path = "pg" }
 llm-duckdb = { path = "duckdb" }
+llm-redis = { path = "redis" }
+llm-mongodb = { path = "mongodb" }
 llm-tls = { path = "tls" }
 llm-crypto = { path = "crypto" }
 libc = "0.2.191"

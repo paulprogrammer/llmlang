@@ -58,6 +58,8 @@ if pkg-config --exists openssl 2>/dev/null; then
     llm_pool_spawn on_link_done "$OUT/oauth_client.out" check_one oauth_client tests/link/oauth_client.llm "libssl|libcrypto" 'libcurl|libpq|libsqlite3|libduckdb|libmbed'
     llm_pool_spawn on_link_done "$OUT/pg_only.out" check_one pg_only tests/integration/pg/ap_ledger.llm "libssl|libcrypto" 'libpq|libcurl|libsqlite3|libmbed'
     llm_pool_spawn on_link_done "$OUT/pg_auto.out" check_one pg_auto tests/link/pg_auto.llm "libssl|libcrypto" 'libpq|libcurl|libsqlite3|libmbed'
+    llm_pool_spawn on_link_done "$OUT/redis_auto.out" check_one redis_auto tests/link/redis_auto.llm "libssl|libcrypto" 'libpq|libcurl|libsqlite3|libduckdb|libmbed'
+    llm_pool_spawn on_link_done "$OUT/mongodb_auto.out" check_one mongodb_auto tests/link/mongodb_auto.llm "libssl|libcrypto" 'libpq|libcurl|libsqlite3|libduckdb|libmbed'
 fi
 llm_pool_drain on_link_done
 

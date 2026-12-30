@@ -1,0 +1,8 @@
+# Redis / Valkey pure-Rust driver for `I db connect "redis" url` / `"valkey"`:
+# RESP2/RESP3 over `rt::net::TaskStream` + OpenSSL 3 on the task reactor,
+# process-wide connection pooling, and length-prefixed bulk-string framing.
+name = "redis"
+rust = true
+pkg_config = ["openssl"]
+init = "redis_register"
+implies_drivers = ["redis", "valkey"]

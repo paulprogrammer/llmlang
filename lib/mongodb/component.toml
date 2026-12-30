@@ -1,0 +1,8 @@
+# MongoDB pure-Rust driver for `I db connect "mongodb" url`:
+# OP_MSG wire protocol + BSON + SCRAM-SHA-256 + OpenSSL 3 TLS on the task
+# reactor, process-wide connection pooling, and SoA result projection.
+name = "mongodb"
+rust = true
+pkg_config = ["openssl"]
+init = "mongodb_register"
+implies_drivers = ["mongodb", "mongo"]

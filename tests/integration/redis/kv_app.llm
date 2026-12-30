@@ -1,0 +1,180 @@
+// Integration server for lib/redis (#28): exercises typed GET/SET/DEL/TTL/EXPIRE/INCR/PING/stats,
+// binary-safe bytes values, db exec / db query parameter binding, and TLS verify-full.
+
+I http reply query_param
+I err code msg clear
+I db connect query exec
+I redis get get_bytes set set_bytes del ttl expire incr ping stats
+I bytes from_str to_str
+
+# KvParam k:str v:str
+# KvKey k:str
+# KvPair field:str value:str
+# DummyParam v:int
+
+: deny:int req:handle
+    L c @0 code
+    L m @0 msg
+    L st ? = $ c 0 500 $ c
+    @4 reply > req $ st "Content-Type: text/plain" $ m
+
+: conn_for:handle req:handle
+    L u @2 query_param $ req "url"
+    L eff ? gt sl $ u 0 $ u env "REDIS_URL"
+    @2 connect "redis" $ eff
+
+: h_health:int req:handle
+    @4 reply > req 200 "Content-Type: text/plain" "ok"
+
+: h_ping:int req:handle
+    L c @1 conn_for $ req
+    . ?! = $ c 0 R @1 deny > req
+    L ok @1 ping $ c
+    . ?! = $ ok 0 R @1 deny > req
+    @4 reply > req 200 "Content-Type: text/plain" str $ ok
+
+: h_set:int req:handle
+    L c @1 conn_for $ req
+    . ?! = $ c 0 R @1 deny > req
+    L k @2 query_param $ req "k"
+    L v @2 query_param $ req "v"
+    L ttl_q @2 query_param $ req "ttl"
+    L ttl_v ? gt sl $ ttl_q 0 10 0
+    L body srv 3 $ req
+    L val ? gt sl $ body 0 $ body $ v
+    L r @4 set $ c $ k $ val $ ttl_v
+    ? = @0 code 0
+        @4 reply > req 200 "Content-Type: text/plain" str $ r
+        @1 deny > req
+
+: h_set_bytes:int req:handle
+    L c @1 conn_for $ req
+    . ?! = $ c 0 R @1 deny > req
+    L k @2 query_param $ req "k"
+    L body srv 3 $ req
+    L b @1 from_str $ body
+    L r @4 set_bytes $ c $ k $ b 0
+    ? = @0 code 0
+        @4 reply > req 200 "Content-Type: text/plain" str $ r
+        @1 deny > req
+
+: h_get:int req:handle
+    L c @1 conn_for $ req
+    . ?! = $ c 0 R @1 deny > req
+    L k @2 query_param $ req "k"
+    L v @2 get $ c $ k
+    L ec @0 code
+    ? = $ ec 0
+        @4 reply > req 200 "Content-Type: text/plain" $ v
+        @1 deny > req
+
+: h_get_bytes:int req:handle
+    L c @1 conn_for $ req
+    . ?! = $ c 0 R @1 deny > req
+    L k @2 query_param $ req "k"
+    L b @2 get_bytes $ c $ k
+    L ec @0 code
+    ? = $ ec 0
+        @4 reply > req 200 "Content-Type: text/plain" @1 to_str $ b
+        @1 deny > req
+
+: h_del:int req:handle
+    L c @1 conn_for $ req
+    . ?! = $ c 0 R @1 deny > req
+    L k @2 query_param $ req "k"
+    L n @2 del $ c $ k
+    ? = @0 code 0
+        @4 reply > req 200 "Content-Type: text/plain" str $ n
+        @1 deny > req
+
+: h_ttl:int req:handle
+    L c @1 conn_for $ req
+    . ?! = $ c 0 R @1 deny > req
+    L k @2 query_param $ req "k"
+    L t @2 ttl $ c $ k
+    ? = @0 code 0
+        @4 reply > req 200 "Content-Type: text/plain" str $ t
+        @1 deny > req
+
+: h_expire:int req:handle
+    L c @1 conn_for $ req
+    . ?! = $ c 0 R @1 deny > req
+    L k @2 query_param $ req "k"
+    L n @3 expire $ c $ k 30
+    ? = @0 code 0
+        @4 reply > req 200 "Content-Type: text/plain" str $ n
+        @1 deny > req
+
+: h_incr:int req:handle
+    L c @1 conn_for $ req
+    . ?! = $ c 0 R @1 deny > req
+    L k @2 query_param $ req "k"
+    L n @3 incr $ c $ k 5
+    ? = @0 code 0
+        @4 reply > req 200 "Content-Type: text/plain" str $ n
+        @1 deny > req
+
+: h_db_exec_set:int req:handle
+    L c @1 conn_for $ req
+    . ?! = $ c 0 R @1 deny > req
+    L k @2 query_param $ req "k"
+    L v @2 query_param $ req "v"
+    L p N KvParam 1
+    . S $ p k 0 $ k
+    . S $ p v 0 $ v
+    L n @3 exec $ c "SET ? ?" $ p
+    ? = @0 code 0
+        @4 reply > req 200 "Content-Type: text/plain" str $ n
+        @1 deny > req
+
+: h_db_query_hash:int req:handle
+    L c @1 conn_for $ req
+    . ?! = $ c 0 R @1 deny > req
+    L k @2 query_param $ req "k"
+    L p N KvKey 1
+    . S $ p k 0 $ k
+    L rows @4 query $ c "HGETALL ?" "KvPair" $ p
+    ? = @0 code 0
+        @4 reply > req 200 "Content-Type: application/json" jp $ rows
+        @1 deny > req
+
+: h_db_exec_hset:int req:handle
+    L c @1 conn_for $ req
+    . ?! = $ c 0 R @1 deny > req
+    L d N DummyParam 1
+    . S $ d v 0 0
+    L n @3 exec $ c "HSET h:1 a alpha b beta" $ d
+    ? = @0 code 0
+        @4 reply > req 200 "Content-Type: text/plain" str $ n
+        @1 deny > req
+
+: h_stats:int req:handle
+    L c @1 conn_for $ req
+    . ?! = $ c 0 R @1 deny > req
+    L st @1 stats $ c
+    ? = @0 code 0
+        @4 reply > req 200 "Content-Type: application/json" $ st
+        @1 deny > req
+
+: h_fallback:int req:handle
+    @4 reply > req 404 "" "not found"
+
+: main:int
+    .
+        rt env "APP_PORT" 14
+            "GET" "/health" h_health
+            "GET" "/ping" h_ping
+            "POST" "/set" h_set
+            "POST" "/set-bytes" h_set_bytes
+            "GET" "/get" h_get
+            "GET" "/get-bytes" h_get_bytes
+            "POST" "/del" h_del
+            "GET" "/ttl" h_ttl
+            "POST" "/expire" h_expire
+            "POST" "/incr" h_incr
+            "POST" "/db-exec-set" h_db_exec_set
+            "POST" "/db-exec-hset" h_db_exec_hset
+            "GET" "/db-query-hash" h_db_query_hash
+            "GET" "/stats" h_stats
+            h_fallback
+        0

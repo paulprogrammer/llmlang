@@ -1,0 +1,12 @@
+@ffi
+: enabled 0 -> int
+: get 2 -> str db:handle key:str
+: get_bytes 2 -> bytes db:handle key:str
+: set 4 -> int db:handle key:str val:str ttl_s:int
+: set_bytes 4 -> int db:handle key:str val:bytes ttl_s:int
+: del 2 -> int db:handle key:str
+: ttl 2 -> int db:handle key:str
+: expire 3 -> int db:handle key:str ttl_s:int
+: incr 3 -> int db:handle key:str delta:int
+: ping 1 -> int db:handle
+: stats 1 -> str db:handle

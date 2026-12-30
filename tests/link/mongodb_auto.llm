@@ -1,0 +1,10 @@
+// Auto-implication check for mongodb component: connecting with literal "mongodb"
+// links libllm_components (mongodb) + OpenSSL 3 without `I mongodb enabled`.
+I db connect
+
+: main:int
+    L url env "MONGODB_URL"
+    ? = sl $ url 0
+        0
+        L c @2 connect "mongodb" $ url
+        ? $ c 0 0

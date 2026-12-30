@@ -1,0 +1,22 @@
+[package]
+name = "llm-mongodb"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "llmlang mongodb component: pure-Rust async MongoDB driver over OP_MSG + BSON + OpenSSL"
+
+[lib]
+name = "llm_mongodb"
+path = "src/lib.rs"
+
+[dependencies]
+llm-rt-sys.workspace = true
+llm-db.workspace = true
+openssl.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+
+[dev-dependencies]
+llm-rt-sys = { workspace = true, features = ["stubs"] }
+llm-memory = { workspace = true, features = ["stubs"] }

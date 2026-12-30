@@ -27,6 +27,8 @@ sqlite = ["dep:llm-sqlite"]
 fetch = ["dep:llm-fetch"]
 pg = ["dep:llm-pg"]
 duckdb = ["dep:llm-duckdb"]
+redis = ["dep:llm-redis"]
+mongodb = ["dep:llm-mongodb"]
 jose = ["dep:llm-jose"]
 oauth = ["dep:llm-oauth"]
 multipart = ["dep:llm-multipart"]
@@ -48,6 +50,8 @@ llm-sqlite = { path = "../sqlite", optional = true }
 llm-fetch = { path = "../fetch", optional = true }
 llm-pg = { path = "../pg", optional = true }
 llm-duckdb = { path = "../duckdb", optional = true }
+llm-redis = { path = "../redis", optional = true }
+llm-mongodb = { path = "../mongodb", optional = true }
 llm-jose = { path = "../jose", optional = true }
 llm-oauth = { path = "../oauth", optional = true }
 llm-multipart = { path = "../multipart", optional = true }

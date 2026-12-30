@@ -41,6 +41,8 @@ suite_ceiling() {
         pg) echo 90 ;;
         e2e_payables) echo 75 ;;
         duckdb) echo 75 ;;
+        redis) echo 45 ;;
+        mongodb) echo 45 ;;
         driver_plugin) echo 45 ;;
         rust_component_units) echo 180 ;;
         *) echo 600 ;;
@@ -157,8 +159,12 @@ else
 fi
 if pkg-config --exists openssl 2>/dev/null; then
     queue_suite oauth tests/integration/oauth/oauth_app.llm OAUTH_API_BIN tests/integration/test_oauth.py
+    queue_suite redis tests/integration/redis/kv_app.llm KV_APP_BIN tests/integration/test_redis.py
+    queue_suite mongodb tests/integration/mongodb/doc_app.llm DOC_APP_BIN tests/integration/test_mongodb.py
 else
     wanted oauth && echo "[SKIP] oauth (needs OpenSSL development files)"
+    wanted redis && echo "[SKIP] redis (needs OpenSSL development files)"
+    wanted mongodb && echo "[SKIP] mongodb (needs OpenSSL development files)"
 fi
 queue_suite http_server tests/integration/http/orders_api.llm ORDERS_API_BIN tests/integration/test_http_server.py
 if pkg-config --exists openssl 2>/dev/null; then

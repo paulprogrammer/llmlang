@@ -355,7 +355,7 @@ pub(crate) fn connect_str(driver_name: &str, conn_str: &str) -> i64 {
         rt::set_error(
             501,
             &format!(
-                "db: no driver '{}' (link it: I sqlite enabled, I pg enabled or I duckdb enabled)",
+                "db: no driver '{}' (link it: I sqlite enabled, I pg enabled, I duckdb enabled, I redis enabled or I mongodb enabled)",
                 driver_name
             ),
         );

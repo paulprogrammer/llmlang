@@ -56,13 +56,15 @@ The core runtime links only libc (and libdl, libpthread where separate), plus th
 | `sqlite` | Rust (`rusqlite` + `libsqlite3`) | literal `"sqlite"` passed to `connect`/`connect_binding`, or `I sqlite enabled` |
 | `pg` | Rust (`postgres-protocol` + OpenSSL 3) | literal `"postgresql"` or `"postgres"` passed to `connect`/`connect_binding`, or `I pg enabled` |
 | `duckdb` | Rust (DuckDB C API) | literal `"duckdb"` passed to `connect`/`connect_binding`, or `I duckdb enabled` |
+| `redis` | Rust (RESP + OpenSSL 3) | literal `"redis"` or `"valkey"` passed to `connect`/`connect_binding`, or `I redis ...` / `enabled` |
+| `mongodb` | Rust (`OP_MSG` + BSON + OpenSSL 3) | literal `"mongodb"` or `"mongo"` passed to `connect`/`connect_binding`, or `I mongodb ...` / `enabled` |
 | `store_gcs` | Rust (`fetch` + OpenSSL 3) | literal `"gs://..."` URL prefix, or `I store_gcs enabled` |
 
 The core reaches them through hooks the components set at startup. A program that selects a driver or storage URL from a runtime value (`connect env "DB_DRIVER" ...`) must import `I <driver> enabled`; otherwise `connect` fails with 501 and a message naming that import. `@4 fetch method url headers body` returns `"<status>\n<body>"` (or `""` on transport error, up to 32 `\n`-separated `"Name: value"` request headers). Otel spans with no `fetch` linked are printed to stdout with a one-time warning. `llm-clang` always searches this checkout's `lib/` for components, and the build plan fails with E019 if one cannot be found.
 
 Effect on a server that uses only PostgreSQL (`tests/integration/pg/ap_ledger.llm`): because `pg` is pure Rust over OpenSSL 3 (no `libpq` or `libcurl`), its shared-library closure on Linux is just OpenSSL + libc (**7 libraries, ~10.6 MiB** — down from 40 libraries / 24.1 MB in v0.5.0). `tests/link/run_link_tests.sh`, run by `llm-test`, runs 11 closure and auto-implication checks across components (including `pg_auto` without `I pg enabled`).
 
-Build requirements: OpenSSL 3 development files (`libssl-dev` on Debian/Ubuntu, `openssl-devel` on Fedora/RHEL, `openssl-dev` on Alpine, `brew install openssl@3` on macOS) for `tls`, `crypto`, `fetch`, `pg`, `jose`, and `store_gcs`; `libsqlite3` for `sqlite`; and `lib/duckdb/fetch_libduckdb.sh` for `duckdb`. Neither `libcurl`, `libpq`, nor `mbedtls` is required.
+Build requirements: OpenSSL 3 development files (`libssl-dev` on Debian/Ubuntu, `openssl-devel` on Fedora/RHEL, `openssl-dev` on Alpine, `brew install openssl@3` on macOS) for `tls`, `crypto`, `fetch`, `pg`, `redis`, `mongodb`, `jose`, `oauth`, and `store_gcs`; `libsqlite3` for `sqlite`; and `lib/duckdb/fetch_libduckdb.sh` for `duckdb`. Neither `libcurl`, `libpq`, nor `mbedtls` is required.
 
 ## 2. Errors
 
@@ -242,9 +244,9 @@ Keys are relative paths of at most 1024 bytes: no leading or trailing `/`, no em
 | `STORE_GCS_RETRY_BASE_MS` | 100 | Exponential backoff base. |
 | `STORE_GCS_ENDPOINT` | `https://storage.googleapis.com` | API endpoint (emulators, tests). |
 
-## 7. Database Connectors (`sqlite`, `pg`, `duckdb`, 3P Plugins)
+## 7. Database Connectors (`sqlite`, `pg`, `duckdb`, `redis`, `mongodb`, 3P Plugins)
 
-SQLite, PostgreSQL (`pg` — pure Rust over OpenSSL 3, connection pooling, `PG_*` settings, SQLSTATE mapping, pinned transactions), DuckDB analytics (`duckdb` — blocking pool offload, `DUCKDB_*` settings, `lib/duckdb/fetch_libduckdb.sh`), Kubernetes Service Bindings, named SQL parameters (`:name`), and row helpers (`db insert`, `db get`, `jn`) are documented in the canonical database guide: [databases.md](./databases.md). For 3rd-party `dlopen` plugins (`LlmDriverV1`), see [driver-sdk.md](./driver-sdk.md).
+SQLite, PostgreSQL (`pg` — pure Rust over OpenSSL 3, connection pooling, `PG_*` settings, SQLSTATE mapping, pinned transactions), DuckDB analytics (`duckdb` — blocking pool offload, `DUCKDB_*` settings, `lib/duckdb/fetch_libduckdb.sh`), Redis / Valkey (`redis` — pure-Rust pooled RESP2/RESP3 + OpenSSL 3), MongoDB (`mongodb` — pure-Rust pooled `OP_MSG` + BSON + SCRAM-SHA-256 + OpenSSL 3), Kubernetes Service Bindings, named SQL parameters (`:name`), and row helpers (`db insert`, `db get`, `jn`) are documented in the canonical database guide: [databases.md](./databases.md). For 3rd-party `dlopen` plugins (`LlmDriverV1`), see [driver-sdk.md](./driver-sdk.md).
 
 ## 8. Language Pitfalls Found While Building Components
 

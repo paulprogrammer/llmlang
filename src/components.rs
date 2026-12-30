@@ -436,6 +436,8 @@ pub fn implied_components(source: &str) -> Vec<String> {
             "sqlite" => add("sqlite"),
             "postgresql" | "postgres" => add("pg"),
             "duckdb" => add("duckdb"),
+            "redis" | "valkey" => add("redis"),
+            "mongodb" | "mongo" => add("mongodb"),
             _ => {}
         }
     }
@@ -567,6 +569,10 @@ mod tests {
         assert_eq!(implied_components("    L db @2 connect \"postgresql\" env \"PG\"\n"), vec!["pg"]);
         assert_eq!(implied_components("    L db @2 connect \"postgres\" env \"PG\"\n"), vec!["pg"]);
         assert_eq!(implied_components("    L db @2 connect \"duckdb\" \":memory:\"\n"), vec!["duckdb"]);
+        assert_eq!(implied_components("    L db @2 connect \"redis\" \"redis://localhost\"\n"), vec!["redis"]);
+        assert_eq!(implied_components("    L db @2 connect \"valkey\" \"valkey://localhost\"\n"), vec!["redis"]);
+        assert_eq!(implied_components("    L db @2 connect \"mongodb\" \"mongodb://localhost\"\n"), vec!["mongodb"]);
+        assert_eq!(implied_components("    L db @2 connect \"mongo\" \"mongodb://localhost\"\n"), vec!["mongodb"]);
         // Log/error strings containing driver names do not trigger false positives.
         assert!(implied_components("L msg \"failed to reach postgresql server\"\n").is_empty());
         // Mentions in comments are ignored.

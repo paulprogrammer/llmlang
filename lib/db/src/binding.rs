@@ -75,13 +75,21 @@ pub(crate) fn build_binding_conn_str(root: &str, driver_name: &str, binding_name
     let database = read_binding_file(&dir, "database").map(|d| userinfo_encode(&d));
 
     let mut url = format!("{}://", driver_name);
-    if let Some(u) = username {
-        url.push_str(&u);
-        if let Some(p) = password {
+    match (username, password) {
+        (Some(u), p) => {
+            url.push_str(&u);
+            if let Some(p) = p {
+                url.push(':');
+                url.push_str(&p);
+            }
+            url.push('@');
+        }
+        (None, Some(p)) if !p.is_empty() => {
             url.push(':');
             url.push_str(&p);
+            url.push('@');
         }
-        url.push('@');
+        (None, _) => {}
     }
     url.push_str(&host);
     if let Some(port) = port {
@@ -181,6 +189,15 @@ mod tests {
         assert_eq!(
             build_binding_conn_str(root, "postgresql", "qdb"),
             "postgresql://db.internal/db%3Fsslmode%3Ddisable"
+        );
+
+        fs::create_dir_all(base.join("redis_pw")).unwrap();
+        fs::write(base.join("redis_pw/host"), "cache.internal").unwrap();
+        fs::write(base.join("redis_pw/port"), "6379").unwrap();
+        fs::write(base.join("redis_pw/password"), "s@cret!").unwrap();
+        assert_eq!(
+            build_binding_conn_str(root, "redis", "redis_pw"),
+            "redis://:s%40cret%21@cache.internal:6379"
         );
 
         let _ = fs::remove_dir_all(&base);

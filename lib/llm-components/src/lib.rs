@@ -29,6 +29,10 @@ pub use llm_fetch;
 pub use llm_pg;
 #[cfg(feature = "duckdb")]
 pub use llm_duckdb;
+#[cfg(feature = "redis")]
+pub use llm_redis;
+#[cfg(feature = "mongodb")]
+pub use llm_mongodb;
 #[cfg(feature = "jose")]
 pub use llm_jose;
 #[cfg(feature = "oauth")]
