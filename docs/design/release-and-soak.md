@@ -35,7 +35,7 @@ git push origin v2.1.1
 ```
 
 ### Step 3: Automated Release Assets
-GitHub Actions (`.github/workflows/release.yml`) triggers on pushed `v*` tags (or manual `workflow_dispatch`) across `linux-x86_64`, `linux-arm64`, `macos-arm64`, and `alpine-x86_64`:
+GitHub Actions (`.github/workflows/ci.yml`) triggers on pushed `v*` tags (or manual `workflow_dispatch` with `tag`) across `linux-x86_64`, `linux-arm64`, `macos-arm64`, and `alpine-x86_64`:
 1. Builds `llmlang` (`target-aarch64` on macOS; `target-x86` + `target-aarch64` on Linux/Alpine).
 2. Builds standalone `llm-mcp` with `--no-default-features` (~1 MB, no LLVM dependency).
 3. Runs `cargo test --release` and `./llm-test` (`LLM_TEST_TIME_SCALE=3`).

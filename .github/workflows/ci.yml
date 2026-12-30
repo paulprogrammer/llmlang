@@ -1,12 +1,19 @@
-name: Rust CI
+name: CI & Release
 
 on:
   push:
     branches: [ "main" ]
+    tags:
+      - 'v*'
   pull_request:
     branches: [ "main" ]
   workflow_dispatch:
     inputs:
+      tag:
+        description: 'Optional existing release tag to build and attach assets to (e.g. v2.1.1); leave empty for CI'
+        required: false
+        default: ''
+        type: string
       macos_runner:
         description: 'macOS runner to use (default uses vars.MACOS_RUNNER or macos-latest)'
         required: false
@@ -16,39 +23,131 @@ on:
           - default
           - macos-latest
           - self-hosted
+      macos_only:
+        description: 'Only run the macOS arm64 leg'
+        required: false
+        default: false
+        type: boolean
 
-# Supersede in-flight runs when the same branch/PR is pushed again.
+# Supersede in-flight CI runs for the same branch/PR; never cancel a release mid-publish.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ inputs.tag || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') && inputs.tag == '' }}
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
+  prepare:
+    name: Prepare pipeline
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.plan.outputs.skip }}
+      is_release: ${{ steps.plan.outputs.is_release }}
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+      checkout_ref: ${{ steps.plan.outputs.checkout_ref }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+    - name: Checkout main commit for tag check
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 1
+
+    - name: Resolve release mode and build matrix
+      id: plan
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        REF: ${{ github.ref }}
+        REF_NAME: ${{ github.ref_name }}
+        ACTOR: ${{ github.actor }}
+        PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        REPO: ${{ github.repository }}
+        INPUT_TAG: ${{ inputs.tag }}
+        INPUT_MACOS_RUNNER: ${{ inputs.macos_runner }}
+        VAR_MACOS_RUNNER: ${{ vars.MACOS_RUNNER }}
+        MACOS_ONLY: ${{ inputs.macos_only }}
+      run: |
+        SKIP=false
+        if [ "$EVENT_NAME" = "push" ] && [ "$REF" = "refs/heads/main" ]; then
+          git fetch --no-recurse-submodules --tags --depth=1 origin >/dev/null 2>&1 || true
+          if [ -n "$(git tag --points-at HEAD --list 'v*' 2>/dev/null || true)" ]; then
+            SKIP=true
+          fi
+        fi
+
+        IS_RELEASE=false
+        RELEASE_TAG=""
+        CHECKOUT_REF="$REF"
+        if [ "$EVENT_NAME" = "push" ] && [[ "$REF" == refs/tags/v* ]]; then
+          IS_RELEASE=true
+          RELEASE_TAG="$REF_NAME"
+          CHECKOUT_REF="$REF"
+        elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_TAG" ]; then
+          if [[ ! "$INPUT_TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "Error: invalid release tag '$INPUT_TAG'" >&2
+            exit 1
+          fi
+          IS_RELEASE=true
+          RELEASE_TAG="$INPUT_TAG"
+          CHECKOUT_REF="refs/tags/$INPUT_TAG"
+        fi
+
+        MACOS_RUNNER='["macos-latest"]'
+        SAME_REPO=false
+        if [ "$EVENT_NAME" = "push" ] || [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$PR_HEAD_REPO" = "$REPO" ]; then
+          SAME_REPO=true
+        fi
+        if [ "$ACTOR" = "paulprogrammer" ] && [ "$SAME_REPO" = "true" ]; then
+          if [ "$INPUT_MACOS_RUNNER" = "self-hosted" ] || { { [ -z "$INPUT_MACOS_RUNNER" ] || [ "$INPUT_MACOS_RUNNER" = "default" ]; } && [ "$VAR_MACOS_RUNNER" = "self-hosted" ]; }; then
+            MACOS_RUNNER='["self-hosted","macOS","ARM64"]'
+          fi
+        fi
+
+        if [ "$MACOS_ONLY" = "true" ]; then
+          MATRIX="{\"include\":[{\"os\":\"macos\",\"arch\":\"arm64\",\"runner\":${MACOS_RUNNER},\"artifact_name\":\"llmlang-macos-arm64\"}]}"
+        else
+          MATRIX="{\"include\":[{\"os\":\"linux\",\"arch\":\"x86_64\",\"runner\":[\"ubuntu-latest\"],\"artifact_name\":\"llmlang-linux-x86_64\"},{\"os\":\"linux\",\"arch\":\"arm64\",\"runner\":[\"ubuntu-24.04-arm\"],\"artifact_name\":\"llmlang-linux-arm64\"},{\"os\":\"macos\",\"arch\":\"arm64\",\"runner\":${MACOS_RUNNER},\"artifact_name\":\"llmlang-macos-arm64\"},{\"os\":\"alpine\",\"arch\":\"x86_64\",\"runner\":[\"ubuntu-latest\"],\"artifact_name\":\"llmlang-alpine-x86_64\"}]}"
+        fi
+
+        echo "skip=$SKIP" >> "$GITHUB_OUTPUT"
+        echo "is_release=$IS_RELEASE" >> "$GITHUB_OUTPUT"
+        echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+        echo "checkout_ref=$CHECKOUT_REF" >> "$GITHUB_OUTPUT"
+        echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+
   build:
-    name: Linux (${{ matrix.arch }})
+    needs: prepare
+    if: needs.prepare.outputs.skip != 'true'
+    name: ${{ matrix.os }} (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: ubuntu-latest
-          - arch: arm64
-            runner: ubuntu-24.04-arm
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
 
     steps:
     - uses: actions/checkout@v4
+      with:
+        ref: ${{ needs.prepare.outputs.checkout_ref }}
 
     - name: Set up Rust
+      if: matrix.os != 'alpine'
       uses: dtolnay/rust-toolchain@stable
 
+    # Alpine builds run inside a docker container with its own toolchain,
+    # so the host cargo cache is not shared there.
     - name: Cache cargo registry and build artifacts
+      if: matrix.os != 'alpine'
       uses: Swatinem/rust-cache@v2
 
-    - name: Install LLVM
+    - name: Install LLVM (Linux)
+      if: matrix.os == 'linux'
       run: |
         if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
           sudo sed -i 's|http://azure.archive.ubuntu.com|http://archive.ubuntu.com|g' /etc/apt/sources.list.d/ubuntu.sources
@@ -59,8 +158,9 @@ jobs:
         echo "LLVM_SYS_221_PREFIX=/usr/lib/llvm-22" >> $GITHUB_ENV
         echo "/usr/lib/llvm-22/bin" >> $GITHUB_PATH
 
-    - name: Install dependencies
-      # libssl-dev: fetch, pg, jose, and store_gcs (openssl crate).
+    - name: Install Linux dependencies
+      if: matrix.os == 'linux'
+      # libssl-dev: fetch, pg, jose, oauth, and store_gcs (openssl crate).
       # podman/docker ships with the runner image; the pg and e2e suites pull
       # postgres:17-alpine and run it with TLS. libclang-rt-22-dev: the
       # ASan/UBSan runtimes for llm-test's sanitizer stage.
@@ -78,62 +178,8 @@ jobs:
         done
         sudo apt-get install -y --no-download --no-install-recommends $PKGS
 
-    - name: Fetch libduckdb
-      # Not packaged by distributions: pinned release, checksum-verified.
-      run: lib/duckdb/fetch_libduckdb.sh
-
-    - name: Build
-      run: cargo build --verbose
-
-    - name: Run Rust tests
-      run: cargo test --verbose
-
-    - name: Run self-hosted lang tests
-      run: ./llm-test
-      env:
-        # llm-test's per-item ceilings are about 3x the slowest run on a
-        # 16-core workstation; hosted runners have 3 to 4 cores, and cold
-        # cargo and runtime builds scale with that.
-        LLM_TEST_TIME_SCALE: "3"
-
-    - name: Check plain-text spec copies
-      run: python3 scripts/gen-plain-spec.py --check
-
-    - name: Run MCP semantic patch test
-      run: python3 tests/run_semantic_patch.py
-
-    - name: Package and verify prebuilt dist
-      run: |
-        scripts/package-release.sh --out target/dist --llmlang target/debug/llmlang --mcp target/mcp-only/release/llm-mcp
-        tests/test_prebuilt_dist.sh target/dist
-
-  macos-build:
-    runs-on: >-
-      ${{
-        fromJSON(
-          (github.actor == 'paulprogrammer' && (
-            github.event_name == 'push' ||
-            github.event_name == 'workflow_dispatch' ||
-            github.event.pull_request.head.repo.full_name == github.repository
-          )) && (
-            inputs.macos_runner == 'self-hosted' ||
-            ((inputs.macos_runner == '' || inputs.macos_runner == 'default') && vars.MACOS_RUNNER == 'self-hosted')
-          )
-          && '["self-hosted", "macOS", "ARM64"]'
-          || '["macos-latest"]'
-        )
-      }}
-
-    steps:
-    - uses: actions/checkout@v4
-
-    - name: Set up Rust
-      uses: dtolnay/rust-toolchain@stable
-
-    - name: Cache cargo registry and build artifacts
-      uses: Swatinem/rust-cache@v2
-
-    - name: Install LLVM (macOS)
+    - name: Install LLVM and Dependencies (macOS)
+      if: matrix.os == 'macos'
       run: |
         if [ -d /opt/homebrew/bin ]; then
           export PATH="/opt/homebrew/bin:$PATH"
@@ -151,18 +197,42 @@ jobs:
         echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> $GITHUB_ENV
 
     - name: Fetch libduckdb
+      if: matrix.os != 'alpine'
       # Not packaged by distributions: pinned release, checksum-verified.
       run: lib/duckdb/fetch_libduckdb.sh
 
-    - name: Build
+    - name: Build (Host)
+      if: matrix.os != 'alpine'
       env:
-        RUSTFLAGS: "-C link-arg=-Wl,-dead_strip_dylibs"
-      run: cargo build --verbose --no-default-features --features target-aarch64
+        IS_RELEASE: ${{ needs.prepare.outputs.is_release }}
+      run: |
+        TARGET_FLAGS=""
+        if [ "${{ matrix.os }}" = "macos" ]; then
+          export RUSTFLAGS="-C link-arg=-Wl,-dead_strip_dylibs"
+          TARGET_FLAGS="--no-default-features --features target-aarch64"
+        fi
+        if [ "$IS_RELEASE" = "true" ]; then
+          cargo build --release --verbose --bin llmlang $TARGET_FLAGS
+          cargo build --release --verbose --bin llm-mcp --no-default-features --target-dir target/mcp-only
+        else
+          cargo build --verbose $TARGET_FLAGS
+        fi
 
-    - name: Run Rust tests
-      run: cargo test --verbose --no-default-features --features target-aarch64
+    - name: Run Rust tests (Host)
+      if: matrix.os != 'alpine'
+      env:
+        IS_RELEASE: ${{ needs.prepare.outputs.is_release }}
+      run: |
+        TARGET_FLAGS=""
+        [ "${{ matrix.os }}" = "macos" ] && TARGET_FLAGS="--no-default-features --features target-aarch64"
+        if [ "$IS_RELEASE" = "true" ]; then
+          cargo test --release --verbose $TARGET_FLAGS
+        else
+          cargo test --verbose $TARGET_FLAGS
+        fi
 
-    - name: Run self-hosted lang tests
+    - name: Run self-hosted lang tests (Host)
+      if: matrix.os != 'alpine'
       run: ./llm-test
       env:
         # llm-test's per-item ceilings are about 3x the slowest run on a
@@ -170,36 +240,72 @@ jobs:
         # cargo and runtime builds scale with that.
         LLM_TEST_TIME_SCALE: "3"
 
-    - name: Check plain-text spec copies
+    - name: Check plain-text spec copies (Host)
+      if: matrix.os != 'alpine'
       run: python3 scripts/gen-plain-spec.py --check
 
-    - name: Run MCP semantic patch test
-      run: python3 tests/run_semantic_patch.py
+    - name: Run MCP semantic patch test (Host)
+      if: matrix.os != 'alpine'
+      run: python3 tests/run_semantic_patch.py && git checkout -- tests/lang/patch_test.llm
 
-    - name: Package and verify prebuilt dist
+    - name: Package and verify prebuilt dist (Host)
+      if: matrix.os != 'alpine'
+      env:
+        IS_RELEASE: ${{ needs.prepare.outputs.is_release }}
       run: |
-        scripts/package-release.sh --out target/dist --llmlang target/debug/llmlang --mcp target/mcp-only/release/llm-mcp
-        tests/test_prebuilt_dist.sh target/dist
+        if [ "$IS_RELEASE" = "true" ]; then
+          scripts/package-release.sh --out dist
+        else
+          scripts/package-release.sh --out dist --llmlang target/debug/llmlang --mcp target/mcp-only/release/llm-mcp
+        fi
+        tests/test_prebuilt_dist.sh dist
 
-  alpine-build:
-    name: Alpine musl (x86_64)
-    runs-on: ubuntu-latest
-
-    steps:
-    - uses: actions/checkout@v4
-
-    - name: Build and test (Alpine musl)
+    - name: Build, test, and package (Alpine musl)
+      if: matrix.os == 'alpine'
+      env:
+        IS_RELEASE: ${{ needs.prepare.outputs.is_release }}
       run: |
-        docker run --rm -v ${{ github.workspace }}:/workspace -w /workspace alpine:edge sh -c "
-          apk add --no-cache rust cargo llvm22-dev clang-dev clang musl-dev openssl openssl-dev pkgconf curl sqlite-dev bash zstd-dev libffi-dev gcc g++ make git python3 postgresql17 postgresql17-client &&
-          export PATH=\"/usr/lib/llvm22/bin:\$PATH\" &&
-          export LLVM_SYS_221_PREFIX=\"/usr/lib/llvm22\" &&
-          export LLM_TEST_TIME_SCALE=3 &&
-          lib/duckdb/fetch_libduckdb.sh &&
-          cargo build --verbose &&
-          cargo test --verbose &&
-          ./llm-test &&
-          python3 tests/run_semantic_patch.py &&
-          scripts/package-release.sh --out target/dist --llmlang target/debug/llmlang --mcp target/mcp-only/release/llm-mcp &&
-          tests/test_prebuilt_dist.sh target/dist
-        "
+        docker run --rm -v ${{ github.workspace }}:/workspace -w /workspace -e IS_RELEASE="$IS_RELEASE" alpine:edge sh -c '
+          set -e
+          apk add --no-cache rust cargo llvm22-dev clang-dev clang musl-dev openssl openssl-dev pkgconf curl sqlite-dev bash zstd-dev libffi-dev gcc g++ make git python3 postgresql17 postgresql17-client
+          export PATH="/usr/lib/llvm22/bin:$PATH"
+          export LLVM_SYS_221_PREFIX="/usr/lib/llvm22"
+          export LLM_TEST_TIME_SCALE=3
+          lib/duckdb/fetch_libduckdb.sh
+          if [ "$IS_RELEASE" = "true" ]; then
+            cargo build --release --verbose --bin llmlang
+            cargo build --release --verbose --bin llm-mcp --no-default-features --target-dir target/mcp-only
+            cargo test --release --verbose
+            ./llm-test
+            python3 scripts/gen-plain-spec.py --check
+            python3 tests/run_semantic_patch.py
+            git checkout -- tests/lang/patch_test.llm || true
+            scripts/package-release.sh --out dist
+          else
+            cargo build --verbose
+            cargo test --verbose
+            ./llm-test
+            python3 scripts/gen-plain-spec.py --check
+            python3 tests/run_semantic_patch.py
+            git checkout -- tests/lang/patch_test.llm || true
+            scripts/package-release.sh --out dist --llmlang target/debug/llmlang --mcp target/mcp-only/release/llm-mcp
+          fi
+          tests/test_prebuilt_dist.sh dist
+        '
+
+    - name: Prepare assets
+      if: needs.prepare.outputs.is_release == 'true'
+      run: tar -czvf ${{ matrix.artifact_name }}.tar.gz -C dist .
+
+    - name: Create GitHub Release
+      if: needs.prepare.outputs.is_release == 'true'
+      uses: softprops/action-gh-release@v2
+      with:
+        tag_name: ${{ needs.prepare.outputs.release_tag }}
+        files: |
+          llmlang-*.tar.gz
+        draft: false
+        prerelease: ${{ contains(needs.prepare.outputs.release_tag, '-') }}
+        generate_release_notes: true
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
