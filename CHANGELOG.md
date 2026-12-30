@@ -2,6 +2,24 @@
 
 All notable changes to llmlang. Versions follow [SemVer](https://semver.org/) (see `docs/design/release-and-soak.md`); entries are grouped by kind, newest release first. Commit hashes point at the change itself.
 
+## [2.2.0] - 2026-12-29
+
+### Added
+- **Backend-agnostic compute hoisting & `I compute` (`lib/compute`) (#27).** Hoists pure scalar `map` kernels (and pure `fan` reductions) into `noalias` LLVM SIMD loops with optional CUDA PTX 7.0 / Vulkan SPIR-V 1.3 dynamic offload (`libcuda.so.1` / system Vulkan loader via canonical sonames) and transparent CPU SIMD fallback. (`7db4853`)
+- **Pure-Rust `redis` and `mongodb` database drivers (#28).** Added opt-in `lib/redis` (RESP2/RESP3, OpenSSL 3 TLS 1.2+ `verify-full`, pooling, binary-safe bulk framing) and `lib/mongodb` (`OP_MSG`, BSON, SCRAM-SHA-256, OpenSSL 3 TLS, structured parameter binding, cursor pagination with `MONGODB_MAX_ROWS`, typed SoA projection), auto-linked via `component.toml`. (`a9d244f`)
+- **Arbitrary-precision `BigInt` and `BigDecimal` (`lib/bignum.llm`) (#36).** Added pure-llmlang base-10^9 arbitrary-precision integers and decimals with exact rounding (`round_trunc`, `round_half_away`, `round_half_even`), scientific notation, `money` conversions, `.llmi` interface, and colocated `M "test"` suites. (`9ddad23`)
+- **OAuth 2.0 / OIDC client component (`lib/oauth`) (#96).** Added opt-in OIDC discovery, PKCE (`pkce_verifier`, `pkce_challenge`), authorization-code exchange, and TTL-cached M2M `client_credentials` tokens. (`ed65f1c`)
+- **HTTP & Web App helpers (`I http`) (#91, #93).** Added URL percent-encoding/decoding, cookie parsing/building, query and form parameter extraction, `bearer_token`, and RFC 9457 `problem` JSON responses. (`37d956c`)
+- **String predicates, JSON string-array membership, and `I env` module (#92, #94, #95).** Added `I str` `starts_with`/`ends_with`/`contains`, `I json` `arr_contains_str`, and `I env` (`get`, `get_or`, `require`, `has`). (`5adf419`)
+
+### Changed
+- **Boxed compiler `CompileError` and large AST/HIR enum variants (#33).** Reduced stack footprint across parser, lexer, and HIR passes by boxing `CompileError` and large `Token`/`Expr`/`HirRvalue` variants. (`b610f7b`)
+- **Unified CI & Release pipeline (`.github/workflows/ci.yml`) (#83).** Consolidated CI and release packaging into a single workflow with `prepare` tag-deduplication and `workflow_dispatch` controls across Linux x86_64, Linux arm64, macOS arm64, and Alpine x86_64. (`1eafeb4`)
+
+### Fixed
+- **Component discovery in `llmlang test` and unused shared library pruning (#85, #86, #90).** Wired `--scan-components` into `llmlang test` so colocated tests discover component imports, enforced `-Wl,-dead_strip_dylibs` (macOS) and `-ffunction-sections`/`-Wl,--gc-sections`/`-Wl,--as-needed` (Linux) plus shared-library allowlists to drop unused `libz3`/`libm` dependencies. (`d2ead2c`)
+- **v2.1.0 documentation sync (#84).** Corrected doc inaccuracies, added missing caveats, upgrade notes, and runtime environment variables. (`3c36cf1`)
+
 ## [2.1.1] - 2026-12-29
 
 ### Added
