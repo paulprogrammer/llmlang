@@ -38,8 +38,9 @@ fn builtin_and_core_component_llmi_signatures_are_stable() {
         ("file", &[": open 2 -> handle", ": close 1 -> int"]),
         ("http", &[": serve 1 -> handle", ": reply 4 -> int", ": reply_bytes 4 -> int", ": ctx_str 2 -> str", ": set_ctx_str 3 -> int"]),
         ("db", &[": connect 2 -> handle", ": query 4 -> any_shape", ": exec 3 -> int", ": insert 3 -> int", ": get 4 -> any_shape", ": load_driver 1 -> int"]),
-        ("json", &[": parse 1 -> handle", ": stringify 1 -> str", ": get_float 2 -> f64"]),
+        ("json", &[": parse 1 -> handle", ": stringify 1 -> str", ": get_float 2 -> f64", ": arr_contains_str 2 -> bool"]),
         ("bytes", &[": from_str 1 -> bytes", ": to_str 1 -> str", ": eq 2 -> bool"]),
+        ("env", &[": get 1 -> str", ": get_or 2 -> str", ": get_int_or 3 -> int", ": get_bool_or 2 -> bool"]),
         ("crypto", &[
             ": sign 2 -> str",
             ": verify 3 -> int",
@@ -52,7 +53,7 @@ fn builtin_and_core_component_llmi_signatures_are_stable() {
             ": ct_eq_bytes 2 -> bool",
         ]),
         ("cms", &[": unwrap 2 -> str"]),
-        ("str", &[": eq 2 -> bool", ": eq_ci 2 -> bool", ": eq_flat 2 -> bool", ": eq_opts 3 -> bool", ": fold 2 -> str", ": regex_cache_config 2 -> int", ": regex_cache_clear 0 -> int", ": regex_cache_stats 0 -> str"]),
+        ("str", &[": eq 2 -> bool", ": eq_ci 2 -> bool", ": eq_flat 2 -> bool", ": eq_opts 3 -> bool", ": fold 2 -> str", ": starts_with 2 -> bool", ": ends_with 2 -> bool", ": contains 2 -> bool", ": regex_cache_config 2 -> int", ": regex_cache_clear 0 -> int", ": regex_cache_stats 0 -> str"]),
     ];
 
     for (module, expected) in required_builtins {

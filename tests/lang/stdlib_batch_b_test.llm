@@ -1,0 +1,101 @@
+// Tests for #92 (I str starts_with/ends_with/contains), #95 (I json arr_contains_str), and #94 (I env).
+I str starts_with ends_with contains
+I json parse get_arr get_obj arr_contains_str
+I env get get_or get_int_or get_bool_or
+I err code clear fail
+
+: check:int cond:int msg:str
+    ? $ cond 0 ! $ msg
+
+: test_str_predicates:int
+    . @2 check @2 starts_with "café-au-lait" "café" "starts_with unicode true"
+    . @2 check = @2 starts_with "café-au-lait" "lait" 0 "starts_with false"
+    . @2 check @2 starts_with "café-au-lait" "" "starts_with empty prefix"
+    . @2 check = @2 starts_with "" "a" 0 "starts_with empty hay"
+    . @2 check @2 ends_with "café-au-lait" "lait" "ends_with true"
+    . @2 check = @2 ends_with "café-au-lait" "café" 0 "ends_with false"
+    . @2 check @2 ends_with "café-au-lait" "" "ends_with empty suffix"
+    . @2 check @2 contains "café-au-lait" "au" "contains true"
+    . @2 check = @2 contains "café-au-lait" "tea" 0 "contains false"
+    . @2 check @2 contains "café-au-lait" "" "contains empty needle"
+    . @2 check = @0 code 0 "str predicates clean error"
+
+    L sw_null @2 starts_with 0 "a"
+    L ec_sw @0 code
+    . @2 check = $ sw_null 0 "starts_with(0) false"
+    . @2 check = $ ec_sw 400 "starts_with(0) error 400"
+
+    L ew_null @2 ends_with "a" 0
+    L ec_ew @0 code
+    . @2 check = $ ew_null 0 "ends_with(0) false"
+    . @2 check = $ ec_ew 400 "ends_with(0) error 400"
+
+    L ct_null @2 contains 0 0
+    L ec_ct @0 code
+    . @2 check = $ ct_null 0 "contains(0, 0) false"
+    . @2 check = $ ec_ct 400 "contains(0, 0) error 400"
+    . @0 clear
+    0
+
+: test_json_arr_contains:int
+    L doc @1 parse "{\"roles\":[\"viewer\",\"admin\",42,true,\"\"],\"empty\":[],\"meta\":{\"a\":1}}"
+    L roles @2 get_arr $ doc "roles"
+    L empty @2 get_arr $ doc "empty"
+    L meta @2 get_obj $ doc "meta"
+
+    . @2 check @2 arr_contains_str $ roles "admin" "arr_contains_str admin"
+    . @2 check @2 arr_contains_str $ roles "" "arr_contains_str empty elem"
+    . @2 check = @2 arr_contains_str $ roles "42" 0 "arr_contains_str ignores int 42"
+    . @2 check = @2 arr_contains_str $ roles "owner" 0 "arr_contains_str miss"
+    . @2 check = @2 arr_contains_str $ empty "admin" 0 "arr_contains_str empty array"
+    . @2 check = @0 code 0 "arr_contains_str clean error"
+
+    L bad_obj @2 arr_contains_str $ meta "a"
+    L ec_obj @0 code
+    . @2 check = $ bad_obj 0 "arr_contains_str non-array false"
+    . @2 check = $ ec_obj 400 "arr_contains_str non-array error 400"
+
+    L bad_null @2 arr_contains_str 0 "a"
+    L ec_null @0 code
+    . @2 check = $ bad_null 0 "arr_contains_str null handle false"
+    . @2 check = $ ec_null 400 "arr_contains_str null handle error 400"
+    . @0 clear
+    0
+
+: test_env_module:int
+    . @2 fail 418 "stale"
+    . @2 check = @2 get_or "LLM_TEST_UNSET_XYZ_94" "fallback" "fallback" "env get_or unset"
+    . @2 check = @0 code 0 "env get_or clears error"
+
+    . @2 fail 418 "stale"
+    . @2 check = @3 get_int_or "LLM_TEST_UNSET_XYZ_94" 8080 1 8080 "env get_int_or unset"
+    . @2 check = @0 code 0 "env get_int_or clears error"
+
+    . @2 fail 418 "stale"
+    . @2 check @2 get_bool_or "LLM_TEST_UNSET_XYZ_94" 1 "env get_bool_or unset true"
+    . @2 check = @2 get_bool_or "LLM_TEST_UNSET_XYZ_94" 0 0 "env get_bool_or unset false"
+    . @2 check = @0 code 0 "env get_bool_or clears error"
+
+    L p_raw @1 get "PATH"
+    L p_or @2 get_or "PATH" "missing"
+    . @2 check ne $ p_raw "" "env get PATH non-empty"
+    . @2 check = $ p_or $ p_raw "env get_or PATH matches get"
+    . @2 check = @1 get "LLM_TEST_UNSET_XYZ_94" "" "env get unset empty"
+
+    L s_empty @2 get_or "LLM_B_EMPTY" "fb_empty"
+    . @2 check = $ s_empty "fb_empty" "env get_or empty falls back"
+    . @2 check = @3 get_int_or "LLM_B_BAD" 77 1 77 "env get_int_or bad/unset"
+    . @2 check = @3 get_int_or "LLM_B_SMALL" 99 10 99 "env get_int_or below min"
+    . ? ne @1 get "LLM_B_PORT" ""
+        . @2 check = @2 get_or "LLM_B_STR" "nope" "hello" "env get_or set"
+        . @2 check = @3 get_int_or "LLM_B_PORT" 3000 1024 8080 "env get_int_or set"
+        . @2 check @2 get_bool_or "LLM_B_TRUE" 0 "env get_bool_or yes"
+        @2 check = @2 get_bool_or "LLM_B_FALSE" 1 0 "env get_bool_or 0"
+        0
+    . @2 check = @0 code 0 "env clean error at end"
+    0
+
+: main:int
+    . @0 test_str_predicates
+    . @0 test_json_arr_contains
+    @0 test_env_module

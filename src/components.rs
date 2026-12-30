@@ -251,6 +251,7 @@ pub fn imported_modules(source: &str) -> Vec<String> {
                 Some(Token::Identifier(m)) => Some(m.as_str()),
                 Some(Token::HttpClient) => Some("http"),
                 Some(Token::Str) => Some("str"),
+                Some(Token::Env) => Some("env"),
                 _ => None,
             };
             if let Some(m) = module {
@@ -335,6 +336,7 @@ fn collect_source_triggers(source: &str) -> SourceTriggers {
                     Some((Token::Identifier(m), _)) => m.as_str(),
                     Some((Token::HttpClient, _)) => "http",
                     Some((Token::Str, _)) => "str",
+                    Some((Token::Env, _)) => "env",
                     _ => "",
                 };
                 if !module.is_empty() {

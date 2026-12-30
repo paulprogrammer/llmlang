@@ -1116,6 +1116,7 @@ impl Parser {
             Token::Identifier(s) => s,
             Token::HttpClient => "http".to_string(),
             Token::Str => "str".to_string(),
+            Token::Env => "env".to_string(),
             other => {
                 return Err(self.error_msg(
                     "E002",

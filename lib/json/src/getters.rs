@@ -510,3 +510,27 @@ pub extern "C" fn json_arr_get(handle: i64, index: i64) -> i64 {
         }
     })
 }
+
+#[no_mangle]
+pub extern "C" fn json_arr_contains_str(handle: i64, target_ptr: i64) -> i64 {
+    rt::guard("json_arr_contains_str", 0, || {
+        let Some(res) = with_json(handle, |_, node| {
+            let Some(arr) = node.as_array() else {
+                rt::set_error(400, "json arr_contains_str: value is not an array");
+                return 0;
+            };
+            let Some(found) = rt::with_arg_cstr_str(target_ptr, |target| {
+                arr.iter().any(|v| v.as_str() == Some(target))
+            }) else {
+                rt::set_error(400, "json arr_contains_str: invalid target");
+                return 0;
+            };
+            rt::clear_error();
+            i64::from(found)
+        }) else {
+            rt::set_error(400, "json arr_contains_str: invalid handle");
+            return 0;
+        };
+        res
+    })
+}

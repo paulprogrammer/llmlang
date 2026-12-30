@@ -360,6 +360,62 @@ mod tests {
     }
 
     #[test]
+    fn json_arr_contains_str_positive_and_errors() {
+        let doc_str = rt::new_string(
+            r#"{"mixed":[1,true,null,{"a":1},"admin",""],"empty":[],"obj":{"k":"v"}}"#,
+        );
+        let root = json_parse(doc_str);
+        assert_ne!(root, 0);
+
+        let k_mixed = rt::new_string("mixed");
+        let k_empty = rt::new_string("empty");
+        let k_obj = rt::new_string("obj");
+        let mixed = json_get_arr(root, k_mixed);
+        let empty = json_get_arr(root, k_empty);
+        let obj = json_get_obj(root, k_obj);
+
+        let t_admin = rt::new_string("admin");
+        let t_empty = rt::new_string("");
+        let t_one = rt::new_string("1");
+        let t_miss = rt::new_string("guest");
+
+        rt::set_error(500, "stale");
+        assert_eq!(json_arr_contains_str(mixed, t_admin), 1);
+        assert_eq!(rt::error_code(), 0);
+        assert_eq!(json_arr_contains_str(mixed, t_empty), 1);
+        assert_eq!(json_arr_contains_str(mixed, t_one), 0);
+        assert_eq!(json_arr_contains_str(mixed, t_miss), 0);
+        assert_eq!(rt::error_code(), 0);
+
+        rt::set_error(500, "stale");
+        assert_eq!(json_arr_contains_str(empty, t_admin), 0);
+        assert_eq!(rt::error_code(), 0);
+
+        rt::clear_error();
+        assert_eq!(json_arr_contains_str(obj, t_admin), 0);
+        assert_eq!(rt::error_code(), 400);
+
+        rt::clear_error();
+        assert_eq!(json_arr_contains_str(0, t_admin), 0);
+        assert_eq!(rt::error_code(), 400);
+
+        rt::clear_error();
+        assert_eq!(json_arr_contains_str(42, t_admin), 0);
+        assert_eq!(rt::error_code(), 400);
+
+        rt::clear_error();
+        assert_eq!(json_arr_contains_str(mixed, 0), 0);
+        assert_eq!(rt::error_code(), 400);
+
+        for v in [
+            t_admin, t_empty, t_one, t_miss, mixed, empty, obj, k_mixed, k_empty, k_obj, root,
+            doc_str,
+        ] {
+            rt::drop_value(v);
+        }
+    }
+
+    #[test]
     fn fuzz_json_parse_and_unpack_never_panic() {
         let mut state: u64 = 0x4A53_4F4E_F022_0002;
         let mut next = || {

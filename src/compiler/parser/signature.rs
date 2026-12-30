@@ -127,7 +127,8 @@ impl SignatureResolver for FsSignatureResolver {
 : obj_key 2 -> str h:handle idx:int\n\
 : keys 1 -> handle h:handle\n\
 : arr_len 1 -> int h:handle\n\
-: arr_get 2 -> handle h:handle idx:int\n".to_string());
+: arr_get 2 -> handle h:handle idx:int\n\
+: arr_contains_str 2 -> bool arr:handle target:str\n".to_string());
         }
         if module == "file" {
             return Ok("@ffi\n: open 2 -> handle path:str mode:str\n: close 1 -> int h:handle\n".to_string());
@@ -171,7 +172,17 @@ impl SignatureResolver for FsSignatureResolver {
 : rfind 2 -> int hay:str needle:str\n\
 : regex_cache_config 2 -> int cap:int policy:str\n\
 : regex_cache_clear 0 -> int\n\
-: regex_cache_stats 0 -> str\n".to_string());
+: regex_cache_stats 0 -> str\n\
+: starts_with 2 -> bool s:str prefix:str\n\
+: ends_with 2 -> bool s:str suffix:str\n\
+: contains 2 -> bool s:str needle:str\n".to_string());
+        }
+        if module == "env" {
+            return Ok("@ffi\n\
+: get 1 -> str key:str\n\
+: get_or 2 -> str key:str fallback:str\n\
+: get_int_or 3 -> int key:str fallback:int min_val:int\n\
+: get_bool_or 2 -> bool key:str fallback:bool\n".to_string());
         }
         if module == "dict" {
             return Ok("@ffi\n\
@@ -439,7 +450,7 @@ mod tests {
     #[test]
     fn resolves_builtin_modules_and_missing_module_e017() {
         let r = FsSignatureResolver;
-        for m in ["io", "args", "http", "db", "json", "file", "crypto", "cms", "num", "err", "str", "dict", "bytes"] {
+        for m in ["io", "args", "http", "db", "json", "file", "crypto", "cms", "num", "err", "str", "dict", "bytes", "env"] {
             let src = r.resolve(m, &[], "test.llm").unwrap();
             let sig = parse_signature(&src).unwrap();
             assert!(sig.ffi);

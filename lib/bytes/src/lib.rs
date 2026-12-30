@@ -6,9 +6,11 @@
 use llm_rt_sys as rt;
 
 mod dict;
+mod env_ops;
 mod str_eq;
 mod str_ops;
 pub use dict::*;
+pub use env_ops::*;
 pub use str_eq::*;
 pub use str_ops::*;
 

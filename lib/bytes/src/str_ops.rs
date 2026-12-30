@@ -190,6 +190,49 @@ pub extern "C" fn str_rfind(hay: i64, needle: i64) -> i64 {
     })
 }
 
+fn str_predicate(
+    s: i64,
+    pat: i64,
+    op: &str,
+    pred: impl FnOnce(&[u8], &[u8]) -> bool,
+) -> i64 {
+    let res = rt::with_arg_cstr_bytes(s, |sa| rt::with_arg_cstr_bytes(pat, |sb| pred(sa, sb)))
+        .flatten();
+    match res {
+        Some(matched) => {
+            rt::clear_error();
+            i64::from(matched)
+        }
+        None => {
+            rt::set_error(400, &format!("str {}: invalid string argument", op));
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn str_starts_with(s: i64, prefix: i64) -> i64 {
+    rt::guard("str_starts_with", 0, || {
+        str_predicate(s, prefix, "starts_with", |sa, sb| sa.starts_with(sb))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn str_ends_with(s: i64, suffix: i64) -> i64 {
+    rt::guard("str_ends_with", 0, || {
+        str_predicate(s, suffix, "ends_with", |sa, sb| sa.ends_with(sb))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn str_contains(s: i64, needle: i64) -> i64 {
+    rt::guard("str_contains", 0, || {
+        str_predicate(s, needle, "contains", |sa, sb| {
+            sb.is_empty() || memchr::memmem::find(sa, sb).is_some()
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,6 +301,60 @@ mod tests {
         assert_eq!(str_rfind(hay, nmiss), -1);
         assert_eq!(str_rfind(hay, nempty), 7);
         for p in [hay, nb, nslash, nmiss, nempty] {
+            rt::drop_value(p);
+        }
+    }
+
+    #[test]
+    fn str_starts_with_ends_with_and_contains() {
+        let cafe = rt::new_string("café-au-lait");
+        let empty = rt::new_string("");
+        let p_cafe = rt::new_string("café");
+        let p_au = rt::new_string("au");
+        let p_lait = rt::new_string("lait");
+        let p_miss = rt::new_string("tea");
+        let p_long = rt::new_string("café-au-lait-extra");
+
+        rt::set_error(500, "stale");
+        assert_eq!(str_starts_with(cafe, p_cafe), 1);
+        assert_eq!(rt::error_code(), 0);
+        assert_eq!(str_starts_with(cafe, p_lait), 0);
+        assert_eq!(str_starts_with(cafe, empty), 1);
+        assert_eq!(str_starts_with(empty, empty), 1);
+        assert_eq!(str_starts_with(empty, p_cafe), 0);
+        assert_eq!(str_starts_with(cafe, p_long), 0);
+
+        rt::set_error(500, "stale");
+        assert_eq!(str_ends_with(cafe, p_lait), 1);
+        assert_eq!(rt::error_code(), 0);
+        assert_eq!(str_ends_with(cafe, p_cafe), 0);
+        assert_eq!(str_ends_with(cafe, empty), 1);
+        assert_eq!(str_ends_with(empty, empty), 1);
+        assert_eq!(str_ends_with(empty, p_lait), 0);
+        assert_eq!(str_ends_with(cafe, p_long), 0);
+
+        rt::set_error(500, "stale");
+        assert_eq!(str_contains(cafe, p_au), 1);
+        assert_eq!(rt::error_code(), 0);
+        assert_eq!(str_contains(cafe, p_miss), 0);
+        assert_eq!(str_contains(cafe, empty), 1);
+        assert_eq!(str_contains(empty, empty), 1);
+        assert_eq!(str_contains(empty, p_au), 0);
+        assert_eq!(str_contains(cafe, p_long), 0);
+
+        for (a, b) in [(0, p_cafe), (cafe, 0), (42, p_cafe), (cafe, 42)] {
+            rt::clear_error();
+            assert_eq!(str_starts_with(a, b), 0);
+            assert_eq!(rt::error_code(), 400);
+            rt::clear_error();
+            assert_eq!(str_ends_with(a, b), 0);
+            assert_eq!(rt::error_code(), 400);
+            rt::clear_error();
+            assert_eq!(str_contains(a, b), 0);
+            assert_eq!(rt::error_code(), 400);
+        }
+
+        for p in [cafe, empty, p_cafe, p_au, p_lait, p_miss, p_long] {
             rt::drop_value(p);
         }
     }
