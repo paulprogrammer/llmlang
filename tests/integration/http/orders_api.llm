@@ -2,9 +2,8 @@
 // Orders API: the server under test for tests/integration/test_http_server.py.
 // Each route exercises one behavior of core-http-server.
 I io stdout
-I http reply
-I http body
-I http body_error
+I http reply body body_error encode cookie query_param form_param bearer_token problem
+I err code
 I bytes len
 
 X # OrderView id:int status:str
@@ -65,6 +64,39 @@ X # OrderView id:int status:str
         @4 reply > req 200 "" "already sent"
         @4 reply > req 400 "" "rejected unsafe header"
 
+// Inspects cookies, query params, bearer token, and percent-encoding (#91).
+: h_inspect:int req:handle
+    L sid @2 cookie $ req "sid"
+    L c_err @0 code
+    L q @2 query_param $ req "q"
+    L foo @2 query_param $ req "foo"
+    L tok @1 bearer_token $ req
+    L b_err @0 code
+    L enc @1 encode $ q
+    L body sc > sid sc "|" sc str $ c_err sc "|" sc > q sc "|" sc > foo sc "|" sc > tok sc "|" sc str $ b_err sc "|" > enc
+    @4 reply > req 200 "" > body
+
+// Parses application/x-www-form-urlencoded POST body (#91).
+: h_form:int req:handle
+    L raw srv 3 $ req
+    L msg @2 form_param $ raw "msg"
+    L foo @2 form_param $ raw "foo"
+    L miss @2 form_param > raw "missing"
+    L body sc > msg sc "|" sc > foo sc "|" > miss
+    @4 reply > req 200 "" > body
+
+// Emits RFC 9457 application/problem+json responses (#93).
+: h_problem:int req:handle
+    L mode @2 query_param $ req "mode"
+    ? = $ mode "retry"
+        @4 problem > req 429 "rate limit exceeded" "Retry-After: 60\nX-App-Err: throttled"
+        ? = $ mode "inject"
+            L ok @4 problem $ req 400 "bad" "X-Bad: a\r\nSet-Cookie: x=1"
+            ? $ ok
+                @4 reply > req 200 "" "unexpected"
+                @4 reply > req 400 "" "rejected problem header"
+            @4 problem > req 422 "invalid quantity" ""
+
 // Prompt: Respond with 404 plain text for unmatched routes and return the reply status.
 : h_fallback:int req:handle
     @4 reply > req 404 "" "no such route"
@@ -72,7 +104,7 @@ X # OrderView id:int status:str
 // Prompt: Start the orders HTTP router on ORDERS_PORT, log shutdown when stopped, and return 0.
 : main:int
     .
-        rt env "ORDERS_PORT" 8
+        rt env "ORDERS_PORT" 11
             "GET" "/health" h_health
             "GET" "/slow" h_slow
             "POST" "/orders" h_create_order
@@ -81,6 +113,9 @@ X # OrderView id:int status:str
             "GET" "/panic" h_panic
             "GET" "/silent" h_silent
             "GET" "/inject" h_inject
+            "GET" "/inspect" h_inspect
+            "POST" "/form" h_form
+            "GET" "/problem" h_problem
             h_fallback
         .
             ) @0 stdout "orders-api stopped\n"

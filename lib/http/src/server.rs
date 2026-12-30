@@ -42,11 +42,6 @@ impl CBytes {
     pub(crate) fn as_str(&self) -> &str {
         std::str::from_utf8(self.as_bytes()).unwrap_or("")
     }
-
-    #[inline]
-    pub(crate) fn to_rt_string(&self) -> c_long {
-        rt::new_string_bytes(self.as_bytes()) as c_long
-    }
 }
 
 pub(crate) struct HttpServer {

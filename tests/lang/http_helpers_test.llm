@@ -1,0 +1,40 @@
+// Self-hosted tests for RFC 3986 encoding (I http encode) and form parsing (I http form_param).
+I http encode decode form_param
+I err code clear fail
+
+: check:int cond:int msg:str
+    ? $ cond 0 ! $ msg
+
+: test_encode_decode:int
+    . @2 fail 418 "stale"
+    L raw "hello world+a&b=c?d/e#f%g_1-2.3~é"
+    L enc @1 encode $ raw
+    . @2 check = $ enc "hello%20world%2Ba%26b%3Dc%3Fd%2Fe%23f%25g_1-2.3~%C3%A9" "encode RFC 3986"
+    . @2 check = @0 code 0 "encode clears error"
+    L dec @1 decode > enc
+    . @2 check = > dec > raw "decode roundtrips encode"
+    . @2 check = @1 encode "" "" "encode empty string"
+    L bad @1 encode 0
+    L ec @0 code
+    . @2 check = > bad "" "encode(0) returns empty"
+    . @2 check = $ ec 400 "encode(0) sets error 400"
+    . @0 clear
+    0
+
+: test_form_param:int
+    . @2 fail 418 "stale"
+    L body "foobar=wrong&foo=a+b%20c%2Bd&enc%20key=val%3D1&empty=&flag"
+    . @2 check = @2 form_param $ body "foo" "a b c+d" "form_param decodes + and %XX without prefix collision"
+    . @2 check = @2 form_param $ body "foobar" "wrong" "form_param exact foobar"
+    . @2 check = @2 form_param $ body "enc key" "val=1" "form_param decodes key"
+    . @2 check = @2 form_param $ body "empty" "" "form_param empty value"
+    . @2 check = @2 form_param $ body "flag" "" "form_param key without equals"
+    . @2 check = @2 form_param $ body "missing" "" "form_param missing key"
+    . @2 check = @2 form_param "" "foo" "" "form_param empty body"
+    . @2 check = @2 form_param > body "" "" "form_param empty key"
+    . @2 check = @0 code 0 "form_param clears error"
+    0
+
+: main:int
+    . @0 test_encode_decode
+    @0 test_form_param

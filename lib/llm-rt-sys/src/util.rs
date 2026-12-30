@@ -72,16 +72,23 @@ pub fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-pub fn userinfo_encode(inp: &str) -> String {
-    let mut out = String::with_capacity(inp.len());
-    for &b in inp.as_bytes() {
+pub fn percent_encode_bytes(src: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(src.len());
+    for &b in src {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{:02X}", b));
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
         }
     }
     out
+}
+
+pub fn userinfo_encode(inp: &str) -> String {
+    percent_encode_bytes(inp.as_bytes())
 }
 
 #[cfg(test)]
@@ -103,7 +110,10 @@ mod tests {
     }
 
     #[test]
-    fn userinfo_encode_preserves_unreserved_and_escapes_special() {
+    fn userinfo_and_percent_encode_preserves_unreserved_and_escapes_special() {
+        assert_eq!(percent_encode_bytes(b""), "");
+        assert_eq!(percent_encode_bytes(b"hello world+a&b=c?d/e#f%g"), "hello%20world%2Ba%26b%3Dc%3Fd%2Fe%23f%25g");
+        assert_eq!(percent_encode_bytes("é".as_bytes()), "%C3%A9");
         assert_eq!(userinfo_encode("alice_1-2.3~"), "alice_1-2.3~");
         assert_eq!(userinfo_encode("p@ss:w/ord?"), "p%40ss%3Aw%2Ford%3F");
     }

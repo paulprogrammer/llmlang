@@ -69,11 +69,17 @@ impl SignatureResolver for FsSignatureResolver {
 : accept 1 -> handle srv:handle\n\
 : respond 2 -> int req:handle data:str\n\
 : decode 1 -> str s:str\n\
+: encode 1 -> str s:str\n\
 : get_header 2 -> str req:handle name:str\n\
+: cookie 2 -> str req:handle name:str\n\
+: query_param 2 -> str req:handle key:str\n\
+: form_param 2 -> str body:str key:str\n\
+: bearer_token 1 -> str req:handle\n\
 : serve_rt 2 -> int srv:handle dispatch:fn\n\
 : set_limit 3 -> int srv:handle name:str value:int\n\
 : reply 4 -> int req:handle status:int headers:str body:str\n\
 : reply_bytes 4 -> int req:handle status:int headers:str body:bytes\n\
+: problem 4 -> int req:handle status:int detail:str extra_hdrs:str\n\
 : body 1 -> bytes req:handle\n\
 : read_body 2 -> bytes req:handle max:int\n\
 : body_error 1 -> int req:handle\n\

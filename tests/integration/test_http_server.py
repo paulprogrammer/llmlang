@@ -493,5 +493,91 @@ class ShutdownTests(unittest.TestCase):
             upstream.shutdown()
 
 
+class HttpHelpersAndProblemTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.srv = Server()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+
+    def test_cookie_query_bearer_and_encode(self):
+        status, _, body = self.srv.get(
+            "/inspect?foobar=ignore&foo=val%2B1+space&q=hello+world%21%26%3D",
+            headers={
+                "Cookie": 'sid_extra=nope; sid = "s_123=abc" ; other=1',
+                "Authorization": "beAreR  tok_xyz ",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            body.decode(),
+            "s_123=abc|0|hello world!&=|val+1 space|tok_xyz|0|hello%20world%21%26%3D",
+        )
+
+        # Wrong auth scheme, missing cookie, missing query param
+        status, _, body = self.srv.get(
+            "/inspect?foobar=only",
+            headers={"Authorization": "Basic dXNlcjpwYXNz"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body.decode(), "|0||||0|")
+
+    def test_duplicate_cookie_and_authorization_rejected(self):
+        raw = (
+            b"GET /inspect HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Cookie: sid=first\r\n"
+            b"Cookie: sid=second\r\n"
+            b"Authorization: Bearer first\r\n"
+            b"Authorization: Bearer second\r\n"
+            b"Connection: close\r\n\r\n"
+        )
+        resp = self.srv.raw(raw)
+        head, _, body = resp.partition(b"\r\n\r\n")
+        self.assertTrue(head.startswith(b"HTTP/1.1 200 "), head)
+        self.assertEqual(body.decode(), "|400||||400|")
+
+    def test_form_param_urlencoded_body(self):
+        status, _, body = self.srv.get(
+            "/form",
+            method="POST",
+            body=b"foobar=nope&foo=alpha+beta%20gamma&msg=100%25+ok%2Bready",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body.decode(), "100% ok+ready|alpha beta gamma|")
+
+    def test_problem_rfc9457_headers_body_and_injection_guard(self):
+        status, hdrs, body = self.srv.get("/problem?token=secret")
+        self.assertEqual(status, 422)
+        self.assertEqual(hdrs.get("Content-Type"), "application/problem+json; charset=utf-8")
+        self.assertEqual(hdrs.get("Cache-Control"), "no-store")
+        self.assertEqual(
+            json.loads(body),
+            {
+                "type": "about:blank",
+                "title": "Unprocessable Content",
+                "status": 422,
+                "detail": "invalid quantity",
+                "instance": "/problem",
+            },
+        )
+
+        status, hdrs, body = self.srv.get("/problem?mode=retry")
+        self.assertEqual(status, 429)
+        self.assertEqual(hdrs.get("Content-Type"), "application/problem+json; charset=utf-8")
+        self.assertEqual(hdrs.get("Cache-Control"), "no-store")
+        self.assertEqual(hdrs.get("Retry-After"), "60")
+        self.assertEqual(hdrs.get("X-App-Err"), "throttled")
+        self.assertEqual(json.loads(body)["title"], "Too Many Requests")
+
+        status, hdrs, body = self.srv.get("/problem?mode=inject")
+        self.assertEqual(status, 400)
+        self.assertNotIn("Set-Cookie", hdrs)
+        self.assertEqual(body, b"rejected problem header")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
