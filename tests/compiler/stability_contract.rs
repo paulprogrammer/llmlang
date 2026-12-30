@@ -82,7 +82,7 @@ fn builtin_and_core_component_llmi_signatures_are_stable() {
         }
     }
 
-    for lib_mod in ["store", "multipart", "jose", "oauth", "pg", "sqlite", "duckdb", "redis", "mongodb", "spool", "store_gcs"] {
+    for lib_mod in ["store", "multipart", "jose", "oauth", "pg", "sqlite", "duckdb", "redis", "mongodb", "compute", "spool", "store_gcs"] {
         let llmi = Path::new("lib").join(lib_mod).join(format!("{}.llmi", lib_mod));
         assert!(llmi.is_file(), "missing core component interface {}", llmi.display());
     }
@@ -90,7 +90,7 @@ fn builtin_and_core_component_llmi_signatures_are_stable() {
     assert!(Path::new("lib/bignum.llmi").is_file(), "missing lib/bignum.llmi");
 
     for comp in [
-        "tls", "crypto", "fetch", "store", "multipart", "jose", "oauth", "pg", "sqlite", "duckdb",
+        "tls", "crypto", "compute", "fetch", "store", "multipart", "jose", "oauth", "pg", "sqlite", "duckdb",
         "redis", "mongodb", "spool", "store_gcs",
     ] {
         let toml = Path::new("lib").join(comp).join("component.toml");

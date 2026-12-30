@@ -27,6 +27,7 @@ members = [
     "store_gcs",
     "tls",
     "crypto",
+    "compute",
 ]
 
 [workspace.package]
@@ -53,6 +54,7 @@ llm-redis = { path = "redis" }
 llm-mongodb = { path = "mongodb" }
 llm-tls = { path = "tls" }
 llm-crypto = { path = "crypto" }
+llm-compute = { path = "compute" }
 libc = "0.2.191"
 openssl = "0.10.81"
 serde_json = "1.0.151"

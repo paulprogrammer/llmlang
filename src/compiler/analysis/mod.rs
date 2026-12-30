@@ -1,3 +1,4 @@
+pub mod compute;
 pub mod concurrency;
 pub mod db_helpers;
 pub mod readonly;

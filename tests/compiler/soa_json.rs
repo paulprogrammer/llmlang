@@ -96,7 +96,13 @@ fn test_soa_map_and_filter_errors() {
     let ir = compile_ir_module(
         "# Row v:f64\n: bump:f64 x:f64\n    + $ x 1.0\n: main:Row\n    L r N Row 2\n    map > r \"v\" bump\n",
     );
-    assert!(ir.contains("cpu_map") && ir.contains("sitofp") || ir.contains("map_loop"), "{}", ir);
+    assert!(
+        (ir.contains("cpu_map") && ir.contains("sitofp"))
+            || ir.contains("map_loop")
+            || ir.contains("__llm_simd_map_"),
+        "{}",
+        ir
+    );
 
     assert_eq!(
         module_error("# Row v:int\n: bump:int x:int\n    + $ x 1\n: main:Row\n    L r N Row 1\n    map > r \"missing\" bump\n").as_deref(),

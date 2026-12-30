@@ -30,7 +30,31 @@ pub const LLM_WAIT_WRITE: c_int = 2;
 
 pub type HttpClientHookFn = extern "C" fn(c_long, c_long, c_long) -> c_long;
 
+#[repr(C)]
+pub struct ComputeKernelDesc {
+    pub hash: u64,
+    pub elem_ty: u32,
+    pub may_trap: u32,
+    pub ptx_ptr: *const u8,
+    pub ptx_len: usize,
+    pub spirv_ptr: *const u32,
+    pub spirv_words: usize,
+    pub name_ptr: *const u8,
+    pub name_len: usize,
+}
+
+// SAFETY: `ComputeKernelDesc` points only to static `.rodata` descriptors emitted by codegen.
+unsafe impl Sync for ComputeKernelDesc {}
+
+pub type ComputeMapHookFn = unsafe extern "C" fn(
+    desc: *const ComputeKernelDesc,
+    in_ptr: *const u64,
+    out_ptr: *mut u64,
+    count: i64,
+) -> c_int;
+
 static HTTP_CLIENT_HOOK: OnceLock<HttpClientHookFn> = OnceLock::new();
+static COMPUTE_MAP_HOOK: OnceLock<ComputeMapHookFn> = OnceLock::new();
 
 #[inline]
 pub fn register_http_client(hook: HttpClientHookFn) {
@@ -40,6 +64,26 @@ pub fn register_http_client(hook: HttpClientHookFn) {
 #[inline]
 pub fn http_client_hook() -> Option<HttpClientHookFn> {
     HTTP_CLIENT_HOOK.get().copied()
+}
+
+#[inline]
+pub fn register_compute_map_hook(hook: ComputeMapHookFn) {
+    let _ = COMPUTE_MAP_HOOK.set(hook);
+}
+
+/// Optional accelerator dispatch hook for hoisted pure `map` kernels.
+/// Returns 1 when handled by the backend, or 0 to execute the CPU loop.
+#[no_mangle]
+pub unsafe extern "C" fn llm_compute_try_map(
+    desc: *const ComputeKernelDesc,
+    in_ptr: *const u64,
+    out_ptr: *mut u64,
+    count: i64,
+) -> c_int {
+    match COMPUTE_MAP_HOOK.get().copied() {
+        Some(hook) => hook(desc, in_ptr, out_ptr, count),
+        None => 0,
+    }
 }
 
 pub mod raw {

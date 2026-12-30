@@ -18,3 +18,5 @@ mod types_shapes;
 mod fuzz_property;
 #[path = "compiler/stability_contract.rs"]
 mod stability_contract;
+#[path = "compiler/compute_hoist.rs"]
+mod compute_hoist;

@@ -619,6 +619,7 @@ impl<'ctx> CodeGen<'ctx> {
                 &b.col_types,
                 b.field_idx,
                 b.func_name.as_deref(),
+                b.kernel.as_ref(),
                 &b.unwind_drops,
                 locals,
             )?)),

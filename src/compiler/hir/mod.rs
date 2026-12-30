@@ -333,6 +333,7 @@ pub struct HirSoaMap {
     pub field_idx: usize,
     pub func_name: Option<String>,
     pub unwind_drops: Vec<LocalId>,
+    pub kernel: Option<crate::compiler::analysis::compute::ComputeKernelIr>,
 }
 
 #[derive(Debug, Clone)]
@@ -404,6 +405,7 @@ pub struct HirFanScope {
     pub acc_is_f64: bool,
     pub acc_is_ref: bool,
     pub unwind_drops: Vec<LocalId>,
+    pub pure_reduction: Option<crate::compiler::analysis::compute::ComputeReduction>,
 }
 
 #[derive(Debug, Clone)]

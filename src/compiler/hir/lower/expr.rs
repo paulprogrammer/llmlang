@@ -1722,6 +1722,7 @@ impl<'a> FnLowerer<'a> {
                 field_idx,
                 func_name,
                 unwind_drops,
+                kernel: None,
             })),
         );
         let res = LoweredVal {

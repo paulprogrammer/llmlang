@@ -456,6 +456,7 @@ impl<'a> FnLowerer<'a> {
                 acc_is_f64: init.ty.is_f64(),
                 acc_is_ref,
                 unwind_drops,
+                pure_reduction: None,
             })),
         );
 

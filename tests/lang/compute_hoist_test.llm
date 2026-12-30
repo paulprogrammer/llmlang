@@ -1,0 +1,80 @@
+// Self-hosted test for automatic SIMD / CUDA / Vulkan compute hoisting (#27):
+// - pure i64 map (arithmetic, bitwise, piecewise abs, inlined pure helper)
+// - pure f64 map
+// - untouched int + str columns preserved across map
+// - guarded div-by-zero trapped cleanly via ^ (exact CPU panic semantics)
+// - I compute introspection APIs (enabled, backend, device, status, set_threshold, stats)
+
+I compute enabled backend device status set_threshold stats
+I err code
+I num float
+
+# Item label:str iv:int fv:f64 extra:int
+
+: helper_scale:int x:int
+    * $ x 3
+
+: poly_i64:int x:int
+    L s @1 helper_scale $ x
+    L a ? lt $ s 0 - 0 $ s $ s
+    + xor $ a 1 & $ s 255
+
+: scale_f64:f64 x:f64
+    + * $ x 2.5 -1.25
+
+: div_by_item:int x:int
+    / 100 $ x
+
+: assert_ok:int cond:int msg:str
+    ? $ cond 0 ! $ msg
+
+: fill_rows:int r:Item i:int n:int
+    ? lt $ i $ n
+        . S $ r label $ i sc "row-" str $ i
+        . S $ r iv $ i - $ i 5
+        . S $ r fv $ i * float str $ i 0.5
+        . S $ r extra $ i + * $ i 10 7
+          fill_rows $ r + $ i 1 $ n
+        0
+
+: main:int
+    . assert_ok = @0 enabled 1 "compute enabled == 1"
+    L bk @0 backend
+    . assert_ok gt sl $ bk 0 "compute backend non-empty"
+    L _dev @0 device
+    L st @0 status
+    . assert_ok gt sl $ st 0 "compute status non-empty"
+    . assert_ok = @1 set_threshold 16 1 "set_threshold >= 1"
+    L bad_t @1 set_threshold 0
+    . assert_ok & = $ bad_t 0 = @0 code 400 "set_threshold 0 -> 400"
+
+    L n 64
+    L items N Item $ n
+    . @3 fill_rows $ items 0 $ n
+
+    // 1. Pure i64 hoisted map (with helper inline, piecewise conditional, bitwise ops)
+    L mapped_i map $ items "iv" poly_i64
+    // Check row 0: iv = -5 -> s = -15 -> a = 15 -> xor 15 1 = 14 -> + 14 (-15 & 255 = 241) = 255
+    . assert_ok = G $ mapped_i iv 0 255 "hoisted i64 row 0"
+    // Check row 10: iv = 5 -> s = 15 -> a = 15 -> xor 15 1 = 14 -> + 14 15 = 29
+    . assert_ok = G $ mapped_i iv 10 29 "hoisted i64 row 10"
+    // Untouched columns preserved identically (str + int + f64)
+    . assert_ok = G $ mapped_i label 63 "row-63" "untouched str col preserved"
+    . assert_ok = G $ mapped_i extra 63 637 "untouched int col copied via memcpy"
+    . assert_ok = G $ mapped_i fv 2 1.0 "untouched f64 col copied via memcpy"
+
+    // 2. Pure f64 hoisted map
+    L mapped_f map $ mapped_i "fv" scale_f64
+    // row 2 had fv = 1.0 -> 1.0 * 2.5 - 1.25 = 1.25
+    . assert_ok = G $ mapped_f fv 2 1.25 "hoisted f64 row 2"
+    // row 0 had fv = 0.0 -> -1.25
+    . assert_ok = G $ mapped_f fv 0 -1.25 "hoisted f64 row 0"
+    . assert_ok = G $ mapped_f iv 10 29 "i64 col untouched across f64 map"
+
+    // 3. Guarded div-by-zero traps cleanly via CPU fallback (row 5 has iv = 0)
+    L trapped ^ [ L _m map $ items "iv" div_by_item 0 ] 777
+    . assert_ok = $ trapped 777 "div-by-zero trapped identically across compute map"
+
+    L stats_json @0 stats
+    . assert_ok gt sl $ stats_json 10 "stats non-empty JSON"
+    0

@@ -1,0 +1,7 @@
+@ffi
+: enabled 0 -> int
+: backend 0 -> str
+: device 0 -> str
+: status 0 -> str
+: set_threshold 1 -> int min_elems:int
+: stats 0 -> str

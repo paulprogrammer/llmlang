@@ -10,6 +10,7 @@ use inkwell::values::{BasicValueEnum, FunctionValue, IntValue, PointerValue};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
+pub mod compute_ir;
 pub mod expr;
 pub mod loops;
 pub mod object;

@@ -45,3 +45,5 @@ pub use llm_store_gcs;
 pub use llm_tls;
 #[cfg(feature = "crypto")]
 pub use llm_crypto;
+#[cfg(feature = "compute")]
+pub use llm_compute;

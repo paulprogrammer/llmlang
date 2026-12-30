@@ -1,0 +1,14 @@
+// Link test: `I compute` compiles cleanly without linking GPU vendor shared libraries
+// at link time (CUDA / Vulkan are loaded lazily at runtime via canonical sonames if present).
+I compute enabled status
+
+# Vec v:int
+
+: add_two:int x:int
+    + $ x 2
+
+: main:int
+    L r N Vec 4
+    . S $ r v 0 10
+    L m map $ r "v" add_two
+    ? = G $ m v 0 12 0 1

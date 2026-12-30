@@ -54,7 +54,7 @@ pub mod raw {
 
     pub use llm_memory::{DropFn, LlmSoaPrefix};
     pub use llm_tasks::raw::{LlmTaskTls, LlmWaitQueue, TaskFn, TaskPanicHookFn};
-    pub use llm_tasks::HttpClientHookFn;
+    pub use llm_tasks::{ComputeKernelDesc, ComputeMapHookFn, HttpClientHookFn};
 
     extern "C" {
         pub fn llm_set_error(code: c_int, fmt: *const c_char, ...);
@@ -402,6 +402,11 @@ pub fn wait_fds(fds: &mut [libc::pollfd], deadline_ns: i64) -> i32 {
 #[inline]
 pub fn register_http_client(hook: raw::HttpClientHookFn) {
     llm_tasks::register_http_client(hook);
+}
+
+#[inline]
+pub fn register_compute_map_hook(hook: raw::ComputeMapHookFn) {
+    llm_tasks::register_compute_map_hook(hook);
 }
 
 #[inline]

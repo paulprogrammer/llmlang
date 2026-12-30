@@ -54,6 +54,7 @@ llm_pool_spawn on_link_done "$OUT/rate_feed.out" check_one rate_feed tests/link/
 llm_pool_spawn on_link_done "$OUT/tls_api.out" check_one tls_api tests/link/tls_api.llm "libssl" 'libmbed|libcurl|libpq|libsqlite3|libduckdb'
 llm_pool_spawn on_link_done "$OUT/sign_remittance.out" check_one sign_remittance tests/link/sign_remittance.llm "libcrypto" 'libmbed|libcurl|libpq|libsqlite3|libduckdb'
 llm_pool_spawn on_link_done "$OUT/runtime_driver.out" check_one runtime_driver tests/link/runtime_driver.llm "" "$UNWANTED_ALL"
+llm_pool_spawn on_link_done "$OUT/compute_auto.out" check_one compute_auto tests/link/compute_auto.llm "" "$UNWANTED_ALL|libcuda|libvulkan|libOpenCL"
 if pkg-config --exists openssl 2>/dev/null; then
     llm_pool_spawn on_link_done "$OUT/oauth_client.out" check_one oauth_client tests/link/oauth_client.llm "libssl|libcrypto" 'libcurl|libpq|libsqlite3|libduckdb|libmbed'
     llm_pool_spawn on_link_done "$OUT/pg_only.out" check_one pg_only tests/integration/pg/ap_ledger.llm "libssl|libcrypto" 'libpq|libcurl|libsqlite3|libmbed'

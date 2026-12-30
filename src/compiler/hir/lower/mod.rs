@@ -177,12 +177,14 @@ pub fn lower_module(exprs: &[Expr], opts: &LowerOptions) -> Result<HirModule, Co
         }
     }
 
-    Ok(HirModule {
+    let mut module = HirModule {
         shapes,
         imports,
         functions,
         exported_templates,
-    })
+    };
+    crate::compiler::analysis::compute::analyze_module(&mut module);
+    Ok(module)
 }
 
 pub fn lower_single_function(

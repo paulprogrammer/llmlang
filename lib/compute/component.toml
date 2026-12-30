@@ -1,0 +1,6 @@
+# Opt-in GPU compute backend (CUDA PTX + Vulkan SPIR-V) for hoisted pure `map` kernels.
+# Dynamically loads system libcuda.so.1 / libvulkan via canonical sonames when available,
+# and falls back transparently to LLVM SIMD CPU execution with zero hard runtime deps.
+name = "compute"
+rust = true
+init = "compute_register"

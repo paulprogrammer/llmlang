@@ -265,6 +265,7 @@ name = "llm-components"
 version = "0.1.0"
 dependencies = [
  "llm-bytes",
+ "llm-compute",
  "llm-crypto",
  "llm-db",
  "llm-duckdb",
@@ -285,6 +286,15 @@ dependencies = [
  "llm-store-gcs",
  "llm-tasks",
  "llm-tls",
+]
+
+[[package]]
+name = "llm-compute"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "llm-memory",
+ "llm-rt-sys",
 ]
 
 [[package]]
